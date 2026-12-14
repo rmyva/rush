@@ -32,6 +32,9 @@ const (
 	StuckWait    StuckAction = "wait"
 	StuckRelease StuckAction = "release"
 	StuckStop    StuckAction = "stop"
+	// StuckAuto stops a stuck holder: graceful first, then force when the
+	// command is a known build or test tool (or --force-safe was given).
+	StuckAuto StuckAction = "auto"
 )
 
 // Record describes a process holding a named machine-wide lock.
@@ -241,7 +244,7 @@ func Run(ctx context.Context, name string, record Record, wait, timeout time.Dur
 	return RunWithOptions(ctx, name, record, Options{Wait: wait, Timeout: timeout, Idle: 10 * time.Minute}, argv, stdout, stderr)
 }
 
-// RunWithOptions runs argv under the named lock and never terminates a stuck tree unless explicitly requested.
+// RunWithOptions runs argv under the named lock. A stuck tree is left alone under the zero value and StuckWait; StuckStop, StuckRelease and StuckAuto act on it.
 func RunWithOptions(ctx context.Context, name string, record Record, options Options, argv []string, stdout, stderr *os.File) (int, error) {
 	if len(argv) == 0 {
 		return 1, errors.New("command is required")
@@ -267,6 +270,9 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 		if err := options.AfterAcquire(); err != nil {
 			return 1, err
 		}
+	}
+	if options.OnStuck == StuckAuto {
+		options.OnStuck, options.ForceSafe = StuckStop, options.ForceSafe || forceSafeCommand(argv)
 	}
 	// The lock owns termination (graceful, diagnosed, opt-in force), so the command must not die with ctx.
 	cmd := platform.Command(context.WithoutCancel(ctx), argv[0], argv[1:]...)

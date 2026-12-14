@@ -115,10 +115,10 @@ grok-init|grok-init
 lock list|list
 lock run|--force-safe||bool|false
 lock run|--idle||duration|0s
-lock run|--on-stuck||string|wait
+lock run|--on-stuck||string|auto
 lock run|--timeout||duration|0s
 lock run|--wait||duration|0s
-lock run|run <name> [--timeout D] [--wait D] [--idle D] [--on-stuck=wait|release|stop] [--force-safe] -- <command...>
+lock run|run <name> [--timeout D] [--wait D] [--idle D] [--on-stuck=auto|wait|release|stop] [--force-safe] -- <command...>
 lock|--global||bool|false
 lock|--local||bool|false
 lock|--yes||bool|false

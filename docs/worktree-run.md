@@ -83,7 +83,7 @@ rush lock run go-vet -- go vet ./...
 rush lock run golangci-lint -- golangci-lint run
 ```
 
-A holder is diagnosed from lack of CPU/I/O progress (default 10m idle), never wall-clock age alone; snapshots are recorded and printed before action. Default handling marks/warns about a stuck holder and keeps waiting without killing. `--on-stuck=release` quarantines it and advances the queue while leaving its tree running; `--on-stuck=stop` requests graceful termination, with force only via `--force-safe`. `--timeout` invokes the same stuck handling, not a kill deadline. See [README: serializing heavy commands](../README.md#serializing-heavy-commands-with-rush-lock-run).
+A holder is diagnosed from lack of CPU/I/O progress (default 10m idle), never wall-clock age alone; snapshots are recorded and printed before action. Default handling (`--on-stuck=auto`) stops a stuck holder: graceful first, then force for known build and test tools; `--on-stuck=wait` only marks and warns without killing. `--on-stuck=release` quarantines it and advances the queue while leaving its tree running; `--on-stuck=stop` requests graceful termination, with force only via `--force-safe`. `--timeout` invokes the same stuck handling, not a kill deadline. See [README: serializing heavy commands](../README.md#serializing-heavy-commands-with-rush-lock-run).
 
 This is git-level isolation of the workspace, **not** an OS sandbox —
 see [README: Security — `rush run`

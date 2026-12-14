@@ -190,6 +190,14 @@ Go builds/lints that individually looked fine. `capm 12g`, then `capm
 5g`, were both tried and both corrected downward before `capm 2g -p 1`
 finally ran clean twice in a row.
 
+One exception, measured on 2026-12-14: linking the app-sized test binaries
+(`internal/serve/cmd/cli` and `internal/serve/cmd/cli/clie2etest`) needs
+more than 2 GB. Under `capm 2g` the linker climbs to the cap and then
+freezes without exiting (CPU flat for 8+ minutes, no error), so the
+caller hangs; the same test passes in 8-14 s under `capm 3g`. Run those
+packages under `capm 3g`. A frozen command under `rush lock run` is now
+stopped by default after the idle window (`--on-stuck=auto`).
+
 ## Removed Subsystems — Do NOT Re-add
 
 These were deliberately removed; do not bring them back:

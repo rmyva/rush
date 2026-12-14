@@ -32,10 +32,13 @@ func CurrentLockWrapPatterns() []string {
 	return append([]string(nil), lockWrapPatterns.patterns...)
 }
 
+// lockedOptions stops a frozen holder: the model waiting on the command cannot act on a stuck warning.
+func lockedOptions() machinelock.Options {
+	return machinelock.Options{Wait: 2 * time.Hour, Timeout: 0, Idle: 10 * time.Minute, OnStuck: machinelock.StuckAuto}
+}
+
 func runLocked(ctx context.Context, name string, record machinelock.Record, argv []string, stdout, stderr *os.File) (int, error) {
-	return machinelock.RunWithOptions(ctx, name, record, machinelock.Options{
-		Wait: 2 * time.Hour, Timeout: 0, Idle: 10 * time.Minute, OnStuck: machinelock.StuckWait,
-	}, argv, stdout, stderr)
+	return machinelock.RunWithOptions(ctx, name, record, lockedOptions(), argv, stdout, stderr)
 }
 
 func RunLockedCommand(ctx context.Context, name, rawCommand, checkout string, argv []string) (string, string, int, error) {

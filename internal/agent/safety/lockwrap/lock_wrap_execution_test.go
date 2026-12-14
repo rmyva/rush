@@ -7,7 +7,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,4 +109,11 @@ func TestLockWrapCommandEligibility(t *testing.T) {
 	require.False(t, wrap)
 	wrap, _ = Decision([]string{"cmd"}, "cmd /c exit 0", false, false)
 	require.True(t, wrap)
+}
+
+func TestLockedOptionsStopFrozenHolder(t *testing.T) {
+	t.Parallel()
+	options := lockedOptions()
+	require.Equal(t, machinelock.StuckAuto, options.OnStuck)
+	require.Equal(t, 10*time.Minute, options.Idle)
 }
