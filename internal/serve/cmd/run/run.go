@@ -103,13 +103,11 @@ var runCmd = &cobra.Command{
 		if maxAgentDepth < 0 || maxAgentDepth > 32 {
 			return fmt.Errorf("--max-agent-depth: must be between 0 and 32")
 		}
-		if effort != "" {
-			switch effort {
-			case "low", "medium", "high":
-			default:
-				return fmt.Errorf("--effort: invalid value %q (allowed: low|medium|high)", effort)
-			}
+		modelOverrides, err := runModelOverrides(cmd)
+		if err != nil {
+			return err
 		}
+		smartModel, fastModel, effort = modelOverrides.SmartModel, modelOverrides.FastModel, modelOverrides.ReasoningEffort
 
 		modelType, err := runfinish.ValidateRunRole(role)
 		if err != nil {
@@ -461,8 +459,8 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().String("timeout", "0", "Abort the whole run after this total wall-clock duration (e.g. 30s, 5m, 900 — plain number = seconds), including active work and waits. On deadline Rush requests graceful cancellation; if the process remains alive 60s later, the hard backstop force-exits it. Default 0 means no explicit deadline, but a 6h total default cap still applies; streaming progress does not reset it. RUSH_RUN_DEFAULT_HARD_TIMEOUT overrides that cap. See --idle-timeout for the separate inactivity backstop.")
 		runCmd.Flags().String("idle-timeout", "15m", "End the run if the agent produces no activity (no streamed output, no tool call/result) for this long — a stuck tool call still counts as activity and is bounded separately. Terminal: unlike a provider stall on other rush entry points, this never silently retries. e.g. 5m, 900, 0 to disable. Default 15m.")
 		runCmd.Flags().Duration("stall-timeout", 30*60*time.Second, "Abort a turn that has made no durable progress (tool call/result, step finish, checkpoint) for this long (turn-stall abort policy). Default 30m; 0 disables the abort.")
-		runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers")
-		runCmd.Flags().String("fast-model", "", "Fast model to use. If not provided, uses the default fast model for the provider")
+		runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers; append @low|medium|high to set reasoning effort")
+		runCmd.Flags().String("fast-model", "", "Fast model to use. Append @low|medium|high to set reasoning effort; if not provided, uses the default fast model for the provider")
 		runCmd.Flags().StringP("session", "s", "", "Session ID to continue OR create. If a session with this id exists it is continued; otherwise a new one is created with this id. Accepts a hash prefix for existing sessions only.")
 		runCmd.Flags().String("findings-from", "", "Append a 'Findings from previous review' block (review verdict, review text, warnings) read from another run's envelope to this run's prompt. Value: a session id (resolves <main-checkout>/.rush/stdin/<id>.out, the file 'rush run --worktree' writes; see 'rush result') or a path to an envelope file. Missing or invalid envelope fails the run BEFORE it starts. Example: rush run --role smart --session fix-2 --findings-from fix-1 \"fix every finding\"")
 		runCmd.Flags().Bool("fail-on-review", false, "Exit with code 3 when this run's automatic reviewer verdict is \"fail\". pass and pass_with_notes stay 0; a run with no reviewer pass keeps 0; a run that itself failed keeps its own exit code (1/124). The stdout envelope is unchanged — only the process exit code is affected. Read the review afterwards with 'rush result <session> --review'.")

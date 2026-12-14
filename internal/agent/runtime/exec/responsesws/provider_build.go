@@ -138,6 +138,9 @@ func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config
 			baseURL = strings.TrimSuffix(baseURL, "/v1")
 			return modelkit.BuildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, httpClient)
 		}
+		if modelkit.IsOpenCodeResponsesModel(model.Model) {
+			return modelkit.BuildOpenCodeResponsesProvider(baseURL, apiKey, headers, httpClient)
+		}
 	}
 	if providerCfg.ID == "openai-codex" {
 		if b.deps.ConfigStore() != nil {

@@ -9,6 +9,7 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/openai"
+	"charm.land/fantasy/providers/openaicompat"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -169,5 +170,18 @@ func TestBuildOpenCodeMessagesModelUsesTheAnthropicProvider(t *testing.T) {
 	}
 	if deps.bearerCalls != 0 || deps.publicCalls != 0 {
 		t.Fatalf("bearer=%d public=%d, want 0/0 (the opencode branch returns first)", deps.bearerCalls, deps.publicCalls)
+	}
+}
+
+func TestBuildOpenCodeResponsesModelUsesTheResponsesProvider(t *testing.T) {
+	deps := &recordingDeps{}
+	pc := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name}
+	p, err := NewProviderBuildComponent(deps).BuildProviderWithValuesInner(buildCfg(), pc, config.SelectedModel{Model: "subq-savant-1.4-free"}, false, "k", "https://example.invalid/v1", false)
+	if err != nil || p == nil || p.Name() != openai.Name {
+		t.Fatalf("got %v, %v, want an openai (Responses API) provider for an opencode responses model", p, err)
+	}
+	other, err := NewProviderBuildComponent(deps).BuildProviderWithValuesInner(buildCfg(), pc, config.SelectedModel{Model: "hy4-flash"}, false, "k", "https://example.invalid/v1", false)
+	if err != nil || other == nil || other.Name() != openaicompat.Name {
+		t.Fatalf("got %v, %v, want the chat-completions provider for every other opencode model", other, err)
 	}
 }

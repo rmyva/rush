@@ -5,9 +5,12 @@ package modelkit
 // and DeepSeek thinking-mode defaults.
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/azure"
 	"charm.land/fantasy/providers/bedrock"
@@ -424,4 +427,53 @@ func TestGetProviderOptionsPromptCacheKey(t *testing.T) {
 		require.NotNil(t, parsed.PromptCacheKey)
 		assert.Equal(t, "user-chosen-key", *parsed.PromptCacheKey)
 	})
+}
+
+// An OpenCode Responses-API model gets Responses options under the openai key
+// (the provider reads that key), not chat-completions options.
+func TestGetProviderOptionsOpenCodeResponsesModel(t *testing.T) {
+	model := providerModel{
+		CatwalkCfg: catwalk.Model{
+			ID:              "subq-savant-1.4-free",
+			CanReason:       true,
+			ReasoningLevels: []string{"low", "high", "max"},
+		},
+		ModelCfg: config.SelectedModel{Provider: "opencode-go", Model: "subq-savant-1.4-free", ReasoningEffort: "max"},
+	}
+	opts := GetProviderOptions("test-session", model, config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name})
+
+	raw, ok := opts[openai.Name]
+	require.True(t, ok)
+	parsed, ok := raw.(*openai.ResponsesProviderOptions)
+	require.True(t, ok)
+	require.NotNil(t, parsed.ReasoningEffort)
+	assert.Equal(t, openai.ReasoningEffort("max"), *parsed.ReasoningEffort)
+	assert.Nil(t, parsed.ReasoningSummary)
+	assert.NotContains(t, opts, openaicompat.Name)
+
+	model.CatwalkCfg.ID = "hy4-flash"
+	model.ModelCfg.Model = "hy4-flash"
+	other := GetProviderOptions("test-session", model, config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name})
+	assert.Contains(t, other, openaicompat.Name)
+	assert.NotContains(t, other, openai.Name)
+}
+
+// The default Responses filter only knows OpenAI model names: an OpenCode model
+// must still reach /responses and not /chat/completions.
+func TestBuildOpenCodeResponsesProviderPostsToResponses(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r1","object":"response","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	defer srv.Close()
+
+	p, err := BuildOpenCodeResponsesProvider(srv.URL+"/v1", "k", nil, srv.Client())
+	require.NoError(t, err)
+	lm, err := p.LanguageModel(t.Context(), "subq-savant-1.4-free")
+	require.NoError(t, err)
+	_, err = lm.Generate(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("hi")}})
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/responses", path)
 }

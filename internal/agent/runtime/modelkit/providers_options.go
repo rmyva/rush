@@ -115,14 +115,19 @@ func GetProviderOptions(sessionID string, model providerModel, providerCfg confi
 		shouldSetEffort = false
 	}
 
-	switch providerCfg.Type {
+	providerType := providerCfg.Type
+	openCodeResponses := IsOpenCodeProvider(providerCfg.ID) && IsOpenCodeResponsesModel(model.CatwalkCfg.ID)
+	if openCodeResponses {
+		providerType = openai.Name
+	}
+	switch providerType {
 	case openai.Name, azure.Name:
 		_, hasReasoningEffort := mergedOptions["reasoning_effort"]
 		if !hasReasoningEffort && shouldSetEffort {
 			mergedOptions["reasoning_effort"] = reasoningEffort
 		}
-		if openai.IsResponsesModel(model.CatwalkCfg.ID) {
-			if openai.IsResponsesReasoningModel(model.CatwalkCfg.ID) {
+		if openCodeResponses || openai.IsResponsesModel(model.CatwalkCfg.ID) {
+			if !openCodeResponses && openai.IsResponsesReasoningModel(model.CatwalkCfg.ID) {
 				mergedOptions["reasoning_summary"] = "auto"
 				mergedOptions["include"] = []openai.IncludeType{openai.IncludeReasoningEncryptedContent}
 			}

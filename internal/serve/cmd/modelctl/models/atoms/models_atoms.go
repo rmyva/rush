@@ -758,6 +758,11 @@ func SplitModelEffort(s string) (model, effort string) {
 	return s[:at], s[at+1:]
 }
 
+// SplitEffortTier splits an effort suffix into its effort and service tier.
+func SplitEffortTier(s string) (effort, tier string) {
+	return splitEffortTier(s)
+}
+
 // splitEffortTier splits the part after "@" ("high/fast") into the effort and the
 // speed tier ("fast"); "/fast" alone sets only the tier.
 func splitEffortTier(s string) (effort, tier string) {

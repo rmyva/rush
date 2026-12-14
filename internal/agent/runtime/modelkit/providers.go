@@ -63,6 +63,19 @@ func IsOpenCodeMessagesModel(modelID string) bool {
 	return opencodeMessagesModels[modelID]
 }
 
+// opencodeResponsesModels are OpenCode models that must be called through the
+// Responses API: their chat-completions gateway rejects every tool result
+// ("input/N/output: must be string; must be array", checked against the live
+// gateway with a plain user, assistant tool_calls and tool message), while the
+// Responses API accepts a string function_call_output.
+var opencodeResponsesModels = map[string]bool{
+	"subq-savant-1.4-free": true,
+}
+
+func IsOpenCodeResponsesModel(modelID string) bool {
+	return opencodeResponsesModels[modelID]
+}
+
 func IsZAI53Model(modelID string) bool {
 	return zai53ModelIDs[modelID]
 }
@@ -155,10 +168,21 @@ func BuildAnthropicProvider(baseURL, apiKey string, headers map[string]string, p
 }
 
 func BuildOpenaiProvider(baseURL, apiKey string, headers map[string]string, httpClient *http.Client) (fantasy.Provider, error) {
+	return buildOpenaiProvider(baseURL, apiKey, headers, httpClient)
+}
+
+// BuildOpenCodeResponsesProvider forces the Responses API for every model id:
+// the default filter only knows OpenAI's own model names.
+func BuildOpenCodeResponsesProvider(baseURL, apiKey string, headers map[string]string, httpClient *http.Client) (fantasy.Provider, error) {
+	return buildOpenaiProvider(baseURL, apiKey, headers, httpClient, openai.WithResponsesAPIFunc(func(string) bool { return true }))
+}
+
+func buildOpenaiProvider(baseURL, apiKey string, headers map[string]string, httpClient *http.Client, extra ...openai.Option) (fantasy.Provider, error) {
 	opts := []openai.Option{
 		openai.WithAPIKey(apiKey),
 		openai.WithUseResponsesAPI(),
 	}
+	opts = append(opts, extra...)
 	if httpClient != nil {
 		opts = append(opts, openai.WithHTTPClient(httpClient))
 	}
