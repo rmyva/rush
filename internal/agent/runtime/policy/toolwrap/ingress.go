@@ -185,13 +185,19 @@ func (t *BatchIngressTool) ensurePinned() (string, error) {
 // + physical dispose.
 func (t *BatchIngressTool) holdConstruction(id string) (func(), error) {
 	instance := uuid.NewString()
-	if err := t.Bind.Owners.Acquire(id, instance); err == nil {
-		return func() { t.Bind.Owners.Release(id, instance) }, nil
+	release := func() { t.Bind.Owners.Release(id, instance) }
+	var err error
+	// Parallel dispatches can both see the lost record and race to re-create
+	// it; the loser shares the winner's record on the next Acquire.
+	for range 3 {
+		if t.Bind.Owners.Acquire(id, instance) == nil {
+			return release, nil
+		}
+		if err = t.Bind.Owners.AcquireConstruction(id, instance); err == nil {
+			return release, nil
+		}
 	}
-	if err := t.Bind.Owners.AcquireConstruction(id, instance); err != nil {
-		return nil, err
-	}
-	return func() { t.Bind.Owners.Release(id, instance) }, nil
+	return nil, err
 }
 
 // holdPinned returns a LIVE registry identity with one held Construction

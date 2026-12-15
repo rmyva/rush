@@ -41,8 +41,11 @@ func NewDrainCall(base agentcall.SessionAgentCall) agentcall.SessionAgentCall {
 	return base
 }
 
-// LastUserMessageOrigin returns the origin of the chronologically latest user
-// message. Read failures and empty history fail closed (no web preference).
+// LastUserMessageOrigin returns the origin of the latest human-authored user
+// message (rows are newest first). Synthetic notices (auto-resumed, background
+// job, batch) are skipped: their origin is empty or copied, so it says nothing
+// about who drives the session. Read failures and no human message fail closed
+// (no web preference).
 func LastUserMessageOrigin(ctx context.Context, messages message.Service, sessionID string) (message.Origin, bool) {
 	if messages == nil {
 		return message.OriginUnspecified, false
@@ -52,10 +55,13 @@ func LastUserMessageOrigin(ctx context.Context, messages message.Service, sessio
 		slog.Warn("Drain: could not read last user-message origin; using configured models", "session_id", sessionID, "error", err)
 		return message.OriginUnspecified, false
 	}
-	if len(rows) == 0 {
-		return message.OriginUnspecified, false
+	for _, row := range rows {
+		if row.AutoResumed || row.BackgroundJobNotice || row.NoticeKind != "" {
+			continue
+		}
+		return row.Origin, true
 	}
-	return rows[0].Origin, true
+	return message.OriginUnspecified, false
 }
 
 func ApplyDrainModelOptions(call agentcall.SessionAgentCall, model agentcall.Model) agentcall.SessionAgentCall {
