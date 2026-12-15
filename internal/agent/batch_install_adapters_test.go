@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -14,10 +15,15 @@ import (
 	"charm.land/fantasy"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -476,4 +482,215 @@ func TestBatchInstallEffectLedgerRefusesCustomExecutor(t *testing.T) {
 		_, err := InstallBatchRuntimeDeferred(ctx, deps)
 		require.ErrorContains(t, err, "EFFECT requires the built-in executor")
 	})
+}
+
+// authaMatrixTool is a minimal named production-registry leaf for the
+// installed authority matrix.
+type authaMatrixTool struct{ name string }
+
+func (t authaMatrixTool) Info() fantasy.ToolInfo                     { return fantasy.ToolInfo{Name: t.name} }
+func (t authaMatrixTool) ProviderOptions() fantasy.ProviderOptions   { return nil }
+func (t authaMatrixTool) SetProviderOptions(fantasy.ProviderOptions) {}
+func (t authaMatrixTool) Run(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return fantasy.NewTextResponse("ok"), nil
+}
+func authaGroup(names ...string) *[]string { return &names }
+
+// authaRun is one real-store resumed-Start scenario: real SQLite question and
+// answer rows, a real park registry and the installed authority validator.
+type authaRun struct {
+	install   BatchInstallDeps
+	base      BatchInstallDeps
+	payload   batchLeafPayload
+	basePay   batchLeafPayload
+	parent    *coresession.RoleContract
+	selected  *coresession.RoleContract
+	bindOwner func(*coresession.RoleContract)
+	launch    func() error
+	phase     func() string
+	consumed  func() bool
+	history   func() int
+}
+
+func (r *authaRun) reset() {
+	r.install, r.payload = r.base, r.basePay
+	// Rows mutate the payload in place: never share its pointers with basePay.
+	if r.basePay.SelectedRoleContract != nil {
+		r.payload.SelectedRoleContract = r.basePay.SelectedRoleContract.Clone()
+	}
+	if r.basePay.Policy != nil {
+		policy := *r.basePay.Policy
+		r.payload.Policy = &policy
+	}
+	wireContinuationAuthority(&r.install)
+	r.bindOwner(r.parent)
+}
+
+func newAuthaRun(t *testing.T, roles bool) *authaRun {
+	t.Helper()
+	ctx := t.Context()
+	env := testEnv(t)
+	store := session.NewBatchStore(env.conn)
+	owner, err := env.sessions.Create(ctx, "autha-real-owner")
+	require.NoError(t, err)
+	child, err := env.sessions.CreateTaskSession(ctx, "autha-real-child", owner.ID, "child")
+	require.NoError(t, err)
+	reservation, err := store.Reserve(ctx, session.BatchReservation{Owner: owner.ID, Host: "h", RunnerID: "r", ToolCallID: "c", InputHash: "x", Sequence: 1, Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: "running", ControlState: "none"}, Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{Kind: "task", TaskKind: sql.NullString{String: "agent", Valid: true}, State: "running", ControlState: "none", Token: 1, ChildSessionID: sql.NullString{String: child.ID, Valid: true}}}}}})
+	require.NoError(t, err)
+	root, node := string(reservation.Snapshot.Root.RootID), string(reservation.Snapshot.Nodes[1].NodeID)
+	var token int64
+	require.NoError(t, env.conn.QueryRowContext(ctx, "SELECT token FROM batch_nodes WHERE node_id=?", node).Scan(&token))
+
+	r := &authaRun{}
+	input := `{"prompt":"continue"}`
+	roots := env.sessions.(coresession.SessionRootRoleContractStore)
+	logical := 0
+	r.bindOwner = func(c *coresession.RoleContract) {
+		logical++
+		require.NoError(t, roots.BindRootRoleContract(ctx, owner.ID, fmt.Sprintf("logical-%d", logical), c))
+	}
+	if roles {
+		// The frozen ceiling is the owner's role at submit time; the admitted
+		// child role inherits it (its first inherited group is the parent's tools).
+		r.parent = &coresession.RoleContract{Version: 1, Model: coresession.ModelCfg{Provider: "p", Model: "m"}, Tools: authaGroup("agent", "view")}
+		r.selected = &coresession.RoleContract{Version: 1, Name: "coder", Model: coresession.ModelCfg{Provider: "p", Model: "m"}, Tools: authaGroup("agent"), Inherited: [][]string{{"agent", "view"}}}
+		require.NoError(t, env.sessions.(coresession.SessionRoleContractStore).BindSessionRoleContract(ctx, child.ID, r.selected))
+		input = `{"role":"coder","prompt":"continue"}`
+	}
+	_, err = env.messages.Create(ctx, child.ID, message.CreateMessageParams{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "task"}}})
+	require.NoError(t, err)
+	assistant := "autha-assistant"
+	_, err = db.New(env.conn).CreateMessage(ctx, db.CreateMessageParams{ID: assistant, SessionID: child.ID, Role: "assistant", Parts: `[{"type":"tool_call","data":{"id":"q","name":"question","input":"{}","provider_executed":false,"finished":true}}]`})
+	require.NoError(t, err)
+	ask := resume.Ask{RootID: root, NodeID: node, OwnerSessionID: owner.ID, Token: token, AttemptOrdinal: 1, ChildSessionID: child.ID, AssistantMessageID: assistant, ToolCallID: "q", QuestionText: "q?", RouteRevision: 1, RoutePrincipalKind: "human", RoutePrincipalID: "a", RouteReason: "initial", CreatedAt: time.Now().Unix()}
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\n", node, token, child.ID)
+	require.NoError(t, store.BatchPublishQuestion(ctx, owner.ID, node, token, marker, marker+"q", ask))
+	_, err = resume.Accept(ctx, env.conn, resume.AnswerInput{Ref: resume.QuestionRef{RootID: root, NodeID: node, Token: token, Sequence: 1}, Text: "yes", ActorSessionID: "a", ActorKind: "human", RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: time.Now().Unix()})
+	require.NoError(t, err)
+
+	registryID := "autha-agent-reg"
+	registries := NewBatchLeafRegistryStore()
+	agentTools := []fantasy.AgentTool{authaMatrixTool{"agent"}}
+	require.NoError(t, registries.Register(registryID, toolwrap.NewPolicyToolBuild(agentTools).Leaves))
+	bindings := NewDiskProviderRegistry()
+	registerTestBinding(t, bindings, "autha-real")
+	pinTestConstruction(t, bindings, registryID)
+	parks := childagent.NewResumeRegistry()
+	scope := childagent.NewScope()
+	_, err = scope.HoldPark(1)
+	require.NoError(t, err)
+	require.NoError(t, scope.PublishQuestion(func(uint64) error { return nil }))
+	parks.Register(childagent.ResumeEntry{Owner: owner.ID, Root: root, Node: node, QuestionToken: token, Seq: 1, ChildSessionID: child.ID, RouteRevision: 1, Scope: scope})
+	deps := CoordinatorBatchAgentDeps()
+	deps.Park = childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil })
+	deps.ParkRegistry = parks
+	deps.ConsumeChildAnswer = func(ctx context.Context, o, c string, q resume.QuestionRef, rev int64, p message.CreateMessageParams) (message.Message, bool, error) {
+		return store.BatchConsumeChildAnswer(ctx, env.messages, o, c, q, rev, p)
+	}
+	r.base = BatchInstallDeps{Sessions: env.sessions, Registries: registries, DiskBindings: bindings, AgentDeps: deps}
+	depth := 1
+	r.basePay = batchLeafPayload{
+		Tool: "agent", ToolCallID: "resume", SessionID: owner.ID, Input: json.RawMessage(input), RegistryID: registryID, QuestionRoute: true, AgentDepth: &depth,
+		Policy: &batchLeafPolicyContext{RegistryID: registryID, RestrictedToolset: installwire.ToolsetFingerprint(agentTools), RoleContract: r.parent},
+	}
+	if roles {
+		r.basePay.SelectedRoleContract = r.selected.Clone()
+	}
+	r.reset()
+
+	r.launch = func() error {
+		payload, err := json.Marshal(r.payload)
+		require.NoError(t, err)
+		ingress := &batchWorkIngress{registries: r.install.Registries, diskBindings: r.install.DiskBindings}
+		executor := newBatchExecutor(batchLeafEnv{
+			Leaves:       func(id string) (*toolwrap.PolicyLeafRegistry, error) { return r.install.Registries.Resolve(id) },
+			DiskBindings: r.install.DiskBindings,
+			Ingress:      func() batchexec.WorkIngress { return ingress },
+		}, map[string]batchLeafFamily{batchdispatch.KindAgent: newBatchAgentFamily(r.install.AgentDeps)})
+		// Token 2 is one attempt redelivered: a refused Start leaves the parked
+		// entry in place and the same attempt is started again.
+		started, err := executor.Start(context.Background(), jobbatch.Launch{ID: jobbatch.ID(node), Token: 2, Task: jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: payload}}, func(jobbatch.Result) {})
+		if err == nil {
+			// An unstopped execution keeps polling for the rest of the package run.
+			t.Cleanup(func() { _ = started.Stop(context.Background()) })
+		}
+		return err
+	}
+	r.phase = func() string {
+		var p string
+		require.NoError(t, env.conn.QueryRowContext(ctx, "SELECT phase FROM batch_questions WHERE node_id=? AND logical_token=? AND question_seq=1", node, token).Scan(&p))
+		return p
+	}
+	r.consumed = func() bool {
+		var p sql.NullString
+		require.NoError(t, env.conn.QueryRowContext(ctx, "SELECT consumed_message_id FROM batch_answers WHERE node_id=? AND logical_token=? AND question_seq=1", node, token).Scan(&p))
+		return p.Valid
+	}
+	r.history = func() int {
+		rows, err := env.messages.List(ctx, child.ID)
+		require.NoError(t, err)
+		return len(rows)
+	}
+	return r
+}
+
+// A refused continuation leaves the answer answered, unconsumed and the child
+// history untouched; the same attempt retried with valid bindings consumes
+// exactly once. Rows change LIVE state (current roles, registry, validator
+// wiring) or the frozen payload; the pure matrix in batchinst covers every
+// remaining refusal.
+func TestContinuationAuthorityRealStoreBeforeC(t *testing.T) {
+	r := newAuthaRun(t, true)
+	debt := func(t *testing.T, want error) {
+		t.Helper()
+		err := r.launch()
+		if want != nil {
+			require.ErrorIs(t, err, want)
+		} else {
+			require.Error(t, err)
+		}
+		require.Equal(t, resume.PhaseAnswered, r.phase())
+		require.False(t, r.consumed())
+		require.Equal(t, 2, r.history(), "a refusal must not touch the child history")
+	}
+	other := func() *coresession.RoleContract {
+		c := r.parent.Clone()
+		c.Model.Model = "m-other"
+		return c
+	}
+	rows := []struct {
+		name  string
+		setup func()
+		want  error
+	}{
+		{"owner role changed since the ask", func() { r.bindOwner(other()) }, batchinst.ErrContinuationAuthority},
+		{"admitted child role differs from the bound role", func() {
+			r.payload.SelectedRoleContract.Model.Model = "m-other"
+		}, batchinst.ErrContinuationAuthority},
+		{"credentials cannot cross the durable boundary", func() { r.payload.CallCredentials = true }, batchinst.ErrContinuationCredentials},
+		{"authority validator not wired", func() { r.install.AgentDeps.ValidateResumeAuthority = nil }, batchinst.ErrContinuationAuthority},
+		{"depth above the ceiling", func() { d := batchinst.MaxContinuationDepth + 1; r.payload.AgentDepth = &d }, batchinst.ErrContinuationAuthority},
+		{"pinned registry gone", func() { r.install.Registries = NewBatchLeafRegistryStore() }, nil},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			r.reset()
+			tc.setup()
+			debt(t, tc.want)
+		})
+	}
+	r.reset()
+	require.NoError(t, r.launch())
+	require.True(t, r.consumed())
+	require.Equal(t, resume.PhaseConsumed, r.phase())
+	require.Equal(t, 3, r.history(), "C writes exactly once")
+}
+
+// A child and an owner without any bound role continue: absence of a role row
+// is a known "no role", not a missing source.
+func TestContinuationAuthorityRealStoreRolelessAccepted(t *testing.T) {
+	r := newAuthaRun(t, false)
+	require.NoError(t, r.launch())
+	require.True(t, r.consumed())
+	require.Equal(t, 3, r.history())
 }

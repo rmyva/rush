@@ -448,6 +448,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		deps.AgentDeps.Host = deps.Host
 		deps.AgentDeps.RunnerID = deps.RunnerID
 		deps.AgentDeps.Bind = batchStoreChildBind(deps.Store, deps.Host, deps.RunnerID)
+		wireContinuationAuthority(&deps)
 	}
 	if deps.EffectLedger != nil && deps.Executor != nil {
 		return nil, errors.New("batch install: EFFECT requires the built-in executor")

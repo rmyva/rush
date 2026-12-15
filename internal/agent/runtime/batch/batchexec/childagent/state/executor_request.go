@@ -117,6 +117,10 @@ type Deps[Request any] struct {
 	// install's store and message service. Nil fails the resumed branch
 	// closed before any provider call.
 	ConsumeChildAnswer func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (message.Message, bool, error)
+	// ValidateResumeAuthority rechecks frozen continuation bindings against
+	// current policy before C. Nil refuses durable continuation rather than
+	// falling back to invocation defaults.
+	ValidateResumeAuthority func(context.Context, Request, *childagent.ResumeEntry) error
 }
 
 // ConsumeResumedAnswer performs the exact-frame C transaction for one
@@ -132,6 +136,24 @@ type Deps[Request any] struct {
 // caller fails the Start closed through the lease-owning wrapper — no
 // stranded hold.
 func ConsumeResumedAnswer(ctx context.Context, registry *childagent.ResumeRegistry, wait childagent.ParkRetryWait, consume func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (message.Message, bool, error), entry *childagent.ResumeEntry, ref childagent.ResumeRef) error {
+	return consumeResumedAnswer(ctx, registry, wait, consume, entry, ref)
+}
+
+// ConsumeResumedAnswerWithAuthority validates the frozen authority before the
+// exact-frame C transaction. A refusal leaves the answered row unconsumed.
+func ConsumeResumedAnswerWithAuthority[Request any](ctx context.Context, registry *childagent.ResumeRegistry, wait childagent.ParkRetryWait, consume func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (message.Message, bool, error), entry *childagent.ResumeEntry, ref childagent.ResumeRef, request Request, validate func(context.Context, Request, *childagent.ResumeEntry) error) error {
+	if validate == nil {
+		return ErrResumeAuthorityUnavailable
+	}
+	if err := validate(ctx, request, entry); err != nil {
+		return err
+	}
+	return consumeResumedAnswer(ctx, registry, wait, consume, entry, ref)
+}
+
+var ErrResumeAuthorityUnavailable = errors.New("batch park resume: authority validator unavailable")
+
+func consumeResumedAnswer(ctx context.Context, registry *childagent.ResumeRegistry, wait childagent.ParkRetryWait, consume func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (message.Message, bool, error), entry *childagent.ResumeEntry, ref childagent.ResumeRef) error {
 	// Mutable entry state is read ONLY through the registry's locked
 	// getters: the entry pointer escapes Resolve under the lock, so a raw
 	// field read here could race MarkConsumed/Remove.

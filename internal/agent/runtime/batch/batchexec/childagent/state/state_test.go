@@ -81,6 +81,59 @@ func TestReactionFactsReadLateValues(t *testing.T) {
 	}
 }
 
+// TestResumeAuthorityRunsBeforeConsume pins the dormant C boundary: current
+// authority is validated before any answer bytes are written to child history.
+// Production revert: replace the ConsumeResumedAnswerWithAuthority call in
+// internal/agent/batch_exec_agent.go with ConsumeResumedAnswer, deleting the
+// request and validator arguments on that call.
+func TestResumeAuthorityRunsBeforeConsume(t *testing.T) {
+	reg := childagent.NewResumeRegistry()
+	ref := childagent.ResumeRef{Owner: "owner", Root: "root", Node: "node"}
+	entry := &childagent.ResumeEntry{Owner: "owner", Root: "root", Node: "node", ChildSessionID: "child", QuestionToken: 1, Seq: 1, RouteRevision: 1}
+	reg.Register(*entry)
+	denied := errors.New("current policy denies continuation")
+	consumes := 0
+	validate := func(context.Context, string, *childagent.ResumeEntry) error { return denied }
+	err := ConsumeResumedAnswerWithAuthority(t.Context(), reg, nil,
+		func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			consumes++
+			return message.Message{}, false, nil
+		}, entry, ref, "frozen", validate)
+	require.ErrorIs(t, err, denied)
+	require.Zero(t, consumes, "refused authority must leave the durable answer unconsumed")
+	require.False(t, reg.Consumed(ref))
+
+	var order []string
+	err = ConsumeResumedAnswerWithAuthority(t.Context(), reg, nil,
+		func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			order = append(order, "consume")
+			return message.Message{}, false, nil
+		}, entry, ref, "frozen", func(context.Context, string, *childagent.ResumeEntry) error {
+			order = append(order, "validate")
+			return nil
+		})
+	require.NoError(t, err)
+	require.Equal(t, []string{"validate", "consume"}, order)
+	require.True(t, reg.Consumed(ref))
+
+	// A latched receipt only skips the WRITE; current authority is still
+	// rechecked before it. (Revert: re-add the pre-validate
+	// `if registry.Consumed(ref) { return consumeResumedAnswer(...) }`
+	// shortcut in ConsumeResumedAnswerWithAuthority.)
+	reg2 := childagent.NewResumeRegistry()
+	ref2 := childagent.ResumeRef{Owner: "owner", Root: "root", Node: "node-2"}
+	entry2 := &childagent.ResumeEntry{Owner: "owner", Root: "root", Node: "node-2", ChildSessionID: "child", QuestionToken: 1, Seq: 1, RouteRevision: 1}
+	reg2.Register(*entry2)
+	reg2.MarkConsumed(ref2)
+	err = ConsumeResumedAnswerWithAuthority(t.Context(), reg2, nil,
+		func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			t.Fatal("a refused authority must not reach the consume writer")
+			return message.Message{}, false, nil
+		}, entry2, ref2, "frozen", validate)
+	require.ErrorIs(t, err, denied)
+	require.True(t, reg2.Consumed(ref2))
+}
+
 // TestConsumeResumedAnswerReceipts pins the RA2b (task #378) C transaction:
 // a consumed receipt skips the write entirely; a fresh entry is
 // bounded-retried with the injected park wait and latches the receipt on

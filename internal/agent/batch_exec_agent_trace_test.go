@@ -228,6 +228,9 @@ func TestBatchParkResumeResumedStartIdentityAndCTransaction(t *testing.T) {
 		Park:         childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
 		ParkRegistry: reg, ConsumeChildAnswer: consume,
 		ParkRetryWait: func(context.Context, int) {},
+		ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error {
+			return nil // This fixture exercises C without external authority changes.
+		},
 	}
 	exec, _, reader3, reports := batchAgentTestRunWithPayload(t, deps, factory, batchAgentTestPayload(t, "sess"))
 	// Audit items 2/3: assert BEFORE settlement — finish removes the entry.
@@ -255,6 +258,44 @@ func TestBatchParkResumeResumedStartIdentityAndCTransaction(t *testing.T) {
 	// Dispose is a no-op removal now.
 	require.NoError(t, exec.Dispose(t.Context()))
 	require.Equal(t, 0, reg.Len(), "Dispose keeps the entry removed")
+}
+
+// TestBatchParkResumeValidatesAuthorityBeforeConsume pins the production Start
+// boundary: validation runs before C, and refusal leaves the continuation
+// unconsumed. Production revert: replace the ConsumeResumedAnswerWithAuthority
+// call below in batchAgentFamily.Start with ConsumeResumedAnswer and remove the
+// request and validator arguments.
+func TestBatchParkResumeValidatesAuthorityBeforeConsume(t *testing.T) {
+	reg := childagent.NewResumeRegistry()
+	entry, _ := resumeTestEntry(t, "sess", "child-q")
+	reg.Register(entry)
+	refused := errors.New("continuation authority changed")
+	var validated, consumed atomic.Int64
+	deps := batchAgentDeps{
+		Park:          childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+		ParkRegistry:  reg,
+		ParkRetryWait: func(context.Context, int) {},
+		ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error {
+			validated.Add(1)
+			return refused
+		},
+		ConsumeChildAnswer: func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			consumed.Add(1)
+			return message.Message{}, false, nil
+		},
+	}
+	factory := newBatchAgentTestFactory(&batchAgentTestTurn{done: make(chan struct{}), exit: make(chan struct{}), stopped: make(chan struct{})})
+	_, err := newBatchExecutor(batchLeafEnv{}, map[string]batchLeafFamily{batchdispatch.KindAgent: newBatchAgentFamily(deps)}).Start(
+		context.Background(), jobbatch.Launch{ID: "root.1", Token: 1, Task: jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: batchAgentTestPayload(t, "sess")}}, func(jobbatch.Result) {})
+	require.ErrorIs(t, err, refused)
+	require.EqualValues(t, 1, validated.Load())
+	require.Zero(t, consumed.Load(), "authority refusal must precede the durable consume transaction")
+	require.Equal(t, 1, reg.Len(), "a refused continuation retains its unanswered-to-child debt")
+	select {
+	case <-factory.started:
+		t.Fatal("authority refusal must not start the child turn")
+	default:
+	}
 }
 
 func TestBatchParkResumeRefusalsFailClosed(t *testing.T) {
@@ -294,8 +335,11 @@ func TestBatchParkResumeRefusalsFailClosed(t *testing.T) {
 			factory := newBatchAgentTestFactory(&batchAgentTestTurn{done: make(chan struct{}), exit: make(chan struct{}), stopped: make(chan struct{})})
 			factory.turnErr = errors.New("a refused continuation must never reach the driver factory")
 			e := newBatchExecutor(batchLeafEnv{}, map[string]batchLeafFamily{batchdispatch.KindAgent: newBatchAgentFamily(batchAgentDeps{
-				Park:          childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
-				ParkRegistry:  reg,
+				Park:         childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+				ParkRegistry: reg,
+				ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error {
+					return nil
+				},
 				Runs:          factory,
 				Descendants:   newBatchAgentTestReader(false, false),
 				ParkRetryWait: func(context.Context, int) {},
@@ -335,7 +379,10 @@ func TestBatchParkResumeRetryThenConsumedReceiptSkip(t *testing.T) {
 		Park:         childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
 		ParkRegistry: reg, ConsumeChildAnswer: consume,
 		ParkRetryWait: func(context.Context, int) {},
-		Runs:          factory, Descendants: newBatchAgentTestReader(false, false),
+		ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error {
+			return nil
+		},
+		Runs: factory, Descendants: newBatchAgentTestReader(false, false),
 	}, factory, batchAgentTestPayload(t, "sess"))
 	reader3.set(false, true)
 	batchAgentTestReport(t, reports)
@@ -385,6 +432,9 @@ func TestBatchParkResumeTerminalSettlementRemovesEntry(t *testing.T) {
 	deps := batchAgentDeps{
 		Park:         childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
 		ParkRegistry: reg,
+		ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error {
+			return nil
+		},
 	}
 	exec, _, reader3, reports := batchAgentTestRunWithPayload(t, deps, factory, batchAgentTestPayload(t, "sess"))
 	_ = exec
@@ -687,8 +737,11 @@ func TestBatchParkResumeRealPathProviderTailIsExactToolResult(t *testing.T) {
 		Park:         childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
 		ParkRegistry: reg, ConsumeChildAnswer: consume,
 		ParkRetryWait: func(context.Context, int) {},
-		Runs:          batchCoordinatorAgentRuns{},
-		Descendants:   newBatchAgentTestReader(false, false),
+		ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error {
+			return nil // This legacy fixture has no additional authority bindings.
+		},
+		Runs:        batchCoordinatorAgentRuns{},
+		Descendants: newBatchAgentTestReader(false, false),
 	}
 	// The durable payload carries a NON-EMPTY prompt (the resumed attempt
 	// keeps the original durable task text; only the executor adds

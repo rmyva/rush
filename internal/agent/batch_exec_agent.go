@@ -112,10 +112,10 @@ func callIngress(env batchLeafEnv) BatchWorkIngress {
 
 func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	if invalid, _ := ctx.Value(batchdispatch.AgentDepthInvalidContextKey{}).(bool); invalid {
-		return nil, errors.New("batch agent depth must be between 0 and 32")
+		return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: agent depth must be between 0 and %d", batchinst.ErrContinuationAuthority, MaxAgentDepthForResume))
 	}
 	if p.AgentDepth != nil && (*p.AgentDepth < 0 || *p.AgentDepth > MaxAgentDepthForResume) {
-		return nil, errors.New("batch agent depth must be between 0 and 32")
+		return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: agent depth must be between 0 and %d", batchinst.ErrContinuationAuthority, MaxAgentDepthForResume))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -157,7 +157,10 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 		entry, verdict := f.deps.ParkRegistry.Resolve(probe, l.Token)
 		switch verdict {
 		case childagent.ResumeUse:
-			if err := state.ConsumeResumedAnswer(ctx, f.deps.ParkRegistry, f.deps.ParkRetryWait, f.deps.ConsumeChildAnswer, entry, probe); err != nil {
+			if err := state.ConsumeResumedAnswerWithAuthority(ctx, f.deps.ParkRegistry, f.deps.ParkRetryWait, f.deps.ConsumeChildAnswer, entry, probe, req, f.deps.ValidateResumeAuthority); err != nil {
+				if errors.Is(err, state.ErrResumeAuthorityUnavailable) {
+					err = fmt.Errorf("%w: %w", batchinst.ErrContinuationAuthority, err)
+				}
 				return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, err)
 			}
 			req.ChildSessionID, req.ResumeChildSessionID, req.BatchToolTailContinuation = entry.ChildSessionID, entry.ChildSessionID, true

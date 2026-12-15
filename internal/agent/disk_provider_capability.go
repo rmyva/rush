@@ -7,8 +7,12 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -585,4 +589,83 @@ func callCarriesNonDurableDependency(call SessionAgentCall) bool {
 
 func callCarriesBatchQuestionCapability(call SessionAgentCall) bool {
 	return diskport.CallCarriesBatchQuestionCapability(call)
+}
+
+// batchContinuationAuthority rechecks, before the answer receipt (C), that the
+// frozen continuation still holds: launch identity from the engine launch,
+// registry/tool/disk bindings from the live stores, and the CURRENT roles of
+// the child and the owner from the session store. An absent or unreadable
+// source refuses; nothing falls back to the saved payload or a default.
+func batchContinuationAuthority(ctx context.Context, deps BatchInstallDeps, req batchAgentRunRequest, entry *childagent.ResumeEntry) error {
+	if entry == nil || deps.Registries == nil {
+		return fmt.Errorf("%w: continuation install ports missing", batchinst.ErrContinuationAuthority)
+	}
+	child, childKnown := currentBoundRole(ctx, deps.Sessions, entry.ChildSessionID)
+	owner, ownerKnown := currentOwnerRole(ctx, deps.Sessions, req.SessionID)
+	var ceiling *session.RoleContract
+	toolsetID, diskRequired := "", false
+	if req.Policy != nil {
+		ceiling, toolsetID = req.Policy.RoleContract, req.Policy.RestrictedToolset
+		diskRequired = req.Policy.DiskProvider || req.Policy.CustomDisk != ""
+	}
+	return batchinst.ValidateContinuationAuthority(ctx, batchinst.ContinuationAuthority{
+		LaunchOwner: req.SessionID, LaunchRoot: string(batchmeta.OutputRoot(req.NodeID)), LaunchID: string(req.NodeID),
+		RegistryID: req.RegistryID, ToolsetID: toolsetID, Tool: req.Tool, Depth: req.AgentDepth,
+		SavedCeiling: ceiling, SavedSelected: req.SelectedRoleContract,
+		CurrentRole: child, CurrentRoleKnown: childKnown, OwnerRole: owner, OwnerRoleKnown: ownerKnown,
+		DiskBindingID: req.DiskBindingID, DiskRequired: diskRequired, CredentialsRequired: req.CallCredentials,
+		Entry:           batchinst.ContinuationIdentity{Owner: entry.Owner, ChildSessionID: entry.ChildSessionID, RootID: entry.Root, NodeID: entry.Node},
+		ResolveRegistry: func(id string) (*toolwrap.PolicyLeafRegistry, error) { return deps.Registries.Resolve(id) },
+		LookupDisk: func(id string) error {
+			if deps.DiskBindings == nil {
+				return ErrDiskProviderUnavailable
+			}
+			_, err := deps.DiskBindings.Lookup(id)
+			return err
+		},
+	})
+}
+
+// currentBoundRole reads a session's immutable bound role: known with a nil
+// role when none is bound; an unwired or unreadable store is not known.
+func currentBoundRole(ctx context.Context, svc session.Service, sessionID string) (*session.RoleContract, bool) {
+	store, ok := svc.(session.SessionRoleContractStore)
+	if !ok {
+		return nil, false
+	}
+	role, found, err := store.GetSessionRoleContract(ctx, sessionID)
+	if err != nil {
+		return nil, false
+	}
+	if !found {
+		return nil, true
+	}
+	return role, true
+}
+
+// currentOwnerRole reads the owner's current role: its own binding when it is
+// a delegated session, else the root session's current logical-call contract.
+func currentOwnerRole(ctx context.Context, svc session.Service, ownerID string) (*session.RoleContract, bool) {
+	role, known := currentBoundRole(ctx, svc, ownerID)
+	if !known || role != nil {
+		return role, known
+	}
+	roots, ok := svc.(session.SessionRootRoleContractStore)
+	if !ok {
+		return nil, false
+	}
+	_, root, found, err := roots.GetRootRoleContract(ctx, ownerID)
+	if err != nil {
+		return nil, false
+	}
+	if !found {
+		return nil, true
+	}
+	return root, true
+}
+
+func wireContinuationAuthority(deps *BatchInstallDeps) {
+	deps.AgentDeps.ValidateResumeAuthority = func(ctx context.Context, req batchAgentRunRequest, entry *childagent.ResumeEntry) error {
+		return batchContinuationAuthority(ctx, *deps, req, entry)
+	}
 }
