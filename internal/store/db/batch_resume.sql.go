@@ -96,8 +96,13 @@ func (q *Queries) CountBatchQuestionsWithDebt(ctx context.Context, rootID string
 }
 
 const countOpenBatchQuestionsForOwner = `-- name: CountOpenBatchQuestionsForOwner :one
-SELECT count(*) FROM batch_questions
-WHERE owner_session_id = ?1 AND phase = 'waiting_for_answer'
+SELECT count(*) FROM batch_questions q
+JOIN batch_question_routes r ON r.root_id=q.root_id AND r.node_id=q.node_id
+  AND r.logical_token=q.logical_token AND r.question_seq=q.question_seq
+  AND r.route_revision=q.route_revision
+WHERE ((r.assignee_kind='session' AND r.assignee_id=?1)
+    OR q.owner_session_id=?1)
+  AND q.phase='waiting_for_answer'
 `
 
 func (q *Queries) CountOpenBatchQuestionsForOwner(ctx context.Context, ownerSessionID string) (int64, error) {
@@ -126,7 +131,9 @@ func (q *Queries) DeleteBatchResumeEvents(ctx context.Context, rootID string) er
 }
 
 const getBatchAnswer = `-- name: GetBatchAnswer :one
-SELECT root_id, node_id, logical_token, question_seq, answer_text, text_sha256, actor_session_id, actor_kind, accepted_revision, accepted_at, consumed_message_id, consumed_revision FROM batch_answers
+SELECT root_id, node_id, logical_token, question_seq, answer_text, text_sha256,
+    actor_session_id, actor_kind, accepted_revision, accepted_at, consumed_message_id,
+    consumed_revision, decision_kind, result_reference FROM batch_answers
 WHERE root_id = ?1 AND node_id = ?2
   AND logical_token = ?3 AND question_seq = ?4
 `
@@ -159,12 +166,14 @@ func (q *Queries) GetBatchAnswer(ctx context.Context, arg GetBatchAnswerParams) 
 		&i.AcceptedAt,
 		&i.ConsumedMessageID,
 		&i.ConsumedRevision,
+		&i.DecisionKind,
+		&i.ResultReference,
 	)
 	return i, err
 }
 
 const getBatchQuestion = `-- name: GetBatchQuestion :one
-SELECT root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at FROM batch_questions
+SELECT root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at, endpoint_kind, endpoint_id, hard_deadline, resume_by, time_floor, recovery_decision_id FROM batch_questions
 WHERE root_id = ?1 AND node_id = ?2
   AND logical_token = ?3 AND question_seq = ?4
 `
@@ -203,12 +212,18 @@ func (q *Queries) GetBatchQuestion(ctx context.Context, arg GetBatchQuestionPara
 		&i.DispositionReason,
 		&i.CreatedAt,
 		&i.ExpiresAt,
+		&i.EndpointKind,
+		&i.EndpointID,
+		&i.HardDeadline,
+		&i.ResumeBy,
+		&i.TimeFloor,
+		&i.RecoveryDecisionID,
 	)
 	return i, err
 }
 
 const getBatchQuestionByCall = `-- name: GetBatchQuestionByCall :one
-SELECT root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at FROM batch_questions
+SELECT root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at, endpoint_kind, endpoint_id, hard_deadline, resume_by, time_floor, recovery_decision_id FROM batch_questions
 WHERE child_session_id = ?1 AND assistant_message_id = ?2
   AND tool_call_id = ?3
 `
@@ -241,12 +256,18 @@ func (q *Queries) GetBatchQuestionByCall(ctx context.Context, arg GetBatchQuesti
 		&i.DispositionReason,
 		&i.CreatedAt,
 		&i.ExpiresAt,
+		&i.EndpointKind,
+		&i.EndpointID,
+		&i.HardDeadline,
+		&i.ResumeBy,
+		&i.TimeFloor,
+		&i.RecoveryDecisionID,
 	)
 	return i, err
 }
 
 const getBatchQuestionRoute = `-- name: GetBatchQuestionRoute :one
-SELECT root_id, node_id, logical_token, question_seq, route_revision, principal_kind, principal_id, route_reason FROM batch_question_routes
+SELECT root_id, node_id, logical_token, question_seq, route_revision, principal_kind, principal_id, route_reason, assignee_kind, assignee_id, endpoint_kind, endpoint_id, reached_hops_json, assigned_at, grace_deadline, time_floor FROM batch_question_routes
 WHERE root_id = ?1 AND node_id = ?2
   AND logical_token = ?3 AND question_seq = ?4
   AND route_revision = ?5
@@ -278,6 +299,14 @@ func (q *Queries) GetBatchQuestionRoute(ctx context.Context, arg GetBatchQuestio
 		&i.PrincipalKind,
 		&i.PrincipalID,
 		&i.RouteReason,
+		&i.AssigneeKind,
+		&i.AssigneeID,
+		&i.EndpointKind,
+		&i.EndpointID,
+		&i.ReachedHopsJson,
+		&i.AssignedAt,
+		&i.GraceDeadline,
+		&i.TimeFloor,
 	)
 	return i, err
 }
@@ -349,7 +378,7 @@ func (q *Queries) GetBatchResumeRootState(ctx context.Context, rootID string) (s
 }
 
 const getOpenBatchQuestionForNode = `-- name: GetOpenBatchQuestionForNode :one
-SELECT root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at FROM batch_questions
+SELECT root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at, endpoint_kind, endpoint_id, hard_deadline, resume_by, time_floor, recovery_decision_id FROM batch_questions
 WHERE node_id = ?1 AND phase IN ('waiting_for_answer', 'answered')
 LIMIT 1
 `
@@ -376,20 +405,92 @@ func (q *Queries) GetOpenBatchQuestionForNode(ctx context.Context, nodeID string
 		&i.DispositionReason,
 		&i.CreatedAt,
 		&i.ExpiresAt,
+		&i.EndpointKind,
+		&i.EndpointID,
+		&i.HardDeadline,
+		&i.ResumeBy,
+		&i.TimeFloor,
+		&i.RecoveryDecisionID,
 	)
 	return i, err
+}
+
+const hasConsumeStopFence = `-- name: HasConsumeStopFence :one
+WITH RECURSIVE ancestors(node_id, parent_id) AS (
+    SELECT n.node_id, n.parent_id FROM batch_nodes n
+    WHERE n.root_id = ?1 AND n.node_id = ?3 AND n.owner_session_id = ?2
+    UNION
+    SELECT p.node_id, p.parent_id FROM batch_nodes p
+    JOIN ancestors a ON a.parent_id = p.node_id
+    WHERE p.root_id = ?1 AND p.owner_session_id = ?2
+)
+SELECT EXISTS (
+    SELECT 1 FROM batch_control_requests c
+    WHERE c.root_id = ?1 AND c.owner_session_id = ?2
+      AND c.node_id IN (SELECT node_id FROM ancestors)
+      AND (c.status = 'pending' OR (c.status = 'answered' AND c.answer_code = 'stopped'))
+)
+`
+
+type HasConsumeStopFenceParams struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	NodeID         string `json:"node_id"`
+}
+
+func (q *Queries) HasConsumeStopFence(ctx context.Context, arg HasConsumeStopFenceParams) (int64, error) {
+	row := q.queryRow(ctx, q.hasConsumeStopFenceStmt, hasConsumeStopFence, arg.RootID, arg.OwnerSessionID, arg.NodeID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const hasPendingBatchStop = `-- name: HasPendingBatchStop :one
+WITH RECURSIVE ancestors(node_id, parent_id) AS (
+    SELECT n.node_id, n.parent_id FROM batch_nodes n
+    WHERE n.root_id = ?1 AND n.node_id = ?4 AND n.owner_session_id = ?2
+    UNION ALL
+    SELECT p.node_id, p.parent_id FROM batch_nodes p
+    JOIN ancestors a ON a.parent_id = p.node_id
+    WHERE p.root_id = ?1 AND p.owner_session_id = ?2
+)
+SELECT EXISTS (
+    SELECT 1 FROM batch_control_requests c
+    WHERE c.root_id = ?1 AND c.owner_session_id = ?2
+      AND c.status = 'pending' AND c.node_id IN (SELECT node_id FROM ancestors)
+      AND (?3 = '' OR c.host_id = ?3)
+)
+`
+
+type HasPendingBatchStopParams struct {
+	RootID         string      `json:"root_id"`
+	OwnerSessionID string      `json:"owner_session_id"`
+	HostID         interface{} `json:"host_id"`
+	NodeID         string      `json:"node_id"`
+}
+
+func (q *Queries) HasPendingBatchStop(ctx context.Context, arg HasPendingBatchStopParams) (int64, error) {
+	row := q.queryRow(ctx, q.hasPendingBatchStopStmt, hasPendingBatchStop,
+		arg.RootID,
+		arg.OwnerSessionID,
+		arg.HostID,
+		arg.NodeID,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const insertBatchAnswer = `-- name: InsertBatchAnswer :one
 INSERT INTO batch_answers (
     root_id, node_id, logical_token, question_seq, answer_text, text_sha256,
     actor_session_id, actor_kind, accepted_revision, accepted_at,
-    consumed_message_id, consumed_revision
+    consumed_message_id, consumed_revision, decision_kind, result_reference
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6,
     ?7, ?8, ?9, ?10,
-    ?11, ?12
-) RETURNING root_id, node_id, logical_token, question_seq, answer_text, text_sha256, actor_session_id, actor_kind, accepted_revision, accepted_at, consumed_message_id, consumed_revision
+    ?11, ?12, ?13, ?14
+) RETURNING root_id, node_id, logical_token, question_seq, answer_text, text_sha256, actor_session_id, actor_kind, accepted_revision, accepted_at, consumed_message_id, consumed_revision, decision_kind, result_reference
 `
 
 type InsertBatchAnswerParams struct {
@@ -405,6 +506,8 @@ type InsertBatchAnswerParams struct {
 	AcceptedAt        int64          `json:"accepted_at"`
 	ConsumedMessageID sql.NullString `json:"consumed_message_id"`
 	ConsumedRevision  sql.NullInt64  `json:"consumed_revision"`
+	DecisionKind      string         `json:"decision_kind"`
+	ResultReference   string         `json:"result_reference"`
 }
 
 func (q *Queries) InsertBatchAnswer(ctx context.Context, arg InsertBatchAnswerParams) (BatchAnswer, error) {
@@ -421,6 +524,8 @@ func (q *Queries) InsertBatchAnswer(ctx context.Context, arg InsertBatchAnswerPa
 		arg.AcceptedAt,
 		arg.ConsumedMessageID,
 		arg.ConsumedRevision,
+		arg.DecisionKind,
+		arg.ResultReference,
 	)
 	var i BatchAnswer
 	err := row.Scan(
@@ -436,6 +541,8 @@ func (q *Queries) InsertBatchAnswer(ctx context.Context, arg InsertBatchAnswerPa
 		&i.AcceptedAt,
 		&i.ConsumedMessageID,
 		&i.ConsumedRevision,
+		&i.DecisionKind,
+		&i.ResultReference,
 	)
 	return i, err
 }
@@ -445,13 +552,15 @@ INSERT INTO batch_questions (
     root_id, node_id, owner_session_id, logical_token, question_seq,
     child_session_id, parent_key, assistant_message_id, tool_call_id, call_position,
     question_text, options_json, export_id, route_revision, phase,
-    disposition_reason, created_at, expires_at
+    disposition_reason, created_at, expires_at, hard_deadline, resume_by, time_floor,
+    recovery_decision_id, endpoint_kind, endpoint_id
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5,
     ?6, ?7, ?8, ?9, ?10,
     ?11, ?12, ?13, ?14, ?15,
-    ?16, ?17, ?18
-) RETURNING root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at
+    ?16, ?17, ?18, ?19, ?20, ?21,
+    ?22, ?23, ?24
+) RETURNING root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json, export_id, route_revision, phase, disposition_reason, created_at, expires_at, endpoint_kind, endpoint_id, hard_deadline, resume_by, time_floor, recovery_decision_id
 `
 
 type InsertBatchQuestionParams struct {
@@ -473,6 +582,12 @@ type InsertBatchQuestionParams struct {
 	DispositionReason  string         `json:"disposition_reason"`
 	CreatedAt          int64          `json:"created_at"`
 	ExpiresAt          sql.NullInt64  `json:"expires_at"`
+	HardDeadline       sql.NullInt64  `json:"hard_deadline"`
+	ResumeBy           sql.NullInt64  `json:"resume_by"`
+	TimeFloor          int64          `json:"time_floor"`
+	RecoveryDecisionID string         `json:"recovery_decision_id"`
+	EndpointKind       string         `json:"endpoint_kind"`
+	EndpointID         string         `json:"endpoint_id"`
 }
 
 func (q *Queries) InsertBatchQuestion(ctx context.Context, arg InsertBatchQuestionParams) (BatchQuestion, error) {
@@ -495,6 +610,12 @@ func (q *Queries) InsertBatchQuestion(ctx context.Context, arg InsertBatchQuesti
 		arg.DispositionReason,
 		arg.CreatedAt,
 		arg.ExpiresAt,
+		arg.HardDeadline,
+		arg.ResumeBy,
+		arg.TimeFloor,
+		arg.RecoveryDecisionID,
+		arg.EndpointKind,
+		arg.EndpointID,
 	)
 	var i BatchQuestion
 	err := row.Scan(
@@ -516,6 +637,12 @@ func (q *Queries) InsertBatchQuestion(ctx context.Context, arg InsertBatchQuesti
 		&i.DispositionReason,
 		&i.CreatedAt,
 		&i.ExpiresAt,
+		&i.EndpointKind,
+		&i.EndpointID,
+		&i.HardDeadline,
+		&i.ResumeBy,
+		&i.TimeFloor,
+		&i.RecoveryDecisionID,
 	)
 	return i, err
 }
@@ -523,22 +650,32 @@ func (q *Queries) InsertBatchQuestion(ctx context.Context, arg InsertBatchQuesti
 const insertBatchQuestionRoute = `-- name: InsertBatchQuestionRoute :execrows
 INSERT INTO batch_question_routes (
     root_id, node_id, logical_token, question_seq, route_revision,
-    principal_kind, principal_id, route_reason
+    principal_kind, principal_id, route_reason, assignee_kind, assignee_id,
+    endpoint_kind, endpoint_id, reached_hops_json, assigned_at, grace_deadline, time_floor
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5,
-    ?6, ?7, ?8
+    ?6, ?7, ?8, ?9, ?10,
+    ?11, ?12, ?13, ?14, ?15, ?16
 )
 `
 
 type InsertBatchQuestionRouteParams struct {
-	RootID        string `json:"root_id"`
-	NodeID        string `json:"node_id"`
-	LogicalToken  int64  `json:"logical_token"`
-	QuestionSeq   int64  `json:"question_seq"`
-	RouteRevision int64  `json:"route_revision"`
-	PrincipalKind string `json:"principal_kind"`
-	PrincipalID   string `json:"principal_id"`
-	RouteReason   string `json:"route_reason"`
+	RootID          string `json:"root_id"`
+	NodeID          string `json:"node_id"`
+	LogicalToken    int64  `json:"logical_token"`
+	QuestionSeq     int64  `json:"question_seq"`
+	RouteRevision   int64  `json:"route_revision"`
+	PrincipalKind   string `json:"principal_kind"`
+	PrincipalID     string `json:"principal_id"`
+	RouteReason     string `json:"route_reason"`
+	AssigneeKind    string `json:"assignee_kind"`
+	AssigneeID      string `json:"assignee_id"`
+	EndpointKind    string `json:"endpoint_kind"`
+	EndpointID      string `json:"endpoint_id"`
+	ReachedHopsJson string `json:"reached_hops_json"`
+	AssignedAt      int64  `json:"assigned_at"`
+	GraceDeadline   int64  `json:"grace_deadline"`
+	TimeFloor       int64  `json:"time_floor"`
 }
 
 func (q *Queries) InsertBatchQuestionRoute(ctx context.Context, arg InsertBatchQuestionRouteParams) (int64, error) {
@@ -551,6 +688,14 @@ func (q *Queries) InsertBatchQuestionRoute(ctx context.Context, arg InsertBatchQ
 		arg.PrincipalKind,
 		arg.PrincipalID,
 		arg.RouteReason,
+		arg.AssigneeKind,
+		arg.AssigneeID,
+		arg.EndpointKind,
+		arg.EndpointID,
+		arg.ReachedHopsJson,
+		arg.AssignedAt,
+		arg.GraceDeadline,
+		arg.TimeFloor,
 	)
 	if err != nil {
 		return 0, err
@@ -594,6 +739,64 @@ func (q *Queries) InsertBatchResumeEvent(ctx context.Context, arg InsertBatchRes
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const listBatchQuestionRoutes = `-- name: ListBatchQuestionRoutes :many
+SELECT root_id, node_id, logical_token, question_seq, route_revision, principal_kind, principal_id, route_reason, assignee_kind, assignee_id, endpoint_kind, endpoint_id, reached_hops_json, assigned_at, grace_deadline, time_floor FROM batch_question_routes WHERE root_id = ?1 AND node_id = ?2
+  AND logical_token = ?3 AND question_seq = ?4
+ORDER BY route_revision
+`
+
+type ListBatchQuestionRoutesParams struct {
+	RootID       string `json:"root_id"`
+	NodeID       string `json:"node_id"`
+	LogicalToken int64  `json:"logical_token"`
+	QuestionSeq  int64  `json:"question_seq"`
+}
+
+func (q *Queries) ListBatchQuestionRoutes(ctx context.Context, arg ListBatchQuestionRoutesParams) ([]BatchQuestionRoute, error) {
+	rows, err := q.query(ctx, q.listBatchQuestionRoutesStmt, listBatchQuestionRoutes,
+		arg.RootID,
+		arg.NodeID,
+		arg.LogicalToken,
+		arg.QuestionSeq,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchQuestionRoute{}
+	for rows.Next() {
+		var i BatchQuestionRoute
+		if err := rows.Scan(
+			&i.RootID,
+			&i.NodeID,
+			&i.LogicalToken,
+			&i.QuestionSeq,
+			&i.RouteRevision,
+			&i.PrincipalKind,
+			&i.PrincipalID,
+			&i.RouteReason,
+			&i.AssigneeKind,
+			&i.AssigneeID,
+			&i.EndpointKind,
+			&i.EndpointID,
+			&i.ReachedHopsJson,
+			&i.AssignedAt,
+			&i.GraceDeadline,
+			&i.TimeFloor,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listBatchResumeEvents = `-- name: ListBatchResumeEvents :many
@@ -643,30 +846,166 @@ func (q *Queries) NextBatchResumeEventRevision(ctx context.Context, rootID strin
 }
 
 const setBatchQuestionPhase = `-- name: SetBatchQuestionPhase :exec
-UPDATE batch_questions SET phase = ?1, disposition_reason = ?2
-WHERE root_id = ?3 AND node_id = ?4
-  AND logical_token = ?5 AND question_seq = ?6
+UPDATE batch_questions SET phase = ?1, disposition_reason = ?2,
+    time_floor = ?3, resume_by = ?4
+WHERE root_id = ?5 AND node_id = ?6
+  AND logical_token = ?7 AND question_seq = ?8
 `
 
 type SetBatchQuestionPhaseParams struct {
-	Phase             string `json:"phase"`
-	DispositionReason string `json:"disposition_reason"`
-	RootID            string `json:"root_id"`
-	NodeID            string `json:"node_id"`
-	LogicalToken      int64  `json:"logical_token"`
-	QuestionSeq       int64  `json:"question_seq"`
+	Phase             string        `json:"phase"`
+	DispositionReason string        `json:"disposition_reason"`
+	TimeFloor         int64         `json:"time_floor"`
+	ResumeBy          sql.NullInt64 `json:"resume_by"`
+	RootID            string        `json:"root_id"`
+	NodeID            string        `json:"node_id"`
+	LogicalToken      int64         `json:"logical_token"`
+	QuestionSeq       int64         `json:"question_seq"`
 }
 
 func (q *Queries) SetBatchQuestionPhase(ctx context.Context, arg SetBatchQuestionPhaseParams) error {
 	_, err := q.exec(ctx, q.setBatchQuestionPhaseStmt, setBatchQuestionPhase,
 		arg.Phase,
 		arg.DispositionReason,
+		arg.TimeFloor,
+		arg.ResumeBy,
 		arg.RootID,
 		arg.NodeID,
 		arg.LogicalToken,
 		arg.QuestionSeq,
 	)
 	return err
+}
+
+const transitionBatchQuestion = `-- name: TransitionBatchQuestion :execrows
+UPDATE batch_questions SET phase = ?1, disposition_reason = ?2,
+    time_floor = ?3, resume_by = ?4
+WHERE root_id = ?5 AND node_id = ?6 AND logical_token = ?7
+  AND question_seq = ?8 AND phase = ?9
+  AND route_revision = ?10 AND ?10 > 0
+`
+
+type TransitionBatchQuestionParams struct {
+	Phase             string        `json:"phase"`
+	DispositionReason string        `json:"disposition_reason"`
+	TimeFloor         int64         `json:"time_floor"`
+	ResumeBy          sql.NullInt64 `json:"resume_by"`
+	RootID            string        `json:"root_id"`
+	NodeID            string        `json:"node_id"`
+	LogicalToken      int64         `json:"logical_token"`
+	QuestionSeq       int64         `json:"question_seq"`
+	ExpectedPhase     string        `json:"expected_phase"`
+	RouteRevision     int64         `json:"route_revision"`
+}
+
+func (q *Queries) TransitionBatchQuestion(ctx context.Context, arg TransitionBatchQuestionParams) (int64, error) {
+	result, err := q.exec(ctx, q.transitionBatchQuestionStmt, transitionBatchQuestion,
+		arg.Phase,
+		arg.DispositionReason,
+		arg.TimeFloor,
+		arg.ResumeBy,
+		arg.RootID,
+		arg.NodeID,
+		arg.LogicalToken,
+		arg.QuestionSeq,
+		arg.ExpectedPhase,
+		arg.RouteRevision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateBatchQuestionRevision = `-- name: UpdateBatchQuestionRevision :execrows
+UPDATE batch_questions SET route_revision = ?1, time_floor = ?2,
+    resume_by = ?3
+WHERE root_id = ?4 AND node_id = ?5 AND logical_token = ?6
+  AND question_seq = ?7 AND route_revision = ?8
+`
+
+type UpdateBatchQuestionRevisionParams struct {
+	RouteRevision    int64         `json:"route_revision"`
+	TimeFloor        int64         `json:"time_floor"`
+	ResumeBy         sql.NullInt64 `json:"resume_by"`
+	RootID           string        `json:"root_id"`
+	NodeID           string        `json:"node_id"`
+	LogicalToken     int64         `json:"logical_token"`
+	QuestionSeq      int64         `json:"question_seq"`
+	ExpectedRevision int64         `json:"expected_revision"`
+}
+
+func (q *Queries) UpdateBatchQuestionRevision(ctx context.Context, arg UpdateBatchQuestionRevisionParams) (int64, error) {
+	result, err := q.exec(ctx, q.updateBatchQuestionRevisionStmt, updateBatchQuestionRevision,
+		arg.RouteRevision,
+		arg.TimeFloor,
+		arg.ResumeBy,
+		arg.RootID,
+		arg.NodeID,
+		arg.LogicalToken,
+		arg.QuestionSeq,
+		arg.ExpectedRevision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateBatchQuestionRoute = `-- name: UpdateBatchQuestionRoute :execrows
+UPDATE batch_question_routes SET principal_kind = ?1,
+    principal_id = ?2, route_reason = ?3,
+    assignee_kind = ?4, assignee_id = ?5,
+    endpoint_kind = ?6, endpoint_id = ?7,
+    reached_hops_json = ?8, assigned_at = ?9,
+    grace_deadline = ?10, time_floor = ?11
+WHERE root_id = ?12 AND node_id = ?13
+  AND logical_token = ?14 AND question_seq = ?15
+  AND route_revision = ?16
+`
+
+type UpdateBatchQuestionRouteParams struct {
+	PrincipalKind   string `json:"principal_kind"`
+	PrincipalID     string `json:"principal_id"`
+	RouteReason     string `json:"route_reason"`
+	AssigneeKind    string `json:"assignee_kind"`
+	AssigneeID      string `json:"assignee_id"`
+	EndpointKind    string `json:"endpoint_kind"`
+	EndpointID      string `json:"endpoint_id"`
+	ReachedHopsJson string `json:"reached_hops_json"`
+	AssignedAt      int64  `json:"assigned_at"`
+	GraceDeadline   int64  `json:"grace_deadline"`
+	TimeFloor       int64  `json:"time_floor"`
+	RootID          string `json:"root_id"`
+	NodeID          string `json:"node_id"`
+	LogicalToken    int64  `json:"logical_token"`
+	QuestionSeq     int64  `json:"question_seq"`
+	RouteRevision   int64  `json:"route_revision"`
+}
+
+func (q *Queries) UpdateBatchQuestionRoute(ctx context.Context, arg UpdateBatchQuestionRouteParams) (int64, error) {
+	result, err := q.exec(ctx, q.updateBatchQuestionRouteStmt, updateBatchQuestionRoute,
+		arg.PrincipalKind,
+		arg.PrincipalID,
+		arg.RouteReason,
+		arg.AssigneeKind,
+		arg.AssigneeID,
+		arg.EndpointKind,
+		arg.EndpointID,
+		arg.ReachedHopsJson,
+		arg.AssignedAt,
+		arg.GraceDeadline,
+		arg.TimeFloor,
+		arg.RootID,
+		arg.NodeID,
+		arg.LogicalToken,
+		arg.QuestionSeq,
+		arg.RouteRevision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const upsertBatchResumeAttempt = `-- name: UpsertBatchResumeAttempt :exec

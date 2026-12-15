@@ -15,6 +15,12 @@ WHERE root_id = @root_id AND node_id = @node_id
   AND logical_token = @logical_token AND step_ordinal = @step_ordinal
   AND operation_ordinal = @operation_ordinal;
 
+-- name: GetBatchEffectOperationResult :one
+SELECT state, COALESCE(result_json, '') AS result_json FROM batch_effect_operations
+WHERE root_id = @root_id AND node_id = @node_id
+  AND logical_token = @logical_token AND step_ordinal = @step_ordinal
+  AND operation_ordinal = @operation_ordinal;
+
 -- name: DispatchBatchEffectOperation :execrows
 UPDATE batch_effect_operations
 SET state = 'dispatched', updated_at = @updated_at
@@ -93,6 +99,31 @@ SELECT * FROM batch_effect_decisions
 WHERE root_id = @root_id AND node_id = @node_id
   AND logical_token = @logical_token AND step_ordinal = @step_ordinal
   AND operation_ordinal = @operation_ordinal;
+
+-- name: GetBatchEffectDecisionByID :one
+SELECT * FROM batch_effect_decisions WHERE decision_id = @decision_id;
+
+-- name: UpdateBatchEffectDecisionRoute :execrows
+UPDATE batch_effect_decisions SET route_revision = @route_revision,
+    assignee_kind = @assignee_kind, assignee_id = @assignee_id,
+    endpoint_kind = @endpoint_kind, reached_hops_json = @reached_hops_json,
+    deadline = @deadline, time_floor = @time_floor
+WHERE decision_id = @decision_id AND route_revision = @expected_revision;
+
+-- name: DecideBatchEffectDisposition :execrows
+UPDATE batch_effect_decisions SET disposition = @disposition,
+    result_reference = @result_reference, route_revision = @route_revision,
+    time_floor = @time_floor
+WHERE decision_id = @decision_id AND route_revision = @expected_revision
+  AND disposition = '';
+
+-- name: ForwardBatchEffectDecision :execrows
+UPDATE batch_effect_decisions SET route_revision = @route_revision,
+    assignee_kind = @assignee_kind, assignee_id = @assignee_id,
+    endpoint_kind = @endpoint_kind, reached_hops_json = @reached_hops_json,
+    time_floor = @time_floor
+WHERE decision_id = @decision_id AND route_revision = @expected_revision
+  AND disposition = '';
 
 -- name: InsertBatchEffectStep :execrows
 INSERT INTO batch_effect_steps (

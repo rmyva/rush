@@ -3,8 +3,8 @@ package resume
 // answer_exact.go is the A1 transactional core (RE store half, task #411
 // part A): the transaction body of resume.Accept MOVED here verbatim from
 // store.go so the RE store writer (sessionbatch) can run it inside its OWN
-// caller-owned transaction — fused with the canonical notice-marker disarm —
-// instead of nesting a second writer. Accept keeps only its BeginTx /
+// caller-owned transaction with the canonical notice-marker disarm instead
+// of nesting a second writer. Accept keeps only its BeginTx /
 // classify / Commit wrapper. Validation, the replay-first receipt
 // classification and the lost-race rollback contract are byte-for-byte the
 // pre-split behavior.
@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
@@ -94,18 +95,53 @@ func AcceptTx(ctx context.Context, q *db.Queries, in AnswerInput) (Receipt, erro
 	}
 	// New-write fences: the assigned principal at the CURRENT route
 	// revision runs before any write; a missing route row fails closed.
-	if err := authorizedActor(ctx, q, question, in); err != nil {
-		return Receipt{}, err
-	}
 	if question.RouteRevision != in.RouteRevision {
 		return Receipt{}, fmt.Errorf("resume: route revision %d != current %d: %w",
 			in.RouteRevision, question.RouteRevision, ErrRouteStale)
 	}
-	if question.ExpiresAt.Valid && in.AcceptedAt >= question.ExpiresAt.Int64 {
-		return Receipt{}, ErrExpired
+	if err := authorizedActor(ctx, q, question, in); err != nil {
+		return Receipt{}, err
 	}
 	if question.Phase != PhaseWaiting {
 		return Receipt{}, fmt.Errorf("resume: phase %s: %w", question.Phase, ErrNotWaiting)
+	}
+	stopping, err := q.HasPendingBatchStop(ctx, db.HasPendingBatchStopParams{
+		RootID: in.Ref.RootID, OwnerSessionID: question.OwnerSessionID, NodeID: in.Ref.NodeID,
+		HostID: in.Host,
+	})
+	if err != nil {
+		return Receipt{}, err
+	}
+	if stopping != 0 {
+		return Receipt{}, ErrStopRequested
+	}
+	now, err := effectiveTime(in.AcceptedAt, question.TimeFloor)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if question.HardDeadline.Valid && now >= question.HardDeadline.Int64 {
+		return Receipt{}, ErrExpired
+	}
+	if question.ExpiresAt.Valid && now >= question.ExpiresAt.Int64 {
+		return Receipt{}, ErrExpired
+	}
+	if now > math.MaxInt64-ResumeWindowSeconds {
+		return Receipt{}, ErrOverflow
+	}
+	resumeBy := nullableTime(now + ResumeWindowSeconds)
+	if question.HardDeadline.Valid && question.HardDeadline.Int64 < resumeBy.Int64 {
+		resumeBy = question.HardDeadline
+	}
+	rows, err := q.UpdateBatchQuestionRevision(ctx, db.UpdateBatchQuestionRevisionParams{
+		RouteRevision: question.RouteRevision, TimeFloor: now, ResumeBy: resumeBy,
+		RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token,
+		QuestionSeq: in.Ref.Sequence, ExpectedRevision: question.RouteRevision,
+	})
+	if err != nil {
+		return Receipt{}, err
+	}
+	if rows != 1 {
+		return Receipt{}, ErrRouteStale
 	}
 	// The ordered work event commits FIRST so the answer's persisted
 	// accepted_revision is exactly the appended A1 event revision, all in
@@ -119,7 +155,8 @@ func AcceptTx(ctx context.Context, q *db.Queries, in AnswerInput) (Receipt, erro
 		RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
 		AnswerText: in.Text, TextSha256: sha256Hex(in.Text),
 		ActorSessionID: in.ActorSessionID, ActorKind: in.ActorKind,
-		AcceptedRevision: revision, AcceptedAt: in.AcceptedAt,
+		AcceptedRevision: revision, AcceptedAt: now,
+		DecisionKind: "answer", ResultReference: "",
 	})
 	if err != nil {
 		// Lost the PK CAS race against an independent writer: classify
@@ -137,11 +174,14 @@ func AcceptTx(ctx context.Context, q *db.Queries, in AnswerInput) (Receipt, erro
 		}
 		return Receipt{}, &LostRaceReplay{Receipt: verdict}
 	}
-	if err := q.SetBatchQuestionPhase(ctx, db.SetBatchQuestionPhaseParams{
-		Phase: PhaseAnswered, DispositionReason: "accepted",
+	if rows, err := q.TransitionBatchQuestion(ctx, db.TransitionBatchQuestionParams{
+		Phase: PhaseAnswered, DispositionReason: "accepted", TimeFloor: now, ResumeBy: resumeBy,
+		ExpectedPhase: PhaseWaiting, RouteRevision: question.RouteRevision,
 		RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
 	}); err != nil {
 		return Receipt{}, err
+	} else if rows != 1 {
+		return Receipt{}, ErrRouteStale
 	}
 	return receiptFrom(inserted, false), nil
 }

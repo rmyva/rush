@@ -721,6 +721,7 @@ func (s *ExactAnswerSink) AnswerExact(ctx context.Context, owner string, addr Ex
 		Ref: addr.Ref, ChildSessionID: addr.ChildSessionID,
 		ActorSessionID: owner, ActorKind: "session",
 		Text: text, RouteRevision: addr.RouteRevision, Depth: int64(addr.Depth), AcceptedAt: now,
+		Host: s.deps.Host,
 	})
 	if err != nil {
 		return ExactAnswerResult{}, err

@@ -201,6 +201,7 @@ type Querier interface {
 	// row instead of being a no-op. Re-enabling a disabled-then-regranted
 	// rule is handled explicitly via UpdatePermissionEnabled, not here.
 	CreateSessionPermission(ctx context.Context, arg CreateSessionPermissionParams) error
+	DecideBatchEffectDisposition(ctx context.Context, arg DecideBatchEffectDispositionParams) (int64, error)
 	// Host-row deletion guard, re-pointed from jobs to nodes. LEGACY semantics
 	// (the deleted async_jobs host queries) deleted the host row only when
 	// ZERO async_jobs rows of ANY state referenced it -- terminal/delivered rows
@@ -306,13 +307,16 @@ type Querier interface {
 	// loop: max_runs reached or until_at crossed -> done instead of advancing.
 	// Same lease-keyed CAS as CompleteOnceWakeSchedule.
 	FinishLoopWakeSchedule(ctx context.Context, arg FinishLoopWakeScheduleParams) (int64, error)
+	ForwardBatchEffectDecision(ctx context.Context, arg ForwardBatchEffectDecisionParams) (int64, error)
 	GetAsyncHostRow(ctx context.Context, id string) (AsyncHost, error)
 	GetAverageResponseTime(ctx context.Context) (int64, error)
 	GetBatchAnswer(ctx context.Context, arg GetBatchAnswerParams) (BatchAnswer, error)
 	GetBatchControlRequest(ctx context.Context, arg GetBatchControlRequestParams) (BatchControlRequest, error)
 	GetBatchDelegationJoin(ctx context.Context, arg GetBatchDelegationJoinParams) (BatchDelegationJoin, error)
 	GetBatchEffectDecision(ctx context.Context, arg GetBatchEffectDecisionParams) (BatchEffectDecision, error)
+	GetBatchEffectDecisionByID(ctx context.Context, decisionID string) (BatchEffectDecision, error)
 	GetBatchEffectOperation(ctx context.Context, arg GetBatchEffectOperationParams) (BatchEffectOperation, error)
+	GetBatchEffectOperationResult(ctx context.Context, arg GetBatchEffectOperationResultParams) (GetBatchEffectOperationResultRow, error)
 	GetBatchEffectStep(ctx context.Context, arg GetBatchEffectStepParams) (BatchEffectStep, error)
 	GetBatchNode(ctx context.Context, arg GetBatchNodeParams) (BatchNode, error)
 	GetBatchQuestion(ctx context.Context, arg GetBatchQuestionParams) (BatchQuestion, error)
@@ -426,6 +430,7 @@ type Querier interface {
 	GetUsageByHour(ctx context.Context) ([]GetUsageByHourRow, error)
 	GetUsageByModel(ctx context.Context) ([]GetUsageByModelRow, error)
 	GetWakeSchedule(ctx context.Context, id string) (WakeSchedule, error)
+	HasConsumeStopFence(ctx context.Context, arg HasConsumeStopFenceParams) (int64, error)
 	// Report whether ANY row for this session is still outstanding, in EITHER
 	// status ('pending' or 'leased') -- not just 'pending'. Used by
 	// DrainSessionNow's terminal check (task #610): a row leased by a
@@ -437,6 +442,7 @@ type Querier interface {
 	// both statuses explicitly rather than inferring queue state from a failed
 	// pending-only lease attempt.
 	HasOutstandingRunQueueEntryForSession(ctx context.Context, sessionID string) (int64, error)
+	HasPendingBatchStop(ctx context.Context, arg HasPendingBatchStopParams) (int64, error)
 	// Atomic additive update for the node's OWN cost. Safe under fan-out and
 	// across processes. `cost_self` is the monotonic per-node ledger the
 	// delegation-tree queries read; `cost` is a mirror kept for old binaries
@@ -498,6 +504,7 @@ type Querier interface {
 	ListAsyncHostsWithNoNodes(ctx context.Context) ([]AsyncHost, error)
 	ListBatchChildren(ctx context.Context, arg ListBatchChildrenParams) ([]BatchNode, error)
 	ListBatchNodes(ctx context.Context, arg ListBatchNodesParams) ([]BatchNode, error)
+	ListBatchQuestionRoutes(ctx context.Context, arg ListBatchQuestionRoutesParams) ([]BatchQuestionRoute, error)
 	ListBatchResumeEvents(ctx context.Context, rootID string) ([]BatchResumeEvent, error)
 	// task #774: startup recovery (app.recoverInterruptedTurns) used to call
 	// Sessions.ListAll then, for EVERY session, Messages.List (the full message
@@ -863,6 +870,10 @@ type Querier interface {
 	// Used for ErrCallAlreadyAttempted-type errors where retry would cause duplicates.
 	// Scoped to the current lease owner, same as AckRunQueueEntry.
 	TerminalFailRunQueueEntry(ctx context.Context, arg TerminalFailRunQueueEntryParams) (string, error)
+	TransitionBatchQuestion(ctx context.Context, arg TransitionBatchQuestionParams) (int64, error)
+	UpdateBatchEffectDecisionRoute(ctx context.Context, arg UpdateBatchEffectDecisionRouteParams) (int64, error)
+	UpdateBatchQuestionRevision(ctx context.Context, arg UpdateBatchQuestionRevisionParams) (int64, error)
+	UpdateBatchQuestionRoute(ctx context.Context, arg UpdateBatchQuestionRouteParams) (int64, error)
 	// Rootless lifecycle checkpoint for one (host, incarnation). Lower or equal
 	// sequences are ignored; 0 is never written (Runner sequences start at 1).
 	UpdateBatchRunnerCheckpoint(ctx context.Context, arg UpdateBatchRunnerCheckpointParams) (int64, error)

@@ -76,3 +76,13 @@ func poolOpenOptions(migrationOpts []MigrateOption) []dbconn.Option {
 	opts = append(opts, dbconn.WithCloseAssist(pdaDropBatchStmts))
 	return append(opts, dbconn.WithMigrateOptions(migrationOpts...))
 }
+
+// QueryRowContext runs a raw single-row query on the handle this Queries
+// wraps (the transaction when it was built by WithTx), for ancestry reads
+// that must see the same transaction as the sqlc statements.
+func (q *Queries) QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row {
+	if q.tx != nil {
+		return q.tx.QueryRowContext(ctx, query, args...)
+	}
+	return q.db.QueryRowContext(ctx, query, args...)
+}

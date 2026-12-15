@@ -50,22 +50,31 @@ const (
 	PhaseAborted   = "aborted"
 )
 
-// Error taxonomy. ErrValidation is always wrapped with the offending field;
+const (
+	RouteTTLSeconds      int64 = 24 * 60 * 60
+	RouteGraceSeconds    int64 = 5 * 60
+	ResumeWindowSeconds  int64 = 24 * 60 * 60
+	MaxQuestionRouteHops       = 64
+)
+
 // the caller-facing sentinels below are mutually distinct so that a receipt
 // caller can distinguish a hard conflict from a retryable unknown question.
 var (
-	ErrValidation       = errors.New("resume: invalid input")
-	ErrConflict         = errors.New("resume: conflicting write")
-	ErrNotOriginalActor = errors.New("resume: replay is not by the original actor")
-	ErrUnknownQuestion  = errors.New("resume: unknown question")
-	ErrNotWaiting       = errors.New("resume: question is not waiting for an answer")
-	ErrRouteStale       = errors.New("resume: route revision mismatch")
-	ErrExpired          = errors.New("resume: question expired")
-	ErrOpenQuestion     = errors.New("resume: node already has an unresolved question")
-	ErrNotTerminal      = errors.New("resume: root is not terminal")
-	ErrOverflow         = errors.New("resume: sequence overflow")
-	ErrActiveDebt       = errors.New("resume: active question debt")
-	ErrAskCap           = errors.New("resume: ask cap exceeded")
+	ErrValidation        = errors.New("resume: invalid input")
+	ErrConflict          = errors.New("resume: conflicting write")
+	ErrNotOriginalActor  = errors.New("resume: replay is not by the original actor")
+	ErrUnknownQuestion   = errors.New("resume: unknown question")
+	ErrNotWaiting        = errors.New("resume: question is not waiting for an answer")
+	ErrRouteStale        = errors.New("resume: route revision mismatch")
+	ErrExpired           = errors.New("resume: question expired")
+	ErrOpenQuestion      = errors.New("resume: node already has an unresolved question")
+	ErrNotTerminal       = errors.New("resume: root is not terminal")
+	ErrOverflow          = errors.New("resume: sequence overflow")
+	ErrActiveDebt        = errors.New("resume: active question debt")
+	ErrAskCap            = errors.New("resume: ask cap exceeded")
+	ErrStopRequested     = errors.New("resume: stop requested")
+	ErrRouteUnauthorized = errors.New("resume: route principal is not authorized")
+	ErrRouteExpired      = errors.New("resume: route deadline elapsed")
 )
 
 // QuestionRef is Q = (root, node, logical token, positive sequence). It is
@@ -100,8 +109,13 @@ type Ask struct {
 	RoutePrincipalKind string
 	RoutePrincipalID   string
 	RouteReason        string
+	EndpointKind       string
+	EndpointID         string
+	RecoveryDecisionID string
 	CreatedAt          int64
-	ExpiresAt          int64 // 0 = no question deadline
+	ExpiresAt          int64 // 0 = default question TTL, capped by the hard deadline.
+	HardDeadlineAt     int64
+	TimeFloor          int64
 }
 
 // AnswerInput is one A1 payload: the authorized answer bytes and the actor.
@@ -117,6 +131,9 @@ type AnswerInput struct {
 	// consume-work receipt; AcceptedAt is the store-observed commit time.
 	AcceptedRevision int64
 	AcceptedAt       int64
+	// Host, when set, scopes the pending-Stop fence to that trusted host: a
+	// Stop request recorded under another host never blocks this accept.
+	Host string
 }
 
 // Receipt is the A1 result. Replayed marks a repeated authorized request for
@@ -236,6 +253,25 @@ func ValidateAsk(a *Ask) error {
 	}
 	if err := validText("route_reason", a.RouteReason, MaxExportBytes); err != nil {
 		return err
+	}
+	if a.TimeFloor < 0 || a.HardDeadlineAt < 0 {
+		return fmt.Errorf("resume: deadline: %w", ErrValidation)
+	}
+	if a.EndpointKind != "" && a.EndpointKind != "parent_batch" && a.EndpointKind != "root_agent" && a.EndpointKind != "invoking_process" {
+		return fmt.Errorf("resume: endpoint_kind: %w", ErrValidation)
+	}
+	if a.EndpointKind == "invoking_process" && a.EndpointID == "" {
+		return fmt.Errorf("resume: endpoint_id: %w", ErrValidation)
+	}
+	if a.EndpointID != "" {
+		if err := validID("endpoint_id", a.EndpointID, MaxIDBytes); err != nil {
+			return err
+		}
+	}
+	if a.RecoveryDecisionID != "" {
+		if err := validID("recovery_decision_id", a.RecoveryDecisionID, MaxIDBytes); err != nil {
+			return err
+		}
 	}
 	if a.CreatedAt <= 0 {
 		return fmt.Errorf("resume: created_at: %w", ErrValidation)

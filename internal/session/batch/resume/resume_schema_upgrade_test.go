@@ -255,7 +255,8 @@ func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 	for _, e := range entries {
 		receipts := "20261208000002_batch_resume.sql"
 		park := "20261209000001_batch_park_images.sql"
-		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == receipts || e.Name() == park {
+		route := "20261215000001_batch_question_routes.sql"
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == receipts || e.Name() == park || e.Name() == route {
 			continue
 		}
 		b, err := fs.ReadFile(active, e.Name())
@@ -296,6 +297,33 @@ func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 	})
 	require.NoError(t, conn.Close())
 	return before
+}
+
+func TestRouteMigrationUpgradeAndRepeatOpen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	conn, err := db.Connect(ctx, dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	var version int64
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
+	require.EqualValues(t, 20261215000001, version)
+	for _, table := range []string{"batch_questions", "batch_answers", "batch_question_routes", "batch_effect_decisions"} {
+		var count int64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
+		require.Zero(t, count, table)
+	}
+	foreignKeysEnabled(t, conn)
+	noFKViolations(t, conn)
+	before := dumpRows(t, conn, []string{"batch_resume_events"})
+	require.NoError(t, db.ReleaseConn(conn))
+	reopened, err := db.Connect(ctx, dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(reopened)) }()
+	after := dumpRows(t, reopened, []string{"batch_resume_events"})
+	require.Equal(t, before, after)
+	foreignKeysEnabled(t, reopened)
+	noFKViolations(t, reopened)
 }
 
 func TestResumeSchemaUpgradeFreshAndRepeatedOpens(t *testing.T) {
@@ -545,9 +573,9 @@ func seedReceiptsStore(t *testing.T, ctx context.Context, dir string) string {
 	require.NoError(t, err)
 	entries, err := fs.ReadDir(active, ".")
 	require.NoError(t, err)
-	const park, receipts = "20261209000001_batch_park_images.sql", "20261208000002_batch_resume.sql"
+	const park, receipts, route = "20261209000001_batch_park_images.sql", "20261208000002_batch_resume.sql", "20261215000001_batch_question_routes.sql"
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == park {
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == park || e.Name() == route {
 			continue
 		}
 		b, err := fs.ReadFile(active, e.Name())
@@ -590,10 +618,12 @@ func seedReceiptsStore(t *testing.T, ctx context.Context, dir string) string {
 			VALUES ('r1', 'legacy', 1, 'question_published', 'r1:r1.1:1:1', 'question_published:r1:r1.1:1:1', 1);
 	`)
 	require.NoError(t, err)
+	// ROUTE adds derived fields to receipt tables, so only unchanged legacy
+	// tables are compared byte-for-byte across this upgrade.
 	tables := []string{
 		"sessions", "messages", "batch_nodes", "session_role_contracts",
 		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
-		"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events",
+		"batch_resume_attempts", "batch_resume_events",
 	}
 	before := dumpRows(t, conn, tables)
 	require.NoError(t, conn.Close())
@@ -613,7 +643,7 @@ func TestParkSchemaUpgradeReceiptsRowsPreserved(t *testing.T) {
 	tables := []string{
 		"sessions", "messages", "batch_nodes", "session_role_contracts",
 		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
-		"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events",
+		"batch_resume_attempts", "batch_resume_events",
 	}
 	pooled, err := db.Connect(ctx, dir)
 	require.NoError(t, err, "the pool open must migrate the RECEIPTS store forward to PARK")

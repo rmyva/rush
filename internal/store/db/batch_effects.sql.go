@@ -10,6 +10,38 @@ import (
 	"database/sql"
 )
 
+const decideBatchEffectDisposition = `-- name: DecideBatchEffectDisposition :execrows
+UPDATE batch_effect_decisions SET disposition = ?1,
+    result_reference = ?2, route_revision = ?3,
+    time_floor = ?4
+WHERE decision_id = ?5 AND route_revision = ?6
+  AND disposition = ''
+`
+
+type DecideBatchEffectDispositionParams struct {
+	Disposition      string `json:"disposition"`
+	ResultReference  string `json:"result_reference"`
+	RouteRevision    int64  `json:"route_revision"`
+	TimeFloor        int64  `json:"time_floor"`
+	DecisionID       string `json:"decision_id"`
+	ExpectedRevision int64  `json:"expected_revision"`
+}
+
+func (q *Queries) DecideBatchEffectDisposition(ctx context.Context, arg DecideBatchEffectDispositionParams) (int64, error) {
+	result, err := q.exec(ctx, q.decideBatchEffectDispositionStmt, decideBatchEffectDisposition,
+		arg.Disposition,
+		arg.ResultReference,
+		arg.RouteRevision,
+		arg.TimeFloor,
+		arg.DecisionID,
+		arg.ExpectedRevision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deliverBatchDelegationJoin = `-- name: DeliverBatchDelegationJoin :execrows
 UPDATE batch_delegation_joins
 SET delivery_receipt_message_id = ?1,
@@ -105,6 +137,43 @@ func (q *Queries) DispatchBatchEffectOperation(ctx context.Context, arg Dispatch
 	return result.RowsAffected()
 }
 
+const forwardBatchEffectDecision = `-- name: ForwardBatchEffectDecision :execrows
+UPDATE batch_effect_decisions SET route_revision = ?1,
+    assignee_kind = ?2, assignee_id = ?3,
+    endpoint_kind = ?4, reached_hops_json = ?5,
+    time_floor = ?6
+WHERE decision_id = ?7 AND route_revision = ?8
+  AND disposition = ''
+`
+
+type ForwardBatchEffectDecisionParams struct {
+	RouteRevision    int64  `json:"route_revision"`
+	AssigneeKind     string `json:"assignee_kind"`
+	AssigneeID       string `json:"assignee_id"`
+	EndpointKind     string `json:"endpoint_kind"`
+	ReachedHopsJson  string `json:"reached_hops_json"`
+	TimeFloor        int64  `json:"time_floor"`
+	DecisionID       string `json:"decision_id"`
+	ExpectedRevision int64  `json:"expected_revision"`
+}
+
+func (q *Queries) ForwardBatchEffectDecision(ctx context.Context, arg ForwardBatchEffectDecisionParams) (int64, error) {
+	result, err := q.exec(ctx, q.forwardBatchEffectDecisionStmt, forwardBatchEffectDecision,
+		arg.RouteRevision,
+		arg.AssigneeKind,
+		arg.AssigneeID,
+		arg.EndpointKind,
+		arg.ReachedHopsJson,
+		arg.TimeFloor,
+		arg.DecisionID,
+		arg.ExpectedRevision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const getBatchDelegationJoin = `-- name: GetBatchDelegationJoin :one
 SELECT owner_session_id, assistant_message_id, tool_call_id, root_id, node_id, logical_token, call_position, child_session_id, child_root_id, history_cursor, delivery_receipt_message_id, delivery_revision, receipt_assistant_message_id, receipt_tool_call_id, receipt_call_position, created_at FROM batch_delegation_joins
 WHERE owner_session_id = ?1
@@ -150,7 +219,7 @@ func (q *Queries) GetBatchDelegationJoin(ctx context.Context, arg GetBatchDelega
 }
 
 const getBatchEffectDecision = `-- name: GetBatchEffectDecision :one
-SELECT root_id, node_id, logical_token, step_ordinal, operation_ordinal, decision_id, decision_kind, adapter_name, adapter_version, created_at FROM batch_effect_decisions
+SELECT root_id, node_id, logical_token, step_ordinal, operation_ordinal, decision_id, decision_kind, adapter_name, adapter_version, created_at, route_revision, assignee_kind, assignee_id, endpoint_kind, reached_hops_json, deadline, resume_by, time_floor, disposition, result_reference, disposition_reason FROM batch_effect_decisions
 WHERE root_id = ?1 AND node_id = ?2
   AND logical_token = ?3 AND step_ordinal = ?4
   AND operation_ordinal = ?5
@@ -184,6 +253,50 @@ func (q *Queries) GetBatchEffectDecision(ctx context.Context, arg GetBatchEffect
 		&i.AdapterName,
 		&i.AdapterVersion,
 		&i.CreatedAt,
+		&i.RouteRevision,
+		&i.AssigneeKind,
+		&i.AssigneeID,
+		&i.EndpointKind,
+		&i.ReachedHopsJson,
+		&i.Deadline,
+		&i.ResumeBy,
+		&i.TimeFloor,
+		&i.Disposition,
+		&i.ResultReference,
+		&i.DispositionReason,
+	)
+	return i, err
+}
+
+const getBatchEffectDecisionByID = `-- name: GetBatchEffectDecisionByID :one
+SELECT root_id, node_id, logical_token, step_ordinal, operation_ordinal, decision_id, decision_kind, adapter_name, adapter_version, created_at, route_revision, assignee_kind, assignee_id, endpoint_kind, reached_hops_json, deadline, resume_by, time_floor, disposition, result_reference, disposition_reason FROM batch_effect_decisions WHERE decision_id = ?1
+`
+
+func (q *Queries) GetBatchEffectDecisionByID(ctx context.Context, decisionID string) (BatchEffectDecision, error) {
+	row := q.queryRow(ctx, q.getBatchEffectDecisionByIDStmt, getBatchEffectDecisionByID, decisionID)
+	var i BatchEffectDecision
+	err := row.Scan(
+		&i.RootID,
+		&i.NodeID,
+		&i.LogicalToken,
+		&i.StepOrdinal,
+		&i.OperationOrdinal,
+		&i.DecisionID,
+		&i.DecisionKind,
+		&i.AdapterName,
+		&i.AdapterVersion,
+		&i.CreatedAt,
+		&i.RouteRevision,
+		&i.AssigneeKind,
+		&i.AssigneeID,
+		&i.EndpointKind,
+		&i.ReachedHopsJson,
+		&i.Deadline,
+		&i.ResumeBy,
+		&i.TimeFloor,
+		&i.Disposition,
+		&i.ResultReference,
+		&i.DispositionReason,
 	)
 	return i, err
 }
@@ -230,6 +343,39 @@ func (q *Queries) GetBatchEffectOperation(ctx context.Context, arg GetBatchEffec
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
+	return i, err
+}
+
+const getBatchEffectOperationResult = `-- name: GetBatchEffectOperationResult :one
+SELECT state, COALESCE(result_json, '') AS result_json FROM batch_effect_operations
+WHERE root_id = ?1 AND node_id = ?2
+  AND logical_token = ?3 AND step_ordinal = ?4
+  AND operation_ordinal = ?5
+`
+
+type GetBatchEffectOperationResultParams struct {
+	RootID           string `json:"root_id"`
+	NodeID           string `json:"node_id"`
+	LogicalToken     int64  `json:"logical_token"`
+	StepOrdinal      int64  `json:"step_ordinal"`
+	OperationOrdinal int64  `json:"operation_ordinal"`
+}
+
+type GetBatchEffectOperationResultRow struct {
+	State      string `json:"state"`
+	ResultJson string `json:"result_json"`
+}
+
+func (q *Queries) GetBatchEffectOperationResult(ctx context.Context, arg GetBatchEffectOperationResultParams) (GetBatchEffectOperationResultRow, error) {
+	row := q.queryRow(ctx, q.getBatchEffectOperationResultStmt, getBatchEffectOperationResult,
+		arg.RootID,
+		arg.NodeID,
+		arg.LogicalToken,
+		arg.StepOrdinal,
+		arg.OperationOrdinal,
+	)
+	var i GetBatchEffectOperationResultRow
+	err := row.Scan(&i.State, &i.ResultJson)
 	return i, err
 }
 
@@ -644,6 +790,44 @@ func (q *Queries) RetryBatchEffectOperation(ctx context.Context, arg RetryBatchE
 		arg.IdempotencyKey,
 		arg.OwnerSessionID,
 		arg.PlanDigest,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateBatchEffectDecisionRoute = `-- name: UpdateBatchEffectDecisionRoute :execrows
+UPDATE batch_effect_decisions SET route_revision = ?1,
+    assignee_kind = ?2, assignee_id = ?3,
+    endpoint_kind = ?4, reached_hops_json = ?5,
+    deadline = ?6, time_floor = ?7
+WHERE decision_id = ?8 AND route_revision = ?9
+`
+
+type UpdateBatchEffectDecisionRouteParams struct {
+	RouteRevision    int64         `json:"route_revision"`
+	AssigneeKind     string        `json:"assignee_kind"`
+	AssigneeID       string        `json:"assignee_id"`
+	EndpointKind     string        `json:"endpoint_kind"`
+	ReachedHopsJson  string        `json:"reached_hops_json"`
+	Deadline         sql.NullInt64 `json:"deadline"`
+	TimeFloor        int64         `json:"time_floor"`
+	DecisionID       string        `json:"decision_id"`
+	ExpectedRevision int64         `json:"expected_revision"`
+}
+
+func (q *Queries) UpdateBatchEffectDecisionRoute(ctx context.Context, arg UpdateBatchEffectDecisionRouteParams) (int64, error) {
+	result, err := q.exec(ctx, q.updateBatchEffectDecisionRouteStmt, updateBatchEffectDecisionRoute,
+		arg.RouteRevision,
+		arg.AssigneeKind,
+		arg.AssigneeID,
+		arg.EndpointKind,
+		arg.ReachedHopsJson,
+		arg.Deadline,
+		arg.TimeFloor,
+		arg.DecisionID,
+		arg.ExpectedRevision,
 	)
 	if err != nil {
 		return 0, err

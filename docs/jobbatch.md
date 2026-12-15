@@ -67,7 +67,26 @@ repository convention) that drops only these additive tables for a clean
 teardown of the dormant storage; old and logic-table rows
 are untouched by this migration.
 
-## CLI batch run
+## Durable question routes (storage only, dormant)
+
+Migration `20261215000001_batch_question_routes.sql` extends the existing
+question and effect-decision records without enabling a service wake or client
+surface. Each question carries one current assignee and monotonically increasing
+assignment revision; the route rows retain the traversed ownership hops for
+read authority. Only a reached principal whose current grants still permit
+access may read, while a new answer must match the current assignee and revision.
+Forwarding never resets the original 24-hour TTL; recipient grace is at most
+five minutes, and the 24-hour resume-by window begins at acceptance. All absolute
+deadlines are capped by the hard deadline, and equality counts as elapsed.
+
+A pending stop request is a write fence, not proof of termination. A stop that
+wins first rejects new answers with `stop requested`; an answer that commits
+first has an immutable receipt. Expiry and accepted-but-unconsumed resume
+failure have separate `question_expired` and `resume_unavailable` receipts.
+An `effect_unknown` decision uses the same route chain and accepts typed defer,
+stop, or a verifiable result reference; plain yes is neither a receipt nor
+permission to retry a command. No dormant route mutation wakes a live runtime.
+
 
 `rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present and is `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is no longer retained; `not_started` and `expired` leaves have empty `output`. Text output lists the root state and each leaf in the legacy line shape; only `not_started` and `expired` leaves append ` output_status=<value>`. `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
 

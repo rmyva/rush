@@ -703,9 +703,9 @@ func seedPreviousVersionStore(t *testing.T, ctx context.Context, dir string) str
 	entries, err := fs.ReadDir(active, ".")
 	require.NoError(t, err)
 	subset := t.TempDir()
-	const effects = "20261214000002_batch_effects.sql"
+	const effects, route = "20261214000002_batch_effects.sql", "20261215000001_batch_question_routes.sql"
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".sql") || entry.Name() == effects {
+		if !strings.HasSuffix(entry.Name(), ".sql") || entry.Name() == effects || entry.Name() == route {
 			continue
 		}
 		data, err := fs.ReadFile(active, entry.Name())

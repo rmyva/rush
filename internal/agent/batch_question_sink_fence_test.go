@@ -657,7 +657,7 @@ func newExactAnswerFixtureOpts(t *testing.T, name string, opts exactFixtureOpts)
 			ChildSessionID: child.ID, AssistantMessageID: messageID, ToolCallID: toolCallID,
 			CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
 			RoutePrincipalKind: principalKind, RoutePrincipalID: principalID, RouteReason: "batch child parked ask",
-			CreatedAt: 100,
+			CreatedAt: time.Now().Unix(),
 		}
 	}
 	publish := func(node string, a resume.Ask) resume.QuestionRef {

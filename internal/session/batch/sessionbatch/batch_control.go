@@ -751,20 +751,18 @@ type BatchAcceptAnswerInput struct {
 	RouteRevision  int64
 	Depth          int64
 	AcceptedAt     int64
+	Host           string
 }
 
-// BatchAcceptChildAnswerExact is the store half of the exact child answer
-// (RE part A): ONE writer transaction fences immutable owner/child against
-// the stored question (foreign owner or child indistinguishable from
-// unknown), classifies a retained receipt through resume.AcceptTx (original
-// actor, then bytes, BEFORE any current route/token/liveness/expiry fence),
-// and for a NEW write checks what the store can prove (batchAcceptLiveFence,
-// exact committed park image, route revision, deadline vs host time,
-// stopped/terminal disposition) before inserting. Only AFTER the bytes are
-// inserted is EXACTLY this question's canonical marker disarmed (wake=0/void
-// = "no longer soliciting", never evidence consumption); exactly one armed
-// marker must match on a first accept; a replay retires an armed marker too
-// (tolerating an already disarmed one).
+// batchQuestionMarkerHeader is the canonical marker header ("]\n" closed).
+func batchQuestionMarkerHeader(node string, token, sequence, depth int64, child string) string {
+	return fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", node, token, sequence, depth, child)
+}
+
+// BatchAcceptChildAnswerExact is the store half of the exact child answer: one
+// writer transaction fences owner/child against the stored question, classifies
+// a retained receipt through resume.AcceptTx, and for a new write checks the live
+// fence before inserting; only then is exactly this question's marker disarmed.
 func (s *BatchStore) BatchAcceptChildAnswerExact(ctx context.Context, owner string, in BatchAcceptAnswerInput) (ret resume.Receipt, retErr error) {
 	if err := errors.Join(resume.ValidateRef(in.Ref), resume.ValidateAnswerText(in.Text)); err != nil {
 		return resume.Receipt{}, err
@@ -818,25 +816,45 @@ func (s *BatchStore) BatchAcceptChildAnswerExact(ctx context.Context, owner stri
 		return resume.Receipt{}, err
 	}
 	if question.OwnerSessionID != owner || question.ChildSessionID != in.ChildSessionID {
-		// Foreign owner/child: refused without disclosure, indistinguishable
-		// from unknown at an untrusted boundary.
 		return resume.Receipt{}, fmt.Errorf("batch child answer: no question for ref: %w", resume.ErrUnknownQuestion)
 	}
-	if _, aerr := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+	var aerr error
+	var a db.BatchAnswer
+	a, aerr = q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
 		RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
-	}); errors.Is(aerr, sql.ErrNoRows) {
-		// NEW-write-only fences: a retained receipt replays past all of them.
+	})
+	if errors.Is(aerr, sql.ErrNoRows) {
 		if err := batchAcceptLiveFence(ctx, tx, q, owner, in); err != nil {
 			return resume.Receipt{}, err
 		}
 	} else if aerr != nil {
 		return resume.Receipt{}, aerr
+	} else {
+		if a.ActorSessionID != in.ActorSessionID || a.ActorKind != in.ActorKind {
+			return resume.Receipt{}, resume.ErrNotOriginalActor
+		}
+		if a.AnswerText != in.Text || a.DecisionKind != "answer" {
+			return resume.Receipt{}, resume.ErrConflict
+		}
+		if err := batchDisarmExactQuestionMarker(ctx, tx, owner,
+			batchQuestionMarkerHeader(in.Ref.NodeID, in.Ref.Token, in.Ref.Sequence, in.Depth, in.ChildSessionID),
+			time.Now().Unix(), false); err != nil {
+			return resume.Receipt{}, err
+		}
+		if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+			return resume.Receipt{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return resume.Receipt{}, err
+		}
+		return resume.Receipt{Ref: in.Ref, AcceptedAt: a.AcceptedAt, AcceptedRevision: a.AcceptedRevision, Replayed: true}, nil
 	}
 	r, err := resume.AcceptTx(ctx, q, resume.AnswerInput{
 		Ref: in.Ref, Text: in.Text, ActorSessionID: in.ActorSessionID, ActorKind: in.ActorKind,
 		// The caller-supplied revision is never persisted: AcceptTx assigns the
 		// appended A1 event revision; only positivity is checked.
 		RouteRevision: in.RouteRevision, AcceptedRevision: 1, AcceptedAt: in.AcceptedAt,
+		Host: in.Host,
 	})
 	if err != nil {
 		var lost *resume.LostRaceReplay
@@ -865,9 +883,4 @@ func (s *BatchStore) BatchAcceptChildAnswerExact(ctx context.Context, owner stri
 		return resume.Receipt{}, err
 	}
 	return r, nil
-}
-
-// batchQuestionMarkerHeader is the canonical marker header ("]\n" closed).
-func batchQuestionMarkerHeader(node string, token, sequence, depth int64, child string) string {
-	return fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", node, token, sequence, depth, child)
 }

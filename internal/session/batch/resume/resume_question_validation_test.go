@@ -657,14 +657,10 @@ func TestQuestionValidationPublishAskCaps(t *testing.T) {
 	require.Zero(t, answers, "a capped publish writes nothing")
 }
 
-// TestQuestionValidationWorkLedgerIdentityAndCollision pins the ordered work
-// ledger identity: full-Q/kind dedupe keys, same-event retries idempotent,
-// distinct events never silently dropped, and a different event under the
-// same dedupe key is a hard conflict.
 func TestQuestionValidationWorkLedgerIdentityAndCollision(t *testing.T) {
 	conn, ctx, ref, _ := resumeFixture(t)
-	// Two DISTINCT questions sharing token/sequence 1:1 across different
-	// nodes must yield two distinct events — nothing is silently dropped.
+	// Two DISTINCT questions sharing token/sequence 1:1 across different nodes
+	// must yield two distinct events — nothing is silently dropped.
 	seedNode(t, ctx, conn, "node-d1")
 	seedNode(t, ctx, conn, "node-d2")
 	ref1 := publishAsk(t, ctx, conn, "node-d1", "call-d1", 0)

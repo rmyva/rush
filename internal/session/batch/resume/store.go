@@ -53,8 +53,12 @@ func questionRef(q db.BatchQuestion) QuestionRef {
 // complete question address (root row scope + node + token + sequence). Two
 // DISTINCT events can therefore never share a key, and a repeated commit of
 // the SAME event is idempotent.
-func eventKey(kind string, ref QuestionRef) string {
-	return fmt.Sprintf("%s:%s:%s:%d:%d", kind, ref.RootID, ref.NodeID, ref.Token, ref.Sequence)
+func eventKey(kind string, ref QuestionRef, revisions ...int64) string {
+	key := fmt.Sprintf("%s:%s:%s:%d:%d", kind, ref.RootID, ref.NodeID, ref.Token, ref.Sequence)
+	if len(revisions) > 0 && revisions[0] > 0 {
+		key += fmt.Sprintf(":%d", revisions[0])
+	}
+	return key
 }
 
 func questionRefText(ref QuestionRef) string {
@@ -72,8 +76,17 @@ func validActorKind(kind string) bool {
 // under the same key is a hard ErrConflict — ON CONFLICT DO NOTHING never
 // silently drops a mismatching duplicate. Revision overflow at MaxInt64 is
 // refused before any write.
-func appendWork(ctx context.Context, q *db.Queries, rootID, ownerID, kind string, ref QuestionRef, createdAt int64) (int64, error) {
-	dedupe := eventKey(kind, ref)
+func appendWork(ctx context.Context, q *db.Queries, rootID, ownerID, kind string, ref QuestionRef, createdAt int64, revisions ...int64) (int64, error) {
+	validKinds := map[string]bool{
+		"question_published": true, "answer_accepted": true, "answer_consumed": true,
+		"question_expired": true, "question_cancelled": true, "answer_aborted": true,
+		"resume_unavailable": true, "question_forwarded": true, "question_stopped": true,
+		"question_timed_out": true,
+	}
+	if !validKinds[kind] {
+		return 0, fmt.Errorf("resume: event kind: %w", ErrValidation)
+	}
+	dedupe := eventKey(kind, ref, revisions...)
 	refText := questionRefText(ref)
 	next, err := q.NextBatchResumeEventRevision(ctx, rootID)
 	if err != nil {
@@ -192,6 +205,13 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 	if err != nil {
 		return PublishResult{}, err
 	}
+	// The first session assignee is bound at P to the owner itself: a foreign
+	// session named by an ask frame is never installed (forwarding moves it
+	// up the ancestry later, with its own checks).
+	if ask.RoutePrincipalKind == "session" && ask.RoutePrincipalID != ask.OwnerSessionID {
+		return PublishResult{}, fmt.Errorf("resume: route principal %s is not the owner %s: %w",
+			ask.RoutePrincipalID, ask.OwnerSessionID, ErrRouteUnauthorized)
+	}
 	// Normalized parent identity for the export uniqueness scope
 	// (root, parent, export): parent_key is NOT NULL, and the root node's
 	// own parent_id is NULL in batch_nodes, so the root uses the EMPTY
@@ -213,16 +233,22 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 	if existing, err := q.GetBatchQuestionByCall(ctx, db.GetBatchQuestionByCallParams{
 		ChildSessionID: ask.ChildSessionID, AssistantMessageID: ask.AssistantMessageID, ToolCallID: ask.ToolCallID,
 	}); err == nil {
+		// A replay compares against the INITIAL route: later forwards move the
+		// current revision but never rewrite the first assignment.
+		initial := ask.RouteRevision
+		if initial <= 0 {
+			initial = 1
+		}
 		route, rerr := q.GetBatchQuestionRoute(ctx, db.GetBatchQuestionRouteParams{
 			RootID: existing.RootID, NodeID: existing.NodeID, LogicalToken: existing.LogicalToken,
-			QuestionSeq: existing.QuestionSeq, RouteRevision: existing.RouteRevision,
+			QuestionSeq: existing.QuestionSeq, RouteRevision: initial,
 		})
 		if rerr != nil {
 			return PublishResult{}, rerr
 		}
 		same := existing.RootID == ask.RootID && existing.NodeID == ask.NodeID &&
 			existing.LogicalToken == ask.Token && existing.QuestionText == ask.QuestionText &&
-			existing.CallPosition == ask.CallPosition && existing.RouteRevision == ask.RouteRevision &&
+			existing.CallPosition == ask.CallPosition && existing.RouteRevision >= initial &&
 			existing.OptionsJson == optionsJSON(ask.Options) &&
 			(existing.ExportID.Valid && existing.ExportID.String == ask.ExportID || !existing.ExportID.Valid && ask.ExportID == "") &&
 			route.PrincipalKind == ask.RoutePrincipalKind &&
@@ -295,9 +321,22 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 	if ask.ExportID != "" {
 		exportID = sql.NullString{String: ask.ExportID, Valid: true}
 	}
-	var expiresAt sql.NullInt64
-	if ask.ExpiresAt > 0 {
-		expiresAt = sql.NullInt64{Int64: ask.ExpiresAt, Valid: true}
+	if ask.ExpiresAt > 0 && ask.ExpiresAt <= ask.CreatedAt || ask.HardDeadlineAt > 0 && ask.HardDeadlineAt <= ask.CreatedAt {
+		return PublishResult{}, fmt.Errorf("resume: deadline is not after publish: %w", ErrValidation)
+	}
+	if ask.ExpiresAt > 0 && ask.HardDeadlineAt > 0 && ask.ExpiresAt > ask.HardDeadlineAt {
+		ask.ExpiresAt = ask.HardDeadlineAt
+	}
+	questionExpiresAt := ask.ExpiresAt
+	if questionExpiresAt == 0 {
+		questionExpiresAt = ask.CreatedAt + RouteTTLSeconds
+	}
+	if ask.HardDeadlineAt > 0 && questionExpiresAt > ask.HardDeadlineAt {
+		questionExpiresAt = ask.HardDeadlineAt
+	}
+	revision := ask.RouteRevision
+	if revision <= 0 {
+		revision = 1
 	}
 	inserted, err := q.InsertBatchQuestion(ctx, db.InsertBatchQuestionParams{
 		RootID: ask.RootID, NodeID: ask.NodeID, OwnerSessionID: ask.OwnerSessionID,
@@ -305,8 +344,11 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 		ChildSessionID: ask.ChildSessionID, ParentKey: parentKey,
 		AssistantMessageID: ask.AssistantMessageID, ToolCallID: ask.ToolCallID, CallPosition: ask.CallPosition,
 		QuestionText: ask.QuestionText, OptionsJson: optionsJSON(ask.Options),
-		ExportID: exportID, RouteRevision: ask.RouteRevision, Phase: PhaseWaiting,
-		CreatedAt: ask.CreatedAt, ExpiresAt: expiresAt,
+		ExportID: exportID, RouteRevision: revision, Phase: PhaseWaiting,
+		CreatedAt: ask.CreatedAt, ExpiresAt: sql.NullInt64{Int64: questionExpiresAt, Valid: true},
+		HardDeadline: nullableTime(ask.HardDeadlineAt), TimeFloor: ask.TimeFloor,
+		RecoveryDecisionID: ask.RecoveryDecisionID,
+		EndpointKind:       endpointKind(ask.EndpointKind), EndpointID: ask.EndpointID,
 	})
 	if err != nil {
 		return PublishResult{}, err
@@ -319,11 +361,19 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 	}
 	// The initial route assignment is durable in the SAME transaction as the
 	// question: exactly one immutable row per Q + route revision (primary key).
+	hops, _ := json.Marshal([]RouteHop{{
+		Kind: ask.RoutePrincipalKind, ID: ask.RoutePrincipalID,
+		EndpointKind: endpointKind(ask.EndpointKind),
+	}})
+	grace := minDeadline(ask.CreatedAt+RouteGraceSeconds, questionExpiresAt)
 	if _, err := q.InsertBatchQuestionRoute(ctx, db.InsertBatchQuestionRouteParams{
 		RootID: inserted.RootID, NodeID: inserted.NodeID, LogicalToken: inserted.LogicalToken,
-		QuestionSeq: inserted.QuestionSeq, RouteRevision: inserted.RouteRevision,
+		QuestionSeq: inserted.QuestionSeq, RouteRevision: revision,
 		PrincipalKind: ask.RoutePrincipalKind, PrincipalID: ask.RoutePrincipalID,
-		RouteReason: ask.RouteReason,
+		RouteReason: ask.RouteReason, AssigneeKind: ask.RoutePrincipalKind,
+		AssigneeID: ask.RoutePrincipalID, EndpointKind: endpointKind(ask.EndpointKind),
+		EndpointID: ask.RoutePrincipalID, ReachedHopsJson: string(hops), AssignedAt: ask.CreatedAt,
+		GraceDeadline: grace, TimeFloor: ask.TimeFloor,
 	}); err != nil {
 		return PublishResult{}, err
 	}
@@ -565,6 +615,12 @@ func ConsumeTx(ctx context.Context, q *db.Queries, ref QuestionRef, routeRev int
 	if question.RouteRevision != routeRev {
 		return ConsumeResult{}, fmt.Errorf("resume: route revision %d != current %d: %w",
 			routeRev, question.RouteRevision, ErrRouteStale)
+	}
+	// A stop or an expired resume window leaves the question answered but
+	// unavailable: C must lose against it, never both outcomes.
+	if question.DispositionReason == "resume_unavailable" {
+		return ConsumeResult{}, fmt.Errorf("resume: answer is unavailable for question %s: %w",
+			questionRefText(ref), ErrNotWaiting)
 	}
 	message, err := q.GetMessage(ctx, consumedMessageID)
 	if errors.Is(err, sql.ErrNoRows) {

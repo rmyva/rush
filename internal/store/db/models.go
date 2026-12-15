@@ -28,6 +28,8 @@ type BatchAnswer struct {
 	AcceptedAt        int64          `json:"accepted_at"`
 	ConsumedMessageID sql.NullString `json:"consumed_message_id"`
 	ConsumedRevision  sql.NullInt64  `json:"consumed_revision"`
+	DecisionKind      string         `json:"decision_kind"`
+	ResultReference   string         `json:"result_reference"`
 }
 
 type BatchControlRequest struct {
@@ -65,16 +67,27 @@ type BatchDelegationJoin struct {
 }
 
 type BatchEffectDecision struct {
-	RootID           string `json:"root_id"`
-	NodeID           string `json:"node_id"`
-	LogicalToken     int64  `json:"logical_token"`
-	StepOrdinal      int64  `json:"step_ordinal"`
-	OperationOrdinal int64  `json:"operation_ordinal"`
-	DecisionID       string `json:"decision_id"`
-	DecisionKind     string `json:"decision_kind"`
-	AdapterName      string `json:"adapter_name"`
-	AdapterVersion   string `json:"adapter_version"`
-	CreatedAt        int64  `json:"created_at"`
+	RootID            string        `json:"root_id"`
+	NodeID            string        `json:"node_id"`
+	LogicalToken      int64         `json:"logical_token"`
+	StepOrdinal       int64         `json:"step_ordinal"`
+	OperationOrdinal  int64         `json:"operation_ordinal"`
+	DecisionID        string        `json:"decision_id"`
+	DecisionKind      string        `json:"decision_kind"`
+	AdapterName       string        `json:"adapter_name"`
+	AdapterVersion    string        `json:"adapter_version"`
+	CreatedAt         int64         `json:"created_at"`
+	RouteRevision     int64         `json:"route_revision"`
+	AssigneeKind      string        `json:"assignee_kind"`
+	AssigneeID        string        `json:"assignee_id"`
+	EndpointKind      string        `json:"endpoint_kind"`
+	ReachedHopsJson   string        `json:"reached_hops_json"`
+	Deadline          sql.NullInt64 `json:"deadline"`
+	ResumeBy          sql.NullInt64 `json:"resume_by"`
+	TimeFloor         int64         `json:"time_floor"`
+	Disposition       string        `json:"disposition"`
+	ResultReference   string        `json:"result_reference"`
+	DispositionReason string        `json:"disposition_reason"`
 }
 
 type BatchEffectOperation struct {
@@ -230,17 +243,31 @@ type BatchQuestion struct {
 	DispositionReason  string         `json:"disposition_reason"`
 	CreatedAt          int64          `json:"created_at"`
 	ExpiresAt          sql.NullInt64  `json:"expires_at"`
+	EndpointKind       string         `json:"endpoint_kind"`
+	EndpointID         string         `json:"endpoint_id"`
+	HardDeadline       sql.NullInt64  `json:"hard_deadline"`
+	ResumeBy           sql.NullInt64  `json:"resume_by"`
+	TimeFloor          int64          `json:"time_floor"`
+	RecoveryDecisionID string         `json:"recovery_decision_id"`
 }
 
 type BatchQuestionRoute struct {
-	RootID        string `json:"root_id"`
-	NodeID        string `json:"node_id"`
-	LogicalToken  int64  `json:"logical_token"`
-	QuestionSeq   int64  `json:"question_seq"`
-	RouteRevision int64  `json:"route_revision"`
-	PrincipalKind string `json:"principal_kind"`
-	PrincipalID   string `json:"principal_id"`
-	RouteReason   string `json:"route_reason"`
+	RootID          string `json:"root_id"`
+	NodeID          string `json:"node_id"`
+	LogicalToken    int64  `json:"logical_token"`
+	QuestionSeq     int64  `json:"question_seq"`
+	RouteRevision   int64  `json:"route_revision"`
+	PrincipalKind   string `json:"principal_kind"`
+	PrincipalID     string `json:"principal_id"`
+	RouteReason     string `json:"route_reason"`
+	AssigneeKind    string `json:"assignee_kind"`
+	AssigneeID      string `json:"assignee_id"`
+	EndpointKind    string `json:"endpoint_kind"`
+	EndpointID      string `json:"endpoint_id"`
+	ReachedHopsJson string `json:"reached_hops_json"`
+	AssignedAt      int64  `json:"assigned_at"`
+	GraceDeadline   int64  `json:"grace_deadline"`
+	TimeFloor       int64  `json:"time_floor"`
 }
 
 type BatchResumeAttempt struct {
