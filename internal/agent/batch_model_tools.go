@@ -783,6 +783,15 @@ func (t finalizationTurnTarget) Finalize(ctx context.Context) error {
 	return NewFinalizationFinalizeTurnHook(t.deps)(ctx, t.ts)
 }
 
+// DurableQuestionFacts exposes the coordinator's bound batch facts to the
+// optional finalization guard; a coord-less fixture keeps the legacy shape.
+func (t finalizationWaitTurn) DurableQuestionFacts() any {
+	if t.ts == nil || t.ts.a == nil || t.ts.a.coord == nil {
+		return nil
+	}
+	return t.ts.a.coord.BatchCutoverFacts()
+}
+
 // finalizationWaitDeps projects the child component collaborators into the
 // agent-root FinalizationWaitDeps used by the FinalizeTurn hook.
 func (w *finalizationWiring) finalizationWaitDeps() FinalizationWaitDeps {

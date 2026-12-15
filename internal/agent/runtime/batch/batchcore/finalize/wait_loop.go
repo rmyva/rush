@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -90,6 +91,43 @@ type FinalizationWaitTurn interface {
 	Compose(ctx context.Context, execution *FinalizationExecution) error
 }
 
+// FinalizationDurableQuestionFacts is the OPTIONAL capability a wait turn may
+// provide to guard sealing against the durable resume ledger. Returning nil
+// preserves the legacy in-memory/notice-only behavior.
+type FinalizationDurableQuestionFacts interface {
+	DurableQuestionFacts() any
+}
+
+// finalizationDurableQuestionRead wraps the gate facts read with the shared
+// durable-question guard: an outstanding owner question turns the read into
+// HeldQuestion (so TrySeal pauses instead of sealing), while an unreadable
+// ledger fails the read closed. The guard runs only when the turn supplies
+// optional facts, so existing fixtures without the capability are unchanged.
+func finalizationDurableQuestionRead(turn FinalizationWaitTurn, base func(context.Context) (gate.Facts, error)) func(context.Context) (gate.Facts, error) {
+	source, ok := turn.(FinalizationDurableQuestionFacts)
+	if !ok {
+		return base
+	}
+	facts := source.DurableQuestionFacts()
+	if facts == nil {
+		return base
+	}
+	return func(ctx context.Context) (gate.Facts, error) {
+		result, err := base(ctx)
+		if err != nil {
+			return result, err
+		}
+		if err := batchlife.RefuseDurableQuestionAction(ctx, facts, turn.SessionID(), batchlife.DurableQuestionScopeOwner); err != nil {
+			if errors.Is(err, batchlife.ErrDurableQuestionOutstanding) {
+				result.HeldQuestion = true
+				return result, nil
+			}
+			return gate.Facts{}, err
+		}
+		return result, nil
+	}
+}
+
 func (d FinalizationWaitLoopDeps) status(phase FinalizationWaitPhase, f gate.Facts) FinalizationWaitStatus {
 	return FinalizationWaitStatus{
 		Phase:         phase,
@@ -144,11 +182,12 @@ func RunFinalizationWait(ctx context.Context, turn FinalizationWaitTurn, deps Fi
 	// The closure runs only inside gate.TrySeal under its mutex.
 	scopeChanged := false
 	publish := turn.Publish(&scopeChanged)
+	read := finalizationDurableQuestionRead(turn, execution.Read)
 	for {
 		// Status facts are read directly, without re-entering the gate:
 		// that helper requires the gate's mutex, which this loop does not
 		// hold; trySeal re-reads and refuses under the lock.
-		facts, err := execution.Read(ctx)
+		facts, err := read(ctx)
 		if err != nil {
 			facts = gate.Facts{}
 		}
@@ -157,7 +196,7 @@ func RunFinalizationWait(ctx context.Context, turn FinalizationWaitTurn, deps Fi
 			return ctx.Err()
 		}
 		deps.emit(FinalizationPhaseSealing, facts)
-		verdict, err := execution.Gate.TrySeal(ctx, turn.Stamp(), turn.Candidate(), execution.Read, publish)
+		verdict, err := execution.Gate.TrySeal(ctx, turn.Stamp(), turn.Candidate(), read, publish)
 		if err != nil {
 			// An already sealed gate answers Accepted plus ErrFinalizationSealed;
 			// sealing twice is idempotent and must not publish again.
@@ -204,7 +243,7 @@ func RunFinalizationWait(ctx context.Context, turn FinalizationWaitTurn, deps Fi
 			if err := SettleFinalizationDebts(ctx, deps.Settler, execution.SessionID); err != nil {
 				return err
 			}
-			waitVerdict, changed, err := execution.Gate.WaitState(ctx, execution.Read)
+			waitVerdict, changed, err := execution.Gate.WaitState(ctx, read)
 			if err != nil {
 				deps.emit(FinalizationPhaseFailed, facts)
 				return fmt.Errorf("finalization wait state read failed: %w", err)

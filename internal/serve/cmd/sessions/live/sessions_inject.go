@@ -2,10 +2,12 @@ package sesslive
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
@@ -102,7 +104,13 @@ func sessionsInjectCmdRun(cmd *cobra.Command, args []string) error {
 	}
 	defer a.Shutdown()
 
-	sess, msg, err := doInject(cmd.Context(), a.Sessions, a.Messages, args[0], text, interrupt)
+	guard := func(ctx context.Context, sessionID string) error {
+		if a.DB == nil {
+			return fmt.Errorf("session %q cannot be injected: durable batch question state unavailable; refusing inject", sessionID)
+		}
+		return cliInjectDurableQuestionGuard(ctx, a.DB(), sessionID)
+	}
+	sess, msg, err := doInject(cmd.Context(), a.Sessions, a.Messages, args[0], text, interrupt, guard)
 	if err != nil {
 		return err
 	}
@@ -210,10 +218,18 @@ func doInject(
 	messages message.Service,
 	idOrHash, text string,
 	interrupt bool,
+	guards ...func(context.Context, string) error,
 ) (coresession.Session, message.Message, error) {
 	sess, err := cmdkit.ResolveSessionID(ctx, sessions, idOrHash)
 	if err != nil {
 		return coresession.Session{}, message.Message{}, err
+	}
+	for _, guard := range guards {
+		if guard != nil {
+			if err := guard(ctx, sess.ID); err != nil {
+				return coresession.Session{}, message.Message{}, err
+			}
+		}
 	}
 
 	// Mirrors sessionAgent.createUserMessage's CreateMessageParams shape so
@@ -237,4 +253,18 @@ func doInject(
 		return coresession.Session{}, message.Message{}, fmt.Errorf("failed to queue pending inject: %w", err)
 	}
 	return sess, msg, nil
+}
+
+// cliInjectDurableQuestionGuard refuses generic CLI injection into a child
+// with an outstanding durable batch question before any message or pending
+// inject is created. It calls the one shared fail-closed batchlife guard.
+func cliInjectDurableQuestionGuard(ctx context.Context, writer *sql.DB, sessionID string) error {
+	if writer == nil {
+		return fmt.Errorf("session %q cannot be injected: durable batch question state unavailable; refusing inject", sessionID)
+	}
+	facts := batchlife.NewBatchCutoverNodeFacts(nil, nil, writer)
+	if err := batchlife.RefuseDurableQuestionAction(ctx, facts, sessionID, batchlife.DurableQuestionScopeChild); err != nil {
+		return fmt.Errorf("session %q cannot be injected: %w", sessionID, err)
+	}
+	return nil
 }

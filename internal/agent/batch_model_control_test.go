@@ -12,11 +12,14 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,6 +99,90 @@ func batchOwnedControl(t *testing.T, env *batchInventoryEnv, p *BatchProfile) *i
 
 func batchTestModelInv(env *batchInventoryEnv, call string) BatchInvocation {
 	return BatchInvocation{SessionID: env.sessionID, MessageID: "msg", CallID: call, RegistryID: env.registryID, Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupDefault), Delivery: batchDeliveryChoice{Mode: batchDeliveryDetached}, Policy: batchLeafPolicyContext{RegistryID: env.registryID, RestrictedToolset: "view"}}
+}
+
+// holdDurableChildQuestion seeds a waiting durable question of a child of the
+// env owner. No legacy notice exists: only the resume ledger holds the child.
+func holdDurableChildQuestion(t *testing.T, env *batchInventoryEnv, child string) {
+	t.Helper()
+	_, err := env.q.CreateSession(env.ctx, db.CreateSessionParams{ID: child, Title: child})
+	require.NoError(t, err)
+	root, err := env.store.Reserve(env.ctx, session.BatchReservation{Owner: env.sessionID, Host: env.install.Runtime.cfg.Host, RunnerID: env.install.Runtime.cfg.RunnerID, ToolCallID: "held-" + child, InputHash: "held-hash-" + child, Sequence: 1, Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: "running", ControlState: "none", Token: 8}, Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{Kind: "task", TaskKind: sql.NullString{String: "agent", Valid: true}, ChildSessionID: sql.NullString{String: child, Valid: true}, State: "running", ControlState: "none", Token: 8}}}}})
+	require.NoError(t, err)
+	askMsg, err := message.NewService(db.New(env.conn)).Create(env.ctx, child, message.CreateMessageParams{Role: message.Assistant, Parts: []message.ContentPart{message.ToolCall{ID: "ask-resume", Name: "ask_question", Input: "{}", Finished: true}}})
+	require.NoError(t, err)
+	_, err = resume.Publish(env.ctx, env.conn, resume.Ask{RootID: root.Snapshot.Root.RootID, NodeID: root.Snapshot.Nodes[1].NodeID, OwnerSessionID: env.sessionID, Token: 8, AttemptOrdinal: 1, ChildSessionID: child, AssistantMessageID: askMsg.ID, ToolCallID: "ask-resume", CallPosition: 0, QuestionText: "Continue?", RouteRevision: 1, RoutePrincipalKind: "human", RoutePrincipalID: "operator", RouteReason: "initial", CreatedAt: time.Now().Unix()})
+	require.NoError(t, err)
+}
+
+// agentModelInv is batchTestModelInv for an env whose only registered tool is
+// "agent": the pinned toolset id is the tool name.
+func agentModelInv(env *batchInventoryEnv, call string) BatchInvocation {
+	inv := batchTestModelInv(env, call)
+	inv.Policy.RestrictedToolset = "agent"
+	return inv
+}
+
+func resumeTargetItems(target string) []modelcontrol.Item {
+	raw, _ := json.Marshal(map[string]any{"resume_session_id": target, "prompt": "go"})
+	return []modelcontrol.Item{{Tool: "agent", Input: raw}}
+}
+
+// Revert: drop the validateResumeTargets call in Mutations.Run -> the held
+// target is submitted and the node count grows.
+func TestInstalledModelControlRunRejectsDurableResumeTargetsBeforeSubmit(t *testing.T) {
+	env := newBatchInventoryEnv(t, "agent", inventoryAgentDeps)
+	ctrl := batchOwnedControl(t, env, batchControlProfile(t))
+	ctrl.resumeDB = env.conn
+	reg, err := env.registries.Resolve(env.registryID)
+	require.NoError(t, err)
+	holdDurableChildQuestion(t, env, "resume-held-child")
+	count := func() int {
+		var n int
+		require.NoError(t, env.conn.QueryRowContext(env.ctx, `SELECT count(*) FROM batch_nodes WHERE owner_session_id=?`, env.sessionID).Scan(&n))
+		return n
+	}
+	before := count()
+	_, err = ctrl.Run(env.ctx, agentModelInv(env, "resume-target-guard"), reg, modelcontrol.Spec{Mode: "parallel", Items: resumeTargetItems("resume-held-child")})
+	require.ErrorIs(t, err, batchlife.ErrDurableQuestionOutstanding)
+	require.Equal(t, before, count(), "bad target performs no submit/write")
+	_, err = ctrl.Run(env.ctx, agentModelInv(env, "resume-target-retry"), reg, modelcontrol.Spec{Mode: "parallel", Items: resumeTargetItems("unheld-child")})
+	require.NoError(t, err, "valid retry after refused submit succeeds")
+	require.Equal(t, before+2, count(), "only the valid retry added a root and leaf")
+}
+
+// Revert: drop the validateResumeTargets loop in Mutations.Add -> the held
+// target is appended and the node count grows.
+func TestInstalledModelControlAddRejectsDurableResumeTargetsBeforeAppend(t *testing.T) {
+	gate := newGatingInstallExecutor("held")
+	t.Cleanup(gate.letGo)
+	gate.started = make(chan struct{}, 4)
+	env := newBatchInventoryEnvWithExecutor(t, "agent", gate, inventoryAgentDeps)
+	ctrl := batchOwnedControl(t, env, batchControlProfile(t))
+	ctrl.resumeDB = env.conn
+	reg, err := env.registries.Resolve(env.registryID)
+	require.NoError(t, err)
+	holdDurableChildQuestion(t, env, "add-held-child")
+	root, err := ctrl.Run(env.ctx, agentModelInv(env, "add-seed"), reg, modelcontrol.Spec{Mode: "parallel", Items: resumeTargetItems("unheld-seed")})
+	require.NoError(t, err)
+	select {
+	case <-gate.started:
+	case <-env.ctx.Done():
+		t.Fatal("seed task did not enter held Start")
+	}
+	nodes := func() int {
+		var n int
+		require.NoError(t, env.conn.QueryRowContext(env.ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=?`, string(root)).Scan(&n))
+		return n
+	}
+	before := nodes()
+	_, err = ctrl.Add(env.ctx, env.sessionID, string(root), "", agentModelInv(env, "add-held-call"), reg, resumeTargetItems("add-held-child"))
+	require.ErrorIs(t, err, batchlife.ErrDurableQuestionOutstanding)
+	require.Equal(t, before, nodes(), "a held target appends nothing")
+	ids, err := ctrl.Add(env.ctx, env.sessionID, string(root), "", agentModelInv(env, "add-ok-call"), reg, resumeTargetItems("unheld-child"))
+	require.NoError(t, err, "valid retry after a refused add succeeds")
+	require.Len(t, ids, 1)
+	require.Equal(t, before+1, nodes())
 }
 
 func TestModelBatchRunHonorsIOGroupLimit(t *testing.T) {

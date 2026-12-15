@@ -398,3 +398,35 @@ func TestFinalizationWaitLoopWithoutExecutionFailsClosed(t *testing.T) {
 	err := hook(t.Context(), ts)
 	require.ErrorIs(t, err, gate.ErrFinalizationFactsUnavailable)
 }
+
+type finalizationDurableOwnerFacts struct {
+	BatchCutoverFacts
+	outstanding bool
+}
+
+func (f finalizationDurableOwnerFacts) DurableQuestionOutstandingForOwner(context.Context, string) (bool, error) {
+	return f.outstanding, nil
+}
+
+// TestFinalizationWaitLoopDurableQuestionPausesProductionWiring: the
+// production finalizationWaitTurn exposes the coordinator's bound facts to the
+// optional guard, so an owner-scoped durable row pauses the seal even when the
+// notice-only HeldQuestion flag is false.
+// Revert: remove the DurableQuestionFacts method on finalizationWaitTurn -> the pause assertion fails.
+func TestFinalizationWaitLoopDurableQuestionPausesProductionWiring(t *testing.T) {
+	ctx := t.Context()
+	f := newFinalizationWaitFixture(t)
+	coord := newBatchRuntimeCoordinator()
+	BindCoordinatorBatchCutoverFacts(coord, finalizationDurableOwnerFacts{outstanding: true})
+	t.Cleanup(func() { coordinatorBatchCutoverFactsBindings.Delete(coord) })
+	f.ts.a.coord = coord
+
+	err := f.hook(nil)(ctx, f.ts)
+	var awaited *AwaitingAnswerError
+	require.ErrorAs(t, err, &awaited, "durable owner question pauses finalization without a notice")
+	record, snapErr := f.env.scope.Store.Snapshot(ctx, f.env.scope.Identity)
+	require.NoError(t, snapErr)
+	require.Equal(t, "executing", record.Phase, "durable pause must not seal")
+	require.False(t, f.ts.currentAssistant.IsFinished())
+	require.Equal(t, 0, f.composeCount())
+}

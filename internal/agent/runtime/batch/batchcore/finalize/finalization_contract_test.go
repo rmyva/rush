@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -338,5 +339,79 @@ func TestFinalizationComponentStartExecutionRunsTheRecoveryHook(t *testing.T) {
 	defer unregister()
 	if len(recovered) != 1 || recovered[0] != FinalizationExecutionFor(execCtx, call) {
 		t.Fatalf("recovery calls = %d, want one call with the started execution", len(recovered))
+	}
+}
+
+// durableFinalizationFacts is the optional owner-scoped durable fact source
+// for the finalization wait-loop guard.
+type durableFinalizationFacts struct {
+	outstanding bool
+	err         error
+}
+
+func (f *durableFinalizationFacts) DurableQuestionOutstandingForOwner(context.Context, string) (bool, error) {
+	return f.outstanding, f.err
+}
+
+type durableQuestionWaitTurn struct {
+	*fakeWaitTurn
+	facts any
+}
+
+func (f *durableQuestionWaitTurn) DurableQuestionFacts() any { return f.facts }
+
+// TestRunFinalizationWaitDurableQuestionPausesAndFailsClosed: a durable
+// waiting/answered-unconsumed owner question pauses the seal through the
+// shared guard, while an unreadable ledger refuses before any publish.
+// Revert: remove the DurableQuestionOutstandingForOwner method on NodeBatchCutoverFacts -> the waiting-row assertion fails.
+// Revert: replace `return resume.HasOutstandingQuestionForOwner(ctx, n.writer, owner)` with `return false, nil` -> the unreadable assertion fails.
+func TestRunFinalizationWaitDurableQuestionPausesAndFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		facts     *durableFinalizationFacts
+		wantPause bool
+		wantErrIs error
+	}{
+		{name: "W/A outstanding", facts: &durableFinalizationFacts{outstanding: true}, wantPause: true},
+		{name: "C consumed", facts: &durableFinalizationFacts{outstanding: false}},
+		{name: "unreadable", facts: &durableFinalizationFacts{err: errors.New("ledger down")}, wantErrIs: batchlife.ErrDurableQuestionStateUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newWaitTurn(t, quietFactsReader)
+			turn := &durableQuestionWaitTurn{fakeWaitTurn: base, facts: tc.facts}
+			err := RunFinalizationWait(ctx, turn, FinalizationWaitLoopDeps{
+				PollInterval:      time.Millisecond,
+				MaxRecompositions: -1,
+			})
+			if tc.wantPause {
+				var awaiting *agentcall.AwaitingAnswerError
+				if !errors.As(err, &awaiting) {
+					t.Fatalf("durable question must pause the turn: %v", err)
+				}
+				if base.published != 0 {
+					t.Fatalf("a durable pause must not publish: %d", base.published)
+				}
+				return
+			}
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("unreadable ledger must fail closed with %v: got %v", tc.wantErrIs, err)
+				}
+				if !errors.Is(err, gate.ErrFinalizationFactsUnavailable) {
+					t.Fatalf("unreadable ledger must surface facts-unavailable: %v", err)
+				}
+				if base.published != 0 {
+					t.Fatalf("an unreadable ledger must not publish: %d", base.published)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("consumed durable row must allow sealing: %v", err)
+			}
+			if base.published != 1 {
+				t.Fatalf("consumed durable row seals once: %d", base.published)
+			}
+		})
 	}
 }

@@ -73,14 +73,15 @@ func BatchAwaitWaitingRefs(ctx context.Context, live *session.BatchLiveReader, s
 // port owns that hook invocation itself (once per call, after it returns,
 // even on error).
 type BatchWorkerAwaitDeps struct {
-	Live           *session.BatchLiveReader
-	Hints          func() (<-chan struct{}, func())
-	HeldQuestions  func(context.Context) ([]batchlife.BatchHeldQuestionRoute, error)
-	CaptureHook    func(sessionID, mode string)
-	PollInterval   time.Duration
-	WaitCap        time.Duration
-	MinWaitSeconds int
-	MaxWaitBounds  int
+	Live                 *session.BatchLiveReader
+	Hints                func() (<-chan struct{}, func())
+	HeldQuestions        func(context.Context) ([]batchlife.BatchHeldQuestionRoute, error)
+	DurableQuestionCheck func(context.Context) error
+	CaptureHook          func(sessionID, mode string)
+	PollInterval         time.Duration
+	WaitCap              time.Duration
+	MinWaitSeconds       int
+	MaxWaitBounds        int
 }
 
 // BatchWorkerAwait is the moved coordinator awaitTasksForBatchWorker: the
@@ -125,7 +126,8 @@ func BatchWorkerAwait(ctx context.Context, sessionID, mode string, maxWaitSecond
 		// breaks the wait instead of blocking in-tool for up to the 40m cap.
 		// unknown facts (capability absent) never gate: nil, nil. The hook
 		// timing is the port's own contract (see BatchWorkerAwaitDeps).
-		HeldQuestions: d.HeldQuestions,
+		HeldQuestions:        d.HeldQuestions,
+		DurableQuestionCheck: d.DurableQuestionCheck,
 	})
 	if err != nil {
 		return tools.AwaitTasksResult{}, err

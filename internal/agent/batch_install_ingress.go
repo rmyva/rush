@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -31,7 +32,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session"
-	sessionbatch "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -47,6 +48,10 @@ type BatchModelControl = installwire.ModelControl[BatchInvocation, modelcontrol.
 
 func NewBatchModelControl(runner batchModelRunner, delivery batchDelivery, store *session.BatchStore, live *session.BatchLiveReader, sessions coresession.Service, host, runnerID string, profile *BatchProfile, resolver batchinst.MCPCapabilityResolver, leases ...*batchRootLeaseStore) BatchModelControl {
 	return NewInstalledBatchModelControl(runner, delivery, store, live, sessions, host, runnerID, profile, resolver, leases...)
+}
+
+func NewBatchModelControlWithResumeDB(runner batchModelRunner, delivery batchDelivery, store *session.BatchStore, live *session.BatchLiveReader, sessions coresession.Service, host, runnerID string, profile *BatchProfile, resolver batchinst.MCPCapabilityResolver, writer *sql.DB, leases ...*batchRootLeaseStore) BatchModelControl {
+	return NewInstalledBatchModelControlWithResumeDB(runner, delivery, store, live, sessions, host, runnerID, profile, resolver, writer, leases...)
 }
 
 // BatchWorkIngress is the ONE authority for work-tool invocation on the

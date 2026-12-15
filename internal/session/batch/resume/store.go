@@ -21,6 +21,49 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
+// HasOutstandingQuestionForChild reports whether the durable resume ledger has
+// a question for childSessionID that is waiting/answered or has an unconsumed
+// answer. Callers must treat a read error as unknown, not as absence; session
+// notices and message text are not authority.
+func HasOutstandingQuestionForChild(ctx context.Context, conn *sql.DB, childSessionID string) (bool, error) {
+	if childSessionID == "" {
+		return false, fmt.Errorf("resume: child question lookup: %w", ErrValidation)
+	}
+	return hasOutstandingQuestion(ctx, conn, childSessionID, "")
+}
+
+// HasOutstandingQuestionForOwner reports whether the durable resume ledger has
+// an outstanding question owned by ownerSessionID (any child). It shares the
+// fail-closed predicate with HasOutstandingQuestionForChild.
+func HasOutstandingQuestionForOwner(ctx context.Context, conn *sql.DB, ownerSessionID string) (bool, error) {
+	if ownerSessionID == "" {
+		return false, fmt.Errorf("resume: child question lookup: %w", ErrValidation)
+	}
+	return hasOutstandingQuestion(ctx, conn, "", ownerSessionID)
+}
+
+func hasOutstandingQuestion(ctx context.Context, conn *sql.DB, childSessionID, ownerSessionID string) (bool, error) {
+	if conn == nil {
+		return false, fmt.Errorf("resume: child question lookup: %w", ErrValidation)
+	}
+	var outstanding bool
+	err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM batch_questions q
+		WHERE ((?1 <> '' AND q.child_session_id = ?1) OR (?2 <> '' AND q.owner_session_id = ?2)) AND (
+			q.phase IN (?3, ?4) OR EXISTS (
+				SELECT 1 FROM batch_answers a
+				WHERE a.root_id = q.root_id AND a.node_id = q.node_id
+				  AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+				  AND a.consumed_message_id IS NULL
+			)
+		)
+	)`, childSessionID, ownerSessionID, PhaseWaiting, PhaseAnswered).Scan(&outstanding)
+	if err != nil {
+		return false, fmt.Errorf("resume: child question lookup: %w", err)
+	}
+	return outstanding, nil
+}
+
 // terminalRootStates is the batch_nodes state vocabulary of a settled root
 // (the complement of the live set pending/starting/running/cancelling).
 // Retention may purge a root's resume rows only in these states.

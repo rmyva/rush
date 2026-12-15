@@ -177,7 +177,7 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 	// R12-H2 P1-2/P1-4: bind the ingress into the runtime so batchLeafEnv
 	// carries it — without this, provider-bound delegation fails closed.
 	agent.BindRuntimeIngress(install.Runtime, p.CLI.BatchWorkIngress())
-	p.SetBatchModelControl(agent.NewBatchModelControl(install.RunnerHandle, install.Delivery, factory.Deps.Store, factory.live, p.CLI.Sessions(), factory.Deps.Host, factory.Deps.RunnerID, factory.Deps.Profile, factory.Deps.Resolver, install.RootLeases))
+	p.SetBatchModelControl(agent.NewBatchModelControlWithResumeDB(install.RunnerHandle, install.Delivery, factory.Deps.Store, factory.live, p.CLI.Sessions(), factory.Deps.Host, factory.Deps.RunnerID, factory.Deps.Profile, factory.Deps.Resolver, factory.Writer, install.RootLeases))
 	p.SetBatchLiveReader(factory.live)
 	// Wire the R11E release seams onto the gate BEFORE the watcher starts:
 	// RetainHostIdentity mirrors the forced path's CloseKeepLock,

@@ -95,6 +95,9 @@ type BatchAwaitParams struct {
 	// a question it must answer, including one that appears mid-wait. nil (the
 	// zero value) preserves today's behaviour exactly.
 	HeldQuestions func(context.Context) ([]batchlife.BatchHeldQuestionRoute, error)
+	// DurableQuestionCheck is evaluated before every level evaluation, including
+	// the initial evaluation and the deadline/hint/poll paths.
+	DurableQuestionCheck func(context.Context) error
 }
 
 // batchAwaitTarget is one captured root with its per-capture notify mode.
@@ -172,6 +175,11 @@ func BatchAwaitWorker(ctx context.Context, p BatchAwaitParams) (BatchAwaitResult
 	// question it must answer. The refusal beats the deadline's TimedOut
 	// report (the deadline arm sets outErr before breaking).
 	evaluate := func() ([]BatchAwaitUnit, []BatchAwaitUnit, error) {
+		if p.DurableQuestionCheck != nil {
+			if err := p.DurableQuestionCheck(ctx); err != nil {
+				return nil, nil, fmt.Errorf("%w: %w", batchlife.ErrBatchAwaitHeldQuestion, err)
+			}
+		}
 		fin, rem := batchAwaitEvaluateFor(p.Mode, targets, p.Levels(ctx))
 		if p.HeldQuestions == nil {
 			return fin, rem, nil

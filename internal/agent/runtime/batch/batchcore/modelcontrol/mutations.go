@@ -54,24 +54,59 @@ type Mutations[I any] struct {
 	Leases  RootLeases
 	RunMu   *sync.Mutex
 
-	Invocation       func(I) MutationInvocation
-	Configure        func(*I, int, *config.Config)
-	Validate         func(*I) error
-	ParentRoleConfig func(context.Context) (*config.Config, bool)
-	DefaultDepth     int
-	Build            func(Spec, I, *toolwrap.PolicyLeafRegistry, int) (jobbatch.Spec, error)
-	AdmitRoles       func(*config.Config, *coresession.RoleContract, jobbatch.Spec) (jobbatch.Spec, error)
-	RewriteLeaf      RewriteLeaf
-	ValidateSubmit   func(int, jobbatch.Spec) error
-	ValidateAdd      func(int, jobbatch.ID, jobbatch.Spec, int, int) error
-	Measure          func([]jobbatch.Spec) (int, int, error)
-	StampCredentials func(context.Context, jobbatch.Spec) (jobbatch.Spec, error)
-	Hash             func(jobbatch.Spec) string
+	Invocation           func(I) MutationInvocation
+	Configure            func(*I, int, *config.Config)
+	Validate             func(*I) error
+	ParentRoleConfig     func(context.Context) (*config.Config, bool)
+	DefaultDepth         int
+	Build                func(Spec, I, *toolwrap.PolicyLeafRegistry, int) (jobbatch.Spec, error)
+	AdmitRoles           func(*config.Config, *coresession.RoleContract, jobbatch.Spec) (jobbatch.Spec, error)
+	RewriteLeaf          RewriteLeaf
+	ValidateSubmit       func(int, jobbatch.Spec) error
+	ValidateAdd          func(int, jobbatch.ID, jobbatch.Spec, int, int) error
+	Measure              func([]jobbatch.Spec) (int, int, error)
+	StampCredentials     func(context.Context, jobbatch.Spec) (jobbatch.Spec, error)
+	Hash                 func(jobbatch.Spec) string
+	ValidateResumeTarget func(context.Context, string) error
 
 	RoleUnconfigured, DiskUnavailable, MissingCallID error
 }
 
 var batchModelRunFallbackMu sync.Mutex
+
+func validateResumeTargets(ctx context.Context, spec jobbatch.Spec, validate func(context.Context, string) error) error {
+	if spec.Task != nil {
+		var payload struct {
+			Tool  string          `json:"tool"`
+			Input json.RawMessage `json:"input"`
+		}
+		if err := json.Unmarshal(spec.Task.Payload, &payload); err != nil {
+			return fmt.Errorf("batch resume target: invalid leaf payload: %w", err)
+		}
+		if payload.Tool == "agent" {
+			var input struct {
+				ResumeSessionID string `json:"resume_session_id"`
+			}
+			if err := json.Unmarshal(payload.Input, &input); err != nil {
+				return fmt.Errorf("batch resume target: invalid agent input: %w", err)
+			}
+			if input.ResumeSessionID != "" {
+				if err := validate(ctx, input.ResumeSessionID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if spec.Batch != nil {
+		for _, child := range spec.Batch.Items {
+			if err := validateResumeTargets(ctx, child, validate); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func (c Mutations[I]) prepare(ctx context.Context, invocation *I, requiresRoleConfig func(MutationInvocation) bool) (MutationInvocation, error) {
 	inv := c.Invocation(*invocation)
@@ -119,6 +154,11 @@ func (c Mutations[I]) Run(ctx context.Context, invocation I, reg *toolwrap.Polic
 	}
 	if err := assignModelBatchCallIDs(&spec, inv.CallID, "run", c.RewriteLeaf); err != nil {
 		return "", err
+	}
+	if c.ValidateResumeTarget != nil {
+		if err := validateResumeTargets(ctx, spec, c.ValidateResumeTarget); err != nil {
+			return "", err
+		}
 	}
 	if err := c.ValidateSubmit(inv.WaiterRank, spec); err != nil {
 		return "", err
@@ -303,6 +343,13 @@ func (c Mutations[I]) Add(ctx context.Context, caller, root, parent string, invo
 		specs[i], err = c.AdmitRoles(inv.RoleConfig, inv.RoleContract, specs[i])
 		if err != nil {
 			return nil, err
+		}
+	}
+	if c.ValidateResumeTarget != nil {
+		for i := range specs {
+			if err := validateResumeTargets(ctx, specs[i], c.ValidateResumeTarget); err != nil {
+				return nil, err
+			}
 		}
 	}
 	used := len(s.Nodes)

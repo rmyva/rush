@@ -8,7 +8,62 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestQuestionRouteChain exercises the real SQLite route authority.
+// Revert: remove `OR q.phase IN (...)` / the unconsumed-answer EXISTS branch in hasOutstandingQuestion -> the Accept assertion below fails.
+func TestOutstandingUnconsumedQuestionForChild(t *testing.T) {
+	conn, ctx, ref, _ := resumeFixture(t)
+
+	var phase string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, ref.RootID, ref.NodeID).Scan(&phase))
+	require.Equal(t, PhaseWaiting, phase, "W: the fixture starts waiting_for_answer")
+	outstanding, err := HasOutstandingQuestionForChild(ctx, conn, "child")
+	require.NoError(t, err)
+	require.True(t, outstanding, "W: the durable waiting row is outstanding for the exact child")
+	outstanding, err = HasOutstandingQuestionForOwner(ctx, conn, "owner")
+	require.NoError(t, err)
+	require.True(t, outstanding, "W: the owner scope sees its child's durable question")
+	absent, err := HasOutstandingQuestionForChild(ctx, conn, "owner")
+	require.NoError(t, err)
+	require.False(t, absent, "owner id is not a child id: exact child scope stays exact")
+	absent, err = HasOutstandingQuestionForChild(ctx, conn, "unrelated-child")
+	require.NoError(t, err)
+	require.False(t, absent, "no durable row preserves the legacy path")
+	absent, err = HasOutstandingQuestionForOwner(ctx, conn, "unrelated-owner")
+	require.NoError(t, err)
+	require.False(t, absent, "an unrelated owner has no outstanding question")
+
+	_, err = Accept(ctx, conn, acceptInput(ref, "answer", "answerer"))
+	require.NoError(t, err)
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, ref.RootID, ref.NodeID).Scan(&phase))
+	require.Equal(t, PhaseAnswered, phase, "A: Accept moves the row to answered")
+	outstanding, err = HasOutstandingQuestionForChild(ctx, conn, "child")
+	require.NoError(t, err)
+	require.True(t, outstanding, "A: an accepted but unconsumed answer remains outstanding")
+	outstanding, err = HasOutstandingQuestionForOwner(ctx, conn, "owner")
+	require.NoError(t, err)
+	require.True(t, outstanding, "A: the owner scope sees the unconsumed answer")
+
+	seedToolResultMessage(t, ctx, conn, "tool-result-answer", "call-1", "answer")
+	_, err = Consume(ctx, conn, ref, "tool-result-answer", 5)
+	require.NoError(t, err)
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, ref.RootID, ref.NodeID).Scan(&phase))
+	require.Equal(t, PhaseConsumed, phase, "C: Consume moves the row to consumed")
+	outstanding, err = HasOutstandingQuestionForChild(ctx, conn, "child")
+	require.NoError(t, err)
+	require.False(t, outstanding, "C: consumption clears the outstanding answer")
+	outstanding, err = HasOutstandingQuestionForOwner(ctx, conn, "owner")
+	require.NoError(t, err)
+	require.False(t, outstanding, "C: the owner scope clears too")
+
+	readCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	outstanding, err = HasOutstandingQuestionForChild(readCtx, conn, "child")
+	require.Error(t, err, "unreadable: a failed durable read is not evidence of absence")
+	require.False(t, outstanding)
+	outstanding, err = HasOutstandingQuestionForOwner(readCtx, conn, "owner")
+	require.Error(t, err, "unreadable: a failed owner read is not evidence of absence")
+	require.False(t, outstanding)
+}
+
 func TestQuestionRouteChain(t *testing.T) {
 	conn, ctx, ref, _ := resumeFixture(t)
 	_, err := conn.ExecContext(ctx, `UPDATE batch_questions SET route_revision=1, endpoint_kind='parent_batch', endpoint_id='owner'

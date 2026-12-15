@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -133,6 +135,7 @@ type installedBatchModelControl struct {
 	profile            *BatchProfile
 	resolver           batchinst.MCPCapabilityResolver
 	rootLeases         *batchRootLeaseStore
+	resumeDB           *sql.DB
 	runMu              *sync.Mutex
 	maxDepth, maxNodes int
 }
@@ -140,7 +143,11 @@ type installedBatchModelControl struct {
 var _ BatchModelControl = (*installedBatchModelControl)(nil)
 
 func NewInstalledBatchModelControl(runner batchModelRunner, delivery batchModelDelivery, store *session.BatchStore, live *session.BatchLiveReader, sessions coresession.Service, host, runnerID string, profile *BatchProfile, resolver batchinst.MCPCapabilityResolver, leases ...*batchRootLeaseStore) BatchModelControl {
-	control := &installedBatchModelControl{runner: runner, delivery: delivery, store: store, live: live, sessions: sessions, host: host, runnerID: runnerID, profile: profile, resolver: resolver, runMu: &sync.Mutex{}, maxDepth: batchcore.DefaultMaxDepth, maxNodes: batchcore.DefaultMaxNodes}
+	return NewInstalledBatchModelControlWithResumeDB(runner, delivery, store, live, sessions, host, runnerID, profile, resolver, nil, leases...)
+}
+
+func NewInstalledBatchModelControlWithResumeDB(runner batchModelRunner, delivery batchModelDelivery, store *session.BatchStore, live *session.BatchLiveReader, sessions coresession.Service, host, runnerID string, profile *BatchProfile, resolver batchinst.MCPCapabilityResolver, writer *sql.DB, leases ...*batchRootLeaseStore) BatchModelControl {
+	control := &installedBatchModelControl{runner: runner, delivery: delivery, store: store, live: live, resumeDB: writer, sessions: sessions, host: host, runnerID: runnerID, profile: profile, resolver: resolver, runMu: &sync.Mutex{}, maxDepth: batchcore.DefaultMaxDepth, maxNodes: batchcore.DefaultMaxNodes}
 	if adapter, ok := runner.(interface{ OutputCache() *batchOutputCache }); ok {
 		control.outputCache = adapter.OutputCache()
 	}
@@ -192,6 +199,9 @@ func (c *installedBatchModelControl) modelMutations() modelcontrol.Mutations[Bat
 			return ValidateAdd(c.profile, batchinst.RankContext{Rank: rank, Root: root}, nil, spec, depth, used, c.maxDepth, c.maxNodes, c.resolver)
 		},
 		StampCredentials: stampBatchCallCredentials, Hash: batchInvocationHash,
+		ValidateResumeTarget: func(ctx context.Context, child string) error {
+			return batchlife.RefuseDurableQuestionAction(ctx, batchlife.NewBatchCutoverNodeFacts(nil, nil, c.resumeDB), child, batchlife.DurableQuestionScopeChild)
+		},
 		RoleUnconfigured: ErrAgentRoleUnconfigured, DiskUnavailable: ErrDiskProviderUnavailable, MissingCallID: errBatchMissingCallID,
 	}
 	if c.store != nil {

@@ -115,6 +115,14 @@ func (c *coordinator) InspectAgent(ctx context.Context, callerSessionID, childSe
 	if err := c.controlChild(ctx, callerSessionID, childSessionID, "inspect"); err != nil {
 		return tools.AgentInspection{}, err
 	}
+	facts := coordinatorBatchCutoverFacts(c)
+	durableHeld := false
+	if err := batchlife.RefuseDurableQuestionAction(ctx, facts, childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
+		if !errors.Is(err, batchlife.ErrDurableQuestionOutstanding) {
+			return tools.AgentInspection{}, err
+		}
+		durableHeld = true
+	}
 	insp := tools.AgentInspection{ChildSessionID: childSessionID}
 	last, awaiting := c.childLastActivity(ctx, childSessionID)
 	// A confirmed CURRENT held batch question outranks the generic busy
@@ -124,9 +132,11 @@ func (c *coordinator) InspectAgent(ctx context.Context, callerSessionID, childSe
 	// incarnation, exact token) promotes the status; an ordinary executing
 	// child stays "running"; an unreadable read falls through to the old
 	// behaviour (never a fabricated awaiting_answer); answered/stale/
-	// terminal/foreign-scope notices never change the status.
+	// terminal/foreign-scope notices never change the status. A durable
+	// waiting/answered-unconsumed row promotes the child even without a
+	// current notice (unreadable durable state fails closed above).
 	var heldRoute *batchlife.BatchHeldQuestionRoute
-	if src, ok := coordinatorBatchCutoverFacts(c).(batchlife.BatchHeldQuestionSource); ok {
+	if src, ok := facts.(batchlife.BatchHeldQuestionSource); ok {
 		if routes, rerr := src.ActionableHeldQuestions(ctx, callerSessionID); rerr == nil {
 			for i := range routes {
 				if routes[i].ChildSessionID == childSessionID {
@@ -143,6 +153,8 @@ func (c *coordinator) InspectAgent(ctx context.Context, callerSessionID, childSe
 			NodeID: heldRoute.NodeID, Token: heldRoute.Token,
 			Depth: heldRoute.Depth, Sequence: heldRoute.Sequence,
 		}
+	case durableHeld:
+		insp.Status = "awaiting_answer"
 	case c.agentFor(childSessionID).IsSessionBusy(childSessionID):
 		insp.Status = "running"
 	case awaiting:
@@ -286,6 +298,9 @@ func (c *coordinator) credentialedSessionOrAncestor(ctx context.Context, session
 // InjectAgent implements tools.AgentControl (§4.2).
 func (c *coordinator) InjectAgent(ctx context.Context, callerSessionID, childSessionID, msg string, interrupt bool) (string, error) {
 	if err := c.controlChild(ctx, callerSessionID, childSessionID, "inject"); err != nil {
+		return "", err
+	}
+	if err := batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
 		return "", err
 	}
 	busy := c.agentFor(childSessionID).IsSessionBusy(childSessionID)
@@ -603,6 +618,9 @@ type BatchHeldAnswerer interface {
 // through unchanged.
 func (c *coordinator) AnswerBatchHeldQuestion(ctx context.Context, owner, childSessionID, text string) (BatchHeldQuestionFact, error) {
 	if err := c.controlChild(ctx, owner, childSessionID, "answer"); err != nil {
+		return BatchHeldQuestionFact{}, err
+	}
+	if err := batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
 		return BatchHeldQuestionFact{}, err
 	}
 	fact, err := c.deliverBatchHeldAnswer(ctx, owner, childSessionID, text)

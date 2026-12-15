@@ -310,6 +310,9 @@ func (g *BatchCutoverGlueComponent) BatchRerunStopVoided(ctx context.Context, se
 // sleep/timer is armed. A coordinator whose facts lack the
 // batchlife.BatchHeldQuestionSource capability never gates.
 func (g *BatchCutoverGlueComponent) HeldQuestionAwaitRefusal(ctx context.Context, owner string) error {
+	if err := batchlife.RefuseDurableQuestionAction(ctx, g.runtimeHost.CutoverFacts(), owner, batchlife.DurableQuestionScopeOwner); err != nil {
+		return fmt.Errorf("%w: %w", batchlife.ErrBatchAwaitHeldQuestion, err)
+	}
 	src, ok := g.runtimeHost.CutoverFacts().(batchlife.BatchHeldQuestionSource)
 	if !ok {
 		return nil
@@ -329,6 +332,9 @@ func (g *BatchCutoverGlueComponent) HeldQuestionAwaitRefusal(ctx context.Context
 // not prove the absence of a hold; legacy facts without the capability are
 // left unchanged ("" refusal).
 func (g *BatchCutoverGlueComponent) BatchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string {
+	if err := batchlife.RefuseDurableQuestionAction(ctx, g.runtimeHost.CutoverFacts(), child, batchlife.DurableQuestionScopeChild); err != nil {
+		return fmt.Sprintf("resume_session_id %q cannot be resumed: %v", child, err)
+	}
 	src, ok := g.runtimeHost.CutoverFacts().(batchlife.BatchHeldQuestionSource)
 	if !ok {
 		return ""

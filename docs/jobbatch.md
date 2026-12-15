@@ -41,6 +41,8 @@ reductions are implied. Detailed rollout is also summarized in the
 
 ## Durable question receipts (storage only, dormant)
 
+Question controls consult the durable resume ledger before ordinary inject, await, or resume/new-generation actions. Child-addressed controls (model and CLI `sessions inject`, inject_agent with or without interrupt, `resume_session_id`) use exact child scoping, while `await_tasks` uses owner scoping for its own children. A waiting/answered row or an answer without a consumed-message receipt blocks those actions, even if notices are absent or stale; unreadable ledger state refuses. Read-only inspect reports the durable hold as `awaiting_answer`, and finalization treats an outstanding durable question as a held-question pause (unreadable state fails closed before sealing); neither claims to answer it. The exact parked-question answer path and the legacy held-notice bridge when no durable question row exists keep their existing behavior.
+
 The second additive migration (`20261208000002_batch_resume.sql`) installs
 empty side tables for resumable batch questions; nothing writes them from a
 user-facing mode yet and no question behavior changes. `batch_resume_attempts`

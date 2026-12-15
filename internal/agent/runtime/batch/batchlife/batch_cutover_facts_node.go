@@ -9,6 +9,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -144,6 +145,20 @@ func (n NodeBatchCutoverFacts) Store() *session.BatchStore { return n.store }
 
 // Live returns the bound live reader (nil when degraded-conservative).
 func (n NodeBatchCutoverFacts) Live() *session.BatchLiveReader { return n.live }
+
+func (n NodeBatchCutoverFacts) DurableQuestionOutstanding(ctx context.Context, child string) (bool, error) {
+	if n.writer == nil {
+		return false, ErrBatchFactsUnavailable
+	}
+	return resume.HasOutstandingQuestionForChild(ctx, n.writer, child)
+}
+
+func (n NodeBatchCutoverFacts) DurableQuestionOutstandingForOwner(ctx context.Context, owner string) (bool, error) {
+	if n.writer == nil {
+		return false, ErrBatchFactsUnavailable
+	}
+	return resume.HasOutstandingQuestionForOwner(ctx, n.writer, owner)
+}
 
 func (n NodeBatchCutoverFacts) SelectedDebtExists(ctx context.Context, owner string) (bool, error) {
 	if n.store == nil {

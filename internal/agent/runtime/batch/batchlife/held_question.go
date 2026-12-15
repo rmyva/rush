@@ -31,6 +31,69 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
+// DurableQuestionScope selects the exact subject of a durable-ledger guard.
+// The default is an exact child session; owner scope is used only by the
+// awaiting owner, never by child-addressed inject/redelegate controls.
+type DurableQuestionScope uint8
+
+const (
+	DurableQuestionScopeChild DurableQuestionScope = iota
+	DurableQuestionScopeOwner
+)
+
+var (
+	// ErrDurableQuestionOutstanding classifies a ledger row that blocks a
+	// generic action until the held-question answer path handles it.
+	ErrDurableQuestionOutstanding = errors.New("outstanding durable batch question")
+	// ErrDurableQuestionStateUnavailable classifies an unreadable ledger read.
+	// It is fail-closed: unknown is never treated as absence.
+	ErrDurableQuestionStateUnavailable = errors.New("durable batch question state unavailable")
+)
+
+// RefuseDurableQuestionAction is the one shared fail-closed guard over the
+// optional node-facts resume ledger for answerable work. Absent capability
+// preserves the legacy no-durable-row behavior; a failed read always refuses.
+// The optional scope defaults to exact child scoping.
+func RefuseDurableQuestionAction(ctx context.Context, facts any, id string, scope ...DurableQuestionScope) error {
+	mode := DurableQuestionScopeChild
+	if len(scope) > 0 {
+		mode = scope[0]
+	}
+	var (
+		outstanding bool
+		err         error
+		subject     = "child"
+	)
+	switch mode {
+	case DurableQuestionScopeChild:
+		reader, ok := facts.(interface {
+			DurableQuestionOutstanding(context.Context, string) (bool, error)
+		})
+		if !ok {
+			return nil
+		}
+		outstanding, err = reader.DurableQuestionOutstanding(ctx, id)
+	case DurableQuestionScopeOwner:
+		subject = "owner"
+		reader, ok := facts.(interface {
+			DurableQuestionOutstandingForOwner(context.Context, string) (bool, error)
+		})
+		if !ok {
+			return nil
+		}
+		outstanding, err = reader.DurableQuestionOutstandingForOwner(ctx, id)
+	default:
+		return fmt.Errorf("%w: invalid scope %d", ErrDurableQuestionStateUnavailable, mode)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s %q: %w; refusing action", ErrDurableQuestionStateUnavailable, subject, id, err)
+	}
+	if outstanding {
+		return fmt.Errorf("%w: %s %q has an outstanding durable batch question; answer it through the held-question path", ErrDurableQuestionOutstanding, subject, id)
+	}
+	return nil
+}
+
 // BatchHeldQuestionRoute is one actionable held batch question: a
 // child_question notice whose marker names the CURRENT live incarnation
 // (batch_nodes row exists, state live, token matches). An answer accepted

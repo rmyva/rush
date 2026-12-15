@@ -673,6 +673,9 @@ func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, m
 		// question-read hook must NOT fire in that case, exactly like the
 		// original inline body: the hook fires once, after
 		// ActionableHeldQuestions actually returned (even with an error).
+		DurableQuestionCheck: func(ctx context.Context) error {
+			return batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), sessionID, batchlife.DurableQuestionScopeOwner)
+		},
 		HeldQuestions: func(ctx context.Context) ([]batchlife.BatchHeldQuestionRoute, error) {
 			src, ok := coordinatorBatchCutoverFacts(c).(batchlife.BatchHeldQuestionSource)
 			if !ok {

@@ -12,6 +12,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -176,4 +179,164 @@ func TestResumeOfHeldQuestionChildRefusedBeforeBind(t *testing.T) {
 	env.releaseConstruction()
 	require.Eventually(t, func() bool { return env.install.DiskBindings.ownerCount() == 0 },
 		5*time.Second, time.Millisecond, "no provider owner remains")
+}
+
+// TestDurableHeldQuestionGuardsModelControlSurfaces is the production-guard
+// test for the model control surfaces wired in this increment: inject_agent
+// (interrupt and non-interrupt), resume_session_id refusal, await refusal and
+// inspect_agent. The real store carries only the durable resume ledger row
+// (no notice), so the assertions fail if any surface falls back to notice-only
+// or mailbox behavior at W/A/unreadable; consumed C restores the legacy path.
+// Revert: remove `RefuseDurableQuestionAction` from InjectAgent -> the W inject assertion fails.
+// Revert: pass `DurableQuestionScopeChild` to HeldQuestionAwaitRefusal -> the owner-scope await assertion fails.
+// Revert: remove the durable guard block in InspectAgent -> the W inspect awaiting_answer assertion fails.
+func TestDurableHeldQuestionGuardsModelControlSurfaces(t *testing.T) {
+	ctx := context.Background()
+	coord, env := newControlCoordinator(t)
+	owner, child := controlChild(t, env, "durable-held")
+	otherChild, err := env.sessions.CreateTaskSession(ctx, owner+"$$c-durable-other", owner, "durable other")
+	require.NoError(t, err)
+	require.NotEqual(t, owner, child)
+
+	const callID = "call-durable-held"
+	const token int64 = 7
+	rootID, nodeID := seedDelegation(t, env.conn, owner, callID, child, token)
+	messages := message.NewService(db.New(env.conn))
+	askMsg, err := messages.Create(ctx, child, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.ToolCall{ID: "call-q", Name: "ask_question", Input: "{}", Finished: true}},
+	})
+	require.NoError(t, err)
+	published, err := resume.Publish(ctx, env.conn, resume.Ask{
+		RootID: rootID, NodeID: nodeID, OwnerSessionID: owner, Token: token, AttemptOrdinal: 1,
+		ChildSessionID: child, AssistantMessageID: askMsg.ID, ToolCallID: "call-q",
+		CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
+		RoutePrincipalKind: "human", RoutePrincipalID: "answerer", RouteReason: "initial",
+		CreatedAt: time.Now().Unix(),
+	})
+	require.NoError(t, err)
+	ref := published.Ref
+
+	assertBlocked := func(stage string) {
+		t.Helper()
+		_, injectErr := coord.InjectAgent(ctx, owner, child, "generic inject", false)
+		require.ErrorIs(t, injectErr, batchlife.ErrDurableQuestionOutstanding, stage+": non-interrupt inject refused")
+		_, interruptErr := coord.InjectAgent(ctx, owner, child, "interrupt inject", true)
+		require.ErrorIs(t, interruptErr, batchlife.ErrDurableQuestionOutstanding, stage+": interrupt inject refused")
+		refusal := coord.batchHeldQuestionResumeRefusal(ctx, owner, child)
+		require.NotEmpty(t, refusal, stage+": resume of the durable-held child refused")
+		require.Contains(t, refusal, child, stage+": refusal names the exact child")
+		require.Empty(t, coord.batchHeldQuestionResumeRefusal(ctx, owner, otherChild.ID),
+			stage+": exact child scoping leaves another child resumable")
+		awaitErr := coord.heldQuestionAwaitRefusal(ctx, owner)
+		require.ErrorIs(t, awaitErr, batchlife.ErrBatchAwaitHeldQuestion, stage+": owner await refused")
+		require.ErrorIs(t, awaitErr, batchlife.ErrDurableQuestionOutstanding, stage+": await names the durable ledger")
+		require.NoError(t, coord.heldQuestionAwaitRefusal(ctx, "unrelated-owner"), stage+": another owner's await is unaffected")
+		insp, inspectErr := coord.InspectAgent(ctx, owner, child)
+		require.NoError(t, inspectErr, stage+": inspect remains read-only")
+		require.Equal(t, "awaiting_answer", insp.Status, stage+": durable hold promotes inspect status")
+		otherInsp, otherErr := coord.InspectAgent(ctx, owner, otherChild.ID)
+		require.NoError(t, otherErr)
+		require.NotEqual(t, "awaiting_answer", otherInsp.Status, stage+": durable hold stays child-scoped")
+	}
+
+	assertBlocked("W waiting_for_answer")
+
+	_, err = resume.Accept(ctx, env.conn, resume.AnswerInput{
+		Ref: ref, Text: "8080", ActorSessionID: "answerer", ActorKind: "human",
+		RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: time.Now().Unix(),
+	})
+	require.NoError(t, err)
+	assertBlocked("A answered-unconsumed")
+
+	toolMsg, err := messages.Create(ctx, child, message.CreateMessageParams{
+		Role:  message.Tool,
+		Parts: []message.ContentPart{message.ToolResult{ToolCallID: "call-q", Name: "ask_question", Content: "8080"}},
+	})
+	require.NoError(t, err)
+	_, err = resume.Consume(ctx, env.conn, ref, toolMsg.ID, 5)
+	require.NoError(t, err)
+
+	out, injectErr := coord.InjectAgent(ctx, owner, child, "after consumed", false)
+	require.NoError(t, injectErr, "C consumed restores the legacy generic inject path")
+	require.NotEmpty(t, out)
+	require.Empty(t, coord.batchHeldQuestionResumeRefusal(ctx, owner, child), "C consumed allows resume")
+	require.NoError(t, coord.heldQuestionAwaitRefusal(ctx, owner), "C consumed allows await gate")
+	insp, inspectErr := coord.InspectAgent(ctx, owner, child)
+	require.NoError(t, inspectErr)
+	require.NotEqual(t, "awaiting_answer", insp.Status, "C consumed clears the durable hold status")
+
+	// Unreadable ledger state fails closed (nil writer in the production node
+	// facts), never treated as absence.
+	BindCoordinatorBatchCutoverFacts(coord, NewBatchCutoverNodeFacts(nil, nil, nil))
+	_, injectErr = coord.InjectAgent(ctx, owner, child, "unreadable", false)
+	require.ErrorIs(t, injectErr, batchlife.ErrDurableQuestionStateUnavailable)
+	require.NotEmpty(t, coord.batchHeldQuestionResumeRefusal(ctx, owner, child))
+	awaitErr := coord.heldQuestionAwaitRefusal(ctx, owner)
+	require.ErrorIs(t, awaitErr, batchlife.ErrBatchAwaitHeldQuestion)
+	require.ErrorIs(t, awaitErr, batchlife.ErrDurableQuestionStateUnavailable)
+	_, inspectErr = coord.InspectAgent(ctx, owner, child)
+	require.ErrorIs(t, inspectErr, batchlife.ErrDurableQuestionStateUnavailable)
+}
+
+// publishDurableQuestionRow seeds a live delegation of owner over child and a
+// waiting durable question for it. No legacy notice exists, so notice-only
+// readers see nothing.
+func publishDurableQuestionRow(t *testing.T, env fakeEnv, owner, call, child string) resume.QuestionRef {
+	t.Helper()
+	ctx := context.Background()
+	root, node := seedDelegation(t, env.conn, owner, call, child, 7)
+	msg, err := message.NewService(db.New(env.conn)).Create(ctx, child, message.CreateMessageParams{Role: message.Assistant, Parts: []message.ContentPart{message.ToolCall{ID: "q", Name: "ask_question", Input: "{}", Finished: true}}})
+	require.NoError(t, err)
+	published, err := resume.Publish(ctx, env.conn, resume.Ask{RootID: root, NodeID: node, OwnerSessionID: owner, Token: 7, AttemptOrdinal: 1, ChildSessionID: child, AssistantMessageID: msg.ID, ToolCallID: "q", QuestionText: "which?", RouteRevision: 1, RoutePrincipalKind: "human", RoutePrincipalID: "a", RouteReason: "initial", CreatedAt: time.Now().Unix()})
+	require.NoError(t, err)
+	return published.Ref
+}
+
+// Real AwaitTasks for the owner and for a delegated worker: a durable
+// question without any notice refuses at the first evaluation.
+// Revert: drop the DurableQuestionCheck wiring in awaitTasksForBatchWorker ->
+// the worker subtest blocks until the shrunk cap instead of refusing.
+func TestAwaitTasksRefusesDurableQuestionWithoutNotice(t *testing.T) {
+	ctx := context.Background()
+	t.Run("owner", func(t *testing.T) {
+		env, c := newAwaitWorkerEnv(t)
+		bindBatchNodeFacts(t, c, env.conn, env.dbDir)
+		awtBindControls(t, env, c)
+		owner, child := controlChild(t, env, "await-owner")
+		publishDurableQuestionRow(t, env, owner, "call-dq-owner", child)
+		_, err := c.AwaitTasks(ctx, owner, "any", 0)
+		require.ErrorIs(t, err, batchlife.ErrBatchAwaitHeldQuestion)
+		require.ErrorIs(t, err, batchlife.ErrDurableQuestionOutstanding)
+	})
+	t.Run("worker", func(t *testing.T) {
+		env, c := newAwaitWorkerEnv(t)
+		bindBatchNodeFacts(t, c, env.conn, env.dbDir)
+		awtBindControls(t, env, c)
+		awtShrinkBlockCap(t, 300*time.Millisecond)
+		worker := childSession(t, env, "call-dq-worker", "parent-dq-worker")
+		grand, err := env.sessions.CreateTaskSession(ctx, "call-dq-grand", worker, "grand")
+		require.NoError(t, err)
+		publishDurableQuestionRow(t, env, worker, "call-dq-grand", grand.ID)
+		res, err := c.AwaitTasks(ctx, worker, "any", 0)
+		require.ErrorIs(t, err, batchlife.ErrBatchAwaitHeldQuestion)
+		require.ErrorIs(t, err, batchlife.ErrDurableQuestionOutstanding)
+		require.False(t, res.Blocked, "refused at the initial evaluation, not after the cap")
+	})
+}
+
+// The child-and-text answer entry reaches the durable guard before the legacy
+// sink: typed refusal, the question row stays waiting.
+// Revert: drop the guard in AnswerBatchHeldQuestion -> the legacy sink runs
+// and the call returns ErrBatchHeldAnswerNone instead of the typed refusal.
+func TestAnswerBatchHeldQuestionRefusesDurableQuestion(t *testing.T) {
+	ctx := context.Background()
+	coord, env := newControlCoordinator(t)
+	owner, child := controlChild(t, env, "answer-durable")
+	ref := publishDurableQuestionRow(t, env, owner, "call-answer-durable", child)
+	_, err := coord.AnswerBatchHeldQuestion(ctx, owner, child, "go")
+	require.ErrorIs(t, err, batchlife.ErrDurableQuestionOutstanding)
+	var phase string
+	require.NoError(t, env.conn.QueryRowContext(ctx, `SELECT phase FROM batch_questions WHERE node_id=? AND logical_token=? AND question_seq=?`, ref.NodeID, ref.Token, ref.Sequence).Scan(&phase))
+	require.Equal(t, resume.PhaseWaiting, phase, "the refused answer leaves the question waiting")
 }
