@@ -23,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -773,6 +774,8 @@ func (h coordinatorSubAgentHost) WorkerSubAgentActiveForCall(ctx context.Context
 func (h coordinatorSubAgentHost) RefreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model Model) (Model, bool) {
 	return h.coordinator.refreshSubAgentSlotModel(ctx, cfg, role, model)
 }
+
+func (h coordinatorSubAgentHost) ProviderAPIStore() *apimode.Store { return newProviderAPIStore() }
 
 func (h coordinatorSubAgentHost) RebuildInputs(providerID string) (*config.Config, config.ProviderConfig, error) {
 	return h.coordinator.rebuildInputs(providerID)

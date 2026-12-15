@@ -124,7 +124,7 @@ func (a *sessionAgent) recoveryWorker(ctx context.Context, state *codexRecoveryS
 		return nil, err
 	}
 	return &SummarizeSnapshot{
-		Model: model, ProviderOptions: modelkit.GetProviderOptions(state.Session.ID, model, providerCfg),
+		Model: model, ProviderOptions: modelkit.GetProviderOptions(state.Session.ID, model, providerCfg, newProviderAPIStore()),
 		PromptPrefix: providerCfg.SystemPromptPrefix, ProviderCfg: providerCfg,
 	}, nil
 }

@@ -5,15 +5,76 @@ package modeluse
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStateEffectiveModelWithAPIPreservesLargeJSONIntegers(t *testing.T) {
+	model := json.RawMessage(`{"big":9007199254740993,"nested":{"value":18446744073709551615}}`)
+	got, err := (stateEffectiveModelWithAPI{Model: model, API: apimode.Responses, APISource: "learned"}).MarshalJSON()
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"big":9007199254740993`)
+	assert.Contains(t, string(got), `"value":18446744073709551615`)
+}
+
+func TestModelsState_APIReporting(t *testing.T) {
+	// Revert note: remove this focused API-reporting regression test.
+	ktavGateOn(t)
+	globalPath := setupOwnerCommands(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer server.Close()
+	t.Setenv("SOME_ENV", server.URL+"/v1")
+	resolver := config.NewShellVariableResolver(env.NewFromMap(map[string]string{"SOME_ENV": server.URL + "/v1"}))
+	expanded, err := config.NewTestStoreWithResolver(&config.Config{}, resolver).Resolve("$SOME_ENV")
+	require.NoError(t, err)
+	require.Equal(t, server.URL+"/v1", expanded)
+	baseURL := expanded
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{
+		"providers": {"opencode-go": {"name":"OpenCode Go", "type":"openai-compat", "base_url":"$SOME_ENV", "api_key":"test-key", "discover_models":false, "models":[{"id":"qwen3.7-max"},{"id":"learned-model"},{"id":"ordinary-model"}] }},
+		"models": {
+			"smart": {"provider":"opencode-go", "model":"qwen3.7-max"},
+			"fast": {"provider":"opencode-go", "model":"learned-model"},
+			"worker": {"provider":"opencode-go", "model":"ordinary-model"}
+		}
+	}`), 0o644))
+	require.NoError(t, apimode.NewStore(filepath.Dir(config.GlobalConfigData())).Put("opencode-go", baseURL, "learned-model", apimode.Responses))
+
+	resetOwnerStateFlags(t, ownerStateCmd)
+	text, runErr := runModelsCmd(t, ownerStateCmd)
+	require.NoError(t, runErr)
+	assert.Contains(t, text, "smart: api: messages (seed)")
+	assert.Contains(t, text, "fast: api: responses (learned)")
+	assert.NotContains(t, text, "worker: api:")
+
+	resetOwnerStateFlags(t, ownerStateCmd)
+	jsonOut, runErr := runModelsCmd(t, ownerStateCmd, "--json")
+	require.NoError(t, runErr)
+	var doc struct {
+		Effective map[string]json.RawMessage `json:"effective"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(jsonOut), &doc))
+	var smart, fast, worker map[string]any
+	require.NoError(t, json.Unmarshal(doc.Effective["smart"], &smart))
+	require.NoError(t, json.Unmarshal(doc.Effective["fast"], &fast))
+	require.NoError(t, json.Unmarshal(doc.Effective["worker"], &worker))
+	assert.Equal(t, "messages", smart["api"])
+	assert.Equal(t, "seed", smart["api_source"])
+	assert.Equal(t, "responses", fast["api"])
+	assert.Equal(t, "learned", fast["api_source"])
+	assert.NotContains(t, worker, "api")
+	assert.NotContains(t, worker, "api_source")
+}
 
 func TestModelsState_ReportsWorkerAndReviewer(t *testing.T) {
 	ktavGateOn(t)

@@ -25,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
@@ -55,6 +56,7 @@ type SubDispatchPort interface {
 // model: config store, delegation-role model resolution, credential models,
 // slot refreshes, and provider rebuilds.
 type SubModelPort interface {
+	ProviderAPIStore() *apimode.Store
 	Cfg() *config.ConfigStore
 	ResolveRequestedDelegationModel(ctx context.Context, cfg *config.Config, parentID string, role agentcall.RequestedModelRole) (delegation.DelegationRoleModel, error)
 	BuildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (agentcall.Model, agentcall.Model, error)
@@ -662,7 +664,7 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 	callTemplate := agentcall.SessionAgentCall{
 		SessionID:            session.ID,
 		MaxOutputTokens:      maxTokens,
-		ProviderOptions:      modelkit.GetProviderOptions(session.ID, model, providerCfg),
+		ProviderOptions:      modelkit.GetProviderOptions(session.ID, model, providerCfg, c.Models.ProviderAPIStore()),
 		Temperature:          model.ModelCfg.Temperature,
 		TopP:                 model.ModelCfg.TopP,
 		TopK:                 model.ModelCfg.TopK,
@@ -756,7 +758,7 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 			Prompt:                    callPrompt,
 			Attachments:               nil,
 			MaxOutputTokens:           maxTokens,
-			ProviderOptions:           modelkit.GetProviderOptions(session.ID, model, providerCfg),
+			ProviderOptions:           modelkit.GetProviderOptions(session.ID, model, providerCfg, c.Models.ProviderAPIStore()),
 			Temperature:               model.ModelCfg.Temperature,
 			TopP:                      model.ModelCfg.TopP,
 			TopK:                      model.ModelCfg.TopK,

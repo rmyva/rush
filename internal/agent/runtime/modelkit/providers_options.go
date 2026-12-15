@@ -20,6 +20,7 @@ import (
 	"charm.land/fantasy/providers/vercel"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -59,7 +60,7 @@ func fantasyAcceptsReasoningEffort(effort string) bool {
 	return false
 }
 
-func GetProviderOptions(sessionID string, model providerModel, providerCfg config.ProviderConfig) fantasy.ProviderOptions {
+func GetProviderOptions(sessionID string, model providerModel, providerCfg config.ProviderConfig, stores ...*apimode.Store) fantasy.ProviderOptions {
 	options := fantasy.ProviderOptions{}
 	cfgOpts := []byte("{}")
 	providerCfgOpts := []byte("{}")
@@ -116,7 +117,19 @@ func GetProviderOptions(sessionID string, model providerModel, providerCfg confi
 	}
 
 	providerType := providerCfg.Type
-	openCodeResponses := IsOpenCodeProvider(providerCfg.ID) && IsOpenCodeResponsesModel(model.CatwalkCfg.ID)
+	var apiStore *apimode.Store
+	if len(stores) > 0 {
+		apiStore = stores[0]
+	}
+	api := apimode.API(model.API)
+	if api == "" {
+		api, _ = ResolveModelAPI(apiStore, providerCfg.ID, providerCfg.BaseURL, model.CatwalkCfg.ID)
+	}
+	openCodeMessages := IsOpenCodeProvider(providerCfg.ID) && api == apimode.Messages
+	openCodeResponses := IsOpenCodeProvider(providerCfg.ID) && api == apimode.Responses
+	if openCodeMessages {
+		providerType = anthropic.Name
+	}
 	if openCodeResponses {
 		providerType = openai.Name
 	}

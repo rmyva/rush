@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/reports"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -70,6 +73,7 @@ rush models show
 
 		cfg := a.Config()
 		store := a.Store()
+		apiStore := apimode.NewStore(filepath.Dir(config.GlobalConfigData()))
 
 		integrityErr := store.ModelsIntegrity()
 		if integrityErr != nil {
@@ -126,6 +130,12 @@ rush models show
 				if jsonErr != nil {
 					return jsonErr
 				}
+				if item.has {
+					api, source := effectiveModelAPI(apiStore, store, cfg, item.m)
+					if source == "seed" || source == "learned" {
+						modelJSON = stateEffectiveModelWithAPI{Model: modelJSON, API: api, APISource: source}
+					}
+				}
 				effective[item.name] = modelJSON
 			}
 			effective["smart_scope"] = smartScope
@@ -179,6 +189,10 @@ rush models show
 		printEffectiveContextLine(store, "fast", hasFast, effFast)
 		printEffectiveContextLine(store, "worker", hasWorker, effWorker)
 		printEffectiveContextLine(store, "reviewer", hasReviewer, effReviewer)
+		printEffectiveAPI(apiStore, store, cfg, "smart", hasSmart, effSmart)
+		printEffectiveAPI(apiStore, store, cfg, "fast", hasFast, effFast)
+		printEffectiveAPI(apiStore, store, cfg, "worker", hasWorker, effWorker)
+		printEffectiveAPI(apiStore, store, cfg, "reviewer", hasReviewer, effReviewer)
 		for _, view := range effectiveRoleViews {
 			printEffectiveContextLine(store, view.Name, true, view.Role.SelectedModel)
 		}
@@ -240,6 +254,55 @@ type stateEffectiveModelJSON struct {
 	config.SelectedModel
 	ContextWindow int64  `json:"context_window"`
 	ContextSource string `json:"context_source"`
+}
+
+type stateEffectiveModelWithAPI struct {
+	Model     any         `json:"-"`
+	API       apimode.API `json:"api"`
+	APISource string      `json:"api_source"`
+}
+
+func (m stateEffectiveModelWithAPI) MarshalJSON() ([]byte, error) {
+	base, err := json.Marshal(m.Model)
+	if err != nil {
+		return nil, err
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(base, &object); err != nil {
+		return nil, err
+	}
+	api, err := json.Marshal(m.API)
+	if err != nil {
+		return nil, err
+	}
+	apiSource, err := json.Marshal(m.APISource)
+	if err != nil {
+		return nil, err
+	}
+	object["api"] = api
+	object["api_source"] = apiSource
+	return json.Marshal(object)
+}
+
+func effectiveModelAPI(apiStore *apimode.Store, configStore *config.ConfigStore, cfg *config.Config, m config.SelectedModel) (apimode.API, string) {
+	provider, _ := cfg.Providers.Get(m.Provider)
+	baseURL := provider.BaseURL
+	if configStore != nil {
+		if expanded, err := configStore.Resolve(provider.BaseURL); err == nil {
+			baseURL = expanded
+		}
+	}
+	return modelkit.ResolveModelAPI(apiStore, m.Provider, baseURL, m.Model)
+}
+
+func printEffectiveAPI(apiStore *apimode.Store, configStore *config.ConfigStore, cfg *config.Config, role string, has bool, m config.SelectedModel) {
+	if !has {
+		return
+	}
+	api, source := effectiveModelAPI(apiStore, configStore, cfg, m)
+	if source == "seed" || source == "learned" {
+		fmt.Printf("%s: api: %s (%s)\n", role, api, source)
+	}
 }
 
 func stateEffectiveModelPayload(store *config.ConfigStore, has bool, m config.SelectedModel) (any, error) {

@@ -368,7 +368,7 @@ func (c *coordinator) Summarize(ctx context.Context, sessionID string, snapshot 
 		}
 		currentSnapshot = &SummarizeSnapshot{
 			Model:           freshModel,
-			ProviderOptions: modelkit.GetProviderOptions(sessionID, freshModel, freshProviderCfg),
+			ProviderOptions: modelkit.GetProviderOptions(sessionID, freshModel, freshProviderCfg, newProviderAPIStore()),
 			PromptPrefix:    currentSnapshot.PromptPrefix,
 			ProviderCfg:     freshProviderCfg,
 		}
@@ -410,7 +410,7 @@ func (c *coordinator) buildSummarizeSnapshot(ctx context.Context, sessionID stri
 	}
 
 	// Build provider options from the resolved model.
-	opts := modelkit.GetProviderOptions(sessionID, resolved.smart, providerCfg)
+	opts := modelkit.GetProviderOptions(sessionID, resolved.smart, providerCfg, newProviderAPIStore())
 
 	// Use the prompt prefix from the resolved snapshot (provider config's
 	// prefix, already set by resolveSessionModels).
@@ -509,7 +509,7 @@ func (s *standaloneSummarizer) SummarizeWithRole(ctx context.Context, sessionID 
 	})
 	snapshot := &SummarizeSnapshot{
 		Model:           model,
-		ProviderOptions: modelkit.GetProviderOptions(sessionID, model, providerCfg),
+		ProviderOptions: modelkit.GetProviderOptions(sessionID, model, providerCfg, newProviderAPIStore()),
 		PromptPrefix:    providerCfg.SystemPromptPrefix,
 		ProviderCfg:     providerCfg,
 	}

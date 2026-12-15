@@ -182,7 +182,7 @@ func (c *coordinator) refreshRequestedDelegationCall(ctx context.Context, parent
 		call.CallOptions = callOptionsFrom(ctx)
 	}
 	call = drainctl.ApplyDrainModelOptions(call, selected.Model)
-	call.ProviderOptions = modelkit.GetProviderOptions(call.SessionID, selected.Model, selected.Provider)
+	call.ProviderOptions = modelkit.GetProviderOptions(call.SessionID, selected.Model, selected.Provider, newProviderAPIStore())
 	call.RequestedModelSource = selected.Source
 	return call, nil
 }

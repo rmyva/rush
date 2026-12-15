@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
@@ -32,6 +33,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/responsesws"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
@@ -544,7 +546,7 @@ func validateCredentialProviderID(id string) error {
 }
 
 func mergeCallOptions(sessionID string, model Model, cfg config.ProviderConfig) (fantasy.ProviderOptions, *float64, *float64, *int64, *float64, *float64) {
-	modelOptions := modelkit.GetProviderOptions(sessionID, model, cfg)
+	modelOptions := modelkit.GetProviderOptions(sessionID, model, cfg, newProviderAPIStore())
 	temp := cmp.Or(model.ModelCfg.Temperature, model.CatwalkCfg.Options.Temperature)
 	topP := cmp.Or(model.ModelCfg.TopP, model.CatwalkCfg.Options.TopP)
 	topK := cmp.Or(model.ModelCfg.TopK, model.CatwalkCfg.Options.TopK)
@@ -575,7 +577,11 @@ func (c *coordinator) rebuildPinnedModel(ctx context.Context, cfg *config.Config
 		return Model{}, errModelProviderNotConfigured
 	}
 
-	provider, err := c.buildProvider(cfg, providerCfg, model.ModelCfg, isSubAgent)
+	modelCfg := model.ModelCfg
+	if model.API != "" {
+		modelCfg.API, modelCfg.APISource = model.API, model.APISource
+	}
+	provider, err := c.buildProvider(cfg, providerCfg, modelCfg, isSubAgent)
 	if err != nil {
 		return Model{}, err
 	}
@@ -770,6 +776,21 @@ var (
 	_ responsesws.ProviderDeps       = coordinatorProviderHost{}
 	_ provauth.CredentialRefreshHost = coordinatorProviderHost{}
 )
+
+func newProviderAPIStore() *apimode.Store {
+	return apimode.Open(filepath.Dir(config.GlobalConfigData()))
+}
+
+func (h coordinatorProviderHost) ProviderAPIStore() *apimode.Store {
+	return h.APIStore()
+}
+
+func (h coordinatorProviderHost) APIStore() *apimode.Store {
+	if h.coordinator == nil {
+		return nil
+	}
+	return newProviderAPIStore()
+}
 
 func (h coordinatorProviderHost) ConfigStore() *config.ConfigStore {
 	if h.coordinator == nil {

@@ -1,17 +1,24 @@
 package responsesws
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/openai"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
@@ -23,6 +30,7 @@ var errPublicResponses = errors.New("public responses provider reached")
 // recordingDeps is the ProviderDeps fake: it records which root-side adapters
 // the build reached and with what.
 type recordingDeps struct {
+	apiStore    *apimode.Store
 	bearerCalls int
 	publicCalls int
 	publicBase  string
@@ -31,6 +39,7 @@ type recordingDeps struct {
 }
 
 func (*recordingDeps) ConfigStore() *config.ConfigStore { return nil }
+func (d *recordingDeps) APIStore() *apimode.Store       { return d.apiStore }
 func (*recordingDeps) Permissions() permission.Service  { return nil }
 func (*recordingDeps) Sessions() coresession.Service    { return nil }
 func (*recordingDeps) NewMCPProxy() cliprovider.ExternalMCPProxy {
@@ -170,6 +179,130 @@ func TestBuildOpenCodeMessagesModelUsesTheAnthropicProvider(t *testing.T) {
 	}
 	if deps.bearerCalls != 0 || deps.publicCalls != 0 {
 		t.Fatalf("bearer=%d public=%d, want 0/0 (the opencode branch returns first)", deps.bearerCalls, deps.publicCalls)
+	}
+}
+
+func TestBuildOpenCodeUsesCarriedResponsesDecisionWithoutStoreLookup(t *testing.T) {
+	deps := &recordingDeps{apiStore: nil}
+	pc := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name}
+	p, err := NewProviderBuildComponent(deps).BuildProviderWithValuesInner(
+		buildCfg(), pc, config.SelectedModel{Model: "unlisted", API: string(apimode.Responses)}, false,
+		"k", "https://example.invalid/v1", false,
+	)
+	if err != nil || p == nil || p.Name() != openai.Name {
+		t.Fatalf("got %v, %v, want carried Responses API routing without a store", p, err)
+	}
+}
+
+func TestBuildOpenCodeLearnedResponsesModelUsesEffectiveBaseURL(t *testing.T) {
+	store := apimode.NewStore(t.TempDir())
+	if err := store.Put("opencode-go", "https://effective.example/v1", "learned-model", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	deps := &recordingDeps{apiStore: store}
+	pc := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: "https://configured.example/v1"}
+	p, err := NewProviderBuildComponent(deps).BuildProviderWithValuesInner(buildCfg(), pc, config.SelectedModel{Model: "learned-model"}, false, "k", "https://effective.example/v1", false)
+	if err != nil || p == nil || p.Name() != openai.Name {
+		t.Fatalf("got %v, %v, want learned OpenCode model routed to Responses", p, err)
+	}
+}
+
+func TestBuildOpenCodeLearnedResponsesModelPostsToolCallToResponses(t *testing.T) {
+	var path string
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r1","object":"response","status":"completed","output":[{"type":"function_call","id":"fc1","call_id":"call1","name":"lookup","arguments":"{}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
+	}))
+	defer srv.Close()
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	store := apimode.NewStoreWithClock(t.TempDir(), func() time.Time { return now })
+	if err := store.Put("opencode-go", srv.URL+"/v1", "learned-model", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	deps := &recordingDeps{apiStore: store}
+	pc := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: srv.URL + "/v1"}
+	model := agentcall.Model{CatwalkCfg: catwalk.Model{ID: "learned-model", CanReason: true, ReasoningLevels: []string{"low", "high"}}, ModelCfg: config.SelectedModel{Provider: "opencode-go", Model: "learned-model", ReasoningEffort: "high"}}
+	model.API, model.APISource = func() (string, string) {
+		api, source := modelkit.ResolveModelAPI(store, pc.ID, pc.BaseURL, model.CatwalkCfg.ID)
+		return string(api), source
+	}()
+	now = now.Add(14*24*time.Hour + time.Nanosecond)
+	selected := model.ModelCfg
+	selected.API, selected.APISource = model.API, model.APISource
+	options := modelkit.GetProviderOptions("session", model, pc, store)
+	rawOptions, ok := options[openai.Name]
+	if !ok {
+		t.Fatalf("provider options keys=%v, want typed Responses options under openai", options)
+	}
+	responsesOptions, ok := rawOptions.(*openai.ResponsesProviderOptions)
+	if !ok || responsesOptions.ReasoningEffort == nil || *responsesOptions.ReasoningEffort != openai.ReasoningEffort("high") {
+		t.Fatalf("openai options=%#v, want typed Responses options with high effort", rawOptions)
+	}
+	p, err := NewProviderBuildComponent(deps).BuildProviderWithValuesInner(buildCfg(), pc, selected, false, "k", pc.BaseURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := p.LanguageModel(t.Context(), "learned-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice := fantasy.ToolChoiceRequired
+	response, err := lm.Generate(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("use lookup")}, Tools: []fantasy.Tool{fantasy.FunctionTool{Name: "lookup", Description: "test tool", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}}, ToolChoice: &choice, ProviderOptions: options})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/v1/responses" {
+		t.Fatalf("path = %q, want /v1/responses", path)
+	}
+	if body["tool_choice"] != "required" || response.Content.ToolCalls() == nil {
+		t.Fatalf("tool-use generation body=%v response=%v; want required tool call", body, response)
+	}
+}
+
+func TestBuildOpenCodeUnlearnedModelPostsToChatCompletions(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		var request map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if request["tool_choice"] == "required" {
+			_, _ = w.Write([]byte(`{"id":"c2","object":"chat.completion","created":1,"model":"unlisted","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"unlisted","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	defer srv.Close()
+	deps := &recordingDeps{apiStore: apimode.Open(t.TempDir())}
+	pc := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: srv.URL + "/v1"}
+	p, err := NewProviderBuildComponent(deps).BuildProviderWithValuesInner(buildCfg(), pc, config.SelectedModel{Model: "unlisted"}, false, "k", pc.BaseURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm, err := p.LanguageModel(t.Context(), "unlisted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = lm.Generate(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("hi")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice := fantasy.ToolChoiceRequired
+	_, err = lm.Generate(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("use lookup")}, Tools: []fantasy.Tool{fantasy.FunctionTool{Name: "lookup", Description: "test tool", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}}, ToolChoice: &choice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/v1/chat/completions" {
+		t.Fatalf("path = %q, want /v1/chat/completions", path)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -173,7 +174,8 @@ type fakeSubAgentModels struct {
 	cfg *config.ConfigStore
 }
 
-func (f fakeSubAgentModels) Cfg() *config.ConfigStore { return f.cfg }
+func (f fakeSubAgentModels) ProviderAPIStore() *apimode.Store { return nil }
+func (f fakeSubAgentModels) Cfg() *config.ConfigStore         { return f.cfg }
 func (fakeSubAgentModels) CallCredentialsFrom(context.Context) *agentcall.CredentialSet {
 	return &agentcall.CredentialSet{}
 }

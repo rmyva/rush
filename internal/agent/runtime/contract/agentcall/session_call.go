@@ -419,6 +419,9 @@ type Model struct {
 	CatwalkCfg catwalk.Model
 	ModelCfg   config.SelectedModel
 	FlatRate   bool
+	// API and APISource pin routing to the decision made when this model client was built.
+	API       string
+	APISource string
 }
 
 // DefaultCancelAllGrace is CancelAll's default grace period: how long it

@@ -7,7 +7,10 @@ package modelkit
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
@@ -16,7 +19,9 @@ import (
 	"charm.land/fantasy/providers/bedrock"
 	"charm.land/fantasy/providers/openai"
 	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -429,6 +434,174 @@ func TestGetProviderOptionsPromptCacheKey(t *testing.T) {
 	})
 }
 
+func TestResolveBuiltModelAPIUsesExpandedEnvironmentEndpoint(t *testing.T) {
+	resolver := config.NewShellVariableResolver(env.NewFromMap(map[string]string{"API_HOST": "expanded.example.invalid"}))
+	cfgStore := config.NewTestStoreWithResolver(&config.Config{}, resolver)
+	apiStore := apimode.NewStore(t.TempDir())
+	if err := apiStore.Put("opencode-go", "https://expanded.example.invalid/v1", "unlisted", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	provider := config.ProviderConfig{ID: "opencode-go", BaseURL: "https://$API_HOST/v1"}
+	effective, err := cfgStore.Resolve(provider.BaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, source := ResolveModelAPIFromAPI(apiStore, provider.ID, effective, "unlisted")
+	if api != apimode.Responses || source != "learned" {
+		t.Fatalf("ResolveModelAPIFromAPI = %q, %q; want expanded endpoint learned Responses", api, source)
+	}
+}
+
+func TestResolveModelAPISeedsDefaultsAndCopilotModels(t *testing.T) {
+	store := apimode.NewStore(t.TempDir())
+	cases := []struct {
+		provider, model string
+		api             apimode.API
+		source          string
+	}{
+		{"opencode-go", "subq-savant-1.4-free", apimode.Responses, "seed"},
+		{"opencode-zen", "qwen3.7-max", apimode.Messages, "seed"},
+		{"opencode-go", "unlisted", apimode.Chat, "default"},
+		{string(catwalk.InferenceProviderCopilot), "gpt-5.2", apimode.Responses, "seed"},
+	}
+	for _, tc := range cases {
+		api, source := ResolveModelAPI(store, tc.provider, "https://api.example.invalid/v1", tc.model)
+		if api != tc.api || source != tc.source {
+			t.Errorf("ResolveModelAPI(%q, %q) = %q, %q; want %q, %q", tc.provider, tc.model, api, source, tc.api, tc.source)
+		}
+	}
+	wantCopilot := []string{"gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-5-mini"}
+	for _, id := range wantCopilot {
+		if api, source := ResolveModelAPI(store, string(catwalk.InferenceProviderCopilot), "", id); api != apimode.Responses || source != "seed" {
+			t.Errorf("Copilot %q = %q, %q; want responses, seed", id, api, source)
+		}
+	}
+}
+
+func TestResolveModelAPILearnedOpenCodePrecedenceAndChatIgnored(t *testing.T) {
+	store := apimode.NewStore(t.TempDir())
+	const base = "https://api.example.invalid/v1"
+	if err := store.Put("opencode-go", base, "unlisted", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	if api, source := ResolveModelAPI(store, "opencode-go", base, "unlisted"); api != apimode.Responses || source != "learned" {
+		t.Fatalf("learned = %q, %q; want responses, learned", api, source)
+	}
+	if err := store.Put("opencode-go", base, "subq-savant-1.4-free", apimode.Messages); err != nil {
+		t.Fatal(err)
+	}
+	if api, source := ResolveModelAPI(store, "opencode-go", base, "subq-savant-1.4-free"); api != apimode.Messages || source != "learned" {
+		t.Fatalf("stored Messages = %q, %q; want messages, learned (overrides seed Responses)", api, source)
+	}
+}
+
+func TestResolveModelAPIRejectsForgedChatRecordForSeedModel(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"records":[{"key":{"provider_id":"opencode-go","host":"api.example.invalid","model_id":"subq-savant-1.4-free"},"record":{"api":"chat","learned_at":"2026-12-15T12:00:00Z"}}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "provider_api_modes.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if api, source := ResolveModelAPI(apimode.Open(dir), "opencode-go", "https://api.example.invalid/v1", "subq-savant-1.4-free"); api != apimode.Responses || source != "seed" {
+		t.Fatalf("forged chat record changed seed = %q, %q; want responses, seed", api, source)
+	}
+}
+
+func TestGetProviderOptionsKeepsCarriedAPIWhenLearnedRecordExpires(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	store := apimode.NewStoreWithClock(t.TempDir(), func() time.Time { return now })
+	const baseURL = "https://api.example.invalid/v1"
+	if err := store.Put("opencode-go", baseURL, "unlisted", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	api, source := ResolveModelAPI(store, "opencode-go", baseURL, "unlisted")
+	if api != apimode.Responses || source != "learned" {
+		t.Fatalf("initial API decision = %q, %q; want learned Responses", api, source)
+	}
+	selected := config.SelectedModel{Provider: "opencode-go", Model: "unlisted", ReasoningEffort: "high"}
+	key := NewModelPairCacheKey(1, selected, selected)
+	cache := NewBoundedModelPairCache(2)
+	cachedModel := providerModel{
+		CatwalkCfg: catwalk.Model{ID: "unlisted", CanReason: true, ReasoningLevels: []string{"high"}},
+		ModelCfg:   selected,
+		API:        string(api), APISource: source,
+	}
+	cache.Set(key, CachedModelPair{Smart: cachedModel, Fast: cachedModel})
+	retrieved, ok := cache.Get(key)
+	if !ok {
+		t.Fatal("model pair was not stored in cache")
+	}
+	carried := retrieved.Smart
+	now = now.Add(14*24*time.Hour + time.Nanosecond)
+	if _, ok := store.Get("opencode-go", baseURL, "unlisted"); ok {
+		t.Fatal("learned record still available after expiry")
+	}
+	options := GetProviderOptions("session", carried, config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: baseURL}, store)
+	raw, ok := options[openai.Name]
+	if !ok {
+		t.Fatalf("options keys=%v after record expiry; cached carried Responses decision should remain effective", options)
+	}
+	parsed, ok := raw.(*openai.ResponsesProviderOptions)
+	if !ok || parsed.ReasoningEffort == nil || *parsed.ReasoningEffort != openai.ReasoningEffort("high") {
+		t.Fatalf("openai options=%#v; want typed Responses options with high effort", raw)
+	}
+
+	cache.Clear()
+	if cache.Len() != 0 {
+		t.Fatalf("cache length after invalidation = %d, want 0", cache.Len())
+	}
+	newAPI, newSource := ResolveModelAPI(store, "opencode-go", baseURL, "unlisted")
+	if newAPI != apimode.Chat || newSource != "default" {
+		t.Fatalf("API after cache invalidation and re-resolution = %q, %q; want chat, default", newAPI, newSource)
+	}
+	fresh := providerModel{CatwalkCfg: cachedModel.CatwalkCfg, ModelCfg: selected, API: string(newAPI), APISource: newSource}
+	freshOptions := GetProviderOptions("session", fresh, config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: baseURL}, store)
+	if _, ok := freshOptions[openaicompat.Name]; !ok {
+		t.Fatalf("fresh options keys=%v, want chat-completions options after invalidation", freshOptions)
+	}
+	if _, ok := freshOptions[openai.Name]; ok {
+		t.Fatalf("fresh options keys=%v, unexpected stale Responses options after invalidation", freshOptions)
+	}
+}
+
+func TestGetProviderOptionsUsesCarriedMessagesDecision(t *testing.T) {
+	store := apimode.NewStore(t.TempDir())
+	if err := store.Put("opencode-go", "https://api.example.invalid/v1", "unlisted", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	model := providerModel{
+		CatwalkCfg: catwalk.Model{ID: "unlisted", CanReason: true, ReasoningLevels: []string{"high"}},
+		ModelCfg:   config.SelectedModel{Model: "unlisted", ReasoningEffort: "high"},
+		API:        string(apimode.Messages),
+		APISource:  "learned",
+	}
+	cfg := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: "https://api.example.invalid/v1"}
+	options := GetProviderOptions("session", model, cfg, store)
+	if _, ok := options[anthropic.Name]; !ok {
+		t.Fatalf("options keys=%v, want carried Messages options under %q", options, anthropic.Name)
+	}
+	if _, ok := options[openai.Name]; ok {
+		t.Fatalf("options keys=%v, carried Messages decision must not produce OpenAI options", options)
+	}
+}
+
+func TestGetProviderOptionsLearnedOpenCodeResponsesUsesOpenAIOptions(t *testing.T) {
+	store := apimode.NewStore(t.TempDir())
+	if err := store.Put("opencode-go", "https://api.example.invalid/v1", "unlisted", apimode.Responses); err != nil {
+		t.Fatal(err)
+	}
+	model := providerModel{CatwalkCfg: catwalk.Model{ID: "unlisted", CanReason: true, ReasoningLevels: []string{"low", "high"}}, ModelCfg: config.SelectedModel{Model: "unlisted", ReasoningEffort: "high"}}
+	cfg := config.ProviderConfig{ID: "opencode-go", Type: openaicompat.Name, BaseURL: "https://api.example.invalid/v1"}
+	options := GetProviderOptions("session", model, cfg, store)
+	if raw, ok := options[openai.Name]; !ok {
+		t.Fatalf("options keys=%v, want learned Responses options under %q", options, openai.Name)
+	} else if parsed, ok := raw.(*openai.ResponsesProviderOptions); !ok || parsed.ReasoningEffort == nil || *parsed.ReasoningEffort != openai.ReasoningEffort("high") {
+		t.Fatalf("openai options=%#v, want Responses reasoning effort high", raw)
+	}
+	if _, ok := options[openaicompat.Name]; ok {
+		t.Fatalf("options keys=%v, must not contain chat options", options)
+	}
+}
+
 // An OpenCode Responses-API model gets Responses options under the openai key
 // (the provider reads that key), not chat-completions options.
 func TestGetProviderOptionsOpenCodeResponsesModel(t *testing.T) {
@@ -458,8 +631,6 @@ func TestGetProviderOptionsOpenCodeResponsesModel(t *testing.T) {
 	assert.NotContains(t, other, openai.Name)
 }
 
-// The default Responses filter only knows OpenAI model names: an OpenCode model
-// must still reach /responses and not /chat/completions.
 func TestBuildOpenCodeResponsesProviderPostsToResponses(t *testing.T) {
 	var path string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

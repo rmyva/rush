@@ -27,6 +27,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -74,6 +75,8 @@ func RegisterCodexVersionPersister(store *config.ConfigStore) {
 type ProviderDeps interface {
 	// ConfigStore is the coordinator's live config store.
 	ConfigStore() *config.ConfigStore
+	// APIStore provides learned API modes for provider/model routing.
+	APIStore() *apimode.Store
 	// Permissions is the permission service handed to the CLI provider.
 	Permissions() permission.Service
 	// Sessions is the session service handed to the CLI provider.
@@ -134,11 +137,15 @@ func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config
 
 	switch providerCfg.ID {
 	case string(catwalk.InferenceProviderOpenCodeGo), string(catwalk.InferenceProviderOpenCodeZen):
-		if modelkit.IsOpenCodeMessagesModel(model.Model) {
+		api := apimode.API(model.API)
+		if api == "" {
+			api, _ = modelkit.ResolveModelAPI(b.deps.APIStore(), providerCfg.ID, baseURL, model.Model)
+		}
+		if api == apimode.Messages {
 			baseURL = strings.TrimSuffix(baseURL, "/v1")
 			return modelkit.BuildAnthropicProvider(baseURL, apiKey, headers, providerCfg.ID, httpClient)
 		}
-		if modelkit.IsOpenCodeResponsesModel(model.Model) {
+		if api == apimode.Responses {
 			return modelkit.BuildOpenCodeResponsesProvider(baseURL, apiKey, headers, httpClient)
 		}
 	}

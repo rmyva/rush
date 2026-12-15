@@ -158,3 +158,23 @@ func TestCoordinatorModelCache_ConcurrentClearAndPublishStaysBounded(t *testing.
 	}
 	require.Equal(t, modelCacheMaxEntries, coord.modelCache.Len())
 }
+
+// A flat-rate provider's models must keep their FlatRate mark through the real
+// model build: usage cost is zeroed only when the flag is set.
+func TestResolveSessionModels_CarriesProviderFlatRate(t *testing.T) {
+	env := testEnv(t)
+	coord := newWorkerToolTestCoordinator(t, env, false)
+	coord.modelCache = modelkit.NewBoundedModelPairCache(modelCacheMaxEntries)
+	for _, id := range []string{"smart-provider", "fast-provider"} {
+		pc, ok := coord.cfg.Config().Providers.Get(id)
+		require.True(t, ok)
+		pc.FlatRate = true
+		coord.cfg.Config().Providers.Set(id, pc)
+	}
+	sess, err := env.sessions.Create(t.Context(), "flat rate")
+	require.NoError(t, err)
+	resolved, err := coord.resolveSessionModelsInternal(webTurnCtx(t), sess.ID, false)
+	require.NoError(t, err)
+	require.True(t, resolved.smart.FlatRate, "smart model must carry its provider's FlatRate")
+	require.True(t, resolved.fast.FlatRate, "fast model must carry its provider's FlatRate")
+}

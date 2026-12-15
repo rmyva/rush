@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openrouter"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -93,6 +95,20 @@ func (p *modelsComponent) BuildRoleContractModels(ctx context.Context, cfg *conf
 	return p.BuildModelsFromCfg(ctx, cfg, selected, selected, true)
 }
 
+// resolveBuiltModelAPI expands the provider base URL ONCE; the caller hands the
+// expanded value to the provider build so the looked-up host and the request
+// host are the same even for a non-deterministic template.
+func resolveBuiltModelAPI(store *config.ConfigStore, provider config.ProviderConfig, modelID string) (apimode.API, string, string) {
+	baseURL := provider.BaseURL
+	if store != nil {
+		if expanded, err := store.Resolve(provider.BaseURL); err == nil {
+			baseURL = expanded
+		}
+	}
+	api, source := ResolveModelAPI(apimode.Open(filepath.Dir(config.GlobalConfigData())), provider.ID, baseURL, modelID)
+	return api, source, baseURL
+}
+
 // buildModelsFromCfg builds Model objects from explicit SelectedModel configs.
 // The cfg parameter must be from a single atomic Snapshot() call to ensure
 // consistency across all provider reads (task #341, P1-3).
@@ -102,6 +118,9 @@ func (p *modelsComponent) BuildModelsFromCfg(ctx context.Context, cfg *config.Co
 		return Model{}, Model{}, p.host.errSmartModelProviderNotConfigured()
 	}
 
+	smartAPI, smartSource, smartBaseURL := resolveBuiltModelAPI(p.host.cfg(), smartProviderCfg, smartModelCfg.Model)
+	smartModelCfg.API, smartModelCfg.APISource = string(smartAPI), smartSource
+	smartProviderCfg.BaseURL = smartBaseURL
 	smartProvider, err := p.host.buildProvider(cfg, smartProviderCfg, smartModelCfg, isSubAgent)
 	if err != nil {
 		return Model{}, Model{}, err
@@ -112,6 +131,9 @@ func (p *modelsComponent) BuildModelsFromCfg(ctx context.Context, cfg *config.Co
 		return Model{}, Model{}, p.host.errFastModelProviderNotConfigured()
 	}
 
+	fastAPI, fastSource, fastBaseURL := resolveBuiltModelAPI(p.host.cfg(), fastProviderCfg, fastModelCfg.Model)
+	fastModelCfg.API, fastModelCfg.APISource = string(fastAPI), fastSource
+	fastProviderCfg.BaseURL = fastBaseURL
 	fastProvider, err := p.host.buildProvider(cfg, fastProviderCfg, fastModelCfg, true)
 	if err != nil {
 		return Model{}, Model{}, err
@@ -180,12 +202,16 @@ func (p *modelsComponent) BuildModelsFromCfg(ctx context.Context, cfg *config.Co
 		CatwalkCfg: *smartCatwalkModel,
 		ModelCfg:   smartModelCfg,
 		FlatRate:   smartProviderCfg.FlatRate,
+		API:        string(smartAPI),
+		APISource:  smartSource,
 	}
 	fast := Model{
 		Model:      fastModel,
 		CatwalkCfg: *fastCatwalkModel,
 		ModelCfg:   fastModelCfg,
 		FlatRate:   fastProviderCfg.FlatRate,
+		API:        string(fastAPI),
+		APISource:  fastSource,
 	}
 	return smart, fast, nil
 }

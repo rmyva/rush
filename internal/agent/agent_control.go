@@ -416,7 +416,7 @@ func (c *coordinator) drainCallFor(ctx context.Context, sessionID string) (Sessi
 		} else if driver.SlotRole != "" && call.Credentials == nil {
 			if refreshed, providerCfg, ok := c.refreshDrainModel(ctx, driver.SlotRole); ok {
 				call = drainctl.ApplyDrainModelOptions(call, refreshed)
-				call.ProviderOptions = modelkit.GetProviderOptions(sessionID, refreshed, providerCfg)
+				call.ProviderOptions = modelkit.GetProviderOptions(sessionID, refreshed, providerCfg, newProviderAPIStore())
 			}
 		}
 		c.freshenDrainClient(ctx, &call)

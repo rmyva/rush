@@ -97,6 +97,9 @@ type SelectedModel struct {
 	// The model id as used by the provider API.
 	// Required.
 	Model string `json:"model" jsonschema:"required,description=The model ID as used by the provider API,example=gpt-4o"`
+	// API routing decision pinned when the client model is resolved.
+	API       string `json:"-"`
+	APISource string `json:"-"`
 	// The model provider, same as the key/id used in the providers config.
 	// Required.
 	Provider string `json:"provider" jsonschema:"required,description=The model provider ID that matches a key in the providers config,example=openai"`

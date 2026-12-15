@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit/apimode"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 
 	"charm.land/catwalk/pkg/catwalk"
@@ -41,6 +42,33 @@ var copilotResponsesModels = map[string]bool{
 	"gpt-5-mini":    true,
 }
 
+// ResolveModelAPI returns the selected API and source (learned, seed, or default).
+// OpenCode accepts learned messages/responses records before its seed tables;
+// chat is only the default. Copilot remains seed-only.
+func ResolveModelAPI(store *apimode.Store, providerID, baseURL, modelID string) (apimode.API, string) {
+	return ResolveModelAPIFromAPI(store, providerID, baseURL, modelID)
+}
+
+// ResolveModelAPIFromAPI resolves an already-effective provider base URL.
+func ResolveModelAPIFromAPI(store *apimode.Store, providerID, baseURL, modelID string) (apimode.API, string) {
+	if IsOpenCodeProvider(providerID) {
+		if api, ok := store.Get(providerID, baseURL, modelID); ok && api != apimode.Chat {
+			return api, "learned"
+		}
+		if opencodeResponsesModels[modelID] {
+			return apimode.Responses, "seed"
+		}
+		if opencodeMessagesModels[modelID] {
+			return apimode.Messages, "seed"
+		}
+		return apimode.Chat, "default"
+	}
+	if providerID == string(catwalk.InferenceProviderCopilot) && copilotResponsesModels[modelID] {
+		return apimode.Responses, "seed"
+	}
+	return apimode.Chat, "default"
+}
+
 // OpenCode models that use Anthropic Messages API instead of Chat Completions.
 // Ported from upstream b7f4ad6c (#3040).
 var opencodeMessagesModels = map[string]bool{
@@ -59,21 +87,16 @@ var zai53ModelIDs = map[string]bool{
 	"glm-5.3-flash": true,
 }
 
-func IsOpenCodeMessagesModel(modelID string) bool {
-	return opencodeMessagesModels[modelID]
-}
+func IsOpenCodeMessagesModel(modelID string) bool { return opencodeMessagesModels[modelID] }
 
-// opencodeResponsesModels are OpenCode models that must be called through the
+func IsOpenCodeResponsesModel(modelID string) bool { return opencodeResponsesModels[modelID] }
+
 // Responses API: their chat-completions gateway rejects every tool result
 // ("input/N/output: must be string; must be array", checked against the live
 // gateway with a plain user, assistant tool_calls and tool message), while the
 // Responses API accepts a string function_call_output.
 var opencodeResponsesModels = map[string]bool{
 	"subq-savant-1.4-free": true,
-}
-
-func IsOpenCodeResponsesModel(modelID string) bool {
-	return opencodeResponsesModels[modelID]
 }
 
 func IsZAI53Model(modelID string) bool {
@@ -239,7 +262,8 @@ func BuildOpenaiCompatProvider(cfg *config.Config, baseURL, apiKey string, heade
 			opts,
 			openaicompat.WithUseResponsesAPI(),
 			openaicompat.WithResponsesAPIFunc(func(modelID string) bool {
-				return copilotResponsesModels[modelID]
+				api, _ := ResolveModelAPI(nil, providerID, baseURL, modelID)
+				return api == apimode.Responses
 			}),
 		)
 		opts = append(opts, openaicompat.WithHTTPClient(copilot.NewClientWithTransport(
