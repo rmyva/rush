@@ -114,7 +114,15 @@ func NewProviderBuildComponent(deps ProviderDeps) *ProviderBuildComponent {
 // wrapped exactly once in the heartbeat provider and the peak-hours gate
 // (callbeat and usage import this package's sibling provauth, so the wrap
 // cannot live here).
-func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool) (fantasy.Provider, error) {
+func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool) (provider fantasy.Provider, err error) {
+	// An OpenCode model on chat-completions gets the one-shot Responses retry
+	// (opencode_retry.go) around whatever the build below returns.
+	var armRetry func(fantasy.Provider) fantasy.Provider
+	defer func() {
+		if armRetry != nil && err == nil && provider != nil {
+			provider = armRetry(provider)
+		}
+	}()
 	headers := maps.Clone(providerCfg.ExtraHeaders)
 	if headers == nil {
 		headers = make(map[string]string)
@@ -148,6 +156,7 @@ func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config
 		if api == apimode.Responses {
 			return modelkit.BuildOpenCodeResponsesProvider(baseURL, apiKey, headers, httpClient)
 		}
+		armRetry = b.openCodeResponsesRetry(providerCfg.ID, baseURL, model.Model, apiKey, headers, httpClient)
 	}
 	if providerCfg.ID == "openai-codex" {
 		if b.deps.ConfigStore() != nil {
