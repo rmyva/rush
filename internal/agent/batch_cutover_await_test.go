@@ -195,7 +195,7 @@ func newCutoverEnvDeps(t *testing.T, limits jobbatch.Limits, wrapExecutor func(j
 		Profile: profile, Registries: registries,
 		DiskBindings: caps,
 		Store:        session.NewBatchStore(conn), Messages: message.NewService(q),
-		Limits: limits, CommitTimeout: time.Second, ControlTimeout: time.Second,
+		Limits: limits, CommitTimeout: testHookTimeout, ControlTimeout: testHookTimeout,
 		RecordRetention: 64, Executor: gatedExecutor(wrapExecutor, registries, agentDeps, caps),
 		AgentDeps: agentDeps,
 	})

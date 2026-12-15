@@ -126,7 +126,7 @@ func newBatchP1Env(t *testing.T, leaf fantasy.AgentTool, extraLeaves ...fantasy.
 		// from the spec payload; Owner=host would be an FK violation.
 		// Round-2 P1-7 item 6: NewRunner also fails closed on zero limits.
 		Limits:        jobbatch.Limits{MaxConcurrent: 8, MaxDepth: 8, MaxNodes: 64},
-		CommitTimeout: time.Second, ControlTimeout: time.Second, RecordRetention: 64,
+		CommitTimeout: testHookTimeout, ControlTimeout: testHookTimeout, RecordRetention: 64,
 	})
 	if err != nil {
 		t.Fatalf("InstallBatchRuntime: %v", err)
@@ -311,7 +311,7 @@ func TestBatchLoadDoneWithoutLiveHandle(t *testing.T) {
 		DiskBindings: NewDiskProviderRegistry(),
 		Store:        env.store, Messages: message.NewService(env.q),
 		Limits:        jobbatch.Limits{MaxConcurrent: 8, MaxDepth: 8, MaxNodes: 64},
-		CommitTimeout: time.Second, ControlTimeout: time.Second, RecordRetention: 64,
+		CommitTimeout: testHookTimeout, ControlTimeout: testHookTimeout, RecordRetention: 64,
 	})
 	if err != nil {
 		t.Fatalf("fresh install: %v", err)

@@ -104,7 +104,7 @@ func installTestDeps(t *testing.T, store *session.BatchStore, conn *sql.DB, cont
 		// test needs positive limits and budgets or it aborts before its
 		// assertions.
 		Limits:        jobbatch.Limits{MaxConcurrent: 8, MaxDepth: 8, MaxNodes: 64},
-		CommitTimeout: time.Second, ControlTimeout: time.Second, RecordRetention: 64,
+		CommitTimeout: testHookTimeout, ControlTimeout: testHookTimeout, RecordRetention: 64,
 	}
 }
 

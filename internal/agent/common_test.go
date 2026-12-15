@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 	"github.com/PHPCraftdream/rush/internal/store/history"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -78,6 +80,77 @@ func hyperBuilder(model string) builderFunc {
 	}
 }
 
+// testHookTimeout is the batch runner's commit and control watchdog in test
+// installs: a wall-clock second is shorter than one fsync on a loaded host.
+const testHookTimeout = 30 * time.Second
+
+var (
+	testDBTemplateOnce sync.Once
+	testDBTemplate     string
+)
+
+// seedTestDB copies a database migrated once per process into dbDir: a fresh
+// Connect replays every migration, seconds under -race, for each test.
+// Without a template (isolation root missing, build failed) dbDir stays empty
+// and Connect migrates it as before.
+func seedTestDB(t *testing.T, dbDir string) {
+	t.Helper()
+	testDBTemplateOnce.Do(func() {
+		cache := os.Getenv("RUSH_CACHE_DIR")
+		if cache == "" {
+			return
+		}
+		dir, err := os.MkdirTemp(cache, "dbtemplate-*")
+		if err != nil {
+			return
+		}
+		if _, err := db.Connect(context.Background(), dir); err != nil {
+			return
+		}
+		if err := db.Release(dir); err != nil {
+			return
+		}
+		testDBTemplate = storepath.DataDirPath(dir, storepath.ActiveFilename)
+	})
+	if testDBTemplate == "" {
+		return
+	}
+	data, err := os.ReadFile(testDBTemplate)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(storepath.DataDirPath(dbDir, storepath.ActiveFilename), data, 0o600))
+}
+
+// The seeded file is a complete schema: same objects as a freshly migrated
+// database, and the template path is actually taken.
+func TestSeedTestDBMatchesFreshMigration(t *testing.T) {
+	seeded := t.TempDir()
+	seedTestDB(t, seeded)
+	require.NotEmpty(t, testDBTemplate, "template must be built under the isolated test root")
+	info, err := os.Stat(storepath.DataDirPath(seeded, storepath.ActiveFilename))
+	require.NoError(t, err)
+	require.NotZero(t, info.Size())
+
+	schema := func(dir string) []string {
+		conn, err := db.Connect(t.Context(), dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Release(dir) })
+		rows, err := conn.QueryContext(t.Context(), "SELECT type||'|'||name||'|'||COALESCE(sql,'') FROM sqlite_master ORDER BY type, name")
+		require.NoError(t, err)
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			require.NoError(t, rows.Scan(&s))
+			out = append(out, s)
+		}
+		require.NoError(t, rows.Err())
+		return out
+	}
+	want := schema(t.TempDir())
+	require.NotEmpty(t, want)
+	require.Equal(t, want, schema(seeded))
+}
+
 func testEnv(t *testing.T) fakeEnv {
 	workingDir := filepath.Join("/tmp/rush-test/", t.Name())
 	os.RemoveAll(workingDir)
@@ -98,6 +171,7 @@ func testEnv(t *testing.T) fakeEnv {
 	workingDir = canonical
 
 	dbDir := t.TempDir()
+	seedTestDB(t, dbDir)
 	conn, err := db.Connect(t.Context(), dbDir)
 	require.NoError(t, err)
 

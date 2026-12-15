@@ -139,7 +139,7 @@ func newBatchInventoryEnvWithExecutor(t *testing.T, tool string, executor jobbat
 		Store:        session.NewBatchStore(conn), Messages: message.NewService(q), Sessions: coresession.NewService(q, conn),
 		// Round-2 P1-7 item 6: NewRunner fails closed on zero limits.
 		Limits:        jobbatch.Limits{MaxConcurrent: 8, MaxDepth: 8, MaxNodes: 64},
-		CommitTimeout: time.Second, ControlTimeout: time.Second, RecordRetention: 64,
+		CommitTimeout: testHookTimeout, ControlTimeout: testHookTimeout, RecordRetention: 64,
 	}
 	for _, opt := range opts {
 		opt(&deps)
