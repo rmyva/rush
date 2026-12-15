@@ -425,7 +425,7 @@ func TestResumeRetentionRootsDebtGuard(t *testing.T) {
 	q := db.New(conn)
 
 	eligible := func() bool {
-		roots, err := q.BatchRetentionRoots(ctx, 1000)
+		roots, err := q.BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: 1000, OnlyRootID: ""})
 		require.NoError(t, err)
 		for _, r := range roots {
 			if r.NodeID == ref.RootID {
@@ -460,7 +460,7 @@ func TestResumeRetentionAndPurgeTreatAbortedUnconsumedAnswerAsDebt(t *testing.T)
 	require.NoError(t, err)
 	q := db.New(conn)
 	eligible := func() bool {
-		roots, err := q.BatchRetentionRoots(ctx, 1000)
+		roots, err := q.BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: 1000, OnlyRootID: ""})
 		require.NoError(t, err)
 		for _, r := range roots {
 			if r.NodeID == ref.RootID {

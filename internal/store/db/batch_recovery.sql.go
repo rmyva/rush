@@ -285,6 +285,7 @@ func (q *Queries) BatchRecoveryRoots(ctx context.Context) ([]BatchNode, error) {
 const batchRetentionRoots = `-- name: BatchRetentionRoots :many
 SELECT r.node_id, r.root_id, r.owner_session_id, r.host_id, r.parent_id, r.ordinal, r.kind, r.tool_call_id, r.input_hash, r.announced, r.announce_message_id, r.origin_cli, r.mode, r.on_fail, r.notify, r.max_parallel, r.task_kind, r.task_group, r.task_payload, r.timeout_ns, r.child_session_id, r.state, r.cause, r.token, r.attempts, r.control_state, r.control_error, r.control_pending, r.outcome_state, r.outcome_code, r.outcome_summary, r.response_envelope_ref, r.root_sequence, r.projection_sequence, r.notice_selected, r.notice_kind, r.notice_state, r.notice_cause, r.notice_sequence, r.notice_ordinal, r.notice_pending, r.notice_active, r.notice_completed, r.notice_failed, r.notice_cancelled, r.notice_timed_out, r.notice_interrupted, r.notice_skipped, r.delivery, r.notice_message_id, r.wake, r.reacted, r.wake_attempts, r.reacted_failed, r.created_at, r.updated_at, r.runner_id, r.response_envelope FROM batch_nodes r
 WHERE r.node_id = r.root_id AND r.updated_at < ?1
+  AND (?2 = '' OR r.root_id = ?2)
   AND NOT EXISTS (SELECT 1 FROM batch_control_requests c WHERE c.root_id = r.root_id AND c.status = 'pending')
   -- Resume-debt guard: an unresolved ask ('waiting_for_answer'/'answered')
   -- OR an answer row with no consume receipt yet (consumed_message_id IS
@@ -316,9 +317,15 @@ WHERE r.node_id = r.root_id AND r.updated_at < ?1
 ORDER BY r.root_id
 `
 
-// Count and purge both consume this exact whole-root predicate.
-func (q *Queries) BatchRetentionRoots(ctx context.Context, cutoff int64) ([]BatchNode, error) {
-	rows, err := q.query(ctx, q.batchRetentionRootsStmt, batchRetentionRoots, cutoff)
+type BatchRetentionRootsParams struct {
+	Cutoff     int64       `json:"cutoff"`
+	OnlyRootID interface{} `json:"only_root_id"`
+}
+
+// Count and purge both consume this exact whole-root predicate. A non-empty
+// only_root_id re-evaluates it for ONE root (the purge re-check under the writer).
+func (q *Queries) BatchRetentionRoots(ctx context.Context, arg BatchRetentionRootsParams) ([]BatchNode, error) {
+	rows, err := q.query(ctx, q.batchRetentionRootsStmt, batchRetentionRoots, arg.Cutoff, arg.OnlyRootID)
 	if err != nil {
 		return nil, err
 	}

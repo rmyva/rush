@@ -69,7 +69,7 @@ func pdcAgeRoot(t *testing.T, conn db.DBTX, ctx context.Context, rootID string) 
 // pdcRetentionContains reports whether the retention candidate list names root.
 func pdcRetentionContains(t *testing.T, conn db.DBTX, ctx context.Context, rootID string) bool {
 	t.Helper()
-	roots, err := db.New(conn).BatchRetentionRoots(ctx, BatchRetentionCutoff(time.Now()))
+	roots, err := db.New(conn).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: BatchRetentionCutoff(time.Now()), OnlyRootID: ""})
 	require.NoError(t, err)
 	for _, r := range roots {
 		if r.RootID == rootID {

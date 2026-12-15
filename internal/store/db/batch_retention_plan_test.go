@@ -17,7 +17,7 @@ import (
 func TestBatchRetentionRootsJoinUsesOwnerActiveIndex(t *testing.T) {
 	t.Parallel()
 	conn, _ := newCallTreeTestDB(t)
-	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+batchRetentionRoots, time.Now().Unix())
+	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+batchRetentionRoots, time.Now().Unix(), "")
 	require.NoError(t, err)
 	defer rows.Close()
 	var plan []string

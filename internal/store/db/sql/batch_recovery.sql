@@ -46,9 +46,11 @@ WHERE batch_control_requests.root_id = @root_id AND batch_control_requests.owner
   AND batch_control_requests.status = 'pending';
 
 -- name: BatchRetentionRoots :many
--- Count and purge both consume this exact whole-root predicate.
+-- Count and purge both consume this exact whole-root predicate. A non-empty
+-- only_root_id re-evaluates it for ONE root (the purge re-check under the writer).
 SELECT r.* FROM batch_nodes r
 WHERE r.node_id = r.root_id AND r.updated_at < @cutoff
+  AND (@only_root_id = '' OR r.root_id = @only_root_id)
   AND NOT EXISTS (SELECT 1 FROM batch_control_requests c WHERE c.root_id = r.root_id AND c.status = 'pending')
   -- Resume-debt guard: an unresolved ask ('waiting_for_answer'/'answered')
   -- OR an answer row with no consume receipt yet (consumed_message_id IS

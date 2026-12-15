@@ -1,8 +1,10 @@
 package sessionbatch
 
 import (
+	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 
@@ -150,4 +152,41 @@ func TestR9OwnerCascade(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
 		require.Zero(t, count)
 	}
+}
+
+// The retention sweep runs in every rush process on a timer; a pass with
+// nothing to purge must not take the write lock, or every process sharing the
+// database queues behind the scan (the batch-fault exit-70 storm).
+func TestBatchPurgeExpiredWithoutCandidatesNeverTakesWriteLock(t *testing.T) {
+	a, b, _, _, ctx := r9Stores(t)
+	tx, err := b.writer.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	_, err = tx.ExecContext(ctx, "UPDATE batch_nodes SET root_sequence = root_sequence WHERE 0")
+	require.NoError(t, err, "the second connection now holds the SQLite write lock")
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	purged, err := a.BatchPurgeExpired(callCtx, 1<<62)
+	require.NoError(t, err, "a pass without candidates must not wait for the write lock")
+	require.Zero(t, purged)
+}
+
+// A candidate found by the lock-free scan is re-checked under the writer:
+// a root that became live in between is never deleted.
+func TestPurgeRetentionCandidatesRechecksUnderWriter(t *testing.T) {
+	a, _, conn, _, ctx := r9Stores(t)
+	snap := batchStoreTestReserve(t, a, ctx)
+	_, err := conn.ExecContext(ctx, `UPDATE batch_nodes SET state='completed',updated_at=1 WHERE root_id=?`, snap.Root.RootID)
+	require.NoError(t, err)
+	candidates, err := db.New(conn).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: 50, OnlyRootID: ""})
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET state='running' WHERE node_id=? AND root_id=?`, snap.Nodes[2].NodeID, snap.Root.RootID)
+	require.NoError(t, err)
+	purged, err := a.purgeRetentionCandidates(ctx, 50, candidates)
+	require.NoError(t, err)
+	require.Zero(t, purged, "a root that became live after the scan is kept")
+	var remaining int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=?`, snap.Root.RootID).Scan(&remaining))
+	require.NotZero(t, remaining)
 }

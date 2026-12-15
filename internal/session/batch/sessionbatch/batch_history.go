@@ -845,3 +845,28 @@ func batchCancelExactQuestionForNotice(ctx context.Context, tx *sql.Tx, owner st
 	}
 	return db.New(tx).SetBatchQuestionPhase(ctx, db.SetBatchQuestionPhaseParams{Phase: resume.PhaseCancelled, DispositionReason: "child_turn_finished", RootID: root, NodeID: node, LogicalToken: token, QuestionSeq: seq})
 }
+
+// BatchResetRefusal names the offending incarnation. It satisfies error and
+// matches ErrBatchResetRefused via errors.Is.
+type BatchResetRefusal struct {
+	Owner      string
+	RootID     string
+	ToolCallID string
+	State      string // pending | starting | running | cancelling
+}
+
+func (e *BatchResetRefusal) Error() string {
+	return ErrBatchResetRefused.Error() + " (" + e.State + " root " + e.RootID + " tool call " + e.ToolCallID + ")"
+}
+
+func (e *BatchResetRefusal) Unwrap() error { return ErrBatchResetRefused }
+
+// BatchHistoryNodeView is one node of an activity snapshot: R10a live facts
+// plus that node's delivery/debt columns.
+type BatchHistoryNodeView struct {
+	Fact      sessionbatchread.BatchLiveNode
+	Delivery  string // none | pending | done | void
+	Wake      bool
+	Reacted   bool
+	MessageID string // notice_message_id, empty when unmailed
+}

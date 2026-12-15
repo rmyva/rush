@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"time"
 
-	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -593,31 +592,6 @@ func (s *BatchStore) BatchDisposeLegacyBoundNotices(ctx context.Context, owner, 
 // owner still owns a nonterminal root and nothing was written.
 var ErrBatchResetRefused = errors.New("batch reset: the session still owns a nonterminal batch root")
 
-// BatchResetRefusal names the offending incarnation. It satisfies error and
-// matches ErrBatchResetRefused via errors.Is.
-type BatchResetRefusal struct {
-	Owner      string
-	RootID     string
-	ToolCallID string
-	State      string // pending | starting | running | cancelling
-}
-
-func (e *BatchResetRefusal) Error() string {
-	return ErrBatchResetRefused.Error() + " (" + e.State + " root " + e.RootID + " tool call " + e.ToolCallID + ")"
-}
-
-func (e *BatchResetRefusal) Unwrap() error { return ErrBatchResetRefused }
-
-// BatchHistoryNodeView is one node of an activity snapshot: R10a live facts
-// plus that node's delivery/debt columns.
-type BatchHistoryNodeView struct {
-	Fact      sessionbatchread.BatchLiveNode
-	Delivery  string // none | pending | done | void
-	Wake      bool
-	Reacted   bool
-	MessageID string // notice_message_id, empty when unmailed
-}
-
 // BatchSettleCLIWakeDebt settles wake debt after the CLI has delivered the
 // terminal result to its caller. CLI notices are not consumed by the interactive
 // reaction channel, so the owning CLI result path must close this debt.
@@ -632,14 +606,36 @@ WHERE owner_session_id = ? AND root_id = ? AND notice_selected = 1
 
 // Use the same explicit cutoff for dry-run and purge to avoid clock drift.
 func (s *BatchStore) BatchCountExpired(ctx context.Context, cutoff int64) (int64, error) {
-	roots, err := db.New(s.writer).BatchRetentionRoots(ctx, cutoff)
+	roots, err := db.New(s.retentionReadPool()).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: cutoff, OnlyRootID: ""})
 	return int64(len(roots)), err
+}
+
+// retentionReadPool is the pool for the candidate scan: a reader never takes
+// the SQLite write lock.
+func (s *BatchStore) retentionReadPool() *sql.DB {
+	if s.reader != nil {
+		return s.reader
+	}
+	return s.writer
 }
 
 // BatchPurgeExpired removes only whole terminal, debt-free, idle delegations.
 // FK cascades remove node/history identity links and controls, not history.
 // Legacy notice purge and host/driver cleanup are deliberately not invoked.
+// The expensive candidate scan runs WITHOUT the write lock (holding it queued
+// every rush process on the database until commits timed out and exited 70);
+// only the per-root re-check and the deletes run under the writer.
 func (s *BatchStore) BatchPurgeExpired(ctx context.Context, cutoff int64) (int64, error) {
+	candidates, err := db.New(s.retentionReadPool()).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: cutoff, OnlyRootID: ""})
+	if err != nil || len(candidates) == 0 {
+		return 0, err
+	}
+	return s.purgeRetentionCandidates(ctx, cutoff, candidates)
+}
+
+// purgeRetentionCandidates re-evaluates the exact predicate per candidate under
+// the writer and deletes only the roots that still qualify.
+func (s *BatchStore) purgeRetentionCandidates(ctx context.Context, cutoff int64, candidates []db.BatchNode) (int64, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -649,19 +645,23 @@ func (s *BatchStore) BatchPurgeExpired(ctx context.Context, cutoff int64) (int64
 	if err = q.BatchRetentionWriter(ctx); err != nil {
 		return 0, err
 	}
-	roots, err := q.BatchRetentionRoots(ctx, cutoff)
-	if err != nil {
-		return 0, err
-	}
 	var count int64
-	for _, r := range roots {
-		n, e := q.DeleteBatchSubtree(ctx, db.DeleteBatchSubtreeParams{RootID: r.RootID, NodeID: r.NodeID, HostID: r.HostID, OwnerSessionID: r.OwnerSessionID})
+	var purged []db.BatchNode
+	for _, c := range candidates {
+		still, e := q.BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: cutoff, OnlyRootID: c.RootID})
 		if e != nil {
 			return 0, e
 		}
-		count += n
+		for _, r := range still {
+			n, e := q.DeleteBatchSubtree(ctx, db.DeleteBatchSubtreeParams{RootID: r.RootID, NodeID: r.NodeID, HostID: r.HostID, OwnerSessionID: r.OwnerSessionID})
+			if e != nil {
+				return 0, e
+			}
+			count += n
+			purged = append(purged, r)
+		}
 	}
-	for _, r := range roots {
+	for _, r := range purged {
 		if err = q.DeleteBatchRunnerCheckpointIfIdle(ctx, db.DeleteBatchRunnerCheckpointIfIdleParams{HostID: r.HostID, RunnerID: r.RunnerID}); err != nil {
 			return 0, err
 		}

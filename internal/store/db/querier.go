@@ -122,8 +122,9 @@ type Querier interface {
 	// transaction; once it passes, this removes every incarnation of the owner.
 	// Self/parent root FKs and batch_control_requests cascade.
 	BatchResetDeleteOwnerNodes(ctx context.Context, ownerSessionID string) (int64, error)
-	// Count and purge both consume this exact whole-root predicate.
-	BatchRetentionRoots(ctx context.Context, cutoff int64) ([]BatchNode, error)
+	// Count and purge both consume this exact whole-root predicate. A non-empty
+	// only_root_id re-evaluates it for ONE root (the purge re-check under the writer).
+	BatchRetentionRoots(ctx context.Context, arg BatchRetentionRootsParams) ([]BatchNode, error)
 	// Acquire write ownership before evaluating retention; no history is deleted.
 	BatchRetentionWriter(ctx context.Context) error
 	BumpBatchResumeAttemptQuestionSeq(ctx context.Context, arg BumpBatchResumeAttemptQuestionSeqParams) error
