@@ -31,9 +31,9 @@ const EndedReasonPeakHours = "peak_hours"
 func SessionStatusLabel(v sessionfacts.ActivityVerdict, recordedEnd string) string {
 	switch v.Kind {
 	case session.ActivityInTurn, session.ActivityBetweenTurns:
-		return AnnotateRecordedEnd("running", recordedEnd)
+		return AnnotateRecordedEnd(annotateDriverDead("running", v), recordedEnd)
 	case session.ActivityDelegating:
-		return AnnotateRecordedEnd("delegating", recordedEnd)
+		return AnnotateRecordedEnd(annotateDriverDead("delegating", v), recordedEnd)
 	case session.ActivityCrashed:
 		return "crashed"
 	case session.ActivityEnded:
@@ -44,6 +44,14 @@ func SessionStatusLabel(v sessionfacts.ActivityVerdict, recordedEnd string) stri
 		return EndedStatusLabel(reason)
 	}
 	return ""
+}
+
+// annotateDriverDead marks live work whose `rush run` driver is provably gone.
+func annotateDriverDead(status string, v sessionfacts.ActivityVerdict) string {
+	if v.DriverDead {
+		return status + " (driver dead)"
+	}
+	return status
 }
 
 // annotateRecordedEnd appends the recorded exit to a live-work status word:

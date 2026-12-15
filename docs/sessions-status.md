@@ -33,6 +33,13 @@ contributed evidence; `notes` explains every read that failed or degraded.
 | `crashed`       | A real dead-PID or dead-host probe result — never inferred.               |
 | `unknown`       | The shared activity read failed; see `notes`.                             |
 
+A session with held work (a live delegation or batch root) whose `rush run`
+driver marker names a provably dead host keeps its live phase, but `sessions
+list` renders it as `delegating (driver dead)` or `running (driver dead)` and
+the verdict description says that nothing runs the work until the session is
+continued (`rush run --role <role> --session <id>`). Without that note a dead
+driver is indistinguishable from a quiet live one.
+
 `crashed` is deliberately part of this command's vocabulary beyond the
 base five phases (`turn`, `between_turns`, `waiting`, `idle`,
 `finished`): it is only ever set from a real dead-PID or dead-host

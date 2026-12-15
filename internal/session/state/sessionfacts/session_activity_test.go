@@ -344,3 +344,18 @@ func TestInspectSessionLockFact(t *testing.T) {
 	f = InspectSessionLockFact(dataDir, "released")
 	require.Equal(t, LockReleased, f.Kind)
 }
+
+// Live work whose `rush run` driver marker names a dead host is still live work
+// (its delegation row is held) but must say that nothing drives it any more.
+func TestClassifySessionActivity_DriverDeadWithLiveWork(t *testing.T) {
+	t.Parallel()
+	dead := ClassifySessionActivity(ActivityFacts{SessionID: "s", LiveDelegations: 1, DeadHostDriver: true})
+	require.Equal(t, ActivityDelegating, dead.Kind)
+	require.True(t, dead.DriverDead)
+	require.Contains(t, dead.Description, "driver is gone")
+
+	alive := ClassifySessionActivity(ActivityFacts{SessionID: "s", LiveDelegations: 1})
+	require.Equal(t, ActivityDelegating, alive.Kind)
+	require.False(t, alive.DriverDead)
+	require.NotContains(t, alive.Description, "driver is gone")
+}

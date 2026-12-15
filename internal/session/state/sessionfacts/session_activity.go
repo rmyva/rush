@@ -159,6 +159,10 @@ type ActivityVerdict struct {
 	// PID is the lock holder's PID for in_turn and the driver loop's for
 	// between_turns/delegating (0 when unknown).
 	PID int64
+	// DriverDead is true when live work is held but a `rush run` driver marker
+	// names a provably dead host: nothing runs that work until the session is
+	// continued. An annotation, never the Kind.
+	DriverDead bool
 	// CrashedPID is the dead recorded PID when the session is live (or
 	// crashed) despite a lock recording a dead holder. An annotation, never
 	// the Kind (decision 1).
@@ -218,13 +222,14 @@ func ClassifySessionActivity(f ActivityFacts) ActivityVerdict {
 		if f.Lock.Kind == LockDead {
 			v.CrashedPID = int64(f.Lock.PID)
 		}
+		v.DriverDead = f.DeadHostDriver
 		if f.LiveDelegations > 0 {
 			v.Kind = ActivityDelegating
-			v.Description = describeDelegating(f, v.CrashedPID)
+			v.Description = describeDelegating(f, v.CrashedPID) + driverDeadClause(v.DriverDead)
 			return v
 		}
 		v.Kind = ActivityBetweenTurns
-		v.Description = describeBetweenTurns(f, waits, v.CrashedPID)
+		v.Description = describeBetweenTurns(f, waits, v.CrashedPID) + driverDeadClause(v.DriverDead)
 		return v
 	}
 
@@ -290,6 +295,15 @@ func waitingOn(f ActivityFacts) []string {
 	}
 	sort.Strings(waits)
 	return waits
+}
+
+// driverDeadClause names the dead driver so a held root is never read as
+// progressing; the work resumes only when the session is continued.
+func driverDeadClause(dead bool) string {
+	if !dead {
+		return ""
+	}
+	return "; its `rush run` driver is gone (dead host), so nothing runs this work until the session is continued"
 }
 
 func describeDelegating(f ActivityFacts, crashedPID int64) string {

@@ -427,3 +427,18 @@ func TestSessionsStatusJSON_DelegationActivitySchema(t *testing.T) {
 	require.NotContains(t, string(plain), "delegation_activity",
 		"confirmed nondelegation omits the object")
 }
+
+// TestSessionStatusLabel_DriverDeadAnnotatesLiveWork: held work whose driver is
+// provably gone must never render as plain "delegating"/"running".
+//
+// Revert-check: dropping annotateDriverDead from SessionStatusLabel fails.
+func TestSessionStatusLabel_DriverDeadAnnotatesLiveWork(t *testing.T) {
+	t.Parallel()
+	delegating := sessionfacts.ActivityVerdict{Kind: sessionfacts.ActivityDelegating, DriverDead: true}
+	require.Equal(t, "delegating (driver dead)", sesskit.SessionStatusLabel(delegating, ""))
+	require.Equal(t, "delegating (driver dead) (exit timeout)", sesskit.SessionStatusLabel(delegating, "timeout"))
+	between := sessionfacts.ActivityVerdict{Kind: sessionfacts.ActivityBetweenTurns, DriverDead: true}
+	require.Equal(t, "running (driver dead)", sesskit.SessionStatusLabel(between, ""))
+	live := sessionfacts.ActivityVerdict{Kind: sessionfacts.ActivityDelegating}
+	require.Equal(t, "delegating", sesskit.SessionStatusLabel(live, ""))
+}
