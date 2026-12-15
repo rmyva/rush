@@ -8,9 +8,12 @@ package config
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
@@ -45,6 +48,79 @@ func TestConfig_configureProvidersWithOverrideDoesNotMutateCatalogModels(t *test
 	require.True(t, ok)
 	require.Equal(t, int64(128_000), pc.Models[0].ContextWindow)
 	require.Equal(t, int64(128_000), knownProviders[0].Models[0].ContextWindow)
+}
+
+func TestConfig_LoadWorkspaceContextWindowOverrideDoesNotLeakBetweenWorkspaces(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	root := t.TempDir()
+	workspaceA := filepath.Join(root, "workspace-a")
+	workspaceB := filepath.Join(root, "workspace-b")
+	dataDirA := filepath.Join(workspaceA, ".rush")
+	dataDirB := filepath.Join(workspaceB, ".rush")
+	require.NoError(t, os.MkdirAll(dataDirA, 0o755))
+	require.NoError(t, os.MkdirAll(workspaceB, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDirA, "rush.json"), []byte(`{"context_windows":{"openai/gpt-4o":256000}}`), 0o600))
+	t.Setenv("OPENAI_API_KEY", "test-key")
+
+	first, err := Load(workspaceA, dataDirA, false, WithDiscoveryProviders())
+	require.NoError(t, err)
+	firstProvider, ok := first.Config().Providers.Get("openai")
+	require.True(t, ok)
+	firstWindow := modelWindow(t, firstProvider.Models, "gpt-4o")
+	require.Equal(t, int64(256000), firstWindow)
+
+	knownProviders := first.KnownProviders()
+	knownOpenAI := knownProvider(t, knownProviders, "openai")
+	require.Equal(t, int64(128000), modelWindow(t, knownOpenAI.Models, "gpt-4o"), "workspace override must not mutate shared catalog models")
+
+	// Exercise the provider resolver's clone independently: the final facts
+	// overlay mutates models in place, so an un-cloned input catalog must fail
+	// this invariant even though ApplyContextWindowLayers clones later.
+	catalogModels := []catwalk.Model{{ID: "glm-5.3", ContextWindow: 1}}
+	resolverConfig := &Config{Providers: csync.NewMapFrom(map[string]ProviderConfig{
+		"zai": {Disable: true},
+	})}
+	setDefaults(resolverConfig, t.TempDir(), "")
+	resolverEnv := env.NewFromMap(map[string]string{"ZAI_API_KEY": "test-key"})
+	require.NoError(t, configureProviders(context.Background(), resolverConfig, resolverEnv, IdentityResolver(), []catwalk.Provider{{
+		ID: "zai", APIKey: "$ZAI_API_KEY", Models: catalogModels,
+	}}, testStore(resolverConfig).RemoveConfigFieldBestEffort, nil))
+	require.Equal(t, int64(1), catalogModels[0].ContextWindow, "provider resolver must not mutate shared catalog models")
+
+	// The context-window layer has its own clone boundary: directly apply an
+	// override to the catalog slice and assert that this input also stays intact.
+	layered := cfgmodel.ApplyContextWindowLayers("openai", "", knownOpenAI.Models, nil, map[string]int64{"openai/gpt-4o": 512000})
+	require.Equal(t, int64(512000), modelWindow(t, layered, "gpt-4o"))
+	require.Equal(t, int64(128000), modelWindow(t, knownOpenAI.Models, "gpt-4o"), "context-window layer must not mutate its input slice")
+
+	second, err := Load(workspaceB, dataDirB, false, WithDiscoveryProviders())
+	require.NoError(t, err)
+	secondProvider, ok := second.Config().Providers.Get("openai")
+	require.True(t, ok)
+	secondWindow := modelWindow(t, secondProvider.Models, "gpt-4o")
+	require.Equal(t, int64(128000), secondWindow, "workspace A's override must not mutate shared catalog models")
+}
+
+func knownProvider(t *testing.T, providers []catwalk.Provider, id string) catwalk.Provider {
+	t.Helper()
+	for _, provider := range providers {
+		if string(provider.ID) == id {
+			return provider
+		}
+	}
+	t.Fatalf("provider %q not found", id)
+	return catwalk.Provider{}
+}
+
+func modelWindow(t *testing.T, models []catwalk.Model, id string) int64 {
+	t.Helper()
+	for _, model := range models {
+		if model.ID == id {
+			return model.ContextWindow
+		}
+	}
+	t.Fatalf("model %q not found", id)
+	return 0
 }
 
 func TestConfig_configureProviders(t *testing.T) {

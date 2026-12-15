@@ -3,13 +3,21 @@ package ping
 import (
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config"
+	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	modelatoms "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/atoms"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -414,6 +422,68 @@ func TestPingUserPromptCarriesInstruction(t *testing.T) {
 	require.NotEqual(t, "ping", got)
 	require.Contains(t, got, "reply with exactly the word OK")
 	require.Equal(t, "custom", pingUserPrompt("custom"))
+}
+
+func TestPingCmd_TextOutputIncludesContextWindow(t *testing.T) {
+	rushlog.Setup("", false)
+	globalData := t.TempDir()
+	globalConfig := t.TempDir()
+	var err error
+	t.Setenv("RUSH_GLOBAL_DATA", globalData)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "chat/completions") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o","object":"model"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	originalCwd, err := os.Getwd()
+	require.NoError(t, err)
+	workDir := t.TempDir()
+	t.Cleanup(func() {
+		require.NoError(t, os.Chdir(originalCwd))
+	})
+	dataDir := filepath.Join(workDir, ".rush")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	fixture := `{"options":{"disable_default_providers":true},"providers":{"openai":{"id":"openai","name":"Local OpenAI","type":"openai-compat","base_url":"` + server.URL + `","api_key":"test-key","discover_models":false,"models":[{"id":"gpt-4o","context_window":128000,"default_max_tokens":1024}]}},"models":{"smart":{"provider":"openai","model":"gpt-4o"}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(fixture), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, "rush.json"), []byte(`{"context_windows":{"openai/gpt-4o":300000}}`), 0o600))
+
+	cmdkit.UseCommandLoadOptions(modelatoms.CommandLoadOptions)
+	root := &cobra.Command{Use: "rush"}
+	root.SilenceErrors = true
+	root.SilenceUsage = true
+	root.PersistentFlags().String("cwd", "", "")
+	root.PersistentFlags().String("data-dir", "", "")
+	root.PersistentFlags().Bool("debug", false, "")
+	root.PersistentFlags().String("password", "", "")
+	root.PersistentFlags().String("global-dir", "", "")
+	cmd := NewPingCmd()
+	root.AddCommand(cmd)
+	root.SetArgs([]string{"--cwd", workDir, "--data-dir", dataDir, "ping"})
+	root.SetContext(t.Context())
+	var runErr error
+	stdout := cmdtest.CaptureStdout(t, func() { runErr = root.Execute() })
+	require.NoError(t, runErr)
+	require.Contains(t, stdout, "status:    ok\n")
+	require.Contains(t, stdout, "context:   300000 tokens (project override)\n")
 }
 
 func TestPingContextLine_Print(t *testing.T) {

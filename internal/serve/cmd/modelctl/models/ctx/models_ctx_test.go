@@ -124,21 +124,50 @@ func TestValidateContextWindowOverride(t *testing.T) {
 	require.ErrorContains(t, config.ValidateContextWindowOverride(4_000, 8_192), "default_max_tokens")
 }
 
+func TestContextShow_ProjectRootRushJSONSource(t *testing.T) {
+	cmdtest.KtavGateOn(t)
+	fx := newCtxFixture(t)
+	projectConfig := filepath.Join(fx.cwd, "rush.json")
+	require.NoError(t, os.WriteFile(projectConfig, []byte(`{"context_windows":{"ctxp/ctx-model-1.5":300000}}`), 0o600))
+
+	store := loadCtxStore(t, fx)
+	require.FileExists(t, filepath.Join(fx.cwd, "rush.ktav"), "Ktav migration should make the project-root config active")
+	window, source, _, err := store.ResolveModelContextWindow("ctxp", "ctx-model-1.5")
+	require.NoError(t, err)
+	assert.Equal(t, int64(300_000), window)
+	assert.Equal(t, config.ContextWindowSourceLocal, source)
+
+	stdout, _, err := runCtxCmd(t, fx, NewContextShowCmd(), "ctxp/ctx-model-1.5")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "300000 tokens (project override)")
+	stdout, _, err = runCtxCmd(t, fx, NewContextShowCmd(), "--json", "ctxp/ctx-model-1.5")
+	require.NoError(t, err)
+	var doc struct {
+		Model contextWindowEntry `json:"model"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &doc))
+	assert.Equal(t, config.ContextWindowSourceLocal, doc.Model.Source)
+	assert.Contains(t, doc.Model.SourceDetail, "project override")
+}
+
 func TestResolveContextWindowPrecedence(t *testing.T) {
 	tests := []struct {
 		name                   string
 		provider, providerType string
-		catalog, global, local int64
+		catalog, discovered    int64
+		global, local          int64
 		want                   int64
 		wantSource             string
 	}{
-		{"catalog default", "ctxp", "openai-compat", 128_000, 0, 0, 128_000, config.ContextWindowSourceCatalog},
-		{"global override", "ctxp", "openai-compat", 128_000, 200_000, 0, 200_000, config.ContextWindowSourceGlobal},
-		{"local override wins", "ctxp", "openai-compat", 128_000, 200_000, 300_000, 300_000, config.ContextWindowSourceLocal},
-		{"local cli ignores overrides", "local-cli", "cli", 1_000_000, 200_000, 300_000, 1_000_000, config.ContextWindowSourceCLI},
+		{"catalog default", "ctxp", "openai-compat", 128_000, 0, 0, 0, 128_000, config.ContextWindowSourceCatalog},
+		{"discovered", "ctxp", "openai-compat", 128_000, 192_000, 0, 0, 192_000, config.ContextWindowSourceDiscovered},
+		{"global override", "ctxp", "openai-compat", 128_000, 192_000, 200_000, 0, 200_000, config.ContextWindowSourceGlobal},
+		{"project root override", "ctxp", "openai-compat", 128_000, 192_000, 0, 300_000, 300_000, config.ContextWindowSourceLocal},
+		{"workspace data override", "ctxp", "openai-compat", 128_000, 192_000, 200_000, 300_000, 300_000, config.ContextWindowSourceLocal},
+		{"local cli provider", "local-cli", "cli", 1_000_000, 2_000_000, 200_000, 300_000, 1_000_000, config.ContextWindowSourceCLI},
 	}
 	for _, tc := range tests {
-		got, source := config.ResolveContextWindow(tc.provider, tc.providerType, "m", tc.catalog, tc.global, tc.local)
+		got, source := config.ResolveContextWindowLayers(tc.provider, tc.providerType, "m", tc.catalog, tc.discovered, tc.global, tc.local)
 		require.Equal(t, tc.want, got, tc.name)
 		require.Equal(t, tc.wantSource, source, tc.name)
 	}

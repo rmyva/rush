@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/config/io/slots"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
@@ -116,7 +118,29 @@ func (s *ConfigStore) ResolveModelContextWindow(providerID, modelID string) (int
 	if err != nil {
 		return 0, "", time.Time{}, fmt.Errorf("read local scope: %w", err)
 	}
-	window, source, fetchedAt := provresolve.ResolveModelContextWindow(s.Config(), s.Resolver(), providerID, modelID, global, local)
+	cfg := s.Config()
+	key := cfgmodel.ModelContextWindowKey(providerID, modelID)
+	if local[key] <= 0 && cfg != nil {
+		projectConfigPath := datadir.CanonicalConfigPath(slots.ActiveConfigFileName(filepath.Join(datadir.ProjectBoundary(s.workingDir), "rush.json")))
+		workspaceConfigPath := datadir.CanonicalConfigPath(s.loadSnapshot().workspacePath)
+		for _, path := range s.LoadedPaths() {
+			loadedConfigPath := datadir.CanonicalConfigPath(path)
+			if loadedConfigPath != projectConfigPath || loadedConfigPath == workspaceConfigPath {
+				continue
+			}
+			data, readErr := slots.ReadConfigDocumentLight(path)
+			if readErr != nil {
+				continue
+			}
+			var doc struct {
+				ContextWindows map[string]int64 `json:"context_windows"`
+			}
+			if json.Unmarshal(data, &doc) == nil && doc.ContextWindows[key] > 0 {
+				local[key] = doc.ContextWindows[key]
+			}
+		}
+	}
+	window, source, fetchedAt := provresolve.ResolveModelContextWindow(cfg, s.Resolver(), providerID, modelID, global, local)
 	return window, source, fetchedAt, nil
 }
 
