@@ -3,6 +3,7 @@ package sessionbatch
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -183,10 +184,75 @@ func TestPurgeRetentionCandidatesRechecksUnderWriter(t *testing.T) {
 	require.Len(t, candidates, 1)
 	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET state='running' WHERE node_id=? AND root_id=?`, snap.Nodes[2].NodeID, snap.Root.RootID)
 	require.NoError(t, err)
-	purged, err := a.purgeRetentionCandidates(ctx, 50, candidates)
+	purged, err := a.purgeRetentionCandidates(ctx, 50, candidates, time.Time{})
 	require.NoError(t, err)
 	require.Zero(t, purged, "a root that became live after the scan is kept")
 	var remaining int
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=?`, snap.Root.RootID).Scan(&remaining))
 	require.NotZero(t, remaining)
+}
+
+func seedExpiredRoots(t *testing.T, a *BatchStore, conn *sql.DB, ctx context.Context, n int) {
+	t.Helper()
+	for i := range n {
+		p := batchStoreTestReservation()
+		p.ToolCallID, p.InputHash = fmt.Sprintf("call-%d", i), fmt.Sprintf("hash-%d", i)
+		_, err := a.Reserve(ctx, p)
+		require.NoError(t, err)
+	}
+	_, err := conn.ExecContext(ctx, `UPDATE batch_nodes SET state='completed',updated_at=1`)
+	require.NoError(t, err)
+}
+
+// The purge is chunked: the write lock is free between chunks, so another
+// process's write succeeds instead of waiting out BusyTimeout. With a zero
+// chunk budget every root is its own transaction.
+// Revert: make the chunk loop in purgeRetentionChunk never stop early
+// (`if false && time.Since(...)`) -> one chunk, the hook runs once.
+func TestPurgeRetentionReleasesWriterBetweenChunks(t *testing.T) {
+	a, b, conn, _, ctx := r9Stores(t)
+	const roots = 6
+	seedExpiredRoots(t, a, conn, ctx, roots)
+	oldBudget, oldPause, oldHook := retentionChunkBudget, retentionChunkPause, retentionAfterChunk
+	t.Cleanup(func() { retentionChunkBudget, retentionChunkPause, retentionAfterChunk = oldBudget, oldPause, oldHook })
+	retentionChunkBudget, retentionChunkPause = 0, 0
+	var chunks int
+	retentionAfterChunk = func() {
+		chunks++
+		started := time.Now()
+		_, err := b.writer.ExecContext(ctx, `UPDATE sessions SET title = title WHERE id = 'owner'`)
+		require.NoError(t, err, "a writer outside the purge is not blocked between chunks")
+		require.Less(t, time.Since(started), time.Second)
+	}
+	purged, err := a.BatchPurgeExpired(ctx, 50)
+	require.NoError(t, err)
+	require.Equal(t, roots, chunks, "one transaction per root with a zero chunk budget")
+	require.EqualValues(t, roots, purged, "every root is deleted")
+	var left int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes`).Scan(&left))
+	require.Zero(t, left)
+}
+
+// A pass with a spent budget or a cancelled context stops between chunks; what
+// committed stays committed and the next pass finishes the work.
+// Revert: drop the deadline check in purgeRetentionCandidates -> the first
+// call purges everything and the "partial" assertion fails.
+func TestPurgeRetentionStopsAtBudgetAndResumes(t *testing.T) {
+	a, _, conn, _, ctx := r9Stores(t)
+	const roots = 5
+	seedExpiredRoots(t, a, conn, ctx, roots)
+	oldBudget, oldPause := retentionChunkBudget, retentionChunkPause
+	t.Cleanup(func() { retentionChunkBudget, retentionChunkPause = oldBudget, oldPause })
+	retentionChunkBudget, retentionChunkPause = 0, 0
+	first, err := a.BatchPurgeExpiredWithin(ctx, 50, time.Nanosecond)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, first, "the first chunk always commits, then the spent budget stops the pass")
+	var left int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE node_id = root_id`).Scan(&left))
+	require.Greater(t, left, 0, "partial: a spent budget leaves roots for the next pass")
+	second, err := a.BatchPurgeExpired(ctx, 50)
+	require.NoError(t, err)
+	require.EqualValues(t, roots, first+second)
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes`).Scan(&left))
+	require.Zero(t, left)
 }

@@ -228,15 +228,18 @@ func TestWaitForHintIsBoundedByTheFallbackAndByUntil(t *testing.T) {
 }
 
 // fakeMaintenanceStore pins the retention purge: RunMaintenanceSweep must
-// call BatchPurgeExpired exactly once with the retention cutoff.
+// call BatchPurgeExpiredWithin exactly once with the retention cutoff and the
+// sweep budget.
 type fakeMaintenanceStore struct {
 	purges  int
 	cutoffs []int64
+	budgets []time.Duration
 }
 
-func (f *fakeMaintenanceStore) BatchPurgeExpired(_ context.Context, cutoff int64) (int64, error) {
+func (f *fakeMaintenanceStore) BatchPurgeExpiredWithin(_ context.Context, cutoff int64, budget time.Duration) (int64, error) {
 	f.purges++
 	f.cutoffs = append(f.cutoffs, cutoff)
+	f.budgets = append(f.budgets, budget)
 	return 0, nil
 }
 
@@ -268,6 +271,7 @@ func TestRunMaintenanceSweepUsesItsOwnMaintenanceStore(t *testing.T) {
 	// The bracket prevents a Unix-second-boundary sampling flake.
 	require.GreaterOrEqual(t, store.cutoffs[0], before)
 	require.LessOrEqual(t, store.cutoffs[0], after)
+	require.Equal(t, []time.Duration{MaintenanceSweepBudget}, store.budgets, "the start-time sweep is time-boxed")
 }
 
 // TestReactionPortStaysFlat is the revert guard for #406: ReactionPort is

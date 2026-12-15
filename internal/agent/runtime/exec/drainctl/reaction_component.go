@@ -118,8 +118,13 @@ type ReactionPort interface {
 // free of it; the root passes its currently bound node-backed store at
 // maintenance construction (nil: not bound to this coordinator).
 type ReactionMaintenanceStore interface {
-	BatchPurgeExpired(ctx context.Context, cutoff int64) (int64, error)
+	BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, budget time.Duration) (int64, error)
 }
+
+// MaintenanceSweepBudget bounds the write phase of one retention pass: it runs
+// synchronously at the start of every `rush run`, and a backlog must never
+// delay that start or hold the database write lock for long.
+const MaintenanceSweepBudget = 3 * time.Second
 
 // ReactionComponent hosts the moved reaction-chain implementations over
 // ReactionPort (the drainComponent host pattern).
@@ -372,7 +377,7 @@ func (w *ReactionComponent) RunMaintenanceSweep(ctx context.Context) {
 	// best-effort. Dead-host recovery is scope-driven
 	// (recoverBatchScopeDeadCandidates / BatchRecoverPass), not a
 	// maintenance-table sweep.
-	if _, err := store.BatchPurgeExpired(ctx, session.BatchRetentionCutoff(time.Now())); err != nil {
+	if _, err := store.BatchPurgeExpiredWithin(ctx, session.BatchRetentionCutoff(time.Now()), MaintenanceSweepBudget); err != nil {
 		slog.Debug("coordinator: maintenance sweep: retention purge failed", "err", err)
 	}
 }
