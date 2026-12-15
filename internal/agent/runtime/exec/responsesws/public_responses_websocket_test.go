@@ -445,12 +445,15 @@ func TestCodexTransportForwardsCredentialValidityToManager(t *testing.T) {
 			w.WriteHeader(http.StatusUpgradeRequired)
 			return
 		}
+		// Counted before the 101 goes out: a client that has dialed has
+		// already been counted, so the final assertion cannot race the server
+		// goroutine of a connection that never exchanged a message.
+		handshakes.Add(1)
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer conn.Close()
-		handshakes.Add(1)
 		for {
 			if _, _, err := conn.ReadMessage(); err != nil {
 				return
