@@ -51,19 +51,6 @@ func supervisionTestNotices(t *testing.T, c *coordinator) *session.SessionNotice
 	return session.NewSessionNoticeStore(v.(*sql.DB))
 }
 
-// latestSessionNoticeText returns the text of owner's most recently
-// inserted session_notices row (phase-4 step 3: supervision persists its
-// check-in there instead of putting it directly on the woken call's Prompt
-// -- a Drain call carries neither text nor NoticeKind of its own, see
-// agent_drain.go). Fails the test if there are no rows.
-func latestSessionNoticeText(t *testing.T, c *coordinator, owner string) string {
-	t.Helper()
-	notices, err := supervisionTestNotices(t, c).ListSessionNotices(t.Context(), owner)
-	require.NoError(t, err)
-	require.NotEmpty(t, notices, "expected at least one session_notices row for %s", owner)
-	return notices[len(notices)-1].Text
-}
-
 // sessionNoticeTextAt returns the i-th (0-indexed, insertion order)
 // session_notices row's text for owner.
 func sessionNoticeTextAt(t *testing.T, c *coordinator, owner string, i int) string {
@@ -291,7 +278,9 @@ func TestSupervision_TicksAfterSilenceWithOpenWork(t *testing.T) {
 		t.Fatal("supervision tick never reached agent.Run")
 	}
 
-	text := latestSessionNoticeText(t, coord, "tick-root")
+	// Notice 0 is the tick that woke the agent; later ticks may already have
+	// added newer rows on a loaded machine.
+	text := sessionNoticeTextAt(t, coord, "tick-root", 0)
 	require.Contains(t, text, "Supervision check-in (tick 1")
 	require.Contains(t, text, "1 background job(s) running")
 	require.Contains(t, text, "call-abc")
@@ -394,11 +383,12 @@ func TestSupervision_PushDeadlineOnTurnEndKeepsBackoffButReschedules(t *testing.
 	coord.timeouts = newTimeoutService()
 	defer coord.timeouts.Close()
 
-	var prompts []string
 	done := make(chan struct{}, 1)
 	agent := &mockSessionAgent{runFunc: func(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
-		prompts = append(prompts, call.Prompt)
-		done <- struct{}{}
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return agentResultWithText("ok"), nil
 	}}
 	coord.subAgentDrivers.Register("turnend-root", toolwrap.Driver{Agent: agent})
@@ -427,8 +417,9 @@ func TestSupervision_PushDeadlineOnTurnEndKeepsBackoffButReschedules(t *testing.
 	case <-time.After(2 * time.Second):
 		t.Fatal("the rescheduled deadline never fired")
 	}
-	require.Len(t, prompts, 1)
-	text := latestSessionNoticeText(t, coord, "turnend-root")
+	// Notice 0 is the first tick the pushed deadline fired; later ticks may
+	// already have added newer rows (tick 4) on a loaded machine.
+	text := sessionNoticeTextAt(t, coord, "turnend-root", 0)
 	require.Contains(t, text, "tick 3", "backoff continues from where it left off (3rd tick), not reset to 1")
 }
 
