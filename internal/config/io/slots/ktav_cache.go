@@ -73,6 +73,16 @@ func ReadCacheDocument(legacyJSON string) ([]byte, error) {
 	return readCacheDocument(legacyJSON)
 }
 
+// CacheDocumentExists reports whether either generation of a cache slot exists.
+func CacheDocumentExists(legacyJSON string) bool {
+	for _, path := range []string{docread.KtavSiblingOf(legacyJSON), legacyJSON} {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // WriteCacheDocument writes JSON-shaped cache bytes in the gate-selected
 // format. Exported wrapper over writeCacheDocument.
 func WriteCacheDocument(legacyJSON string, jsonBytes []byte, perm os.FileMode, writeJSON func(path string, data []byte, perm os.FileMode) error) error {

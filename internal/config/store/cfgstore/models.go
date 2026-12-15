@@ -12,9 +12,12 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/config/io/slots"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
+	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 )
 
 // ReadModelsAtScope reads the per-scope `models.smart` / `models.fast` entries
@@ -73,6 +76,48 @@ func (s *ConfigStore) ReadAllModelsAtScope(scope Scope) (map[SelectedModelType]*
 		}
 	}
 	return out, nil
+}
+
+// ReadContextWindowsAtScope reads the per-scope context_windows overrides
+// directly from the on-disk file for the given scope, ignoring the other
+// scope. Missing files or keys return an empty map.
+func (s *ConfigStore) ReadContextWindowsAtScope(scope Scope) (map[string]int64, error) {
+	path, perr := s.configPath(scope)
+	if perr != nil {
+		return map[string]int64{}, nil
+	}
+	data, rerr := slots.ReadConfigDocumentLight(path)
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			return map[string]int64{}, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", path, rerr)
+	}
+	var doc struct {
+		ContextWindows map[string]int64 `json:"context_windows"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if doc.ContextWindows == nil {
+		return map[string]int64{}, nil
+	}
+	return doc.ContextWindows, nil
+}
+
+// ResolveModelContextWindow resolves one model's effective context window
+// from user overrides, provider-discovered cache, and catalog default.
+func (s *ConfigStore) ResolveModelContextWindow(providerID, modelID string) (int64, string, time.Time, error) {
+	global, err := s.ReadContextWindowsAtScope(cfgmodel.ScopeGlobal)
+	if err != nil {
+		return 0, "", time.Time{}, fmt.Errorf("read global scope: %w", err)
+	}
+	local, err := s.ReadContextWindowsAtScope(ScopeWorkspace)
+	if err != nil {
+		return 0, "", time.Time{}, fmt.Errorf("read local scope: %w", err)
+	}
+	window, source, fetchedAt := provresolve.ResolveModelContextWindow(s.Config(), s.Resolver(), providerID, modelID, global, local)
+	return window, source, fetchedAt, nil
 }
 
 // UpdatePreferredModel updates the preferred model for the given type and

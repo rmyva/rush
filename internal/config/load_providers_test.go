@@ -23,6 +23,30 @@ func testStore(cfg *Config) *ConfigStore {
 	return NewTestStore(cfg)
 }
 
+func TestConfig_configureProvidersWithOverrideDoesNotMutateCatalogModels(t *testing.T) {
+	knownProviders := []catwalk.Provider{{ID: "openai", APIKey: "$TEST_API_KEY", APIEndpoint: "https://api.openai.com/v1", Models: []catwalk.Model{{ID: "test-model", ContextWindow: 128_000}}}}
+	load := func(override int64) *Config {
+		cfg := &Config{Providers: csync.NewMap[string, ProviderConfig](), ContextWindows: map[string]int64{}}
+		if override > 0 {
+			cfg.ContextWindows[ModelContextWindowKey("openai", "test-model")] = override
+		}
+		setDefaults(cfg, t.TempDir(), "")
+		e := env.NewFromMap(map[string]string{"TEST_API_KEY": "test-key"})
+		require.NoError(t, configureProviders(context.Background(), cfg, e, IdentityResolver(), knownProviders, testStore(cfg).RemoveConfigFieldBestEffort, nil))
+		return cfg
+	}
+
+	first := load(256_000)
+	pc, ok := first.Providers.Get("openai")
+	require.True(t, ok)
+	require.Equal(t, int64(256_000), pc.Models[0].ContextWindow)
+	second := load(0)
+	pc, ok = second.Providers.Get("openai")
+	require.True(t, ok)
+	require.Equal(t, int64(128_000), pc.Models[0].ContextWindow)
+	require.Equal(t, int64(128_000), knownProviders[0].Models[0].ContextWindow)
+}
+
 func TestConfig_configureProviders(t *testing.T) {
 	knownProviders := []catwalk.Provider{
 		{

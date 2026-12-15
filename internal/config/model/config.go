@@ -344,6 +344,10 @@ type Config struct {
 	// path "model_presets.<name>".
 	ModelPresets map[string]ModelPreset `json:"model_presets,omitempty" jsonschema:"description=Named (smart\\, fast) model pairs swappable with 'rush models preset use'"`
 
+	// ContextWindows maps "provider/model" to a context-window override in
+	// tokens. Project entries override global entries per key.
+	ContextWindows map[string]int64 `json:"context_windows,omitempty" jsonschema:"description=Per-model context window overrides in tokens keyed by provider/model"`
+
 	// The providers that are configured
 	Providers *csync.Map[string, ProviderConfig] `json:"providers,omitempty" jsonschema:"description=AI provider configurations"`
 

@@ -95,6 +95,9 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	}
 
 	for _, p := range knownProviders {
+		// Catalog providers may expose shared model slices; never mutate them
+		// while preparing provider-specific overrides.
+		p.Models = slices.Clone(p.Models)
 		knownProviderNames[string(p.ID)] = true
 		config, configExists := cfg.Providers.Get(string(p.ID))
 		// if the user configured a known provider we need to allow it to override a couple of parameters
@@ -628,10 +631,12 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	// table (discover.ApplyModelFacts) is applied, including the zai
 	// GLM-5.3 ensure-present template. It runs LAST -- after the known-,
 	// local-cli- and custom-provider branches above -- so it has the final
-	// word on ContextWindow/DefaultMaxTokens. Nothing after this pass may
-	// change those two fields.
+	// word on ContextWindow/DefaultMaxTokens, and the provider-discovered and
+	// explicit context_windows layers are resolved right after it.
 	for id, pc := range cfg.Providers.Seq2() {
 		pc.Models = discover.ApplyModelFacts(id, pc.Models, userSet[id])
+		discovery := providerContextDiscovery(resolver, id, pc)
+		pc.Models = cfgmodel.ApplyContextWindowLayers(id, string(pc.Type), pc.Models, discovery.Windows, cfg.ContextWindows)
 		cfg.Providers.Set(id, pc)
 	}
 

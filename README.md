@@ -774,6 +774,11 @@ rush models state             # what's effective + per-scope breakdown (alias: `
 rush models efforts [model]   # explain reasoning-effort levels and how to set them
 rush models bump <role> up|down  # step a role's effort by one level
 rush models unset [smart|fast|worker|reviewer|both|all] [--global|--local]
+rush models context set <model> <size> [--global|--local]   # override a model's context window
+rush models context show [<model>]                          # effective window and its source
+rush models context unset <model> [--global|--local]        # remove the override
+rush models context refresh <model>                         # fetch and cache the provider-reported window
+rush models context refresh --all-slots                     # refresh all four configured role models
 ```
 
 > **No side effects by default:** `rush models list` reads the on-disk
@@ -1329,6 +1334,28 @@ directory cannot be statted, or the config is owned by a different user,
 Rush refuses to load or reload that workspace configuration. Missing workspace
 config is still allowed; foreign-owned global and project candidates are
 skipped during discovery.
+
+### Setting the context window
+
+Use `rush models context set <model> <size>` to override a model's catalog
+context window (for example `rush models context set glm5_turbo 200k` or
+`1M`); it writes to the global config by default and to the project config
+with `--local`. `<model>` accepts the same atom, model, and
+`provider/model` forms as `rush models use`. Sizes must be positive, at most
+10,000,000 tokens, and no smaller than the model's `default_max_tokens`.
+`rush models context show [<model>]` reports the effective window and its
+source (catalog default, discovered from provider, global override, or
+project override), and `rush models context unset <model>` removes an
+override. `rush models context refresh <model>` asks the configured
+provider for its actual context window and caches it as a discovered
+value, shown with its `fetched_at` timestamp; `--all-slots` refreshes the
+current four role models. Precedence is user override > discovered >
+catalog default. Refresh requires network access and a configured key;
+when the provider reports no window, nothing is invented and the command
+says to use `rush models context set <model> <size>`. `rush models state`
+and `rush ping` show the same effective context window and source. Models
+served through a local CLI provider (claude, codex, gemini, qwen) always
+use the window decided by that CLI; overrides have no effect for them.
 
 ### LSPs
 

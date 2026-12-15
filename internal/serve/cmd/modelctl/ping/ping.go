@@ -53,6 +53,8 @@ as ok because the local CLI injects its own system context).
 Auth/quota errors set status=error with exit code 1.
 Timeouts set status=timeout with exit code 2.
 
+Text output reports the effective context window and source.
+
 --role selects which model slot to ping: smart (the default, same as
 'rush ping') | fast (same as 'rush ping-fast') | worker (the
 optional cheap delegated-work slot) | reviewer (the optional strongest
@@ -444,6 +446,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 		fmt.Printf("peak_hours: %s\n", *peakHoursLabel)
 	}
 	fmt.Printf("status:    %s\n", status)
+	printPingContext(store, modelCfg.Provider, modelCfg.Model)
 	fmt.Printf("latency:   %dms\n", latency)
 	fmt.Printf("response:  %s\n", response)
 	if promptTokens > 0 || completionTokens > 0 {
@@ -674,6 +677,20 @@ func formatPeakHoursStatus(w *config.PeakHoursWindow, now time.Time) string {
 
 func stringPtr(s string) *string {
 	return &s
+}
+
+func printPingContext(store *config.ConfigStore, provider, model string) {
+	fmt.Printf("context:   %s\n", pingContextLine(store, provider, model))
+}
+
+// pingContextLine renders the effective context window using the same
+// resolver and source labels as `rush models context show` and state.
+func pingContextLine(store *config.ConfigStore, provider, model string) string {
+	window, source, _, err := store.ResolveModelContextWindow(provider, model)
+	if err != nil || window <= 0 {
+		return "unknown (no proactive trimming; set it with rush models context set)"
+	}
+	return fmt.Sprintf("%d tokens (%s)", window, config.ContextWindowSourceDetail(source, model))
 }
 
 // resolvePingModel parses --model's value into a config.SelectedModel for

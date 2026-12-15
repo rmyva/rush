@@ -205,6 +205,48 @@ func ValidateCustomRoleSelection(cfg *Config, role CustomRole) error {
 	return cfgmodel.ValidateCustomRoleSelection(cfg, role)
 }
 
+// Context-window override resolution re-exported from cfgmodel.
+const (
+	ContextWindowSourceCatalog    = cfgmodel.ContextWindowSourceCatalog
+	ContextWindowSourceDiscovered = cfgmodel.ContextWindowSourceDiscovered
+	ContextWindowSourceCLI        = cfgmodel.ContextWindowSourceCLI
+	ContextWindowSourceGlobal     = cfgmodel.ContextWindowSourceGlobal
+	ContextWindowSourceLocal      = cfgmodel.ContextWindowSourceLocal
+	MaxContextWindow              = cfgmodel.MaxContextWindow
+)
+
+func ModelContextWindowKey(provider, model string) string {
+	return cfgmodel.ModelContextWindowKey(provider, model)
+}
+
+func ContextWindowFieldPath(provider, model string) string {
+	return cfgmodel.ContextWindowFieldPath(provider, model)
+}
+
+func IsLocalCLIProvider(providerID, providerType string) bool {
+	return cfgmodel.IsLocalCLIProvider(providerID, providerType)
+}
+
+func ResolveContextWindow(providerID, providerType, modelID string, catalogWindow, globalOverride, localOverride int64) (int64, string) {
+	return cfgmodel.ResolveContextWindow(providerID, providerType, modelID, catalogWindow, globalOverride, localOverride)
+}
+
+func ResolveContextWindowLayers(providerID, providerType, modelID string, catalogWindow, discoveredWindow, globalOverride, localOverride int64) (int64, string) {
+	return cfgmodel.ResolveContextWindowLayers(providerID, providerType, modelID, catalogWindow, discoveredWindow, globalOverride, localOverride)
+}
+
+func ContextWindowSourceDetail(source, modelID string) string {
+	return cfgmodel.ContextWindowSourceDetail(source, modelID)
+}
+
+func ValidateContextWindowOverride(window, defaultMaxTokens int64) error {
+	return cfgmodel.ValidateContextWindowOverride(window, defaultMaxTokens)
+}
+
+func ApplyContextWindowOverrides(providerID, providerType string, models []catwalk.Model, overrides map[string]int64) []catwalk.Model {
+	return cfgmodel.ApplyContextWindowOverrides(providerID, providerType, models, overrides)
+}
+
 // Functions re-exported from the envresolve package.
 func IdentityResolver() VariableResolver {
 	return envresolve.IdentityResolver()

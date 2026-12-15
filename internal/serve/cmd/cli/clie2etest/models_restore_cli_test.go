@@ -20,6 +20,10 @@ const restoreGoldenFull = `EFFECTIVE
 │ worker   │ zai      │ glm-4.7-flash │ on     │ —    │ global │ glm4_7_flash-on │                            │
 │ reviewer │ zai      │ glm-5-turbo   │ —      │ —    │ global │ glm5_turbo      │ unset -> thinking on, high │
 ╰──────────┴──────────┴───────────────┴────────┴──────┴────────┴─────────────────┴────────────────────────────╯
+smart: context: 204800 tokens (catalog default)
+fast: context: 200000 tokens (catalog default)
+worker: context: 200000 tokens (catalog default)
+reviewer: context: 200000 tokens (catalog default)
 
 SCOPES
 ╭────────┬──────────┬──────────┬───────────────┬────────┬──────┬─────────────────────┬────────────────────────────╮

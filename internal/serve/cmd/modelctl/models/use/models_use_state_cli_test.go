@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/catwalk/pkg/catwalk"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -216,4 +218,65 @@ func TestModelsState_EndToEnd_FlagsStaleGLM53FlashEffort(t *testing.T) {
 	jsonOut, runErr := runModelsCmd(t, ownerStateCmd, "--json")
 	require.NoError(t, runErr)
 	assert.Contains(t, jsonOut, `"smart_effort_stale":["low","high","max"]`)
+}
+
+func TestModelsState_CatalogContextLines(t *testing.T) {
+	ktavGateOn(t)
+	setupOwnerCommands(t)
+
+	resetModelsUseFlags(t, ownerUseCmd)
+	_, runErr := runModelsCmd(t, ownerUseCmd, "--smart", "glm4_6", "--fast", "glm5_turbo", "--worker", "glm4_7_flash-on", "--reviewer", "glm5_turbo")
+	require.NoError(t, runErr)
+	resetModelsUseFlags(t, ownerUseCmd)
+	_, runErr = runModelsCmd(t, ownerUseCmd, "--local", "--fast", "glm4_7_flash")
+	require.NoError(t, runErr)
+
+	resetOwnerStateFlags(t, ownerStateCmd)
+	out, runErr := runModelsCmd(t, ownerStateCmd)
+	require.NoError(t, runErr)
+	assert.Contains(t, out, "smart: context: 204800 tokens (catalog default)")
+	assert.Contains(t, out, "fast: context: 200000 tokens (catalog default)")
+	assert.Contains(t, out, "worker: context: 200000 tokens (catalog default)")
+	assert.Contains(t, out, "reviewer: context: 200000 tokens (catalog default)")
+}
+
+func TestModelsState_ReportsContextLinesAndJSON(t *testing.T) {
+	ktavGateOn(t)
+	globalPath := setupOwnerCommands(t)
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{
+		"providers": {"opencode-go": {"name": "OpenCode Go", "type": "openai-compat", "base_url": "http://example.invalid", "api_key": "test-key", "discover_models": false, "models": [{"id": "subq-savant-1.4-free", "name": "Subq Savant", "context_window": 128000, "default_max_tokens": 8192}]}},
+		"models": {
+			"smart": {"provider": "opencode-go", "model": "subq-savant-1.4-free"},
+			"fast": {"provider": "opencode-go", "model": "subq-savant-1.4-free"},
+			"worker": {"provider": "opencode-go", "model": "subq-savant-1.4-free"}
+		}
+	}`), 0o644))
+	require.NoError(t, config.PersistConfirmedModels("opencode-go", "http://example.invalid", "test-key", []catwalk.Model{{
+		ID: "subq-savant-1.4-free", Name: "Subq Savant", ContextWindow: 4194304,
+	}}))
+
+	resetOwnerStateFlags(t, ownerStateCmd)
+	out, runErr := runModelsCmd(t, ownerStateCmd)
+	require.NoError(t, runErr)
+	assert.Contains(t, out, "smart: context: 4194304 tokens (discovered from provider)")
+	assert.Contains(t, out, "fast: context: 4194304 tokens (discovered from provider)")
+	assert.Contains(t, out, "worker: context: 4194304 tokens (discovered from provider)")
+	assert.Contains(t, out, "reviewer: context: unknown")
+
+	resetOwnerStateFlags(t, ownerStateCmd)
+	jsonOut, runErr := runModelsCmd(t, ownerStateCmd, "--json")
+	require.NoError(t, runErr)
+	var doc struct {
+		Effective struct {
+			Smart struct {
+				ContextWindow int64  `json:"context_window"`
+				ContextSource string `json:"context_source"`
+			} `json:"smart"`
+			Reviewer any `json:"reviewer"`
+		} `json:"effective"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(jsonOut), &doc))
+	assert.Equal(t, int64(4194304), doc.Effective.Smart.ContextWindow)
+	assert.Equal(t, config.ContextWindowSourceDiscovered, doc.Effective.Smart.ContextSource)
+	assert.Nil(t, doc.Effective.Reviewer)
 }

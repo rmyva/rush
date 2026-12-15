@@ -186,6 +186,18 @@ models bump|--local||bool|false
 models bump|bump <smart|fast|worker|reviewer> <up|down>
 models cache clear|clear [openai-codex|stepfun|zai|all]
 models cache|cache
+models context refresh|--all-slots||bool|false
+models context refresh|--json||bool|false
+models context refresh|refresh [<model>]
+models context set|--global||bool|false
+models context set|--local||bool|false
+models context set|set <model> <size>
+models context show|--json||bool|false
+models context show|show [<model>]
+models context unset|--global||bool|false
+models context unset|--local||bool|false
+models context unset|unset <model>
+models context|context
 models efforts|efforts [model]
 models list|--json||bool|false
 models list|--refresh||bool|false

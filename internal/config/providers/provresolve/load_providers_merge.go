@@ -3,8 +3,16 @@
 package provresolve
 
 import (
+	"encoding/json"
+	"strings"
+	"time"
+
 	"charm.land/catwalk/pkg/catwalk"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	"github.com/PHPCraftdream/rush/internal/config/io/slots"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
+	envresolve "github.com/PHPCraftdream/rush/internal/config/model/envresolve"
+	"github.com/PHPCraftdream/rush/internal/config/providers/catalogsrc"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 )
 
@@ -108,4 +116,81 @@ func MergeProviderModels(configured, live []catwalk.Model) []catwalk.Model {
 		result = append(result, *model)
 	}
 	return result
+}
+
+// ContextDiscovery is the provider-reported context-window layer read from a
+// confirmed-models cache entry.
+type ContextDiscovery struct {
+	Windows   map[string]int64
+	FetchedAt time.Time
+}
+
+// ReadContextDiscovery reads positive provider-reported context windows from
+// the confirmed-models-<provider> cache when its fingerprint matches.
+func ReadContextDiscovery(providerID, endpoint, identity string) ContextDiscovery {
+	if providerID == "" || endpoint == "" || identity == "" {
+		return ContextDiscovery{}
+	}
+	data, err := slots.ReadCacheDocument(datadir.CachePathFor("confirmed-models-" + providerID))
+	if err != nil {
+		return ContextDiscovery{}
+	}
+	var entry catalogsrc.ConfirmedModels
+	if json.Unmarshal(data, &entry) != nil || entry.Fingerprint != catalogsrc.ModelCatalogFingerprint(providerID, endpoint, identity) {
+		return ContextDiscovery{}
+	}
+	windows := make(map[string]int64, len(entry.Models))
+	for _, model := range entry.Models {
+		if model.ContextWindow > 0 {
+			windows[model.ID] = model.ContextWindow
+		}
+	}
+	return ContextDiscovery{Windows: windows, FetchedAt: entry.FetchedAt}
+}
+
+func providerContextDiscovery(resolver envresolve.VariableResolver, providerID string, pc cfgmodel.ProviderConfig) ContextDiscovery {
+	if resolver == nil {
+		return ContextDiscovery{}
+	}
+	// No cache entry, nothing to read: skip resolving key commands again.
+	if !slots.CacheDocumentExists(datadir.CachePathFor("confirmed-models-" + providerID)) {
+		return ContextDiscovery{}
+	}
+	key, keyErr := resolver.ResolveValue(pc.APIKey)
+	endpoint, endpointErr := resolver.ResolveValue(pc.BaseURL)
+	if keyErr != nil || endpointErr != nil || key == "" || strings.TrimSpace(endpoint) == "" {
+		return ContextDiscovery{}
+	}
+	return ReadContextDiscovery(providerID, strings.TrimSpace(endpoint), key)
+}
+
+// ResolveModelContextWindow resolves one model's effective window using the
+// same precedence as config load: overrides, provider discovery, catalog.
+func ResolveModelContextWindow(cfg *cfgmodel.Config, resolver envresolve.VariableResolver, providerID, modelID string, globalOverrides, localOverrides map[string]int64) (int64, string, time.Time) {
+	providerType := ""
+	pc, configured := cfgmodel.ProviderConfig{}, false
+	if cfg != nil && cfg.Providers != nil {
+		pc, configured = cfg.Providers.Get(providerID)
+		if configured {
+			providerType = string(pc.Type)
+		}
+	}
+	baseWindow := int64(0)
+	if cfg != nil && cfg.Providers != nil {
+		if model := cfg.GetModel(providerID, modelID); model != nil {
+			baseWindow = model.ContextWindow
+		}
+	}
+	discovery := ContextDiscovery{}
+	if configured {
+		discovery = providerContextDiscovery(resolver, providerID, pc)
+	}
+	key := cfgmodel.ModelContextWindowKey(providerID, modelID)
+	discoveredWindow := discovery.Windows[modelID]
+	window, source := cfgmodel.ResolveContextWindowLayers(providerID, providerType, modelID, baseWindow, discoveredWindow, globalOverrides[key], localOverrides[key])
+	var fetchedAt time.Time
+	if discoveredWindow > 0 {
+		fetchedAt = discovery.FetchedAt
+	}
+	return window, source, fetchedAt
 }

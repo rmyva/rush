@@ -111,25 +111,37 @@ rush models show
 		reviewerScope := whichScope(localReviewer, globalReviewer)
 
 		if asJSON {
+			effective := map[string]any{}
+			for _, item := range []struct {
+				name string
+				has  bool
+				m    config.SelectedModel
+			}{
+				{"smart", hasSmart, effSmart},
+				{"fast", hasFast, effFast},
+				{"worker", hasWorker, effWorker},
+				{"reviewer", hasReviewer, effReviewer},
+			} {
+				modelJSON, jsonErr := stateEffectiveModelPayload(store, item.has, item.m)
+				if jsonErr != nil {
+					return jsonErr
+				}
+				effective[item.name] = modelJSON
+			}
+			effective["smart_scope"] = smartScope
+			effective["fast_scope"] = fastScope
+			effective["worker_scope"] = workerScope
+			effective["reviewer_scope"] = reviewerScope
+			effective["smart_effort_default"] = nilOrEffortDefault(hasSmart, effSmart)
+			effective["fast_effort_default"] = nilOrEffortDefault(hasFast, effFast)
+			effective["worker_effort_default"] = nilOrEffortDefault(hasWorker, effWorker)
+			effective["reviewer_effort_default"] = nilOrEffortDefault(hasReviewer, effReviewer)
+			effective["smart_effort_stale"] = nilOrStaleEffort(hasSmart, effSmart)
+			effective["fast_effort_stale"] = nilOrStaleEffort(hasFast, effFast)
+			effective["worker_effort_stale"] = nilOrStaleEffort(hasWorker, effWorker)
+			effective["reviewer_effort_stale"] = nilOrStaleEffort(hasReviewer, effReviewer)
 			payload := map[string]any{
-				"effective": map[string]any{
-					"smart":                   nilOrModel(hasSmart, effSmart),
-					"fast":                    nilOrModel(hasFast, effFast),
-					"worker":                  nilOrModel(hasWorker, effWorker),
-					"reviewer":                nilOrModel(hasReviewer, effReviewer),
-					"smart_scope":             smartScope,
-					"fast_scope":              fastScope,
-					"worker_scope":            workerScope,
-					"reviewer_scope":          reviewerScope,
-					"smart_effort_default":    nilOrEffortDefault(hasSmart, effSmart),
-					"fast_effort_default":     nilOrEffortDefault(hasFast, effFast),
-					"worker_effort_default":   nilOrEffortDefault(hasWorker, effWorker),
-					"reviewer_effort_default": nilOrEffortDefault(hasReviewer, effReviewer),
-					"smart_effort_stale":      nilOrStaleEffort(hasSmart, effSmart),
-					"fast_effort_stale":       nilOrStaleEffort(hasFast, effFast),
-					"worker_effort_stale":     nilOrStaleEffort(hasWorker, effWorker),
-					"reviewer_effort_stale":   nilOrStaleEffort(hasReviewer, effReviewer),
-				},
+				"effective": effective,
 				"global": map[string]any{
 					"smart":    globalSmart,
 					"fast":     globalFast,
@@ -163,6 +175,13 @@ rush models show
 		printEffectiveRow(tw, "reviewer", hasReviewer, effReviewer, textScope(reviewerScope, hasReviewer))
 		appendEffectiveCustomRoleRows(tw, effectiveRoleViews)
 		tw.flush()
+		printEffectiveContextLine(store, "smart", hasSmart, effSmart)
+		printEffectiveContextLine(store, "fast", hasFast, effFast)
+		printEffectiveContextLine(store, "worker", hasWorker, effWorker)
+		printEffectiveContextLine(store, "reviewer", hasReviewer, effReviewer)
+		for _, view := range effectiveRoleViews {
+			printEffectiveContextLine(store, view.Name, true, view.Role.SelectedModel)
+		}
 		fmt.Println()
 		fmt.Println("SCOPES")
 		tw = newStateTable("SCOPE", "ROLE", "PROVIDER", "MODEL", "EFFORT", "TIER", "STATUS", "NOTE")
@@ -217,11 +236,32 @@ func textScope(scope string, has bool) string {
 	return scope
 }
 
-func nilOrModel(has bool, m config.SelectedModel) any {
+type stateEffectiveModelJSON struct {
+	config.SelectedModel
+	ContextWindow int64  `json:"context_window"`
+	ContextSource string `json:"context_source"`
+}
+
+func stateEffectiveModelPayload(store *config.ConfigStore, has bool, m config.SelectedModel) (any, error) {
 	if !has {
-		return nil
+		return nil, nil
 	}
-	return m
+	window, source, _, err := store.ResolveModelContextWindow(m.Provider, m.Model)
+	if err != nil {
+		return nil, err
+	}
+	return stateEffectiveModelJSON{SelectedModel: m, ContextWindow: window, ContextSource: source}, nil
+}
+
+func printEffectiveContextLine(store *config.ConfigStore, role string, has bool, m config.SelectedModel) {
+	line := "context: unknown"
+	if has {
+		window, source, _, err := store.ResolveModelContextWindow(m.Provider, m.Model)
+		if err == nil && window > 0 {
+			line = fmt.Sprintf("context: %d tokens (%s)", window, config.ContextWindowSourceDetail(source, m.Model))
+		}
+	}
+	fmt.Printf("%s: %s\n", role, line)
 }
 
 // nilOrEffortDefault is the JSON counterpart of effortEffectiveNote: null

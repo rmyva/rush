@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	modelctx "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/ctx"
 	modelopts "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/opts"
 	modeluse "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/use"
 	"github.com/mattn/go-isatty"
@@ -47,6 +48,18 @@ provider-specific). See ` + "`rush models efforts --help`" + ` for the two synta
 that set it, the per-provider semantics (e.g. Z.AI collapses low/medium/high
 into one wire value), and per-model command examples.
 
+A model's context window can be overridden independently of its catalog
+metadata: ` + "`rush models context set <model> <size>`" + ` persists an
+override (global by default, ` + "`--local`" + ` for the project),
+` + "`rush models context show [<model>]`" + ` reports the effective window and its
+source for one model or the four role slots, and
+` + "`rush models context unset <model>`" + ` removes it. ` + "`rush models context refresh <model>`" + `
+or ` + "`--all-slots`" + ` asks the configured provider for its reported window and
+caches it separately from overrides (effective precedence: user override >
+discovered > catalog default). ` + "`rush models state`" + ` reports each role's
+effective context window and source. Local CLI models (claude, codex,
+gemini, qwen) always use the window decided by that CLI.
+
 Superseded model families are hidden from this list and the WebUI picker:
 openai-codex shows gpt-6 and newer (gpt-5.x, o3 and codex-mini are hidden),
 and glm models below 5.3 are hidden for every provider (glm-5.3 and newer
@@ -60,7 +73,13 @@ and restart the WebUI to refresh a running server's in-memory list.`,
 rush models
 
 # Search models
-rush models gpt5`,
+rush models gpt5
+
+# Override a model's context window globally (or --local for this project)
+rush models context set glm5_turbo 200k
+rush models context show glm5_turbo
+rush models context unset glm5_turbo
+rush models context refresh glm5_turbo`,
 	Args: cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, _, _, err := cmdkit.InitCommandConfig(cmd)
@@ -136,6 +155,7 @@ func modelsTemplateInit() {
 
 	modelsCmd.AddCommand(modeluse.NewBumpCmd())
 	modelsCmd.AddCommand(modeluse.NewCacheCmd())
+	modelsCmd.AddCommand(modelctx.NewContextCmd())
 	modelsCmd.AddCommand(modelopts.NewEffortsCmd())
 	modelsCmd.AddCommand(modelopts.NewListCmd())
 	modelsCmd.AddCommand(modelopts.NewPresetCmd())

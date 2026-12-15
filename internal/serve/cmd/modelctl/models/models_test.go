@@ -43,6 +43,23 @@ func TestModelsHelp_CrossReferencesEfforts(t *testing.T) {
 	assert.Contains(t, NewModelsCmd().Long, "rush models efforts --help")
 }
 
+func TestModelsContextCmd_RegisteredAndDocumented(t *testing.T) {
+	cmd := NewModelsCmd()
+	found := false
+	for _, sub := range cmd.Commands() {
+		if sub.Name() == "context" {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "models context must be registered under rush models")
+	assert.Contains(t, cmd.Long, "rush models context set")
+	assert.Contains(t, cmd.Long, "rush models context show")
+	assert.Contains(t, cmd.Long, "rush models context unset")
+	assert.Contains(t, cmd.Long, "rush models context refresh")
+	assert.Contains(t, cmd.Long, "rush models state")
+}
+
 // TestModelsUnset_RegisteredAsSubcommand sanity-checks that init() registered
 // the new command under `rush models`.
 func TestModelsUnset_RegisteredAsSubcommand(t *testing.T) {

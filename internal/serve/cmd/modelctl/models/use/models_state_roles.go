@@ -142,6 +142,12 @@ func rolesJSONPayload(store *config.ConfigStore) (any, error) {
 	for _, view := range views {
 		entry := roleJSONEntry(view.Role)
 		entry["scope"] = view.Source
+		window, source, _, err := store.ResolveModelContextWindow(view.Role.Provider, view.Role.Model)
+		if err != nil {
+			return nil, err
+		}
+		entry["context_window"] = window
+		entry["context_source"] = source
 		effective[view.Name] = entry
 	}
 	for name, role := range globalRoles {

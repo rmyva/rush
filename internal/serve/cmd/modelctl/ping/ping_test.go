@@ -2,9 +2,12 @@ package ping
 
 import (
 	"encoding/json"
+	"io"
+	"os"
 	"testing"
 	"time"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/spf13/cobra"
@@ -45,6 +48,12 @@ func TestPingCmd_DefaultTimeout(t *testing.T) {
 	duration, err := time.ParseDuration(flag.DefValue)
 	require.NoError(t, err)
 	require.Equal(t, time.Minute, duration)
+}
+
+func TestPingCmd_HelpDocumentsContextLine(t *testing.T) {
+	t.Parallel()
+	cmd := NewPingCmd()
+	require.Contains(t, cmd.Long, "Text output reports the effective context window and source.")
 }
 
 func TestPingFastCmd_Exists(t *testing.T) {
@@ -405,4 +414,38 @@ func TestPingUserPromptCarriesInstruction(t *testing.T) {
 	require.NotEqual(t, "ping", got)
 	require.Contains(t, got, "reply with exactly the word OK")
 	require.Equal(t, "custom", pingUserPrompt("custom"))
+}
+
+func TestPingContextLine_Print(t *testing.T) {
+	cfg := &config.Config{
+		Options: &config.Options{},
+		Providers: csync.NewMapFrom(map[string]config.ProviderConfig{
+			"p": {ID: "p", Type: "openai-compat", Models: []catwalk.Model{{ID: "m", ContextWindow: 200000}}},
+		}),
+	}
+	store := config.NewTestStoreWithResolver(cfg, config.IdentityResolver())
+	oldStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = writer
+	printPingContext(store, "p", "m")
+	require.NoError(t, writer.Close())
+	os.Stdout = oldStdout
+	output, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	require.Equal(t, "context:   200000 tokens (catalog default)\n", string(output))
+}
+
+func TestPingContextLine_ResolvedAndUnknown(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Options: &config.Options{},
+		Providers: csync.NewMapFrom(map[string]config.ProviderConfig{
+			"p": {ID: "p", Type: "openai-compat", Models: []catwalk.Model{{ID: "m", ContextWindow: 200000}}},
+		}),
+	}
+	store := config.NewTestStoreWithResolver(cfg, config.IdentityResolver())
+	require.Equal(t, "200000 tokens (catalog default)", pingContextLine(store, "p", "m"))
+	require.Equal(t, "unknown (no proactive trimming; set it with rush models context set)", pingContextLine(store, "p", "missing"))
 }
