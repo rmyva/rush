@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -90,6 +91,14 @@ func processCreationTime(pid int) (uint64, bool) {
 		return 0, false
 	}
 	return uint64(creation.HighDateTime)<<32 | uint64(creation.LowDateTime), true
+}
+
+func processStartKey(pid int) (string, bool) {
+	creation, ok := processCreationTime(pid)
+	if !ok {
+		return "", false
+	}
+	return strconv.FormatUint(creation, 10), true
 }
 
 func processIOValue(h windows.Handle) uint64 {

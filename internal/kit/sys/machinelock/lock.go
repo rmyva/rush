@@ -19,8 +19,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
+// pollInterval is a variable so tests can shorten the acquisition poll.
+var pollInterval = 150 * time.Millisecond
+
 const (
-	pollInterval      = 150 * time.Millisecond
 	removeRetryWindow = 2 * time.Second
 	removeRetryStep   = 10 * time.Millisecond
 )
@@ -44,6 +46,7 @@ type Record struct {
 	StartedAt   time.Time `json:"started_at"`
 	Checkout    string    `json:"checkout"`
 	Token       string    `json:"token"`
+	StartKey    string    `json:"start_key,omitempty"`
 	Stuck       bool      `json:"stuck,omitempty"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 	Quarantined bool      `json:"quarantined,omitempty"`
@@ -51,9 +54,10 @@ type Record struct {
 
 // Waiter describes a process waiting for a named lock.
 type Waiter struct {
-	PID     int       `json:"pid"`
-	Since   time.Time `json:"since"`
-	Command string    `json:"command"`
+	PID      int       `json:"pid"`
+	Since    time.Time `json:"since"`
+	Command  string    `json:"command"`
+	StartKey string    `json:"start_key,omitempty"`
 }
 
 // Entry is a lock and its current holder and waiters.
@@ -89,7 +93,8 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 	}
 	waitDir := filepath.Join(base, "waiters")
 	now := time.Now()
-	waiter := Waiter{PID: os.Getpid(), Since: now, Command: record.Command}
+	startKey, _ := processStartKey(os.Getpid())
+	waiter := Waiter{PID: os.Getpid(), Since: now, Command: record.Command, StartKey: startKey}
 	wpath := filepath.Join(waitDir, fmt.Sprintf("%020d-%010d-%d.json", now.UnixNano(), os.Getpid(), time.Now().UnixNano()))
 	if err := writeJSONExclusive(wpath, waiter); err != nil {
 		return nil, err
@@ -109,7 +114,7 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 			return nil, err
 		}
 		if first == wpath {
-			record.PID, record.StartedAt = os.Getpid(), time.Now()
+			record.PID, record.StartedAt, record.StartKey = os.Getpid(), time.Now(), startKey
 			if record.Token == "" {
 				record.Token = fmt.Sprintf("%d-%d", record.PID, time.Now().UnixNano())
 			}
@@ -123,7 +128,7 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 				return nil, err
 			}
 			var held Record
-			if readJSON(lockPath, &held) == nil && !processAlive(held.PID) {
+			if readJSON(lockPath, &held) == nil && !recordAlive(held.PID, held.StartKey) {
 				_ = os.Remove(lockPath)
 			}
 		}
@@ -172,7 +177,7 @@ func (h *Handle) Release() error {
 	if r.Token != h.token {
 		return nil
 	}
-	if r.Stuck && (r.Quarantined || processAlive(r.PID)) {
+	if r.Stuck && (r.Quarantined || recordAlive(r.PID, r.StartKey)) {
 		return nil
 	}
 	return removeRetry(h.path)
@@ -213,20 +218,20 @@ func List() ([]Entry, error) {
 		var e Entry
 		e.Name = d.Name()
 		holderPath := filepath.Join(root, d.Name(), "holder.json")
-		if readJSON(holderPath, &e.Holder) != nil || (e.Holder != nil && !processAlive(e.Holder.PID)) {
+		if readJSON(holderPath, &e.Holder) != nil || (e.Holder != nil && !recordAlive(e.Holder.PID, e.Holder.StartKey)) {
 			e.Holder = nil
 		}
 		files, _ := os.ReadDir(filepath.Join(root, d.Name(), "quarantine"))
 		for _, f := range files {
 			var r Record
-			if readJSON(filepath.Join(root, d.Name(), "quarantine", f.Name()), &r) == nil && processAlive(r.PID) {
+			if readJSON(filepath.Join(root, d.Name(), "quarantine", f.Name()), &r) == nil && recordAlive(r.PID, r.StartKey) {
 				e.Quarantined = append(e.Quarantined, r)
 			}
 		}
 		files, _ = os.ReadDir(filepath.Join(root, d.Name(), "waiters"))
 		for _, f := range files {
 			var w Waiter
-			if readJSON(filepath.Join(root, d.Name(), "waiters", f.Name()), &w) == nil && (w.PID <= 0 || processAlive(w.PID)) {
+			if readJSON(filepath.Join(root, d.Name(), "waiters", f.Name()), &w) == nil && (w.PID <= 0 || recordAlive(w.PID, w.StartKey)) {
 				e.Waiters = append(e.Waiters, w)
 			}
 		}
@@ -282,7 +287,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	if err := cmd.Start(); err != nil {
 		return 1, err
 	}
-	_ = updateRecord(h, func(r *Record) { r.PID = cmd.Process.Pid })
+	_ = updateRecord(h, func(r *Record) { recordChildPID(r, cmd.Process.Pid) })
 	started := time.Now()
 	result := make(chan error, 1)
 	go func() { result <- cmd.Wait() }()
@@ -408,7 +413,7 @@ func firstWaiter(dir string) (string, error) {
 		// would block every later waiter forever. An unreadable or half-written
 		// record is treated as alive.
 		var w Waiter
-		if readJSON(path, &w) == nil && w.PID > 0 && !processAlive(w.PID) {
+		if readJSON(path, &w) == nil && w.PID > 0 && !recordAlive(w.PID, w.StartKey) {
 			_ = os.Remove(path)
 			continue
 		}
@@ -462,6 +467,41 @@ func terminateProcess(cmd *exec.Cmd, grace time.Duration, forceSafe bool, stderr
 	} else {
 		fmt.Fprintln(stderr, "Force-kill skipped: command class is not declared --force-safe.")
 	}
+}
+
+// Seams so tests can fake an unreadable start key.
+var (
+	startKeyOf    = processStartKey
+	childStartKey = processStartKey
+)
+
+// recordChildPID retargets a holder record at the supervised child process,
+// clearing the caller's start key first so a stale key never survives on the
+// child's PID if the child's start time cannot be read.
+func recordChildPID(r *Record, pid int) {
+	r.PID = pid
+	r.StartKey = ""
+	if key, ok := childStartKey(pid); ok {
+		r.StartKey = key
+	}
+}
+
+// recordAlive reports whether a record's holder process is still the one
+// that wrote the record: alive, and when the record carries a start key, the
+// same process start. An empty key is a legacy record; an unreadable start
+// key for a live process is treated as alive.
+func recordAlive(pid int, key string) bool {
+	if !processAlive(pid) {
+		return false
+	}
+	if key == "" {
+		return true
+	}
+	got, ok := startKeyOf(pid)
+	if !ok {
+		return true
+	}
+	return got == key
 }
 
 // lockDirPathForTest exposes no additional public surface.

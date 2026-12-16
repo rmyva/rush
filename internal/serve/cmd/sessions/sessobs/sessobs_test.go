@@ -9,7 +9,6 @@ import (
 	"context"
 	"database/sql"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -218,7 +218,7 @@ func collidingFixture(t *testing.T) (mainCheckout, linkedWorktree, explicitDir, 
 
 	root := t.TempDir()
 	git := func(args ...string) string {
-		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd := platform.Command(context.Background(), "git", args...)
 		cmd.Dir = root
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "git %v failed: %s", args, out)

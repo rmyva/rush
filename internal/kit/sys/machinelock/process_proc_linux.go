@@ -155,3 +155,23 @@ func treeCounterSampleFrom(root string, pid int, psOutput []byte) (uint64, []int
 	total := procTreeCounter(root, pids)
 	return total, pids, len(pids) > 0
 }
+
+// processStartKey returns /proc/<pid>/stat field 22 (starttime, in clock
+// ticks since boot). The comm field may contain spaces and parentheses, so
+// everything after the LAST ')' is the fixed remainder; starttime is field
+// 22 of the whole line, i.e. index 19 of the remainder (state is field 3).
+func processStartKey(pid int) (string, bool) {
+	b, err := os.ReadFile(statPath(procRoot, pid))
+	if err != nil {
+		return "", false
+	}
+	i := strings.LastIndexByte(string(b), ')')
+	if i < 0 {
+		return "", false
+	}
+	fields := strings.Fields(string(b)[i+1:])
+	if len(fields) < 20 {
+		return "", false
+	}
+	return fields[19], true
+}

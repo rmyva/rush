@@ -211,3 +211,20 @@ func TestLockProgressVersusCPUSample(t *testing.T) {
 		t.Errorf("cpu sample = %d, want %d (whole seconds)", cpuBefore, want)
 	}
 }
+
+func TestProcessStartKeyProcStat(t *testing.T) {
+	root := t.TempDir()
+	// comm with spaces and parentheses; starttime is field 22 (remainder
+	// index 19 after the LAST ')').
+	writeFixture(t, root, 77, "77 (tail -f (x) y) S 1 77 77 0 -1 4194560 1 0 0 0 3 4 0 0 20 0 1 0 987654321 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n", "")
+	orig := procRoot
+	procRoot = root
+	t.Cleanup(func() { procRoot = orig })
+	key, ok := processStartKey(77)
+	if !ok {
+		t.Fatal("processStartKey failed for a well-formed fixture stat")
+	}
+	if key != "987654321" {
+		t.Errorf("processStartKey = %q, want 987654321", key)
+	}
+}

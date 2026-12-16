@@ -4,6 +4,7 @@ package machinelock
 
 import (
 	"context"
+	"os"
 	"strconv"
 	"strings"
 
@@ -41,4 +42,20 @@ func treeCounterSample(pid int) (uint64, []int, bool) {
 		}
 	}
 	return total, pids, len(pids) > 0
+}
+
+// processStartKey returns the process start time from portable ps. The
+// whole "lstart" line (day, month, time, year) is the identity; an
+// unreadable or empty start time is reported as not ok. lstart is local
+// time, so the call pins TZ and the locale: every caller must see the same
+// text for the same process.
+func processStartKey(pid int) (string, bool) {
+	cmd := platform.Command(context.Background(), "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	key := strings.TrimSpace(string(out))
+	return key, key != ""
 }
