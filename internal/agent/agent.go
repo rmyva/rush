@@ -608,6 +608,10 @@ func (a *sessionAgent) getSessionMessages(ctx context.Context, session coresessi
 	return (sessionprompt.PromptComponent{Messages: a.messages}).GetSessionMessages(ctx, session)
 }
 
+func (a *sessionAgent) persistTodoSnapshot(ctx context.Context, session coresession.Session) {
+	(sessionprompt.PromptComponent{Messages: a.messages, IsSubAgent: a.isSubAgent}).PersistTodoSnapshot(ctx, session)
+}
+
 func (a *sessionAgent) convertToToolResult(result fantasy.ToolResultContent) message.ToolResult {
 	return (sessionprompt.PromptComponent{}).ConvertToToolResult(result)
 }

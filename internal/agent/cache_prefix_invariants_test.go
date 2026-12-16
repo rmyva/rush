@@ -63,7 +63,7 @@ func TestCachePrefix_ContextBuildDeterministicDedupeAndRefresh(t *testing.T) {
 	require.Equal(t, updatedWant, build(paths), "a fresh Build must render changed file content")
 }
 
-func TestCachePrefix_TodoChangesOnlyAppendReminder(t *testing.T) {
+func TestCachePrefix_TodoChangesNeverTouchPreparedHistory(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
 	env := testEnv(t)
 	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
@@ -87,18 +87,12 @@ func TestCachePrefix_TodoChangesOnlyAppendReminder(t *testing.T) {
 
 	first, _ := sa.preparePrompt(msgs, []session.Todo{{Content: "compile fixture", Status: session.TodoStatusInProgress}}, "")
 	changed, _ := sa.preparePrompt(msgs, []session.Todo{{Content: "review fixture", Status: session.TodoStatusPending}}, "")
-	require.Len(t, first, 3)
-	require.Len(t, changed, len(first))
-	require.Equal(t, first[:len(first)-1], changed[:len(changed)-1], "todo mutations must leave every history message byte-for-byte unchanged")
+	// #450: the todo reminder is a persisted snapshot row, never a transient
+	// tail message, so the prepared history cannot depend on the todo list.
+	require.Len(t, first, 2)
+	require.Equal(t, first, changed, "todo mutations must leave the prepared history byte-for-byte unchanged")
 	require.Equal(t, "preserve the original request exactly", first[0].Content[0].(fantasy.TextPart).Text)
 	require.Equal(t, "preserve the original response exactly", first[1].Content[0].(fantasy.TextPart).Text)
-	firstReminder := first[len(first)-1].Content[0].(fantasy.TextPart).Text
-	changedReminder := changed[len(changed)-1].Content[0].(fantasy.TextPart).Text
-	require.Contains(t, firstReminder, "compile fixture")
-	require.NotContains(t, firstReminder, "review fixture")
-	require.Contains(t, changedReminder, "review fixture")
-	require.NotContains(t, changedReminder, "compile fixture")
-	require.NotEqual(t, firstReminder, changedReminder)
 }
 
 func TestCachePrefix_ToolOrderStableAndMarkerPreservesPinnedSlices(t *testing.T) {

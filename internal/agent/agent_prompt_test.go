@@ -196,7 +196,7 @@ func TestPreparePrompt_ReminderPosition(t *testing.T) {
 		return false
 	}
 
-	t.Run("empty todos - reminder is last, not first", func(t *testing.T) {
+	t.Run("empty todos - no transient reminder at all (#450)", func(t *testing.T) {
 		env := testEnv(t)
 		sa := testSessionAgent(env, nil, nil, "test prompt")
 		agent := sa.(*sessionAgent)
@@ -208,18 +208,15 @@ func TestPreparePrompt_ReminderPosition(t *testing.T) {
 		history, _ := agent.preparePrompt(msgs, nil, "")
 
 		require.NotEmpty(t, history)
-		require.False(t, hasReminder(history[0]), "reminder must not be the first message in history")
-		last := history[len(history)-1]
-		require.True(t, hasReminder(last), "reminder must be the last message in history")
-		require.Contains(t, last.Content[0].(fantasy.TextPart).Text, "todo list is currently empty")
-
-		// Every message derived from msgs must come strictly before the reminder.
-		for _, m := range history[:len(history)-1] {
-			require.False(t, hasReminder(m), "only the last message should carry the reminder")
+		// #450 TODOAPPEND: the transient reminder append is GONE. The todo
+		// reminder the provider sees is a persisted turn-start snapshot row,
+		// never a synthesized tail copy.
+		for _, m := range history {
+			require.False(t, hasReminder(m), "no transient todo reminder may be appended")
 		}
 	})
 
-	t.Run("non-empty todos - reminder is last, not first", func(t *testing.T) {
+	t.Run("non-empty todos - no transient reminder at all (#450)", func(t *testing.T) {
 		env := testEnv(t)
 		sa := testSessionAgent(env, nil, nil, "test prompt")
 		agent := sa.(*sessionAgent)
@@ -234,11 +231,9 @@ func TestPreparePrompt_ReminderPosition(t *testing.T) {
 		history, _ := agent.preparePrompt(msgs, todos, "")
 
 		require.NotEmpty(t, history)
-		require.False(t, hasReminder(history[0]), "reminder must not be the first message in history")
-		last := history[len(history)-1]
-		require.True(t, hasReminder(last), "reminder must be the last message in history")
-		require.Contains(t, last.Content[0].(fantasy.TextPart).Text, "CURRENT todo list")
-		require.Contains(t, last.Content[0].(fantasy.TextPart).Text, "write tests")
+		for _, m := range history {
+			require.False(t, hasReminder(m), "no transient todo reminder may be appended")
+		}
 	})
 
 	t.Run("sub-agent - no reminder appended at all", func(t *testing.T) {

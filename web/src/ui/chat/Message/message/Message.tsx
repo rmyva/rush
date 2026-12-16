@@ -230,7 +230,11 @@ export class Message extends AntiHookComponent<MessageProps, IMessageState> {
 
     if (message.Hidden) return null;
     if (message.IsSummaryMessage) return <SummaryMessage message={message} />;
-    if (message.BackgroundJobNotice || isAsyncCompletionNotice(message)) {
+    if (
+      message.BackgroundJobNotice ||
+      isAsyncCompletionNotice(message) ||
+      (message.Role === "user" && message.NoticeKind === "todo_snapshot")
+    ) {
       return <BackgroundJobNotice message={message} />;
     }
 

@@ -199,6 +199,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		}
 		return nil, SessionAgentCall{}, false, fmt.Errorf("failed to get session: %w", err)
 	}
+	// #450 TODOAPPEND: snapshot BEFORE the notice pull and the prompt row, so
+	// DB order matches provider order (snapshot < notices < prompt).
+	a.persistTodoSnapshot(preambleCtx, currentSession)
 
 	if state := call.Recovery; state != nil {
 		if call.RecoverySpentTokens > state.Spent.Load() {
@@ -232,7 +235,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// turn (not just Drain): a plain user turn that happens to start right
 	// after a background job finished picks the notice up here too. Never
 	// fails the turn (pullPendingNotices logs and skips per-row).
-	pulledAtStart := a.pullPendingNotices(preambleCtx, call.SessionID)
+	a.pullPendingNotices(preambleCtx, call.SessionID)
 	if att != nil {
 		// Doc sec.3.4 / attempts design 1.5: the visible debt is read AFTER
 		// this Drain's own pull (a row pulled by an earlier failed attempt
@@ -594,10 +597,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// so the provider still has a well-formed prompt to react to. Never
 	// creates a DB row; history/msgs above are untouched.
 	if call.IsDrain && call.Prompt == "" {
-		// With no prompt of its own, the Drain reacts to the notices its
-		// turn-start pull just appended; keep them as the final user
-		// message(s) instead of preparePrompt's trailing todo reminder.
-		history = drainctl.ReminderBeforeTail(history, len(pulledAtStart))
 		last := len(history) - 1
 		if last < 0 || (history[last].Role != fantasy.MessageRoleUser && history[last].Role != fantasy.MessageRoleTool) {
 			nudge := "Continue based on the notice(s) above."
@@ -727,7 +726,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 			stallRetryHistory, stallRetryFiles = a.preparePrompt(persisted, currentSession.Todos, smartModel.Model.Provider(), call.Attachments...)
 			stallRetryReady = true
 			if call.IsDrain && call.Prompt == "" {
-				stallRetryHistory = drainctl.ReminderBeforeTail(stallRetryHistory, len(pulledAtStart))
 				last := len(stallRetryHistory) - 1
 				if last < 0 || (stallRetryHistory[last].Role != fantasy.MessageRoleUser && stallRetryHistory[last].Role != fantasy.MessageRoleTool) {
 					nudge := "Continue based on the notice(s) above."

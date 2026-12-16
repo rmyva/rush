@@ -44,6 +44,13 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		c.Reply(msg.ID, wire.EventError, nil, "can only rerun user messages")
 		return
 	}
+	// #450 TODOAPPEND: turn-start todo snapshots are user-role notice rows,
+	// never operator prompts -- rerunning one would delete the real tail and
+	// re-issue a <system_reminder> as a prompt. Refuse like non-user rows.
+	if targetMsg.NoticeKind != "" {
+		c.Reply(msg.ID, wire.EventError, nil, "can only rerun operator prompts, not notice rows")
+		return
+	}
 
 	text := targetMsg.Content().Text
 	if text == "" {

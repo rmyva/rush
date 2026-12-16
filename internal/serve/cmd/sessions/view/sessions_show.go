@@ -171,6 +171,12 @@ func sessionsShowCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	if msgErr == nil {
 		for _, msg := range messages {
 			if msg.Role == message.User {
+				// #450 TODOAPPEND: turn-start todo snapshots are user-role
+				// notice rows, not the operator's prompt -- never title the
+				// session's purpose after one.
+				if msg.NoticeKind != "" {
+					continue
+				}
 				for _, part := range msg.Parts {
 					if tc, ok := part.(message.TextContent); ok && tc.Text != "" {
 						purpose = cliout.Truncate(tc.Text, 120)

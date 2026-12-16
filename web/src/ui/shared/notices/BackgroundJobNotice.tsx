@@ -62,6 +62,11 @@ function noticeKindLabel(kind: string | undefined): INoticeChip {
         icon: "⏰", label: "wake failed",
         title: "wake delivery failed — injected by rush, not typed by you",
       };
+    case "todo_snapshot":
+      return {
+        icon: "📋", label: "todo snapshot",
+        title: "turn-start todo list snapshot — injected by rush, not typed by you",
+      };
     default:
       return {
         icon: "⚙", label: "background job",

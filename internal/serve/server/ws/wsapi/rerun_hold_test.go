@@ -8,15 +8,17 @@ package wsapi
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/stretchr/testify/require"
+
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/message"
-	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -226,4 +228,43 @@ func TestRerun_DetachedBatchStopDoesNotBlockTheHandler(t *testing.T) {
 	require.Len(t, batchVoided, 1, "the stop carries the voided incarnation")
 	_, _, owned := coord.counters()
 	require.False(t, owned, "the reservation is released while the stop is still running")
+}
+
+// TestRerun_RefusesTodoSnapshotRow pins the #450 TODOAPPEND web contract: a
+// turn-start todo snapshot is a user-role NOTICE row, never an operator
+// prompt, so rerunning it must be refused like a non-user row -- not delete
+// the real tail and re-issue a <system_reminder> as a prompt.
+//
+// Mutant "treat snapshot as last user prompt"/rerun-accepts-snapshot
+// (remove the NoticeKind != "" guard in handleRerunMessage): the refusal
+// assertion below fails -- the handler proceeds to truncate and recreate.
+func TestRerun_RefusesTodoSnapshotRow(t *testing.T) {
+	f := newRerunHandlerFx(t, "rerun-todo-snapshot")
+	ctx := context.Background()
+	snap, err := f.a.Messages.Create(ctx, f.sessionID, message.CreateMessageParams{
+		Role:       message.User,
+		NoticeKind: "todo_snapshot",
+		Parts:      []message.ContentPart{message.TextContent{Text: "<system_reminder>snapshot</system_reminder>"}},
+	})
+	require.NoError(t, err)
+
+	client := newClient(newHub(), nil)
+	client.ResizeSendChan(10)
+	payload, err := json.Marshal(RerunMessagePayload{MessageID: snap.ID})
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleRerunMessage(ctx, f.a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
+	}()
+	<-done
+
+	reply := decodeReply(t, client)
+	require.Equal(t, EventError, reply.Type, "rerunning a todo_snapshot row must be refused")
+
+	// The session is untouched: the real target and tail rows still exist.
+	_, err = f.a.Messages.Get(ctx, f.target.ID)
+	require.NoError(t, err, "refusal must not delete the real tail")
+	_, err = f.a.Messages.Get(ctx, f.tail.ID)
+	require.NoError(t, err)
 }

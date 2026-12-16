@@ -735,7 +735,10 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 			Hidden:              m.Hidden,
 			AutoResumed:         m.AutoResumed,
 			BackgroundJobNotice: m.BackgroundJobNotice,
-			Origin:              m.Origin,
+			// #450 TODOAPPEND: carry NoticeKind verbatim so turn-start todo
+			// snapshots stay notices (not operator prompts) in the fork.
+			NoticeKind: m.NoticeKind,
+			Origin:     m.Origin,
 		}); err != nil {
 			return Session{}, 0, fmt.Errorf("copy message into fork: %w", err)
 		}

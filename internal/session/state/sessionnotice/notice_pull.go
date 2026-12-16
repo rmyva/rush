@@ -47,6 +47,12 @@ const (
 	// wake_failed it describes an outcome, so Rerun voids it instead of
 	// re-pending it.
 	NoticeKindReactionChain = "reaction_chain"
+	// NoticeKindTodoSnapshot tags the turn-start todo snapshot (#450
+	// TODOAPPEND): a user-role row carrying the same <system_reminder> todo
+	// text preparePrompt would otherwise append transiently. Persisting it
+	// keeps provider-bound history append-only; session commands that read
+	// user messages must treat these rows as notices, not prompts.
+	NoticeKindTodoSnapshot = "todo_snapshot"
 )
 
 // JobNoticeRow is what a pulled work row hands its caller's build callback:

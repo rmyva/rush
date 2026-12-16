@@ -582,8 +582,11 @@ func TestReleaseGate_9_DoubleFailureNoDuplicate(t *testing.T) {
 	// returns, don't guess from reading agent.go alone — the call ordering
 	// depends on runtime state, not just source order).
 	mockMessages := &mockMessageService{
-		inner:               env.messages,
-		failAfterCalls:      2,
+		inner: env.messages,
+		// 3 since #450: the turn-start todo snapshot reads the history first
+		// (one List), so the user-message Create is call 2 and the failing
+		// call right after it is call 3.
+		failAfterCalls:      3,
 		failWith:            fmt.Errorf("simulated DB failure in error-handling path"),
 		userMessageTracking: true,
 	}
