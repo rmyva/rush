@@ -244,9 +244,12 @@ func noFKViolations(t *testing.T, conn *sql.DB) {
 func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 	t.Helper()
 	storePath := storepath.StoreV1Path(dir)
-	// Fixture set: every migration EXCEPT the receipts and PARK side-table
-	// ones, copied verbatim so the migrater applies the exact frozen SQL and
-	// the production open under test really installs both tables.
+	// Fixture set: every migration EXCEPT the receipts, PARK, ROUTE and
+	// ADOPT ones, copied verbatim so the migrater applies the exact frozen
+	// SQL and the production open under test really installs all of them.
+	// ADOPT (#293) must stay excluded too: this fixture must remain a true
+	// earlier-prefix store, with the ADOPT tables still absent until the
+	// production open under test migrates forward.
 	active, err := migrater.ActiveFS()
 	require.NoError(t, err)
 	entries, err := fs.ReadDir(active, ".")
@@ -256,7 +259,7 @@ func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 		receipts := "20261208000002_batch_resume.sql"
 		park := "20261209000001_batch_park_images.sql"
 		route := "20261215000001_batch_question_routes.sql"
-		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == receipts || e.Name() == park || e.Name() == route {
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == receipts || e.Name() == park || e.Name() == route || e.Name() == adoptMigration {
 			continue
 		}
 		b, err := fs.ReadFile(active, e.Name())
@@ -307,7 +310,9 @@ func TestRouteMigrationUpgradeAndRepeatOpen(t *testing.T) {
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
 	var version int64
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-	require.EqualValues(t, 20261215000001, version)
+	// ADOPT-A (#293) extends the enumeration: the newest applied migration
+	// is the additive adoption side-table install.
+	require.EqualValues(t, 20261215000002, version)
 	for _, table := range []string{"batch_questions", "batch_answers", "batch_question_routes", "batch_effect_decisions"} {
 		var count int64
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
@@ -663,4 +668,184 @@ func TestParkSchemaUpgradeReceiptsRowsPreserved(t *testing.T) {
 		 question_token, charged, quiesced, projection_sequence, created_at)
 		VALUES ('nope', 'nope', 'legacy', 1, 1, 'park_published', 'waiting_for_answer', 1, 1, 0, 1, 1)`)
 	require.Error(t, err, "park rows FK to batch_nodes(node_id) must hold on the upgraded store")
+}
+
+// adoptMigration enumerates the ADOPT-A migration (#293) in this file's
+// migration set: seedAdoptStore builds the pre-ADOPT store by excluding it.
+const adoptMigration = "20261215000002_batch_adopt.sql"
+
+// seedPreAdoptStore builds a genuine ROUTE-era store (everything EXCEPT the
+// ADOPT migration) through the real migrater and seeds a session plus a
+// two-node ancestry. The handle is closed before the caller upgrades
+// through the production pool.
+func seedPreAdoptStore(t *testing.T, ctx context.Context, dir string) (string, map[string]string) {
+	t.Helper()
+	storePath := storepath.StoreV1Path(dir)
+	subset := t.TempDir()
+	active, err := migrater.ActiveFS()
+	require.NoError(t, err)
+	entries, err := fs.ReadDir(active, ".")
+	require.NoError(t, err)
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == adoptMigration {
+			continue
+		}
+		b, err := fs.ReadFile(active, e.Name())
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(subset, e.Name()), b, 0o644))
+	}
+	conn := dbtest.OpenSingle(t, storePath)
+	require.NoError(t, migrater.ApplyLocked(ctx, conn, storePath, os.DirFS(subset), migrater.MigrateOptions{MayMigrate: true}))
+	_, err = conn.ExecContext(ctx, `
+		INSERT INTO sessions (id, title, message_count, prompt_tokens, completion_tokens, cost, updated_at, created_at)
+			VALUES ('legacy', 'legacy', 0, 0, 0, 0, 1, 1);
+		INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, ordinal, kind, mode,
+			tool_call_id, input_hash, state, created_at, updated_at)
+			VALUES ('r1', 'r1', 'legacy', 'host-old', 0, 'batch', 'parallel', 'call', 'hash', 'completed', 1, 1);
+		INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, mode,
+			state, root_sequence, created_at, updated_at)
+			VALUES ('r1.1', 'r1', 'legacy', 'host-old', 'r1', 0, 'batch', 'parallel', 'completed', 0, 1, 1);
+	`)
+	require.NoError(t, err)
+	before := dumpRows(t, conn, []string{"sessions", "messages", "batch_nodes"})
+	preSchema := adoptMasterObjects(t, conn)
+	require.NoError(t, conn.Close())
+	return before, preSchema
+}
+
+// adoptMasterObjects snapshots every schema object (excluding goose
+// bookkeeping) as "type:name" -> SQL, for Down comparison.
+func adoptMasterObjects(t *testing.T, conn *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := conn.QueryContext(t.Context(), `SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name != 'goose_db_version'`)
+	require.NoError(t, err)
+	defer rows.Close()
+	objects := make(map[string]string)
+	for rows.Next() {
+		var typ, name string
+		var ddl sql.NullString
+		require.NoError(t, rows.Scan(&typ, &name, &ddl))
+		objects[typ+":"+name] = ddl.String
+	}
+	require.NoError(t, rows.Err())
+	return objects
+}
+
+// TestAdoptSchemaUpgradePreservesAndFks: the pre-ADOPT store is migrated
+// forward by the real production open; every preexisting row stays
+// byte-identical, both ADOPT tables start EMPTY (no backfill), foreign keys
+// hold, a close/reopen is a no-op, and the Down section restores the exact
+// pre-ADOPT schema (old objects unchanged, new objects gone).
+func TestAdoptSchemaUpgradePreservesAndFks(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	before, preSchema := seedPreAdoptStore(t, ctx, dir)
+
+	pooled, err := db.Connect(ctx, dir)
+	require.NoError(t, err, "the pool open must migrate the ROUTE store forward to ADOPT")
+	var version int64
+	require.NoError(t, pooled.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
+	require.EqualValues(t, 20261215000002, version, "the ADOPT migration must be the newest applied")
+	require.Equal(t, before, dumpRows(t, pooled, []string{"sessions", "messages", "batch_nodes"}),
+		"preexisting rows must be byte-identical across the ADOPT upgrade")
+	foreignKeysEnabled(t, pooled)
+	noFKViolations(t, pooled)
+	for _, table := range []string{"batch_adoptions", "batch_adopt_park_cursors"} {
+		var count int64
+		require.NoError(t, pooled.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
+		require.Zero(t, count, table+" must start empty on the upgraded store")
+	}
+	// A real insert works; a fabricated root is refused by FK.
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_adoptions
+		(root_id, epoch, claim_host_id, state, dispatch_host_id, dispatch_epoch, created_at, updated_at)
+		VALUES ('r1', 2, 'host-a', 'claimed', 'host-a', 2, 1, 1)`)
+	require.NoError(t, err, "an adoption for a real root must insert")
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_adoptions
+		(root_id, epoch, claim_host_id, state, dispatch_host_id, dispatch_epoch, created_at, updated_at)
+		VALUES ('ghost', 1, 'host-a', 'claimed', '', 0, 1, 1)`)
+	require.Error(t, err, "an adoption for a root with no batch_nodes row must be refused by FK")
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_adoptions
+		(root_id, epoch, claim_host_id, state, dispatch_host_id, dispatch_epoch, created_at, updated_at)
+		VALUES ('r1.1', 1, 'host-a', 'claimed', '', 0, 1, 1)`)
+	require.Error(t, err, "a CHILD node must be refused as an adoption root (composite root-only FK)")
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_adopt_park_cursors
+		(root_id, node_id, logical_token, dispatch_id, cursor, steps, epoch, created_at, updated_at)
+		VALUES ('r1', 'r1.1', 1, 'disp-x', 3, 5, 1, 1, 1)`)
+	require.NoError(t, err, "a same-root park cursor row must insert on the upgraded store")
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_adopt_park_cursors
+		(root_id, node_id, logical_token, dispatch_id, cursor, steps, epoch, created_at, updated_at)
+		VALUES ('nope', 'nope', 1, 'disp-x', 1, 1, 1, 1, 1)`)
+	require.Error(t, err, "park cursor composite FK to batch_nodes(root_id, node_id) must hold on the upgraded store")
+	// Distinct second insert: the node is missing entirely (not a
+	// cross-tree pair), so this asserts the NODE-side FK on its own error.
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_adopt_park_cursors
+		(root_id, node_id, logical_token, dispatch_id, cursor, steps, epoch, created_at, updated_at)
+		VALUES ('r1', 'ghost-node', 2, 'disp-y', 1, 1, 1, 1, 1)`)
+	require.Error(t, err, "park cursor node FK must refuse a missing node on the upgraded store")
+
+	beforeDown := adoptMasterObjects(t, pooled)
+	require.NoError(t, db.ReleaseConn(pooled))
+
+	// Close/reopen is a no-op: the same schema and the seeded row survive.
+	reopened, err := db.Connect(ctx, dir)
+	require.NoError(t, err)
+	require.Equal(t, beforeDown, adoptMasterObjects(t, reopened), "reopen must not change the schema")
+	var epoch int64
+	require.NoError(t, reopened.QueryRowContext(ctx, `SELECT epoch FROM batch_adoptions WHERE root_id='r1'`).Scan(&epoch))
+	require.EqualValues(t, 2, epoch)
+
+	// Down: run the migration's own Down section, then require the exact
+	// pre-ADOPT schema back with every old object unchanged.
+	for _, stmt := range adoptDownSQL(t) {
+		_, err := reopened.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, "down statement %q", stmt)
+	}
+	afterDown := adoptMasterObjects(t, reopened)
+	// FULL-map oracle against the PRE-upgrade snapshot (captured in
+	// seedPreAdoptStore before ADOPT ever applied): Down must restore the
+	// exact pre-ADOPT schema — every preexisting object unchanged AND no
+	// ADOPT object left behind, including any preexisting object the
+	// migration might have altered before Down. No filtering.
+	require.Equal(t, preSchema, afterDown,
+		"Down must restore the exact pre-ADOPT schema object-for-object")
+	require.NoError(t, db.ReleaseConn(reopened))
+}
+
+// adoptDownSQL extracts the statements after the "-- +goose Down" marker of
+// the ADOPT migration from the active embedded set.
+func adoptDownSQL(t *testing.T) []string {
+	t.Helper()
+	active, err := migrater.ActiveFS()
+	require.NoError(t, err)
+	b, err := fs.ReadFile(active, adoptMigration)
+	require.NoError(t, err)
+	text := string(b)
+	marker := strings.Index(text, "-- +goose Down")
+	require.GreaterOrEqual(t, marker, 0, "ADOPT migration must carry a Down section")
+	var stmts []string
+	for _, s := range strings.Split(text[marker+len("-- +goose Down"):], ";") {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			stmts = append(stmts, s)
+		}
+	}
+	require.NotEmpty(t, stmts)
+	return stmts
+}
+
+// TestAdoptSchemaFreshEmpty: a brand-new store through the production pool
+// creates both ADOPT tables EMPTY — the dormant lane is never backfilled.
+func TestAdoptSchemaFreshEmpty(t *testing.T) {
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	var version int64
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
+	require.EqualValues(t, 20261215000002, version, "fresh stores must be at the ADOPT version")
+	for _, table := range []string{"batch_adoptions", "batch_adopt_park_cursors"} {
+		var count int64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
+		require.Zero(t, count, table)
+	}
 }

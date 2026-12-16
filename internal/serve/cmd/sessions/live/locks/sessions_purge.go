@@ -282,6 +282,7 @@ var sessionRefClasses = map[string]sessionRefClass{
 	"batch_effect_operations": {"HISTORY", ""}, "batch_effect_decisions": {"HISTORY", ""}, "batch_effect_steps": {"HISTORY", ""}, "batch_delegation_joins": {"HISTORY", ""},
 	"batch_resume_attempts": {"HISTORY", ""}, "batch_questions": {"HISTORY", ""}, "batch_answers": {"HISTORY", ""}, "batch_resume_events": {"HISTORY", ""},
 	"batch_question_routes": {"HISTORY", ""}, "batch_park_images": {"HISTORY", ""},
+	"batch_adoptions": {"HISTORY", ""}, "batch_adopt_park_cursors": {"HISTORY", ""},
 	"pending_injects": {"WORK", "1=1"}, "session_permissions": {"HISTORY", ""},
 	"messages": {"HISTORY", ""}, "sessions": {"HISTORY", ""},
 	"files": {"HISTORY", ""}, "read_files": {"HISTORY", ""},

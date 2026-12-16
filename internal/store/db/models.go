@@ -15,6 +15,29 @@ type AsyncHost struct {
 	StartedAt int64  `json:"started_at"`
 }
 
+type BatchAdoptParkCursor struct {
+	RootID       string `json:"root_id"`
+	NodeID       string `json:"node_id"`
+	LogicalToken int64  `json:"logical_token"`
+	DispatchID   string `json:"dispatch_id"`
+	Cursor       int64  `json:"cursor"`
+	Steps        int64  `json:"steps"`
+	Epoch        int64  `json:"epoch"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type BatchAdoption struct {
+	RootID         string `json:"root_id"`
+	Epoch          int64  `json:"epoch"`
+	ClaimHostID    string `json:"claim_host_id"`
+	State          string `json:"state"`
+	DispatchHostID string `json:"dispatch_host_id"`
+	DispatchEpoch  int64  `json:"dispatch_epoch"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+}
+
 type BatchAnswer struct {
 	RootID            string         `json:"root_id"`
 	NodeID            string         `json:"node_id"`

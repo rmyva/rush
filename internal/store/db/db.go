@@ -174,6 +174,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.countActiveWakeSchedulesForOwnerStmt, err = db.PrepareContext(ctx, countActiveWakeSchedulesForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query CountActiveWakeSchedulesForOwner: %w", err)
 	}
+	if q.countBatchAdoptCursorPairNodesStmt, err = db.PrepareContext(ctx, countBatchAdoptCursorPairNodes); err != nil {
+		return nil, fmt.Errorf("error preparing query CountBatchAdoptCursorPairNodes: %w", err)
+	}
+	if q.countBatchAdoptionRootNodesStmt, err = db.PrepareContext(ctx, countBatchAdoptionRootNodes); err != nil {
+		return nil, fmt.Errorf("error preparing query CountBatchAdoptionRootNodes: %w", err)
+	}
 	if q.countBatchQuestionsForRootStmt, err = db.PrepareContext(ctx, countBatchQuestionsForRoot); err != nil {
 		return nil, fmt.Errorf("error preparing query CountBatchQuestionsForRoot: %w", err)
 	}
@@ -194,6 +200,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.countSessionNoticesOlderThanStmt, err = db.PrepareContext(ctx, countSessionNoticesOlderThan); err != nil {
 		return nil, fmt.Errorf("error preparing query CountSessionNoticesOlderThan: %w", err)
+	}
+	if q.createBatchAdoptParkCursorIfAbsentStmt, err = db.PrepareContext(ctx, createBatchAdoptParkCursorIfAbsent); err != nil {
+		return nil, fmt.Errorf("error preparing query CreateBatchAdoptParkCursorIfAbsent: %w", err)
+	}
+	if q.createBatchAdoptionIfAbsentStmt, err = db.PrepareContext(ctx, createBatchAdoptionIfAbsent); err != nil {
+		return nil, fmt.Errorf("error preparing query CreateBatchAdoptionIfAbsent: %w", err)
 	}
 	if q.createBatchControlRequestStmt, err = db.PrepareContext(ctx, createBatchControlRequest); err != nil {
 		return nil, fmt.Errorf("error preparing query CreateBatchControlRequest: %w", err)
@@ -287,6 +299,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.getAverageResponseTimeStmt, err = db.PrepareContext(ctx, getAverageResponseTime); err != nil {
 		return nil, fmt.Errorf("error preparing query GetAverageResponseTime: %w", err)
+	}
+	if q.getBatchAdoptParkCursorStmt, err = db.PrepareContext(ctx, getBatchAdoptParkCursor); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchAdoptParkCursor: %w", err)
+	}
+	if q.getBatchAdoptionStmt, err = db.PrepareContext(ctx, getBatchAdoption); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchAdoption: %w", err)
 	}
 	if q.getBatchAnswerStmt, err = db.PrepareContext(ctx, getBatchAnswer); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchAnswer: %w", err)
@@ -1011,6 +1029,16 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing countActiveWakeSchedulesForOwnerStmt: %w", cerr)
 		}
 	}
+	if q.countBatchAdoptCursorPairNodesStmt != nil {
+		if cerr := q.countBatchAdoptCursorPairNodesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countBatchAdoptCursorPairNodesStmt: %w", cerr)
+		}
+	}
+	if q.countBatchAdoptionRootNodesStmt != nil {
+		if cerr := q.countBatchAdoptionRootNodesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countBatchAdoptionRootNodesStmt: %w", cerr)
+		}
+	}
 	if q.countBatchQuestionsForRootStmt != nil {
 		if cerr := q.countBatchQuestionsForRootStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countBatchQuestionsForRootStmt: %w", cerr)
@@ -1044,6 +1072,16 @@ func (q *Queries) Close() error {
 	if q.countSessionNoticesOlderThanStmt != nil {
 		if cerr := q.countSessionNoticesOlderThanStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countSessionNoticesOlderThanStmt: %w", cerr)
+		}
+	}
+	if q.createBatchAdoptParkCursorIfAbsentStmt != nil {
+		if cerr := q.createBatchAdoptParkCursorIfAbsentStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing createBatchAdoptParkCursorIfAbsentStmt: %w", cerr)
+		}
+	}
+	if q.createBatchAdoptionIfAbsentStmt != nil {
+		if cerr := q.createBatchAdoptionIfAbsentStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing createBatchAdoptionIfAbsentStmt: %w", cerr)
 		}
 	}
 	if q.createBatchControlRequestStmt != nil {
@@ -1199,6 +1237,16 @@ func (q *Queries) Close() error {
 	if q.getAverageResponseTimeStmt != nil {
 		if cerr := q.getAverageResponseTimeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getAverageResponseTimeStmt: %w", cerr)
+		}
+	}
+	if q.getBatchAdoptParkCursorStmt != nil {
+		if cerr := q.getBatchAdoptParkCursorStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchAdoptParkCursorStmt: %w", cerr)
+		}
+	}
+	if q.getBatchAdoptionStmt != nil {
+		if cerr := q.getBatchAdoptionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchAdoptionStmt: %w", cerr)
 		}
 	}
 	if q.getBatchAnswerStmt != nil {
@@ -2070,6 +2118,8 @@ type Queries struct {
 	completeOnceWakeScheduleStmt                         *sql.Stmt
 	consumeBatchAnswerStmt                               *sql.Stmt
 	countActiveWakeSchedulesForOwnerStmt                 *sql.Stmt
+	countBatchAdoptCursorPairNodesStmt                   *sql.Stmt
+	countBatchAdoptionRootNodesStmt                      *sql.Stmt
 	countBatchQuestionsForRootStmt                       *sql.Stmt
 	countBatchQuestionsWithDebtStmt                      *sql.Stmt
 	countMessagesBySessionStmt                           *sql.Stmt
@@ -2077,6 +2127,8 @@ type Queries struct {
 	countMessagesMissingUsageInRangeStmt                 *sql.Stmt
 	countOpenBatchQuestionsForOwnerStmt                  *sql.Stmt
 	countSessionNoticesOlderThanStmt                     *sql.Stmt
+	createBatchAdoptParkCursorIfAbsentStmt               *sql.Stmt
+	createBatchAdoptionIfAbsentStmt                      *sql.Stmt
 	createBatchControlRequestStmt                        *sql.Stmt
 	createFileStmt                                       *sql.Stmt
 	createMessageStmt                                    *sql.Stmt
@@ -2108,6 +2160,8 @@ type Queries struct {
 	forwardBatchEffectDecisionStmt                       *sql.Stmt
 	getAsyncHostRowStmt                                  *sql.Stmt
 	getAverageResponseTimeStmt                           *sql.Stmt
+	getBatchAdoptParkCursorStmt                          *sql.Stmt
+	getBatchAdoptionStmt                                 *sql.Stmt
 	getBatchAnswerStmt                                   *sql.Stmt
 	getBatchControlRequestStmt                           *sql.Stmt
 	getBatchDelegationJoinStmt                           *sql.Stmt
@@ -2320,6 +2374,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		completeOnceWakeScheduleStmt:                         q.completeOnceWakeScheduleStmt,
 		consumeBatchAnswerStmt:                               q.consumeBatchAnswerStmt,
 		countActiveWakeSchedulesForOwnerStmt:                 q.countActiveWakeSchedulesForOwnerStmt,
+		countBatchAdoptCursorPairNodesStmt:                   q.countBatchAdoptCursorPairNodesStmt,
+		countBatchAdoptionRootNodesStmt:                      q.countBatchAdoptionRootNodesStmt,
 		countBatchQuestionsForRootStmt:                       q.countBatchQuestionsForRootStmt,
 		countBatchQuestionsWithDebtStmt:                      q.countBatchQuestionsWithDebtStmt,
 		countMessagesBySessionStmt:                           q.countMessagesBySessionStmt,
@@ -2327,6 +2383,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		countMessagesMissingUsageInRangeStmt:                 q.countMessagesMissingUsageInRangeStmt,
 		countOpenBatchQuestionsForOwnerStmt:                  q.countOpenBatchQuestionsForOwnerStmt,
 		countSessionNoticesOlderThanStmt:                     q.countSessionNoticesOlderThanStmt,
+		createBatchAdoptParkCursorIfAbsentStmt:               q.createBatchAdoptParkCursorIfAbsentStmt,
+		createBatchAdoptionIfAbsentStmt:                      q.createBatchAdoptionIfAbsentStmt,
 		createBatchControlRequestStmt:                        q.createBatchControlRequestStmt,
 		createFileStmt:                                       q.createFileStmt,
 		createMessageStmt:                                    q.createMessageStmt,
@@ -2358,6 +2416,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		forwardBatchEffectDecisionStmt:                       q.forwardBatchEffectDecisionStmt,
 		getAsyncHostRowStmt:                                  q.getAsyncHostRowStmt,
 		getAverageResponseTimeStmt:                           q.getAverageResponseTimeStmt,
+		getBatchAdoptParkCursorStmt:                          q.getBatchAdoptParkCursorStmt,
+		getBatchAdoptionStmt:                                 q.getBatchAdoptionStmt,
 		getBatchAnswerStmt:                                   q.getBatchAnswerStmt,
 		getBatchControlRequestStmt:                           q.getBatchControlRequestStmt,
 		getBatchDelegationJoinStmt:                           q.getBatchDelegationJoinStmt,

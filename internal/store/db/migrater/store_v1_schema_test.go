@@ -57,7 +57,7 @@ func sqliteObjects(t *testing.T, conn *sql.DB, exclude map[string]bool) map[stri
 		var typ, name, table string
 		var ddl sql.NullString
 		require.NoError(t, rows.Scan(&typ, &name, &table, &ddl))
-		if name == "goose_db_version" || name == "sqlite_sequence" || exclude[table] {
+		if name == "goose_db_version" || name == "sqlite_sequence" || exclude[table] || exclude[name] {
 			continue
 		}
 		objects[typ+":"+name] = normalizeSchemaSQL(ddl.String)
@@ -272,6 +272,19 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 	omitted["batch_park_images"] = true
 	omitted["idx_batch_park_images_root_order"] = true
 	omitted["idx_batch_park_images_node_order"] = true
+	// The ADOPT-A migration (#293) is an additive dormant install; omit its
+	// whole subtree from the embedded side exactly like PARK above.
+	for _, name := range queryNames(t, embedded, `SELECT name FROM sqlite_master WHERE tbl_name IN ('batch_adoptions','batch_adopt_park_cursors')`) {
+		omitted[name] = true
+	}
+	omitted["batch_adoptions"] = true
+	omitted["batch_adopt_park_cursors"] = true
+	omitted["idx_batch_adoptions_host"] = true
+	omitted["idx_batch_adopt_park_cursors_node"] = true
+	// D1: the ADOPT migration also adds the redundant (root_id, node_id)
+	// unique index on batch_nodes purely as the composite FK target; it is
+	// not part of the frozen fixture, so omit it like the ADOPT subtree.
+	omitted["idx_batch_nodes_root_node"] = true
 	// The ROUTE migration is an additive extension to question and decision records.
 	for _, table := range []string{
 		"batch_effect_operations", "batch_effect_decisions", "batch_effect_steps", "batch_delegation_joins",

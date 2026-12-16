@@ -86,7 +86,7 @@ func dbProjectForRoot(owner, root string, sequence int64, update db.ProjectBatch
 // to the join query's rows on a real migrated schema: two owners, two live
 // roots each with deterministic interleaved created_at, a settled root
 // excluded, a settled task inside a live root kept. WHOLE-RESULT assertion:
-// exact rows in exact order — the helper visits roots in GLOBAL
+// exact rows in exact order -- the helper visits roots in GLOBAL
 // (created_at, root_id) order across owners, which the public map API (it
 // groups results per owner) cannot express, hence the direct helper call.
 func TestBatchLiveNodesForOwnersServedMatchesJoin(t *testing.T) {
@@ -118,7 +118,7 @@ func TestBatchLiveNodesForOwnersServedMatchesJoin(t *testing.T) {
 }
 
 // batchServedInterleave runs one snapshot-consistency interleaving round:
-// reserve the root, arm the seam (guarded so it fires exactly once — each
+// reserve the root, arm the seam (guarded so it fires exactly once -- each
 // public entry invokes the served helper once), drive the reader, and assert
 // the pre-interleaving root is still reported complete and live.
 func batchServedInterleave(t *testing.T, s *BatchStore, conn, raw *sql.DB, ctx context.Context, owner, call string, drive func(*sessionbatchread.BatchLiveReader) map[string]sessionbatchread.BatchLiveResult) {
@@ -152,7 +152,7 @@ func batchServedInterleave(t *testing.T, s *BatchStore, conn, raw *sql.DB, ctx c
 // exactly between those two statements. Each public entry gets its own fresh
 // root pair and seam (owner "owner" via BatchLiveForOwner, owner "owner2" via
 // BatchLiveForSessions). MUTATION IT CATCHES: running the fetch WITHOUT the
-// read transaction (the pre-fix two-step shape) — the purge lands between the
+// read transaction (the pre-fix two-step shape) -- the purge lands between the
 // statements, A's node read returns nothing, B was never listed, and the
 // reader reports a complete empty result.
 func TestBatchLiveServedReadIsSnapshotConsistent(t *testing.T) {
@@ -170,7 +170,7 @@ func TestBatchLiveServedReadIsSnapshotConsistent(t *testing.T) {
 // shim in batch_sqllog_test.go): the transactional live read,
 // BatchReactionMarkReactedWithMessageUpdate (react UPDATE, ClearFailure roots
 // SELECT and its chunked UPDATE), the pending-inclusive debt read and the
-// FailedNodes listing — no copied SQL anywhere. Per-statement assertion: every
+// FailedNodes listing -- no copied SQL anywhere. Per-statement assertion: every
 // SELECT/UPDATE on these paths is owner/root-keyed, so its plan must contain a
 // SEARCH under its production alias (n/r) and NEVER any SCAN line under any
 // alias (SQLite EXPLAIN prints the alias, so a bare "SCAN batch_nodes" needle
@@ -178,15 +178,15 @@ func TestBatchLiveServedReadIsSnapshotConsistent(t *testing.T) {
 // MUTATION TRACES:
 //   - dropping the debt SELECT's verbatim `delivery != 'void'` term, or the
 //     react UPDATE's, changes the captured statement for THAT statement's own
-//     plan assertion — the debt and react statements are captured and
+//     plan assertion -- the debt and react statements are captured and
 //     EXPLAINed individually here;
 //   - reverting BatchLiveForSessions' dispatch to the nontransactional served
-//     helper removes the BeginTx — no plan change; that revert is caught by
+//     helper removes the BeginTx -- no plan change; that revert is caught by
 //     TestBatchLiveServedReadIsSnapshotConsistent's identity/Complete asserts;
-//   - reverting the dispatch to the Source JOIN captures the join statement —
+//   - reverting the dispatch to the Source JOIN captures the join statement --
 //     its plan scans batch_nodes and fails THIS test;
 //   - reverting the reaction tx's ClearFailure call to the generated
-//     owner-wide UPDATE captures that UPDATE — its plan scans batch_nodes and
+//     owner-wide UPDATE captures that UPDATE -- its plan scans batch_nodes and
 //     fails THIS test;
 //   - reverting the FailedNodes rewrite is NOT caught here: that statement's
 //     plan is asserted only as SCAN-free, so a scan-avoiding revert would pass.
@@ -196,7 +196,7 @@ func TestBatchHotStatementsPlanWithoutScans(t *testing.T) {
 	logDB, log := newBatchSQLLogDB(t, storepath.DataDirPath(dataDir, storepath.ActiveFilename))
 	// Live-read capture FIRST: a production reader over the logging DB,
 	// dispatched through the transactional path (TxStarter set), over a
-	// SEEDED live root — so both ListLiveBatchRootsForOwner and the per-root
+	// SEEDED live root -- so both ListLiveBatchRootsForOwner and the per-root
 	// ListBatchNodes are captured with real rows.
 	batchReserveForOwner(t, s, ctx, "owner", "plan-root")
 	reader := sessionbatchread.NewBatchLiveReader(db.New(logDB), dataDir)
@@ -207,7 +207,7 @@ func TestBatchHotStatementsPlanWithoutScans(t *testing.T) {
 	require.True(t, live.Complete)
 	require.True(t, live.HasLive())
 	// Reaction capture: the exact seeding of the "clear failed" scenario in
-	// TestBatchOutboxFailureMarkerRollbackAndReactionRollback — a root
+	// TestBatchOutboxFailureMarkerRollbackAndReactionRollback -- a root
 	// reserved, settled with a notice, and announced (no injected failure, so
 	// the reaction tx commits and its full statement set is captured).
 	m := message.NewService(db.New(conn))
@@ -241,7 +241,7 @@ func TestBatchHotStatementsPlanWithoutScans(t *testing.T) {
 
 	plans := ""
 	for _, entry := range batchSQLLogBatchNodes(log) {
-		// EXPLAIN only SELECT/UPDATE batch_nodes statements — still ALL of
+		// EXPLAIN only SELECT/UPDATE batch_nodes statements -- still ALL of
 		// them, not a sample; nothing else touches batch_nodes here.
 		if !strings.Contains(entry.Query, "SELECT") && !strings.Contains(entry.Query, "UPDATE") {
 			continue
@@ -255,10 +255,14 @@ func TestBatchHotStatementsPlanWithoutScans(t *testing.T) {
 		require.NotContains(t, plan, "SCAN", "statement %q has a full-table SCAN under some alias; plan:\n%s", entry.Query, plan)
 		plans += plan + "\n"
 	}
-	// The union of plans must serve from the three hot indexes; joined so the
-	// assertion does not depend on capture order.
+	// The union of plans must serve from the hot indexes; joined so the
+	// assertion does not depend on capture order. ADOPT-A (#293 D1) adds
+	// the composite FK-target index idx_batch_nodes_root_node on
+	// (root_id, node_id); the optimizer now serves the root-keyed parent
+	// lookups from it instead of idx_batch_nodes_parent - still a SEARCH
+	// (the SCAN rejection above is unchanged), never a full scan.
 	require.Contains(t, plans, "idx_batch_nodes_owner_roots")
-	require.Contains(t, plans, "idx_batch_nodes_parent")
+	require.Contains(t, plans, "idx_batch_nodes_root_node")
 	require.Contains(t, plans, "idx_batch_nodes_debt")
 }
 
@@ -295,10 +299,10 @@ const batchRootListNeedle = "state IN ('pending', 'starting', 'running', 'cancel
 // fresh-snapshot retry must recover on a NEW transaction that SEES changes
 // committed after the first attempt. Between attempt 1's rollback and
 // attempt 2's roots list the test commits a second root (B); attempt 2 must
-// list both roots — B's presence proves the retry re-listed on a fresh
+// list both roots -- B's presence proves the retry re-listed on a fresh
 // snapshot. Transaction observables: the driver-level tx event log must read
 // begin, rollback, begin, rollback (one rollback per attempt, the retry in a
-// NEW tx). MUTATIONS caught — retry inside the SAME transaction (B invisible
+// NEW tx). MUTATIONS caught -- retry inside the SAME transaction (B invisible
 // -> the Len(Own, 2) assertion fails); no rollback between attempts (the
 // event sequence differs); unbounded retry (the begin count/event count
 // differ).
@@ -336,7 +340,7 @@ func TestBatchLiveRootVanishRetriesOnFreshSnapshot(t *testing.T) {
 	}
 	require.True(t, rootIDs[root], "the original root stays in the fresh snapshot")
 	// Transaction observables: exactly one begin+rollback per attempt, in
-	// that order — the first attempt's tx is rolled back before the retry
+	// that order -- the first attempt's tx is rolled back before the retry
 	// begins.
 	require.Equal(t, []string{"begin", "rollback", "begin", "rollback"}, log.txEventsSnapshot())
 	// Node reads are per listed root: attempt 1 lists one root (its read is
@@ -345,11 +349,11 @@ func TestBatchLiveRootVanishRetriesOnFreshSnapshot(t *testing.T) {
 }
 
 // TestBatchLiveRootVanishNeverCompletesEmpty: EVERY node read is suppressed;
-// after the one retry the result must stay INCOMPLETE with the vanish error —
+// after the one retry the result must stay INCOMPLETE with the vanish error --
 // never a silently complete empty scope. Transaction observables pin the
 // bounded retry at the driver level: exactly two begin/rollback pairs and
-// exactly TWO node reads — never a third attempt, never a complete-empty
-// scope. MUTATIONS — deleting the len(nodes)==0 guard in
+// exactly TWO node reads -- never a third attempt, never a complete-empty
+// scope. MUTATIONS -- deleting the len(nodes)==0 guard in
 // batchLiveNodesForOwnersServed silently completes an empty scope ->
 // the Err/Complete/HasLive asserts fail; an unbounded retry (or deleting the
 // rollback between attempts) fails the event/node-read count asserts.

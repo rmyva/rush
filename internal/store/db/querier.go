@@ -156,6 +156,8 @@ type Querier interface {
 	CompleteOnceWakeSchedule(ctx context.Context, arg CompleteOnceWakeScheduleParams) (int64, error)
 	ConsumeBatchAnswer(ctx context.Context, arg ConsumeBatchAnswerParams) (int64, error)
 	CountActiveWakeSchedulesForOwner(ctx context.Context, ownerSessionID string) (int64, error)
+	CountBatchAdoptCursorPairNodes(ctx context.Context, arg CountBatchAdoptCursorPairNodesParams) (int64, error)
+	CountBatchAdoptionRootNodes(ctx context.Context, nodeID string) (int64, error)
 	CountBatchQuestionsForRoot(ctx context.Context, rootID string) (int64, error)
 	// Active debt for a whole root: an unresolved ask ('waiting_for_answer' or
 	// 'answered') OR an answer row with no consume receipt yet
@@ -174,6 +176,11 @@ type Querier interface {
 	CountMessagesMissingUsageInRange(ctx context.Context, arg CountMessagesMissingUsageInRangeParams) (int64, error)
 	CountOpenBatchQuestionsForOwner(ctx context.Context, ownerSessionID string) (int64, error)
 	CountSessionNoticesOlderThan(ctx context.Context, updatedAt int64) (int64, error)
+	CreateBatchAdoptParkCursorIfAbsent(ctx context.Context, arg CreateBatchAdoptParkCursorIfAbsentParams) (int64, error)
+	// ADOPT-A (#293, first increment): dormant adoption metadata queries.
+	// Additive only; no legacy writer installs these rows yet (increment B
+	// owns the claim competition and the recovery writers).
+	CreateBatchAdoptionIfAbsent(ctx context.Context, arg CreateBatchAdoptionIfAbsentParams) (int64, error)
 	// The FK binds the request to the node's owner, host and root incarnation;
 	// runner_id copies the owning node's incarnation so answers are fenced.
 	CreateBatchControlRequest(ctx context.Context, arg CreateBatchControlRequestParams) (BatchControlRequest, error)
@@ -311,6 +318,8 @@ type Querier interface {
 	ForwardBatchEffectDecision(ctx context.Context, arg ForwardBatchEffectDecisionParams) (int64, error)
 	GetAsyncHostRow(ctx context.Context, id string) (AsyncHost, error)
 	GetAverageResponseTime(ctx context.Context) (int64, error)
+	GetBatchAdoptParkCursor(ctx context.Context, arg GetBatchAdoptParkCursorParams) (BatchAdoptParkCursor, error)
+	GetBatchAdoption(ctx context.Context, rootID string) (BatchAdoption, error)
 	GetBatchAnswer(ctx context.Context, arg GetBatchAnswerParams) (BatchAnswer, error)
 	GetBatchControlRequest(ctx context.Context, arg GetBatchControlRequestParams) (BatchControlRequest, error)
 	GetBatchDelegationJoin(ctx context.Context, arg GetBatchDelegationJoinParams) (BatchDelegationJoin, error)
