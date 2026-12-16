@@ -380,3 +380,65 @@ func TestAdoptionRoundTripFromStoredParkImage(t *testing.T) {
 	err = park.ValidateSavedImage(stored(), floor)
 	require.True(t, errors.Is(err, park.ErrCursorOutside), "a corrupted stored cursor is refused: err=%v", err)
 }
+
+// Two joins under distinct assistant messages may share one provider tool
+// call id. A receipt is owned by its OWN generation: the receipt tool result
+// must be the tool result that follows the generation's assistant message in
+// the owner history, so receiptA can never be recorded on join B even when B
+// is addressed with its own (correct) generation key.
+func TestDelegationReceiptOwnedByItsGeneration(t *testing.T) {
+	conn, ctx := effectFixture(t)
+	store := EffectRecorder{Conn: conn}
+	first := joinFixture()
+	_, err := store.RecordJoin(ctx, first)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx,
+		`INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
+		 VALUES ('parent-assistant-2', 'owner', 'assistant',
+		 '[{"type":"tool_call","data":{"id":"call-child","name":"agent","input":"{}","provider_executed":false,"finished":true}}]', 2, 2);
+		 INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
+		 VALUES ('receipt-second', 'owner', 'tool',
+		 '[{"type":"tool_result","data":{"tool_call_id":"call-child","name":"agent","content":"done"}}]', 2, 2)`)
+	require.NoError(t, err)
+	second := first
+	second.AssistantMessageID = "parent-assistant-2"
+	_, err = store.RecordJoin(ctx, second)
+	require.NoError(t, err)
+
+	// The P1: with the destination join's own generation key, receiptA still
+	// matches the shared call id and is recorded on join B. It must be
+	// refused without recording anything.
+	_, err = store.DeliverJoin(ctx, second.JoinKey, "receipt-1", 1, second.JoinKey)
+	require.ErrorIs(t, err, ErrJoinBindingMismatch, "join B cannot claim generation A's receipt")
+	var receipt sql.NullString
+	var rev sql.NullInt64
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT delivery_receipt_message_id, delivery_revision
+		 FROM batch_delegation_joins WHERE owner_session_id='owner' AND assistant_message_id='parent-assistant-2'
+		 AND tool_call_id='call-child' AND call_position=0`).
+		Scan(&receipt, &rev))
+	require.False(t, receipt.Valid, "a refused cross-claim records nothing on join B")
+	require.False(t, rev.Valid, "a refused cross-claim records no revision")
+
+	// Each generation records its own receipt exactly once.
+	for _, c := range []struct {
+		key      JoinKey
+		receipts string
+	}{
+		{first.JoinKey, "receipt-1"},
+		{second.JoinKey, "receipt-second"},
+	} {
+		delivered, err := store.DeliverJoin(ctx, c.key, c.receipts, 1, c.key)
+		require.NoError(t, err)
+		require.False(t, delivered)
+		var got string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			`SELECT delivery_receipt_message_id FROM batch_delegation_joins
+			 WHERE owner_session_id='owner' AND assistant_message_id=? AND tool_call_id=? AND call_position=?`,
+			c.key.AssistantMessageID, c.key.ToolCallID, c.key.CallPosition).Scan(&got))
+		require.Equal(t, c.receipts, got, "each join records its own receipt")
+		replayed, err := store.DeliverJoin(ctx, c.key, c.receipts, 1, c.key)
+		require.NoError(t, err)
+		require.True(t, replayed, "the same receipt replays")
+	}
+}

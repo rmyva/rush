@@ -837,6 +837,16 @@ func (r EffectRecorder) DeliverJoin(ctx context.Context, key JoinKey, receipt st
 			return fmt.Errorf("resume: receipt %s does not answer call %s: %w",
 				receipt, row.ToolCallID, ErrJoinBindingMismatch)
 		}
+		// Receipt ownership: the receipt tool result carries only the call id,
+		// and distinct assistant messages may share one provider call id. The
+		// receipt must be the result that follows the GENERATION's assistant
+		// message in the owner history — the nearest preceding assistant
+		// message carrying the generation's call at the generation's position
+		// must be exactly the generation's assistant message — otherwise the
+		// receipt belongs to a sibling generation and is never recorded here.
+		if err := receiptOwnedByGeneration(ctx, q, row.OwnerSessionID, receipt, generation); err != nil {
+			return err
+		}
 		rows, err := q.DeliverBatchDelegationJoin(ctx, db.DeliverBatchDelegationJoinParams{
 			DeliveryReceiptMessageID:  sql.NullString{String: receipt, Valid: true},
 			DeliveryRevision:          sql.NullInt64{Int64: revision, Valid: true},

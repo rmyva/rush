@@ -103,6 +103,26 @@ WHERE r.node_id = r.root_id AND r.updated_at < @cutoff
     JOIN session_notices child ON child.owner = delegation.child_session_id
     WHERE delegation.root_id = r.root_id AND child.delivery != 'void'
       AND (child.delivery = 'pending' OR (child.wake = 1 AND child.reacted = 0)))
+  -- ADOPT/JOIN/EFFECT retention fence: a root is NOT a retention candidate
+  -- while ANY of these holds:
+  -- (a) an adoption still active (claimed/imported): the adopter owns the
+  --     root's lifecycle until it releases it;
+  -- (b) a delegation join with no delivery receipt yet (join/effect debt,
+  --     RECEIPTS phase fence);
+  -- (c) an effect operation not settled to 'recorded' (prepared, dispatched
+  --     or unknown): a durable external effect may still be in flight.
+  -- Every term is a correlated EXISTS driven by the root's own keys, so the
+  -- planner uses the adoption primary key, the join primary key (owner,
+  -- root) and idx_batch_effect_operations_owner.
+  AND NOT EXISTS (SELECT 1 FROM batch_adoptions a WHERE a.root_id = r.root_id
+    AND a.state IN ('claimed', 'imported'))
+  AND NOT EXISTS (SELECT 1 FROM batch_delegation_joins j
+    WHERE j.owner_session_id = r.owner_session_id AND j.root_id = r.root_id
+      AND j.delivery_receipt_message_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM batch_nodes n
+    JOIN batch_effect_operations e ON e.node_id = n.node_id
+    WHERE n.root_id = r.root_id AND e.owner_session_id = r.owner_session_id
+      AND e.state IN ('prepared', 'dispatched', 'unknown'))
 ORDER BY r.root_id;
 
 -- name: BatchRetentionWriter :exec

@@ -580,3 +580,121 @@ func TestReceiverUnknownStoreFailureNeverRecordsTerminal(t *testing.T) {
 	require.Nil(t, rec.result)
 	require.Zero(t, world.ledger.decisionCount())
 }
+
+// P1: the effect guard runs Begin (and therefore resumeUnknown's receiver
+// Lookup/Retry) BEFORE the router validates the receiver and resolves the
+// pinned leaf. With the gate's receiver validation hook refusing the launch,
+// nothing may cross the effect boundary: no lookup, no durable retry intent,
+// no receiver retry, and no unknown decision.
+func TestEffectGuardValidatesReceiverBeforeBegin(t *testing.T) {
+	adapters := NewAdapterRegistry()
+	var lookupCalls, retryCalls int32
+	require.NoError(t, adapters.Register(AdapterRegistration{
+		Family: batchdispatch.KindGeneric, Tool: "mcp__search", Version: BuiltinAdapterVersion, Replay: EffectReceiverDedup,
+		Lookup: func(context.Context, string, string) (jobbatch.Result, bool, error) {
+			atomic.AddInt32(&lookupCalls, 1)
+			return jobbatch.Result{}, false, nil
+		},
+		Execute: receiverExecuteMustNotRun,
+		Retry: func(_ context.Context, _, _ string) (jobbatch.Result, error) {
+			atomic.AddInt32(&retryCalls, 1)
+			return jobbatch.Result{State: jobbatch.StateCompleted, Code: "receiver_retried"}, nil
+		},
+	}))
+	w := newEffectWorld(t, batchdispatch.KindGeneric, adapters)
+	w.gate = w.gate.UseReceiverValidation(func(context.Context, jobbatch.Launch, LeafPayload) error {
+		return errors.New("pinned leaf unresolved")
+	})
+	launch := effectLaunch(batchdispatch.KindGeneric, "mcp__search", "call-1", `{}`)
+	op := operationOf(t, w.gate, launch)
+	// A durable unknown outcome exists: the unsafe path would Lookup and then
+	// run the receiver Retry under the uncancellable write context.
+	_, err := w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.NoError(t, w.ledger.DispatchEffect(context.Background(), op))
+	_, err = w.ledger.RecordEffectUnknown(context.Background(), op)
+	require.NoError(t, err)
+	before := w.ledger.snapshot(op)
+
+	_, err = w.start(launch)
+	var startErr *batchdispatch.StartError
+	require.ErrorAs(t, err, &startErr)
+	require.Equal(t, batchdispatch.CodeNoLeaf, startErr.Code(),
+		"an unresolved receiver is refused before any effect boundary crossing")
+	require.Zero(t, atomic.LoadInt32(&lookupCalls), "an unresolved leaf never reaches Lookup")
+	require.Zero(t, atomic.LoadInt32(&retryCalls), "Retry never runs for an unresolved leaf")
+	after := w.ledger.snapshot(op)
+	require.Equal(t, before, after, "the refused start leaves the durable effect row untouched")
+	require.Zero(t, atomic.LoadInt32(&w.effects))
+}
+
+// The receiver Retry must never run for an unresolved leaf even when the
+// unknown state was reached through the durable recovery path.
+func TestResumeUnknownRefusesRetryForUnresolvedLeaf(t *testing.T) {
+	adapters := NewAdapterRegistry()
+	var lookupCalls, retryCalls int32
+	require.NoError(t, adapters.Register(AdapterRegistration{
+		Family: batchdispatch.KindGeneric, Tool: "mcp__search", Version: BuiltinAdapterVersion, Replay: EffectReceiverDedup,
+		Lookup: func(context.Context, string, string) (jobbatch.Result, bool, error) {
+			atomic.AddInt32(&lookupCalls, 1)
+			return jobbatch.Result{}, false, nil
+		},
+		Execute: receiverExecuteMustNotRun,
+		Retry: func(_ context.Context, _, _ string) (jobbatch.Result, error) {
+			atomic.AddInt32(&retryCalls, 1)
+			return jobbatch.Result{State: jobbatch.StateCompleted, Code: "receiver_retried"}, nil
+		},
+	}))
+	w := newEffectWorld(t, batchdispatch.KindGeneric, adapters)
+	w.gate = w.gate.UseReceiverValidation(func(context.Context, jobbatch.Launch, LeafPayload) error {
+		return errors.New("pinned leaf unresolved")
+	})
+	launch := effectLaunch(batchdispatch.KindGeneric, "mcp__search", "call-1", `{}`)
+	op := operationOf(t, w.gate, launch)
+	_, err := w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.NoError(t, w.ledger.DispatchEffect(context.Background(), op))
+	rec := w.ledger.snapshot(op)
+	decision, err := w.gate.resumeUnknown(context.Background(), context.Background(), resume.EffectRecord{
+		Operation: op, State: rec.state,
+	}, op)
+	require.NoError(t, err)
+	require.Equal(t, EffectBlocked, decision.Disposition, "an unresolved leaf blocks instead of retrying")
+	require.NotEmpty(t, decision.DecisionID)
+	require.Equal(t, 1, w.ledger.decisionCount())
+	require.Zero(t, atomic.LoadInt32(&lookupCalls))
+	require.Zero(t, atomic.LoadInt32(&retryCalls))
+}
+
+// P1: resumeUnknown runs the receiver Lookup and Retry on the uncancellable
+// write context inherited from the guard, so an already-cancelled caller
+// pushes receiver work that can never be cancelled back.
+func TestResumeUnknownLookupHonorsCallerCancellation(t *testing.T) {
+	adapters := NewAdapterRegistry()
+	var sawLookupErr error
+	require.NoError(t, adapters.Register(AdapterRegistration{
+		Family: batchdispatch.KindGeneric, Tool: "mcp__search", Version: BuiltinAdapterVersion, Replay: EffectReceiverDedup,
+		Lookup: func(ctx context.Context, _, _ string) (jobbatch.Result, bool, error) {
+			sawLookupErr = ctx.Err()
+			return jobbatch.Result{}, false, nil
+		},
+		Execute: receiverExecuteMustNotRun,
+		Retry: func(_ context.Context, _, _ string) (jobbatch.Result, error) {
+			return jobbatch.Result{}, errors.New("no retry after cancelled lookup")
+		},
+	}))
+	w := newEffectWorld(t, batchdispatch.KindGeneric, adapters)
+	launch := effectLaunch(batchdispatch.KindGeneric, "mcp__search", "call-1", `{}`)
+	op := operationOf(t, w.gate, launch)
+	_, err := w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.NoError(t, w.ledger.DispatchEffect(context.Background(), op))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancel()
+	_, err = w.exec.Start(ctx, launch, w.report)
+	var startErr *batchdispatch.StartError
+	require.ErrorAs(t, err, &startErr)
+	require.ErrorIs(t, sawLookupErr, context.Canceled,
+		"the receiver lookup honors the caller's cancellation, not the uncancellable write context")
+}

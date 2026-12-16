@@ -43,6 +43,10 @@ type (
 
 func newBatchExecutor(env batchLeafEnv, families map[string]batchLeafFamily) *batchExecutor {
 	env.Ports = leafHostPorts()
+	if env.Effects != nil && env.ValidateReceiver != nil {
+		// The gate validates the pinned receiver before every effect boundary.
+		env.Effects.UseReceiverValidation(env.ValidateReceiver)
+	}
 	return batchexec.NewExecutor(env, families)
 }
 
@@ -91,8 +95,7 @@ type (
 	batchAgentDeps             = state.Deps[batchAgentRunRequest]
 )
 
-// batchAgentFamily implements the engine executor contract for the agent
-// leaf kind. It is inert until registered with a batchExecutor by R11.
+// batchAgentFamily: engine executor contract for the agent leaf (R11).
 type batchAgentFamily struct{ deps batchAgentDeps }
 
 func newBatchAgentFamily(deps batchAgentDeps) batchLeafFamily {
@@ -101,8 +104,7 @@ func newBatchAgentFamily(deps batchAgentDeps) batchLeafFamily {
 
 var _ batchLeafFamily = batchAgentFamily{}
 
-// callIngress resolves the env's lazy ingress nil-safely: non-agent-family
-// envs may carry no Ingress at all.
+// callIngress resolves the env's lazy ingress nil-safely.
 func callIngress(env batchLeafEnv) BatchWorkIngress {
 	if env.Ingress == nil {
 		return nil
@@ -145,12 +147,10 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 	}
 	req.SetHandoff(pctClaimCapturedHandoffViaIngress(env, p))
 	req.Ingress = callIngress(env)
-	// RA2b (task #378): resumed-Start consult, dormant unless BOTH the park
-	// port and the injected registry are wired (nil in production). Exact
-	// parked scope + new admission token; a hit resumes the entry's child
-	// session via the tool-tail continuation after the once-per-attempt C
-	// transaction; foreign/stale/wrong-token fails closed (hold untouched
-	// for foreign, resolved for stale — see childagent.ResumeVerdict).
+	// RA2b (#378): resumed-Start consult, dormant unless the park port AND
+	// registry are wired. Exact parked scope + token; a hit resumes the
+	// child via the tool-tail continuation; foreign/stale/wrong-token fails
+	// closed (see childagent.ResumeVerdict).
 	var parkResume *parkResumeRef
 	if f.deps.Park != nil && f.deps.ParkRegistry != nil {
 		probe := childagent.ResumeRef{Owner: p.SessionID, Root: string(batchmeta.OutputRoot(l.ID)), Node: string(l.ID)}
@@ -444,9 +444,8 @@ func (e *batchAgentExecution) resolvePublishedQuestions(ctx context.Context, seq
 	return state.ResolvePublishedQuestions(ctx, e.deps.QuestionResolver, e.snapshotExecutionRequest, batchQuestionPersistenceTimeout, sequence)
 }
 
-// Inject delivers an answer or message; rejected deterministically when the
-// node is stopping, finished or holds no matching question (never a silent
-// loss, never delivery to a new incarnation).
+// Inject delivers an answer or message; deterministically rejected when
+// stopping, finished or holding no matching question (never silent loss).
 func (e *batchAgentExecution) Inject(ctx context.Context, msg json.RawMessage) error {
 	disposed, finished, stopped := e.lifecycle.Status(&e.mu)
 	if disposed {
@@ -472,10 +471,8 @@ func (e *batchAgentExecution) ReadOutput(ctx context.Context, cursor uint64) (jo
 	return e.lifecycle.ReadOutput(ctx, &e.mu, e.finished, cursor)
 }
 
-// Dispose waits for the late kill (driver exit) and the watcher, then
-// releases generation state. It deliberately does NOT release the execution
-// owner: the physical-Dispose wrapper (batch_exec_binding.go) is the ONLY
-// execution-owner releaser, after this disposal succeeded.
+// Dispose waits for the late kill and watcher, then releases generation
+// state (execution owner is released only by batch_exec_binding.go).
 func (e *batchAgentExecution) Dispose(ctx context.Context) error {
 	defer e.dropParkResume() // RA2b: terminal settlement disposal removes the entry.
 	return e.lifecycle.Dispose(ctx, &e.mu, e.finished, e.driverDone, e.watcherDone, e.pctHandoff)
@@ -489,9 +486,8 @@ func pscRefreshedTurnResult(facts state.BatchChildReactionFacts, req batchAgentR
 	return res
 }
 
-// pctClaimCapturedHandoffViaIngress defers the batch-inst-only callIngress
-// registry resolution into the toolwrap claim (exact pctCapturedToolFrom
-// traversal in package agent).
+// pctClaimCapturedHandoffViaIngress defers callIngress registry resolution
+// into the toolwrap claim (pctCapturedToolFrom traversal).
 func pctClaimCapturedHandoffViaIngress(env batchLeafEnv, p batchLeafPayload) *toolwrap.PctDelegationHandoff {
 	return toolwrap.ClaimCapturedHandoff(func() (toolwrap.CapturedClaimer, error) {
 		ingress := callIngress(env)
@@ -558,11 +554,27 @@ func validateGenericStart(ctx context.Context, env batchLeafEnv, p batchLeafPayl
 }
 
 func batchValidateReceiver(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload) error {
-	if l.Task.Kind == batchdispatch.KindGeneric || l.Task.Kind == batchdispatch.KindMCP {
+	switch l.Task.Kind {
+	case batchdispatch.KindGeneric, batchdispatch.KindMCP:
 		_, err := validateGenericStart(context.WithoutCancel(ctx), env, p)
 		return err
+	case batchdispatch.KindShell, batchdispatch.KindArgv:
+		// Gated shell/argv receivers resolve their pinned leaf too.
+		want := tools.BashToolName
+		if l.Task.Kind == batchdispatch.KindArgv {
+			want = tools.RunCommandToolName
+		}
+		if p.Tool != want {
+			return batchdispatch.NewStartError(batchdispatch.CodeBadPayload, errors.New("family tool mismatch"))
+		}
+		if p.Policy != nil && p.Policy.RoleContract != nil && !roleContractAllowsTool(p.Policy.RoleContract, p.Tool) {
+			return batchdispatch.NewStartError(batchdispatch.CodeNoLeaf, fmt.Errorf("role tool denied: %s", p.Tool))
+		}
+		_, err := env.ResolveLeaf(p)
+		return err
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
@@ -616,9 +628,8 @@ func batchExecutionOutput(cache batchexec.OutputStore, id, root jobbatch.ID, con
 	return batchexec.ExecutionOutput(cache, id, root, contract)
 }
 
-// Root admission helpers (moved verbatim from batch_install_adapters.go,
-// 2026-12-01 line-count correction; originally from batch_cli_runtime.go).
-// Temporary integration bridges for callers still owned by package agent.
+// Admission helpers (verbatim from batch_install_adapters.go, W152) —
+// temporary bridges for callers still owned by package agent.
 
 func batchAdmissionPolicy() batchinst.AdmissionPolicy {
 	return batchinst.AdmissionPolicy{
@@ -670,10 +681,8 @@ func validateBatchOwnerPayloads(owner string, spec jobbatch.Spec) error {
 	})
 }
 
-// batch_delivery.go physically vacated root in the 2026-12-01 W152 slice:
-// its R11D delivery design comment moved to batchcore/delivery_adapters.go;
-// the remaining root compatibility names below were absorbed verbatim into
-// this existing authorized file (no new root file), byte-identical bodies.
+// W152: former batch_delivery.go root compatibility names were absorbed
+// verbatim into this authorized file (no new root file).
 
 type (
 	// batchDoneSource is the moved agent.batchDoneSource alias.
@@ -690,16 +699,12 @@ type batchDeliveryDeps struct {
 	// Runner is the engine handle; SYNC caller cancellation submits Stop
 	// through it (batchmeta.CancelCall). Required, fails closed without it.
 	Runner batchcore.RunnerHandle
-	// ArmSupervision arms (or resumes) the owner session's supervision
-	// timer when this delivery answers with the STARTED response — the
-	// legacy asyncTool arming point restored for the batch runtime (package
-	// psv). It is called only after the started election returned
-	// successfully AND was won by THIS caller, never for an
-	// inline-answered completion, a sync answer, a lost election or a
-	// failed election (a loser must not arm: noteWorkStarted's resume
-	// branch would spuriously lift another session's supervision pause).
-	// Nil-safe: nil (flag-OFF installs and existing tests) arms nothing and
-	// keeps delivery behaviour byte-identical.
+	// ArmSupervision arms (or resumes) the owner session's supervision timer
+	// when this delivery answers STARTED — the legacy asyncTool arming point
+	// for the batch runtime. Called only after a WON started election, never
+	// for inline/sync answers or lost/failed elections (a loser must not
+	// arm: noteWorkStarted's resume branch would lift another session's
+	// pause). Nil-safe: nil arms nothing.
 	ArmSupervision func(context.Context, string)
 	// Timer sleeps for the escape window; nil selects time.After (test seam
 	// so window tests fire deterministically without sleeps).
@@ -751,44 +756,33 @@ func isBatchStartedToolResult(result fantasy.ToolResultContent) bool {
 	return batchcore.IsStartedToolResult(result)
 }
 
-// The full R11D batch delivery and cancellation mapping comment (design
-// history) moved with the delivery implementation to
-// internal/agent/runtime/batch/batchcore/delivery_adapters.go.
+// R11D delivery/cancellation design history: batchcore/delivery_adapters.go.
 
 const (
 	batchOutputTTL = batchmeta.OutputTTL
 )
 
-// batchOutputCache moved physically to internal/agent/runtime/batch/batchexec
-// (OutputCache, output_cache.go) in the 2026-12-01 W152 slice; the root name
-// and constructor keep executor and control callers source-compatible.
+// batchOutputCache moved to batchexec (W152); source-compatible root name.
 type batchOutputCache = batchexec.OutputCache
 
-// newBatchOutputCache keeps the historical root constructor name (moved
-// body: batchexec.NewOutputCache).
+// newBatchOutputCache keeps the historical root constructor name.
 func newBatchOutputCache() *batchOutputCache {
 	return batchexec.NewOutputCache()
 }
 
-// batchArgvOutputReader moved physically to internal/agent/runtime/batch/batchexec
-// (ArgvOutputReader, leaf_ports.go) in the 2026-12-01 W152 slice.
-
-// batchOutputCapture keeps the historical root helper name; the body moved
+// batchOutputCapture keeps the historical root helper name (body moved
 // to (*batchexec.OutputCache).Capture.
 func batchOutputCapture(cache *batchOutputCache, id, root jobbatch.ID, reader jobbatch.OutputReader, contract batchmeta.OutputCursorContract) error {
 	return cache.Capture(id, root, reader, contract)
 }
 
-// batchDriverHints is now an alias of batchlife.DriverHints: the leaf owns
-// the ledger and the full method set; the retained root name keeps the
-// coordinator, drain and wake callers identical (2026-11-30 lane agentbatch).
+// batchDriverHints is an alias of batchlife.DriverHints (retained root name).
 type batchDriverHints = batchlife.DriverHints
 
 func newBatchDriverHints() *batchDriverHints { return batchlife.NewDriverHints() }
 
-// The queue component moved to runtime/batch/batchcore/finalize/queue.go
-// (task 114, lane agentfinal). The declarations below are the root receiver
-// adapters: thin *coordinator delegates plus the QueueComponentHost adapter.
+// Queue component lives in batchcore/finalize/queue.go; below are the root
+// receiver adapters (thin *coordinator delegates + QueueComponentHost).
 
 // newFinalizationQueueComponent builds the finalize queue component over this
 // coordinator's port adapter.
@@ -856,9 +850,8 @@ func (h finalizationQueueComponentHostAdapter) WithReservedOwnership(ctx context
 
 var _ finalize.QueueCoordinator = (*coordinator)(nil)
 
-// finalizationBindScopeFor builds the root BindScope hook installed in the
-// child component: it defers agent resolution to hook time, because the
-// wiring may be installed before any agent exists on the coordinator.
+// finalizationBindScopeFor builds the root BindScope hook: agent resolution
+// is deferred to hook time (wiring may precede any coordinator agent).
 func finalizationBindScopeFor(coord *coordinator) func(context.Context, SessionAgentCall) error {
 	return func(ctx context.Context, call SessionAgentCall) error {
 		if call.FinalizationAuthorities.Requirement() == nil {

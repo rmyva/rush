@@ -511,7 +511,7 @@ func runNoReplayCase(t *testing.T, newWorld func(*testing.T, *AdapterRegistry) *
 	require.NoError(t, err)
 	require.NoError(t, keyless.ledger.DispatchEffect(context.Background(), keylessOp))
 	rec := keyless.ledger.snapshot(keylessOp)
-	decision, err := keyless.gate.resumeUnknown(context.Background(), resume.EffectRecord{
+	decision, err := keyless.gate.resumeUnknown(context.Background(), context.Background(), resume.EffectRecord{
 		Operation: keylessOp, State: rec.state,
 	}, keylessOp)
 	require.NoError(t, err)

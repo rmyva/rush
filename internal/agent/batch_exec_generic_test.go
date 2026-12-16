@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -436,7 +437,71 @@ func TestBatchGenericReceiverValidationBeforeCallback(t *testing.T) {
 				require.ErrorIs(t, sawErr, context.Canceled)
 			}
 			if !tc.resolve {
-				require.NotNil(t, ledger.recorded, "an unresolved leaf is a definitive refused start")
+				require.Nil(t, ledger.recorded, "an unresolved leaf never crosses the effect boundary")
+				require.False(t, ledger.unknown, "an unresolved leaf records no unknown decision")
+			}
+		})
+	}
+}
+
+// P1: batchValidateReceiver handled only generic and MCP, so the gated shell
+// and argv families skipped the receiver's pinned leaf check: a shell/argv
+// receiver with an unresolvable pinned leaf passed receiver validation.
+func TestBatchReceiverValidationCoversShellAndArgvLeaves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind string
+		tool string
+	}{
+		{"shell", batchdispatch.KindShell, tools.BashToolName},
+		{"argv", batchdispatch.KindArgv, tools.RunCommandToolName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := batchLeafEnv{}
+			env.Ports = batchexec.LeafPorts{RoleContractAllowsTool: func(*coresession.RoleContract, string) bool { return true }}
+			env.Leaves = func(string) (*toolwrap.PolicyLeafRegistry, error) {
+				return nil, errors.New("pinned leaf unavailable")
+			}
+			payload, err := json.Marshal(batchLeafPayload{Tool: tc.tool, ToolCallID: "call", SessionID: "owner", Input: json.RawMessage(`{}`)})
+			require.NoError(t, err)
+			err = batchValidateReceiver(context.Background(), env,
+				jobbatch.Launch{Task: jobbatch.TaskSpec{Kind: tc.kind, Payload: payload}},
+				batchLeafPayload{Tool: tc.tool, SessionID: "owner"})
+			require.Error(t, err, "an unresolved pinned %s leaf must fail receiver validation", tc.kind)
+		})
+	}
+}
+
+// P1: the shell/argv receiver branch read env.Ports.RoleContractAllowsTool,
+// but the production ValidateReceiver closure captures an env whose Ports is
+// the zero LeafPorts — a nil func panic under EFFECT with a role-contract
+// payload. Validation must use the package-level role allowlist.
+func TestBatchReceiverValidationZeroPortsRoleContract(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tools []string
+		want  string // "" = accepted
+	}{
+		{"allowed-tool", []string{"bash"}, ""},
+		{"denied-tool", []string{"view"}, "role tool denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := batchLeafEnv{} // ZERO Ports: the production closure's env shape
+			env.Leaves = func(string) (*toolwrap.PolicyLeafRegistry, error) {
+				return newTestPolicyLeafRegistry(map[string]testPolicyLeaf{"bash": {Tool: &batchGenericTestTool{name: "bash", run: func(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					return fantasy.NewTextResponse("ok"), nil
+				}}}}), nil
+			}
+			contract := &coresession.RoleContract{Version: coresession.RoleContractVersion, Tools: &tc.tools}
+			payload, err := json.Marshal(batchLeafPayload{Tool: tools.BashToolName, ToolCallID: "call", SessionID: "owner", Input: json.RawMessage(`{}`), Policy: &batchLeafPolicyContext{RoleContract: contract}})
+			require.NoError(t, err)
+			p := batchLeafPayload{Tool: tools.BashToolName, SessionID: "owner", Policy: &batchLeafPolicyContext{RoleContract: contract}}
+			err = batchValidateReceiver(context.Background(), env,
+				jobbatch.Launch{Task: jobbatch.TaskSpec{Kind: batchdispatch.KindShell, Payload: payload}}, p)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
 			}
 		})
 	}

@@ -203,6 +203,29 @@ type EffectGate struct {
 	now      func() int64
 	mu       sync.Mutex
 	pending  map[jobbatch.ID]EffectDecision
+	// receiverValidate, when installed, refuses a launch whose pinned leaf
+	// does not resolve BEFORE any effect boundary crossing (Begin, receiver
+	// Lookup or Retry). Nil keeps the pre-EFFECT behavior.
+	receiverValidate func(context.Context, jobbatch.Launch, LeafPayload) error
+}
+
+// UseReceiverValidation installs the receiver leaf check the gate runs before
+// committing any effect boundary on a launch (Begin, Lookup, Retry).
+func (g *EffectGate) UseReceiverValidation(fn func(context.Context, jobbatch.Launch, LeafPayload) error) *EffectGate {
+	g.receiverValidate = fn
+	return g
+}
+
+// validateReceiver refuses a launch whose pinned leaf does not resolve.
+func (g *EffectGate) validateReceiver(ctx context.Context, l jobbatch.Launch) error {
+	if g.receiverValidate == nil {
+		return nil
+	}
+	var p LeafPayload
+	if err := json.Unmarshal(l.Task.Payload, &p); err != nil || p.Tool == "" || p.SessionID == "" {
+		return batchdispatch.NewStartError(batchdispatch.CodeBadPayload, errors.New("payload needs tool, session_id and input"))
+	}
+	return g.receiverValidate(ctx, l, p)
 }
 
 // NewEffectGate binds the durable ledger and the replay registry.
@@ -316,9 +339,20 @@ func (g *EffectGate) operation(l jobbatch.Launch, plan launchPlan) (resume.Opera
 	}, nil
 }
 
+// receiverValidatedKey marks a caller context whose launch passed the gate's
+// receiver validation (pinned leaf resolved) before any effect boundary.
+type receiverValidatedKey struct{}
+
 // Begin commits the prepared intent and returns the durable disposition. The
 // dispatch intent is committed here, before the caller invokes the family.
 func (g *EffectGate) Begin(ctx context.Context, op resume.Operation) (EffectDecision, error) {
+	return g.BeginOn(ctx, ctx, op)
+}
+
+// BeginOn is Begin with the caller's LIVE context separated from the durable
+// write context: receiver Lookup/Retry callbacks run on callCtx (cancellation
+// is honored), every ledger write stays on ctx (never cancellable).
+func (g *EffectGate) BeginOn(ctx context.Context, callCtx context.Context, op resume.Operation) (EffectDecision, error) {
 	rec, err := g.ledger.PrepareEffect(ctx, op)
 	if err != nil {
 		return EffectDecision{}, err
@@ -338,7 +372,7 @@ func (g *EffectGate) Begin(ctx context.Context, op resume.Operation) (EffectDeci
 		}
 		return EffectDecision{Disposition: EffectDispatch, Operation: op}, nil
 	case resume.EffectDispatched, resume.EffectUnknown:
-		return g.resumeUnknown(ctx, rec, op)
+		return g.resumeUnknown(ctx, callCtx, rec, op)
 	default:
 		return EffectDecision{}, fmt.Errorf("batchexec: effect state %q", rec.State)
 	}
@@ -347,11 +381,12 @@ func (g *EffectGate) Begin(ctx context.Context, op resume.Operation) (EffectDeci
 // resumeUnknown handles an operation that may already have run. A safe,
 // host-registered, exact-version adapter with a REAL result lookup either
 // applies the receiver's stored result or takes ONE durable retry under the
-// same key and digest. A receiver-deduplicated retry runs ONLY through its
-// registered retry callback with the exact stored key+digest; its result is
-// persisted before returning. Anything else records the single durable
-// effect_unknown decision and blocks; a lookup or retry error fails closed.
-func (g *EffectGate) resumeUnknown(ctx context.Context, rec resume.EffectRecord, op resume.Operation) (EffectDecision, error) {
+// same key and digest. The receiver callbacks run on the CALLER context, and
+// a gate with installed receiver validation only reaches them when the
+// launch's pinned leaf was proven to resolve; anything else records the
+// single durable effect_unknown decision and blocks; a lookup or retry error
+// fails closed.
+func (g *EffectGate) resumeUnknown(ctx context.Context, callCtx context.Context, rec resume.EffectRecord, op resume.Operation) (EffectDecision, error) {
 	blocked := func() (EffectDecision, error) {
 		decision, err := g.ledger.RecordEffectUnknown(ctx, op)
 		if err != nil {
@@ -363,8 +398,13 @@ func (g *EffectGate) resumeUnknown(ctx context.Context, rec resume.EffectRecord,
 	if !admitted {
 		return blocked()
 	}
+	if g.receiverValidate != nil {
+		if proven, _ := callCtx.Value(receiverValidatedKey{}).(bool); !proven {
+			return blocked()
+		}
+	}
 	if registered.lookup != nil {
-		result, found, err := registered.lookup(ctx, op.IdempotencyKey, op.InputDigest)
+		result, found, err := registered.lookup(callCtx, op.IdempotencyKey, op.InputDigest)
 		if err != nil {
 			return blocked()
 		}
@@ -392,7 +432,7 @@ func (g *EffectGate) resumeUnknown(ctx context.Context, rec resume.EffectRecord,
 		// may run the operation again under the durable retry intent.
 		return EffectDecision{Disposition: EffectRetry, Operation: op}, nil
 	}
-	result, err := registered.retry(ctx, op.IdempotencyKey, op.InputDigest)
+	result, err := registered.retry(callCtx, op.IdempotencyKey, op.InputDigest)
 	if err != nil {
 		return blocked()
 	}
@@ -533,7 +573,7 @@ func (g *EffectGate) PlanStep(ctx context.Context, plan StepPlan) (StepVerdict, 
 		case resume.EffectPrepared:
 			verdict.Run = append(verdict.Run, op)
 		case resume.EffectDispatched, resume.EffectUnknown:
-			decision, err := g.resumeUnknown(ctx, rec, op)
+			decision, err := g.resumeUnknown(ctx, ctx, rec, op)
 			if err != nil {
 				return StepVerdict{}, err
 			}
@@ -601,9 +641,22 @@ func (g *EffectGate) Guard() batchdispatch.Guard {
 		if err != nil {
 			return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, err)
 		}
+		// The pinned receiver is resolved and validated BEFORE any effect
+		// boundary crossing: Begin (and its unknown-outcome recovery Lookup or
+		// Retry) never runs for an unresolved leaf.
+		if g.receiverValidate != nil {
+			if err := g.validateReceiver(ctx, l); err != nil {
+				var startErr *batchdispatch.StartError
+				if errors.As(err, &startErr) {
+					return nil, err
+				}
+				return nil, batchdispatch.NewStartError(batchdispatch.CodeNoLeaf, err)
+			}
+			ctx = context.WithValue(ctx, receiverValidatedKey{}, true)
+		}
 		// Durable writes never inherit the caller's cancellation.
 		writeCtx := context.WithoutCancel(ctx)
-		decision, err := g.Begin(writeCtx, op)
+		decision, err := g.BeginOn(writeCtx, ctx, op)
 		if err != nil {
 			// An unbound operation never crossed dispatch: it is a payload
 			// fault, not an unknown outcome.

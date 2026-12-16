@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,6 +191,166 @@ func TestPurgeRetentionCandidatesRechecksUnderWriter(t *testing.T) {
 	var remaining int
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=?`, snap.Root.RootID).Scan(&remaining))
 	require.NotZero(t, remaining)
+}
+
+// seedExpiredFenceRoot seeds one terminal, idle, expired root and returns its
+// snapshot: the baseline a fence row must protect from retention.
+func seedExpiredFenceRoot(t *testing.T, a *BatchStore, conn *sql.DB, ctx context.Context) BatchSnapshot {
+	t.Helper()
+	snap := batchStoreTestReserve(t, a, ctx)
+	_, err := conn.ExecContext(ctx, `UPDATE batch_nodes SET state='completed',updated_at=1 WHERE root_id=?`, snap.Root.RootID)
+	require.NoError(t, err)
+	return snap
+}
+
+// insertBatchAdoption inserts one adoption row for rootID in the given state.
+func insertBatchAdoption(t *testing.T, conn *sql.DB, ctx context.Context, rootID, state string) {
+	t.Helper()
+	_, err := conn.ExecContext(ctx, `INSERT INTO batch_adoptions(root_id,epoch,claim_host_id,state,created_at,updated_at) VALUES(?,1,'other-host',?,1,1)`, rootID, state)
+	require.NoError(t, err)
+}
+
+// insertBatchEffectOperation inserts one effect operation row for a node of
+// rootID in the given state.
+func insertBatchEffectOperation(t *testing.T, conn *sql.DB, ctx context.Context, nodeID, rootID, owner, state string) {
+	t.Helper()
+	_, err := conn.ExecContext(ctx, `INSERT INTO batch_effect_operations(
+		root_id,node_id,owner_session_id,logical_token,step_ordinal,operation_ordinal,plan_digest,input_digest,adapter_name,adapter_version,state,created_at,updated_at
+	) VALUES(?,?,?,1,1,1,?,?,?,?,?,1,1)`,
+		rootID, nodeID, owner, strings.Repeat("p", 64), strings.Repeat("i", 64), "adapter", "v1", state)
+	require.NoError(t, err)
+}
+
+// The retention fence: a root is NOT a retention candidate while an adoption
+// is active (claimed/imported), a delegation join is unreceipted, or an effect
+// operation is not settled to 'recorded'. Resolving the fence releases the
+// root to retention; a legacy root (no fence rows) purges as before. Each
+// scenario is also re-checked under the writer (OnlyRootID set) so the purge
+// path keeps a fenced root that entered the candidate list before the fence.
+func TestR9RetentionAdoptJoinEffectFence(t *testing.T) {
+	scenarios := []struct {
+		name    string
+		fence   func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot)
+		release func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot)
+	}{
+		{"legacy", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {}, nil},
+		{"adopted-claimed", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchAdoption(t, conn, ctx, snap.Root.RootID, "claimed")
+		}, func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			_, err := conn.ExecContext(ctx, `UPDATE batch_adoptions SET state='released' WHERE root_id=?`, snap.Root.RootID)
+			require.NoError(t, err)
+		}},
+		{"adopted-imported", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchAdoption(t, conn, ctx, snap.Root.RootID, "imported")
+		}, nil},
+		{"join-unreceipted", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			_, err := conn.ExecContext(ctx, `INSERT INTO batch_delegation_joins(
+				owner_session_id,assistant_message_id,tool_call_id,root_id,node_id,logical_token,call_position,child_session_id,history_cursor,created_at
+			) VALUES('owner',?,'tc',?,?,1,0,'child-session',0,1)`, snap.Root.RootID+"-am", snap.Root.RootID, snap.Nodes[1].NodeID)
+			require.NoError(t, err)
+		}, func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			// delivery_receipt_message_id has an FK to messages(id): the receipt
+			// must point at a real message row.
+			messages := message.NewService(db.New(conn))
+			msg, err := messages.Create(ctx, "owner", message.CreateMessageParams{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "delegation result"}}})
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, `UPDATE batch_delegation_joins SET delivery_receipt_message_id=?,delivery_revision=1,receipt_assistant_message_id='am',receipt_tool_call_id='tc',receipt_call_position=0 WHERE root_id=?`, msg.ID, snap.Root.RootID)
+			require.NoError(t, err)
+		}},
+		{"effect-prepared", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "prepared")
+		}, nil},
+		{"effect-dispatched", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "dispatched")
+		}, nil},
+		{"effect-unknown", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "unknown")
+		}, nil},
+		{"effect-recorded", func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "recorded")
+		}, nil},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			a, _, conn, _, ctx := r9Stores(t)
+			snap := seedExpiredFenceRoot(t, a, conn, ctx)
+			scenario.fence(t, conn, ctx, snap)
+			count, err := a.BatchCountExpired(ctx, 50)
+			require.NoError(t, err)
+			purged, err := a.BatchPurgeExpired(ctx, 50)
+			require.NoError(t, err)
+			var want int64
+			if scenario.name == "legacy" || scenario.name == "effect-recorded" {
+				// No fence row (or a settled one): the root purges like before.
+				want = 1
+				require.Equal(t, want, purged, "unfenced root must purge on the first pass")
+			} else {
+				// Fenced: the first pass keeps the root.
+				require.Zero(t, purged, "a fenced root must be kept on the first pass")
+				require.Zero(t, count)
+				if scenario.release != nil {
+					// Resolve the fence (release the adoption / receipt the join):
+					// the next pass purges the root.
+					scenario.release(t, conn, ctx, snap)
+					purged, err = a.BatchPurgeExpired(ctx, 50)
+					require.NoError(t, err)
+					want = 1
+					require.Equal(t, want, purged, "released root must purge after the fence resolves")
+				}
+			}
+			_, err = a.Read(ctx, "owner", snap.Root.RootID)
+			if want == 1 {
+				require.ErrorIs(t, err, sql.ErrNoRows)
+			} else {
+				require.NoError(t, err, "a fenced root must be kept")
+			}
+		})
+	}
+}
+
+// The writer-side purge re-check (BatchRetentionRoots with OnlyRootID set)
+// must apply the SAME fence terms: a root that entered the candidate list
+// before the fence row was inserted is kept, never deleted.
+func TestR9RetentionFenceRecheckUnderWriter(t *testing.T) {
+	fences := map[string]func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot){
+		"adopted-claimed": func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchAdoption(t, conn, ctx, snap.Root.RootID, "claimed")
+		},
+		"adopted-imported": func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchAdoption(t, conn, ctx, snap.Root.RootID, "imported")
+		},
+		"join-unreceipted": func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			_, err := conn.ExecContext(ctx, `INSERT INTO batch_delegation_joins(
+				owner_session_id,assistant_message_id,tool_call_id,root_id,node_id,logical_token,call_position,child_session_id,history_cursor,created_at
+			) VALUES('owner',?,'tc',?,?,1,0,'child-session',0,1)`, snap.Root.RootID+"-am", snap.Root.RootID, snap.Nodes[1].NodeID)
+			require.NoError(t, err)
+		},
+		"effect-prepared": func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "prepared")
+		},
+		"effect-dispatched": func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "dispatched")
+		},
+		"effect-unknown": func(t *testing.T, conn *sql.DB, ctx context.Context, snap BatchSnapshot) {
+			insertBatchEffectOperation(t, conn, ctx, snap.Nodes[1].NodeID, snap.Root.RootID, "owner", "unknown")
+		},
+	}
+	for name, fence := range fences {
+		t.Run(name, func(t *testing.T) {
+			a, _, conn, _, ctx := r9Stores(t)
+			snap := seedExpiredFenceRoot(t, a, conn, ctx)
+			candidates, err := db.New(conn).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: 50, OnlyRootID: ""})
+			require.NoError(t, err)
+			require.Len(t, candidates, 1, "the unfenced root is a candidate")
+			fence(t, conn, ctx, snap)
+			purged, err := a.purgeRetentionCandidates(ctx, 50, candidates, time.Time{})
+			require.NoError(t, err)
+			require.Zero(t, purged, "the writer-path re-check must keep the now-fenced root")
+			var remaining int
+			require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=?`, snap.Root.RootID).Scan(&remaining))
+			require.NotZero(t, remaining)
+		})
+	}
 }
 
 func seedExpiredRoots(t *testing.T, a *BatchStore, conn *sql.DB, ctx context.Context, n int) {

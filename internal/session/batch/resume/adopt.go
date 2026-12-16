@@ -742,3 +742,39 @@ func runnerQueryColumn(ctx context.Context, runner txRunner, query string, args 
 	}
 	return out, r.Err()
 }
+
+// receiptOwnedByGeneration proves the receipt tool result is owned by the
+// generation: walking the owner session oldest-first, the nearest preceding
+// assistant message that carries the generation's tool call at the
+// generation's position must be exactly the generation's assistant message.
+// A receipt that follows a DIFFERENT assistant message with the same shared
+// provider call id belongs to that sibling generation and is refused.
+func receiptOwnedByGeneration(ctx context.Context, q *db.Queries, owner, receipt string, gen JoinKey) error {
+	msgs, err := q.ListMessagesBySession(ctx, owner)
+	if err != nil {
+		return err
+	}
+	receiptAt := -1
+	for i := range msgs {
+		if msgs[i].ID == receipt {
+			receiptAt = i
+			break
+		}
+	}
+	if receiptAt < 0 {
+		return fmt.Errorf("resume: receipt %s is not in owner %s history: %w", receipt, owner, ErrValidation)
+	}
+	for i := receiptAt - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != "assistant" || !assistantCarriesCall(m.Parts, gen.CallPosition, gen.ToolCallID) {
+			continue
+		}
+		if m.ID != gen.AssistantMessageID {
+			return fmt.Errorf("resume: receipt %s answers the call of assistant %s, not generation %s: %w",
+				receipt, m.ID, gen.AssistantMessageID, ErrJoinBindingMismatch)
+		}
+		return nil
+	}
+	return fmt.Errorf("resume: receipt %s has no preceding assistant call %s@%d: %w",
+		receipt, gen.ToolCallID, gen.CallPosition, ErrJoinBindingMismatch)
+}

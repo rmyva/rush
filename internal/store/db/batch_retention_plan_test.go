@@ -41,6 +41,43 @@ func TestBatchRetentionRootsJoinUsesOwnerActiveIndex(t *testing.T) {
 	}
 }
 
+// TestBatchRetentionRootsFenceTermsUseRootKeys pins the plans of the three
+// ADOPT/JOIN/EFFECT fence NOT EXISTS terms: the adoption term must search
+// batch_adoptions by its PRIMARY KEY (root_id), the join/effect terms must be
+// driven by the root's own keys: the join term searches batch_delegation_joins
+// through its PRIMARY KEY (owner_session_id probe) — no transient automatic
+// index and no per-candidate scan may enter the plan.
+func TestBatchRetentionRootsFenceTermsUseRootKeys(t *testing.T) {
+	t.Parallel()
+	conn, _ := newCallTreeTestDB(t)
+	positional := regexp.MustCompile(`\?(\d+)`).ReplaceAllString(batchRetentionRoots, "?")
+	plan := explainQueryPlan(t, conn, positional,
+		make([]any, strings.Count(positional, "?"))...)
+	joined := strings.Join(plan, "\n")
+	t.Logf("BatchRetentionRoots plan (generated SQL):\n%s", joined)
+	require.Contains(t, joined, "SEARCH a USING INDEX sqlite_autoindex_batch_adoptions_1 (root_id=?)",
+		"the adoption fence term must search batch_adoptions by its PK; plan:\n%s", joined)
+	// The join fence term probes batch_delegation_joins by its PRIMARY KEY
+	// (owner_session_id, assistant_message_id, tool_call_id, call_position): the
+	// owner_session_id= r.owner_session_id equality drives an indexed SEARCH,
+	// so no transient automatic index is needed. Pin that SEARCH (never an
+	// AUTOMATIC index nor a per-candidate SCAN of batch_delegation_joins)
+	// plus the indexed adoption/effect terms.
+	require.Contains(t, joined, "SEARCH j USING INDEX sqlite_autoindex_batch_delegation_joins_1 (owner_session_id=?)",
+		"the join fence term must search batch_delegation_joins via its PK owner probe; plan:\n%s", joined)
+	require.Contains(t, joined, "idx_batch_effect_operations_owner", "plan:\n%s", joined)
+	require.Contains(t, joined, "SEARCH e USING INDEX idx_batch_effect_operations_owner (owner_session_id=? AND state=?)",
+		"the effect fence term must search batch_effect_operations by the owner index; plan:\n%s", joined)
+	for _, line := range plan {
+		// The fence terms must never fall back to scanning the fenced tables
+		// per candidate nor build transient automatic indexes.
+		require.NotContains(t, line, "AUTOMATIC", "plan:\n%s", joined)
+		require.NotContains(t, line, "SCAN j", "plan:\n%s", joined)
+		require.NotContains(t, line, "SCAN e", "plan:\n%s", joined)
+		require.NotContains(t, line, "SCAN a ", "plan:\n%s", joined)
+	}
+}
+
 // oldBatchOutboxConsumeWithToolResultSQL and oldBatchOutboxInlineElectSQL are
 // the OLD literal SQL forms of the two generated outbox queries, copied
 // verbatim from the pre-fix hand-written source
