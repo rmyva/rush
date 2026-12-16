@@ -69,14 +69,37 @@ type Querier interface {
 	BatchOutboxReactNodes(ctx context.Context, arg BatchOutboxReactNodesParams) (int64, error)
 	BatchOutboxSetAnnouncementMessage(ctx context.Context, arg BatchOutboxSetAnnouncementMessageParams) (int64, error)
 	BatchOutboxWakeZero(ctx context.Context, arg BatchOutboxWakeZeroParams) (int64, error)
+	// ADOPT-D: the root's adoption state, read INSIDE the per-root writer-election
+	// transaction AFTER BatchRecoveryElect. The elect already refuses a FOREIGN
+	// active claim (sql.ErrNoRows, nothing written); this read tells
+	// batchRecoverRoot whether a SAME-HOST active claim (claimed/imported: the
+	// claimant itself died) must be released in this transaction. A released
+	// row or no row (sql.ErrNoRows) keeps legacy recovery unchanged.
+	BatchRecoveryAdoptionFence(ctx context.Context, rootID string) (string, error)
 	BatchRecoveryCloseControls(ctx context.Context, arg BatchRecoveryCloseControlsParams) (int64, error)
 	// Obtain the writer BEFORE snapshot reads; independent stores serialize here.
+	// ADOPT-D: the elect itself is the atomic adoption fence: an ACTIVE
+	// (claimed/imported) adoption whose claim_host_id differs from the
+	// recovering @host turns the elect into sql.ErrNoRows -- nothing is written.
+	// A same-host active claim passes and is released by
+	// BatchRecoveryReleaseAdoption in the same transaction.
 	BatchRecoveryElect(ctx context.Context, arg BatchRecoveryElectParams) (BatchNode, error)
 	// Preserve latched causes, terminal outcomes and all existing outbox columns.
 	BatchRecoveryInterrupt(ctx context.Context, arg BatchRecoveryInterruptParams) (int64, error)
 	// No descendant cascade and no replacement of a preselected root notice.
 	BatchRecoveryNotice(ctx context.Context, arg BatchRecoveryNoticeParams) (int64, error)
-	// Include terminal ancestors with live descendants and terminal unannounced leaks.
+	// ADOPT-D: release the actively claimed/imported adoption of the recovered
+	// root INSIDE the same writer-election transaction as every legacy recovery
+	// write (including the no-live early-return branch): epoch stays unchanged
+	// (a reclaim must observe exactly this epoch), updated_at is the
+	// caller-supplied commit timestamp, never SQL now(). The claim host must
+	// match the recovering host exactly; a foreign claim is never released here.
+	BatchRecoveryReleaseAdoption(ctx context.Context, arg BatchRecoveryReleaseAdoptionParams) (int64, error)
+	// Include terminal ancestors with live descendants and terminal unannounced
+	// leaks. ADOPT-D: only a FOREIGN-host active adoption (claimed/imported,
+	// claim_host_id <> the root's own host) is fenced out at DISCOVERY; a
+	// same-host claim stays a candidate because recovery releases it. The
+	// authoritative atomic fence is BatchRecoveryElect's NOT EXISTS predicate.
 	BatchRecoveryRoots(ctx context.Context) ([]BatchNode, error)
 	// D-R10c-live: the batch_nodes CHECK constraint forbids delivery='void' (and
 	// wake=1) on a notice_selected=0 row, so an ordinary live root has NO selected

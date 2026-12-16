@@ -490,7 +490,23 @@ FROM ranked
 JOIN sessions s ON s.id = ranked.session_id
 WHERE ranked.rn = 1
   AND ranked.role = 'assistant'
-  AND ranked.finished_at IS NULL;
+  AND ranked.finished_at IS NULL
+  -- ADOPT-D: adopted owner/delegated sessions are excluded from orphan
+  -- repair at DISCOVERY. A session that is the owner_session_id of an
+  -- actively adopted (claimed/imported) batch root, or a delegated child
+  -- session (batch_nodes.child_session_id) of that root, belongs to an
+  -- adoption continuation -- startup recovery must never stamp it. The
+  -- identical predicate is repeated in StampInterruptedAssistantIfStillLast
+  -- so the TOCTOU stamp write is fenced too (an adoption claim landing
+  -- between discovery and the write still blocks the stamp). Released rows
+  -- and roots without an adoption row keep the legacy behavior unchanged.
+  AND NOT EXISTS (
+      SELECT 1 FROM batch_adoptions a
+      JOIN batch_nodes root ON root.node_id = a.root_id AND root.root_id = a.root_id
+      WHERE a.state IN ('claimed', 'imported')
+        AND (root.owner_session_id = ranked.session_id
+          OR EXISTS (SELECT 1 FROM batch_nodes d WHERE d.root_id = a.root_id
+            AND d.child_session_id = ranked.session_id)));
 
 -- name: StampInterruptedAssistantIfStillLast :execrows
 -- task #777 (P1 release blocker): recoverSessionInterruptedTurn used to
@@ -539,7 +555,18 @@ WHERE messages.id = ?
   AND messages.finished_at IS NULL
   AND messages.rowid = (
       SELECT MAX(other.rowid) FROM messages AS other WHERE other.session_id = ?
-  );
+  )
+  -- ADOPT-D: identical active-adoption exclusion as the discovery query
+  -- above, evaluated atomically INSIDE this write: an adoption claim
+  -- landing between discovery and this stamp write makes the WHERE false
+  -- (0 rows) -- the caller must skip, never retry-stamp.
+  AND NOT EXISTS (
+      SELECT 1 FROM batch_adoptions a
+      JOIN batch_nodes root ON root.node_id = a.root_id AND root.root_id = a.root_id
+      WHERE a.state IN ('claimed', 'imported')
+        AND (root.owner_session_id = messages.session_id
+          OR EXISTS (SELECT 1 FROM batch_nodes d WHERE d.root_id = a.root_id
+            AND d.child_session_id = messages.session_id)));
 
 -- task #737: GetMessageRowID / GetMaxMessageRowIDBySession (the task #731
 -- delete-watermark queries) were removed here. MAX(rowid) over a session's

@@ -37,30 +37,23 @@ type BatchPendingDebt struct {
 	Notices []sessionnotice.PendingNoticeDebt
 }
 
-// batchOutboxDebtNodesVoidAware mirrors the canonical BatchOutboxDebtNodes
-// predicate (notice_selected=1, root announced, wake=1, reacted=0, delivery
-// IN ('pending','done'), same ORDER BY) plus the R12-F root-void exclusion
-// (r.delivery != 'void'): a root durably retired by a rerun is never debt.
-// Expressed Go-side because this fork has no pinned sqlc regeneration path;
-// fold back into internal/db/sql/batch_outbox.sql when regeneration is
-// available. Delivery is carried alongside the identity for the caller's
-// visible filter.
+// batchOutboxDebtNodesVoidAware mirrors the canonical BatchOutboxDebtNodes predicate
+// (notice_selected=1, root announced, wake=1, reacted=0, delivery IN ('pending','done'), same ORDER BY)
+// plus the R12-F root-void exclusion (r.delivery != 'void'): a root durably retired by a rerun is never debt.
+// Expressed Go-side because this fork has no pinned sqlc regeneration path; fold back into
+// internal/db/sql/batch_outbox.sql when regeneration is available. Delivery is carried alongside for the caller's visible filter.
 //
-// The extra verbatim n.delivery != 'void' term repeats idx_batch_nodes_debt's
-// partial-index predicate so the planner serves the read from that index
-// instead of scanning batch_nodes (the IN list does not imply the inequality
-// to SQLite); it cannot change the result set, which the IN term already
-// fixes to ('pending','done').
+// The extra verbatim n.delivery != 'void' term repeats idx_batch_nodes_debt's partial-index predicate so
+// the planner serves the read from that index instead of scanning batch_nodes (the IN list does not imply
+// the inequality to SQLite); it cannot change the result set, which the IN term already fixes to ('pending','done').
 type batchDebtNodeRow struct {
 	ref      BatchDebtNodeRef
 	delivery string
 }
 
-// batchDebtNodesVoidAwareSQL is the exact statement
-// batchOutboxDebtNodesVoidAware executes; package-level so the plan test
-// pins the production SQL, never a copy.
-// Expressed as a package constant (Go-side) because this fork has no pinned sqlc regeneration path;
-// fold back into internal/db/sql/batch_outbox.sql when regeneration is available.
+// batchDebtNodesVoidAwareSQL is the exact statement batchOutboxDebtNodesVoidAware executes; package-level so
+// the plan test pins the production SQL, never a copy. Expressed as a package constant (Go-side): this fork
+// has no pinned sqlc regeneration path; fold back into internal/db/sql/batch_outbox.sql when regeneration is available.
 const batchDebtNodesVoidAwareSQL = `SELECT n.root_id, n.node_id, COALESCE(n.notice_message_id, '') AS notice_message_id, n.delivery FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id
 WHERE n.owner_session_id = ? AND n.notice_selected = 1 AND r.announced = 1
   AND r.delivery != 'void'
@@ -85,11 +78,9 @@ func batchOutboxDebtNodesVoidAware(ctx context.Context, dbtx db.DBTX, owner stri
 	return out, rows.Err()
 }
 
-// ReadBatchDebtNodeRefs exposes the R8 outbox debt-node read (the exact
-// batchOutboxDebtNodesVoidAware statement and scan) as identity-only
-// refs for the root SessionNoticeStore's pending-inclusive debt read.
-// Zero rows yield a nil slice, preserving the legacy append-from-nil
-// shape of BatchPendingDebt.Nodes; errors are returned verbatim.
+// ReadBatchDebtNodeRefs exposes the R8 outbox debt-node read (the exact batchOutboxDebtNodesVoidAware statement
+// and scan) as identity-only refs for the root SessionNoticeStore's pending-inclusive debt read. Zero rows yield
+// a nil slice, preserving the legacy append-from-nil shape of BatchPendingDebt.Nodes; errors are returned verbatim.
 func ReadBatchDebtNodeRefs(ctx context.Context, dbtx db.DBTX, owner string) ([]BatchDebtNodeRef, error) {
 	rows, err := batchOutboxDebtNodesVoidAware(ctx, dbtx, owner)
 	if err != nil {
@@ -105,28 +96,24 @@ func ReadBatchDebtNodeRefs(ctx context.Context, dbtx db.DBTX, owner string) ([]B
 	return refs, nil
 }
 
-// batchOutboxReactNodesVoidAware is the generated BatchOutboxReactNodes
-// (internal/db/sql/batch_outbox.sql) with one addition: the verbatim
-// `delivery != 'void'` term. This fork has no pinned sqlc regeneration path
-// (same precedent as batchOutboxPendingVoidAware), so the statement lives
-// here; the added term is idx_batch_nodes_debt's partial-index predicate
-// spelled out, which lets the planner mark the owner's reacted rows from the
-// index instead of scanning batch_nodes as the table grows. The result set
-// is unchanged: delivery = 'done' already excludes 'void'.
+// batchOutboxReactNodesVoidAware is the generated BatchOutboxReactNodes (internal/db/sql/batch_outbox.sql)
+// with one addition: the verbatim `delivery != 'void'` term. This fork has no pinned sqlc regeneration path
+// (same precedent as batchOutboxPendingVoidAware), so the statement lives here; the added term is
+// idx_batch_nodes_debt's partial-index predicate spelled out, which lets the planner mark the owner's reacted
+// rows from the index instead of scanning batch_nodes as the table grows. The result set is unchanged:
+// delivery = 'done' already excludes 'void'.
 const batchOutboxReactNodesVoidAware = `UPDATE batch_nodes SET reacted = 1, updated_at = ?
 WHERE batch_nodes.owner_session_id = ? AND notice_selected = 1 AND batch_nodes.delivery = 'done'
   AND batch_nodes.delivery != 'void' AND batch_nodes.wake = 1 AND batch_nodes.reacted = 0
   AND EXISTS (SELECT 1 FROM batch_nodes r WHERE r.node_id = batch_nodes.root_id AND r.announced = 1)`
 
-// batchClearFailureRootsSQL lists the owner's roots. Served by
-// idx_batch_nodes_owner_roots (partial node_id = root_id, no state filter):
-// per-owner bounded, never a scan of batch_nodes.
+// batchClearFailureRootsSQL lists the owner's roots. Served by idx_batch_nodes_owner_roots
+// (partial node_id = root_id, no state filter): per-owner bounded, never a scan of batch_nodes.
 const batchClearFailureRootsSQL = `SELECT root_id FROM batch_nodes
 WHERE owner_session_id = ?1 AND node_id = root_id`
 
-// batchOwnerRootIDs collects the owner's live-root IDs through the
-// index-served batchClearFailureRootsSQL (per-owner bounded by
-// idx_batch_nodes_owner_roots, never a table scan).
+// batchOwnerRootIDs collects the owner's live-root IDs through the index-served batchClearFailureRootsSQL
+// (per-owner bounded by idx_batch_nodes_owner_roots, never a table scan).
 func batchOwnerRootIDs(ctx context.Context, dbtx db.DBTX, owner string) ([]string, error) {
 	rows, err := dbtx.QueryContext(ctx, batchClearFailureRootsSQL, owner)
 	if err != nil {
@@ -144,14 +131,11 @@ func batchOwnerRootIDs(ctx context.Context, dbtx db.DBTX, owner string) ([]strin
 	return out, rows.Err()
 }
 
-// batchOutboxClearFailureServed replaces the generated BatchOutboxClearFailure
-// (internal/db/sql/batch_outbox.sql), whose owner-wide predicate matches no
-// index and therefore scans batch_nodes as the table grows. The ROW SET is
-// identical: the composite FK guarantees every node of a root shares the
-// root's owner_session_id, so selecting by owner + root_id IN (owner's roots)
-// hits exactly the same rows. Each match is served from
-// idx_batch_nodes_parent's root_id prefix instead of a scan, and the root
-// list itself is per-owner bounded by idx_batch_nodes_owner_roots. Chunks of
+// batchOutboxClearFailureServed replaces the generated BatchOutboxClearFailure (internal/db/sql/batch_outbox.sql),
+// whose owner-wide predicate matches no index and therefore scans batch_nodes as the table grows. The ROW SET is
+// identical: the composite FK guarantees every node of a root shares the root's owner_session_id, so selecting by
+// owner + root_id IN (owner's roots) hits exactly the same rows, served from idx_batch_nodes_parent's root_id prefix
+// instead of a scan; the root list itself is per-owner bounded by idx_batch_nodes_owner_roots. Chunks of
 // sessionbatchread.BatchReadChunk roots keep the statement inside SQLite's variable limit.
 func batchOutboxClearFailureServed(ctx context.Context, dbtx db.DBTX, owner string, now int64) error {
 	rootIDs, err := batchOwnerRootIDs(ctx, dbtx, owner)
@@ -502,11 +486,10 @@ type batchFailedNodeRow struct {
 // identical: the composite FK guarantees every node of a root shares the
 // root's owner_session_id, so selecting by owner + root_id IN (owner's roots)
 // returns exactly the same rows. Each read is served from
-// idx_batch_nodes_parent's root_id prefix, and the root list is per-owner
-// bounded by idx_batch_nodes_owner_roots. Rows are sorted Go-side to
-// reproduce the original ORDER BY (root_id, notice_sequence, notice_ordinal,
-// node_id) exactly, including SQLite's NULLS-FIRST semantics for the two
-// nullable columns.
+// idx_batch_nodes_parent's root_id prefix, bounded by idx_batch_nodes_owner_roots.
+// Rows are sorted Go-side to reproduce the original ORDER BY (root_id,
+// notice_sequence, notice_ordinal, node_id) exactly, including SQLite's
+// NULLS-FIRST semantics for the two nullable columns.
 func batchOutboxFailedNodesServed(ctx context.Context, dbtx db.DBTX, owner string) ([]BatchReactedFailedText, error) {
 	rootIDs, err := batchOwnerRootIDs(ctx, dbtx, owner)
 	if err != nil {
@@ -615,46 +598,34 @@ func scanBatchFailedNodeRows(ctx context.Context, dbtx db.DBTX, stmt string, arg
 	return out, qrows.Err()
 }
 
-// Package session's R9 additions are inert. There are no production calls;
-// the batch stores are the live execution authority since the H4 cutover (the
-// legacy async_jobs store was deleted).
-// Recovery never executes, resumes, cancels, writes history, or wakes work.
-// A dead UUID cannot revive. Root writer election precedes all snapshot reads;
-// node outcomes, one root notice and pending-control closure commit together.
-// Existing terminal outcomes and selected outboxes are immutable to recovery.
-// Retention deletes whole roots and identity links, never unrelated history.
-//
-// Retention also protects pending controls: unresolved requester intent is not
-// disposable history. Fully terminal dead roots close controls without changing
-// nodes/outboxes. The live pump answers terminal/stale races without callbacks.
-// Age wrappers share the cutoff predicate; BatchRecoverOwnerScope is inert.
+// Package session's R9 additions are inert: no production calls; the batch
+// stores are the live execution authority since the H4 cutover (the legacy
+// async_jobs store was deleted).
+// Recovery never executes, resumes, cancels, writes history, or wakes work;
+// a dead UUID cannot revive. Root writer election precedes all snapshot reads;
+// node outcomes, one root notice and pending-control closure commit together;
+// existing terminal outcomes and selected outboxes are immutable to recovery.
+// Retention deletes whole roots and identity links, never unrelated history,
+// and protects pending controls; terminal dead roots close controls without
+// changing nodes/outboxes. Age wrappers share the cutoff predicate.
 //
 // Mapping table (every legacy recovery/question/GC function and host counterpart):
-//
 // | Legacy function | R9 counterpart or retained/dropped reason |
 // | RecoverDeadHost | BatchRecoverDeadHost; root-atomic, all four live states. |
 // | removeDeadHostFile | Retained unchanged; R9 never invokes old job-only reap. |
-// | recoveredResultText | Dropped: host_lost fact, no inferred execution result. |
-// | recoveredDelegationText | Dropped: committed envelopes remain; no prose read. |
-// | recoveredQuestionText | Dropped: held input is not recovered completion. |
-// | SweepDeadHosts | BatchSweepDeadHosts with empty owner filter. |
-// | RecoverOwnerScope | BatchSweepDeadHosts with owner host-discovery filter. |
+// | recoveredResultText / recoveredDelegationText / recoveredQuestionText | Dropped: host_lost fact, no inferred execution result. |
+// | SweepDeadHosts / RecoverOwnerScope | BatchSweepDeadHosts (empty / owner host-discovery filter). |
 // | PurgeExpired | BatchPurgeExpired; old notice/driver/file paths unchanged. |
-// | purgeEmptyDeadHostFiles | Retained unchanged, not called: unsafe job-only gate. |
-// | purgeOrphanHostLockFiles | Retained unchanged; no new R9 file cleanup. |
-// | reapOrphanHostLock | Retained unchanged; no new R9 orphan cleanup. |
+// | purgeEmptyDeadHostFiles / purgeOrphanHostLockFiles / reapOrphanHostLock | Retained unchanged; not called / no new R9 cleanup. |
 // | CountJobsOlderThan | BatchCountExpired; same explicit cutoff/query as purge. (The old AsyncJobStore receiver was deleted at H4; sessions gc routes through the BatchStore wrappers.) |
 // | PurgeJobsOlderThan | BatchPurgeExpired; whole roots, controls cascade. (Old receiver deleted at H4.) |
 // | HostLockStatus.String | Retained shared three-way verdict display. |
-// | HostsDir | Retained shared host infrastructure. |
-// | HostLockPath | Retained shared host infrastructure. |
+// | HostsDir / HostLockPath | Retained shared host infrastructure. |
 // | retainHostLockUntilExit | Retained shutdown fence, not R9 lifecycle owner. |
 // | releaseRetainedHostLocksForTest | Retained legacy test cleanup. |
-// | markOwnHostID | Retained process-local registration fence. |
-// | unmarkOwnHostID | Retained registration/test cleanup. |
+// | markOwnHostID / unmarkOwnHostID | Retained registration fence + test cleanup. |
 // | IsOwnHostID | Retained; R9 skips own-host recovery. |
-// | ProbeHostLock | Retained exclusive removal primitive, not sweep authority. |
-// | ProbeHost | Retained guarded exclusive primitive, not sweep authority. |
+// | ProbeHostLock / ProbeHost | Retained exclusive/guarded primitives, not sweep authority. |
 // | ProbeHostLockShared | Retained OS dead-only proof. |
 // | ProbeHostShared | BatchSharedHostProbe adapter; no retained lock. |
 // | acquireFreshHostLock | Retained registration pathname verification. |
@@ -663,18 +634,11 @@ func scanBatchFailedNodeRows(ctx context.Context, dbtx db.DBTX, stmt string, arg
 // | RemoveDeadHostFile | Retained verified unlink, no R9 invocation. |
 // | AsyncHostStoreFromConn | Retained legacy registration adapter. |
 //
-// Stop requests bind owner/host/root/node exactly. Invalid foreign-key targets
-// receive typed nonpersisted rejection because the schema cannot store them.
-// Pending and Cancelling are live targets. Unknown probes write nothing;
-// confirmed-dead requests sweep instead of invoking a cancellation callback.
-// The owning host retains one serial BatchControlPump per Runner incarnation.
-// Its callback fences exact identities and deduplicates request IDs, including
-// a replacement pump after callback success but answer-write failure. Callback
-// success means accepted committed transition, not physical termination. No
-// writer tx spans the callback, which may project through the same writer.
-// Persisted answered requests never reach the callback again. Runner wiring,
-// authentication, scheduling and the fatal exit boundary remain out of scope.
-
+// Stop requests bind owner/host/root/node exactly; invalid foreign-key targets
+// receive typed nonpersisted rejection; pending/cancelling are live targets.
+// Unknown probes write nothing; confirmed-dead requests sweep instead of a
+// callback. The owning host retains one serial BatchControlPump per Runner
+// incarnation; persisted answered requests never reach the callback again.
 // BatchHostProbe is a three-way, dead-only authority. Host UUIDs never revive.
 type BatchHostProbe func(string) (sessionhosts.HostLockStatus, error)
 
@@ -688,9 +652,9 @@ func BatchSharedHostProbe(dataDir string) BatchHostProbe {
 type BatchRecoveryOutcome struct{ Interrupted, DeletedRoots, Notices, Controls int64 }
 
 // BatchRecoverDeadHost returns announced work to durable history and deletes
-// unannounced non-CLI reservations. CLI roots retain their durable identity
-// even before an announcement; live CLI descendants are still interrupted.
-// Each root commits separately; failures are returned without blocking other roots.
+// unannounced non-CLI reservations. CLI roots retain their durable identity even
+// before an announcement; live CLI descendants are still interrupted. Each root
+// commits separately; failures never block other roots.
 func (s *BatchStore) BatchRecoverDeadHost(ctx context.Context, host string, probe BatchHostProbe) (BatchRecoveryOutcome, error) {
 	var total BatchRecoveryOutcome
 	if host == "" || sessionhosts.IsOwnHostID(host) {
@@ -740,7 +704,33 @@ func (s *BatchStore) batchRecoverRoot(ctx context.Context, listed db.BatchNode) 
 	if err != nil {
 		return out, err
 	}
+	// ADOPT-D: elect's NOT EXISTS (active adoption, claim_host_id <> @host)
+	// already fenced a foreign claim as sql.ErrNoRows above; a same-host
+	// active claim passes and is RELEASED below, in this same transaction.
+	st, ferr := q.BatchRecoveryAdoptionFence(ctx, r.RootID)
+	if ferr != nil && !errors.Is(ferr, sql.ErrNoRows) {
+		return out, ferr
+	}
+	adopted := ferr == nil && (st == resume.AdoptionClaimed || st == resume.AdoptionImported)
+	// A same-host active claim is RELEASED here, before any subtree
+	// deletion: the delete branch below runs release() first so the
+	// cascade removes the released row with the root.
+	released := false
+	release := func() error {
+		if !adopted || released {
+			return nil
+		}
+		if err := session.BatchRequireRow(q.BatchRecoveryReleaseAdoption(ctx,
+			db.BatchRecoveryReleaseAdoptionParams{RootID: r.RootID, ClaimHost: r.HostID, UpdatedAt: time.Now().Unix()})); err != nil {
+			return err
+		}
+		released = true
+		return nil
+	}
 	if r.Announced == 0 && r.OriginCli == 0 {
+		if err = release(); err != nil {
+			return BatchRecoveryOutcome{}, err
+		}
 		out.DeletedRoots, err = q.DeleteBatchSubtree(ctx, db.DeleteBatchSubtreeParams{RootID: r.RootID, NodeID: r.NodeID, OwnerSessionID: r.OwnerSessionID, HostID: r.HostID})
 	} else {
 		nodes, e := q.ListBatchNodes(ctx, db.ListBatchNodesParams{RootID: r.RootID, OwnerSessionID: r.OwnerSessionID})
@@ -761,6 +751,9 @@ func (s *BatchStore) batchRecoverRoot(ctx context.Context, listed db.BatchNode) 
 			}
 			out.Controls, err = q.BatchRecoveryCloseControls(ctx, db.BatchRecoveryCloseControlsParams{RootID: r.RootID, Owner: r.OwnerSessionID, Host: r.HostID, Sequence: sql.NullInt64{Int64: sequence, Valid: true}, Now: sql.NullInt64{Int64: time.Now().Unix(), Valid: true}})
 			if err != nil {
+				return BatchRecoveryOutcome{}, err
+			}
+			if err = release(); err != nil {
 				return BatchRecoveryOutcome{}, err
 			}
 			if err = tx.Commit(); err != nil {
@@ -790,14 +783,17 @@ func (s *BatchStore) batchRecoverRoot(ctx context.Context, listed db.BatchNode) 
 	if err != nil {
 		return BatchRecoveryOutcome{}, err
 	}
+	if err = release(); err != nil {
+		return BatchRecoveryOutcome{}, err
+	}
 	if err = tx.Commit(); err != nil {
 		return BatchRecoveryOutcome{}, err
 	}
 	return out, nil
 }
 
-// BatchSweepDeadHosts discovers hosts from any live descendant or unannounced root.
-// An owner filter selects hosts, not subsets of a host's recovery authority.
+// BatchSweepDeadHosts discovers hosts from any live descendant or unannounced root;
+// an owner filter selects hosts, not subsets of a host's recovery authority.
 func (s *BatchStore) BatchSweepDeadHosts(ctx context.Context, owner string, probe BatchHostProbe) (map[string]BatchRecoveryOutcome, error) {
 	roots, err := db.New(s.writer).BatchRecoveryRoots(ctx)
 	if err != nil {
@@ -822,7 +818,7 @@ func (s *BatchStore) BatchSweepDeadHosts(ctx context.Context, owner string, prob
 	return out, errors.Join(errs...)
 }
 
-// BatchRecoverOwnerScope discovers recovery hosts from this owner only.
+// BatchRecoverOwnerScope discovers recovery hosts from this owner only (inert).
 func (s *BatchStore) BatchRecoverOwnerScope(ctx context.Context, owner string, probe BatchHostProbe) (map[string]BatchRecoveryOutcome, error) {
 	if owner == "" {
 		return map[string]BatchRecoveryOutcome{}, nil
@@ -833,9 +829,8 @@ func (s *BatchStore) BatchRecoverOwnerScope(ctx context.Context, owner string, p
 // batchAcceptLiveFence fences a NEW exact answer: the node live and NOT
 // stopping (cancelling state, ANY nonempty cause, pending control request, park
 // cancel delta) under the exact publishing token, root live and non-void,
-// and the node's LATEST committed park image exactly Q (phase waiting: charged
-// before Y, quiesced after it). Precedence: identity, stopping/terminal liveness, latest
-// image; SQL failures are unavailable, never stale.
+// and the node's LATEST committed park image exactly Q (phase waiting). Precedence:
+// identity, stopping/terminal liveness, latest image; SQL failures are unavailable, never stale.
 func batchAcceptLiveFence(ctx context.Context, tx *sql.Tx, q *db.Queries, owner string, in BatchAcceptAnswerInput) error {
 	var rowToken int64
 	var state, cause, rootState, rootDelivery string

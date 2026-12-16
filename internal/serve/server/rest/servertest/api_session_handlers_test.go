@@ -23,6 +23,7 @@ type sessionHandlerStore struct {
 	origin                   message.Origin
 	maxBody                  int64
 	createErr, forkErr       error
+	deleteErr                error
 }
 
 func (s *sessionHandlerStore) CreateSession(_ *http.Request, title string, origin message.Origin) (session.Session, error) {
@@ -43,7 +44,10 @@ func (s *sessionHandlerStore) ForkSession(_ *http.Request, id, title string) (se
 	return session.Session{ID: "forked", Title: title, CreatedAt: 1700000000, UpdatedAt: 1700000001}, nil
 }
 
-func (s *sessionHandlerStore) DeleteSession(_ *http.Request, _ string) error { s.deleted++; return nil }
+func (s *sessionHandlerStore) DeleteSession(_ *http.Request, _ string) error {
+	s.deleted++
+	return s.deleteErr
+}
 
 func (s *sessionHandlerStore) GetSession(_ *http.Request, id string) (session.Session, error) {
 	if s.item.ID == "" || id == "missing" {
@@ -84,6 +88,10 @@ func TestAPISessionWriteHandlers(t *testing.T) {
 		{name: "delete missing", method: http.MethodDelete, path: "/api/v1/sessions/missing", status: http.StatusNotFound, errorTitle: "Not Found", errorDetail: "session not found"},
 		{name: "delete busy", method: http.MethodDelete, path: "/api/v1/sessions/created", setup: func(s *sessionHandlerStore) { s.item = session.Session{ID: "created"}; s.busy = true }, status: http.StatusConflict, errorTitle: "Conflict", errorDetail: "session is busy"},
 		{name: "delete foreign", method: http.MethodDelete, path: "/api/v1/sessions/created", setup: func(s *sessionHandlerStore) { s.item = session.Session{ID: "created"}; s.foreign = true }, status: http.StatusNotFound, errorTitle: "Not Found", errorDetail: "session not found"},
+		{name: "delete active adoption refused", method: http.MethodDelete, path: "/api/v1/sessions/created", setup: func(s *sessionHandlerStore) {
+			s.item = session.Session{ID: "created"}
+			s.deleteErr = session.ErrSessionHasActiveAdoption
+		}, status: http.StatusConflict, errorTitle: "Conflict", errorDetail: "session has an active adoption", deleted: 1},
 		{name: "oversize body", method: http.MethodPost, path: "/api/v1/sessions", body: `{"title":"long"}`, status: http.StatusRequestEntityTooLarge, maxBody: 3, errorTitle: "Request Entity Too Large", errorDetail: "request body too large"},
 	}
 	for _, tt := range tests {

@@ -1,7 +1,13 @@
 -- name: BatchRecoveryRoots :many
--- Include terminal ancestors with live descendants and terminal unannounced leaks.
+-- Include terminal ancestors with live descendants and terminal unannounced
+-- leaks. ADOPT-D: only a FOREIGN-host active adoption (claimed/imported,
+-- claim_host_id <> the root's own host) is fenced out at DISCOVERY; a
+-- same-host claim stays a candidate because recovery releases it. The
+-- authoritative atomic fence is BatchRecoveryElect's NOT EXISTS predicate.
 SELECT r.* FROM batch_nodes r
 WHERE r.node_id = r.root_id
+  AND NOT EXISTS (SELECT 1 FROM batch_adoptions a WHERE a.root_id = r.root_id
+    AND a.state IN ('claimed', 'imported') AND a.claim_host_id <> r.host_id)
   AND ((r.announced = 0 AND r.origin_cli = 0) OR EXISTS (
     SELECT 1 FROM batch_nodes n WHERE n.root_id = r.root_id
       AND n.state IN ('pending', 'starting', 'running', 'cancelling'))
@@ -10,10 +16,28 @@ ORDER BY r.host_id, r.root_id;
 
 -- name: BatchRecoveryElect :one
 -- Obtain the writer BEFORE snapshot reads; independent stores serialize here.
+-- ADOPT-D: the elect itself is the atomic adoption fence: an ACTIVE
+-- (claimed/imported) adoption whose claim_host_id differs from the
+-- recovering @host turns the elect into sql.ErrNoRows -- nothing is written.
+-- A same-host active claim passes and is released by
+-- BatchRecoveryReleaseAdoption in the same transaction.
 UPDATE batch_nodes SET root_sequence = root_sequence
 WHERE node_id = @root_id AND root_id = @root_id
   AND owner_session_id = @owner AND host_id = @host
+  AND NOT EXISTS (SELECT 1 FROM batch_adoptions a WHERE a.root_id = batch_nodes.root_id
+    AND a.state IN ('claimed', 'imported') AND a.claim_host_id <> batch_nodes.host_id)
 RETURNING *;
+
+-- name: BatchRecoveryReleaseAdoption :execrows
+-- ADOPT-D: release the actively claimed/imported adoption of the recovered
+-- root INSIDE the same writer-election transaction as every legacy recovery
+-- write (including the no-live early-return branch): epoch stays unchanged
+-- (a reclaim must observe exactly this epoch), updated_at is the
+-- caller-supplied commit timestamp, never SQL now(). The claim host must
+-- match the recovering host exactly; a foreign claim is never released here.
+UPDATE batch_adoptions SET state = 'released', updated_at = @updated_at
+WHERE root_id = @root_id AND claim_host_id = @claim_host
+  AND state IN ('claimed', 'imported');
 
 -- name: BatchRecoveryInterrupt :execrows
 -- Preserve latched causes, terminal outcomes and all existing outbox columns.
@@ -84,3 +108,12 @@ ORDER BY r.root_id;
 -- name: BatchRetentionWriter :exec
 -- Acquire write ownership before evaluating retention; no history is deleted.
 UPDATE batch_nodes SET root_sequence = root_sequence WHERE 0;
+
+-- name: BatchRecoveryAdoptionFence :one
+-- ADOPT-D: the root's adoption state, read INSIDE the per-root writer-election
+-- transaction AFTER BatchRecoveryElect. The elect already refuses a FOREIGN
+-- active claim (sql.ErrNoRows, nothing written); this read tells
+-- batchRecoverRoot whether a SAME-HOST active claim (claimed/imported: the
+-- claimant itself died) must be released in this transaction. A released
+-- row or no row (sql.ErrNoRows) keeps legacy recovery unchanged.
+SELECT state FROM batch_adoptions WHERE root_id = ?1;

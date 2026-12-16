@@ -102,6 +102,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchOutboxWakeZeroStmt, err = db.PrepareContext(ctx, batchOutboxWakeZero); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchOutboxWakeZero: %w", err)
 	}
+	if q.batchRecoveryAdoptionFenceStmt, err = db.PrepareContext(ctx, batchRecoveryAdoptionFence); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchRecoveryAdoptionFence: %w", err)
+	}
 	if q.batchRecoveryCloseControlsStmt, err = db.PrepareContext(ctx, batchRecoveryCloseControls); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRecoveryCloseControls: %w", err)
 	}
@@ -113,6 +116,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.batchRecoveryNoticeStmt, err = db.PrepareContext(ctx, batchRecoveryNotice); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRecoveryNotice: %w", err)
+	}
+	if q.batchRecoveryReleaseAdoptionStmt, err = db.PrepareContext(ctx, batchRecoveryReleaseAdoption); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchRecoveryReleaseAdoption: %w", err)
 	}
 	if q.batchRecoveryRootsStmt, err = db.PrepareContext(ctx, batchRecoveryRoots); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRecoveryRoots: %w", err)
@@ -909,6 +915,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing batchOutboxWakeZeroStmt: %w", cerr)
 		}
 	}
+	if q.batchRecoveryAdoptionFenceStmt != nil {
+		if cerr := q.batchRecoveryAdoptionFenceStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchRecoveryAdoptionFenceStmt: %w", cerr)
+		}
+	}
 	if q.batchRecoveryCloseControlsStmt != nil {
 		if cerr := q.batchRecoveryCloseControlsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchRecoveryCloseControlsStmt: %w", cerr)
@@ -927,6 +938,11 @@ func (q *Queries) Close() error {
 	if q.batchRecoveryNoticeStmt != nil {
 		if cerr := q.batchRecoveryNoticeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchRecoveryNoticeStmt: %w", cerr)
+		}
+	}
+	if q.batchRecoveryReleaseAdoptionStmt != nil {
+		if cerr := q.batchRecoveryReleaseAdoptionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchRecoveryReleaseAdoptionStmt: %w", cerr)
 		}
 	}
 	if q.batchRecoveryRootsStmt != nil {
@@ -2094,10 +2110,12 @@ type Queries struct {
 	batchOutboxReactNodesStmt                            *sql.Stmt
 	batchOutboxSetAnnouncementMessageStmt                *sql.Stmt
 	batchOutboxWakeZeroStmt                              *sql.Stmt
+	batchRecoveryAdoptionFenceStmt                       *sql.Stmt
 	batchRecoveryCloseControlsStmt                       *sql.Stmt
 	batchRecoveryElectStmt                               *sql.Stmt
 	batchRecoveryInterruptStmt                           *sql.Stmt
 	batchRecoveryNoticeStmt                              *sql.Stmt
+	batchRecoveryReleaseAdoptionStmt                     *sql.Stmt
 	batchRecoveryRootsStmt                               *sql.Stmt
 	batchRerunLiveRootsByAnnounceMessageIDsStmt          *sql.Stmt
 	batchRerunLiveRootsByToolCallIDsStmt                 *sql.Stmt
@@ -2350,10 +2368,12 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchOutboxReactNodesStmt:                            q.batchOutboxReactNodesStmt,
 		batchOutboxSetAnnouncementMessageStmt:                q.batchOutboxSetAnnouncementMessageStmt,
 		batchOutboxWakeZeroStmt:                              q.batchOutboxWakeZeroStmt,
+		batchRecoveryAdoptionFenceStmt:                       q.batchRecoveryAdoptionFenceStmt,
 		batchRecoveryCloseControlsStmt:                       q.batchRecoveryCloseControlsStmt,
 		batchRecoveryElectStmt:                               q.batchRecoveryElectStmt,
 		batchRecoveryInterruptStmt:                           q.batchRecoveryInterruptStmt,
 		batchRecoveryNoticeStmt:                              q.batchRecoveryNoticeStmt,
+		batchRecoveryReleaseAdoptionStmt:                     q.batchRecoveryReleaseAdoptionStmt,
 		batchRecoveryRootsStmt:                               q.batchRecoveryRootsStmt,
 		batchRerunLiveRootsByAnnounceMessageIDsStmt:          q.batchRerunLiveRootsByAnnounceMessageIDsStmt,
 		batchRerunLiveRootsByToolCallIDsStmt:                 q.batchRerunLiveRootsByToolCallIDsStmt,

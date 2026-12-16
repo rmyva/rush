@@ -285,3 +285,143 @@ func TestRecoverInterruptedTurns_CostProportionalToCandidates(t *testing.T) {
 		assert.True(t, list[0].IsFinished(), "orphan session %s must be recovered", id)
 	}
 }
+
+// seedAdoptedTree (ADOPT-D) inserts the batch_nodes/batch_adoptions rows
+// that make ownerSession the OWNER and childSession a DELEGATED child of
+// batch root 'adopt-root', with the adoption in the given state ("" = no
+// adoption row). Raw SQL in the claim-fixture style of the resume package.
+func seedAdoptedTree(t *testing.T, conn *sql.DB, ownerSession, childSession, state string) {
+	t.Helper()
+	ctx := t.Context()
+	must := func(q string, args ...any) {
+		t.Helper()
+		_, err := conn.ExecContext(ctx, q, args...)
+		require.NoError(t, err)
+	}
+	must(`INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, ordinal, kind, mode, state, tool_call_id, input_hash, created_at, updated_at)
+		VALUES ('adopt-root','adopt-root',?,'host-old',0,'batch','parallel','running','call','hash',1,1)`, ownerSession)
+	must(`INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, task_kind, state, child_session_id, created_at, updated_at)
+		VALUES ('adopt-root.1','adopt-root',?,'host-old','adopt-root',1,'task','test','running',?,1,1)`, ownerSession, childSession)
+	if state != "" {
+		must(`INSERT INTO batch_adoptions (root_id, epoch, claim_host_id, state, created_at, updated_at)
+			VALUES ('adopt-root',1,'host-new',?,1,1)`, state)
+	}
+}
+
+// seedOrphanCandidate creates a session whose last message is an unfinished
+// assistant message and returns (sessionID, messageID).
+func seedOrphanCandidate(t *testing.T, sessions session.Service, msgs message.Service, title string) (string, string) {
+	t.Helper()
+	ctx := t.Context()
+	sess, err := sessions.Create(ctx, title)
+	require.NoError(t, err)
+	orphan, err := msgs.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.ToolCall{ID: "x", Name: "bash", Input: "{}", Finished: true},
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, orphan.IsFinished())
+	return sess.ID, orphan.ID
+}
+
+// TestRecoverInterruptedTurns_ExcludesActiveAdoptionSessions (ADOPT-D): the
+// owner session and every delegated child session of an ACTIVELY adopted
+// (claimed/imported) batch root are excluded from orphan-assistant repair at
+// DISCOVERY (they never become candidates) and at the STAMP WRITE (an
+// adoption claim landing between discovery and the write still blocks the
+// stamp). Released rows and trees without an adoption row keep the legacy
+// behavior: their orphans are stamped as before.
+func TestRecoverInterruptedTurns_ExcludesActiveAdoptionSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      string
+		recovered  bool // legacy: the adopted owner's orphan IS stamped
+		candidates int  // expected ListSeam firings (per processed candidate)
+	}{{"no-row", "", true, 3}, {"claimed", "claimed", false, 1}, {"imported", "imported", false, 1}, {"released", "released", true, 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions, msgs, params, diagnostics := newRecoveryTestServices(t)
+			ctx := t.Context()
+			// Legacy control orphan: always recovered.
+			legacyID, _ := seedOrphanCandidate(t, sessions, msgs, "legacy")
+			// Adopted owner session orphan.
+			ownerID, _ := seedOrphanCandidate(t, sessions, msgs, "adopted-owner")
+			// Delegated child session orphan.
+			childSess, err := sessions.Create(ctx, "adopted-child")
+			require.NoError(t, err)
+			_, err = msgs.Create(ctx, childSess.ID, message.CreateMessageParams{
+				Role: message.Assistant,
+				Parts: []message.ContentPart{
+					message.ToolCall{ID: "y", Name: "bash", Input: "{}", Finished: true},
+				},
+			})
+			require.NoError(t, err)
+			seedAdoptedTree(t, diagnostics.conn, ownerID, childSess.ID, tc.state)
+			RecoverInterruptedTurns(ctx, params)
+
+			require.EqualValues(t, tc.candidates, diagnostics.listCalls.Load(),
+				"cost must be proportional to non-excluded candidates")
+			finished := func(id string) bool {
+				list, err := msgs.List(ctx, id)
+				require.NoError(t, err)
+				require.Len(t, list, 1, "session %s must hold its orphan message", id)
+				return list[0].IsFinished()
+			}
+			require.True(t, finished(legacyID), "legacy orphan must always be recovered")
+			require.Equal(t, tc.recovered, finished(ownerID), "adopted owner orphan per state %s", tc.state)
+			require.Equal(t, tc.recovered, finished(childSess.ID), "delegated child orphan per state %s", tc.state)
+		})
+	}
+}
+
+// TestRecoverInterruptedTurns_StampFencedByAdoptionClaim is the ADOPT-D
+// stamp-write proof: an adoption claim landing in the gap between discovery
+// and the conditional stamp write makes StampInterruptedAssistantIfStillLast
+// affect 0 rows -- the sweep must skip, never retry-stamp. Without the
+// in-write exclusion the stamp would clobber the session an adopter just
+// took over.
+//
+// The racing candidate is the tree's DELEGATED CHILD session under a DISTINCT
+// owner session (the owner holds no orphan, so it is never a candidate): a
+// mutant that fences only owner_session_id would happily stamp the child and
+// fail here, so the child_session_id guard is what this test kills.
+// Channel-only synchronization (no wall-clock watchdog): either the seam
+// reaches the stamp window, or the sweep finished without ever calling it --
+// in both cases one of the two channels closes deterministically.
+func TestRecoverInterruptedTurns_StampFencedByAdoptionClaim(t *testing.T) {
+	sessions, msgs, params, diagnostics := newRecoveryTestServices(t)
+	ctx := t.Context()
+	ownerSess, err := sessions.Create(ctx, "claim-race-owner")
+	require.NoError(t, err)
+	childID, _ := seedOrphanCandidate(t, sessions, msgs, "claim-race-child")
+
+	guardsPassed := make(chan struct{})
+	proceed := make(chan struct{})
+	params.PreWriteSeam = func() {
+		// The claim lands AFTER discovery and all guards passed, BEFORE the
+		// conditional stamp write -- the exact TOCTOU window.
+		seedAdoptedTree(t, diagnostics.conn, ownerSess.ID, childID, "claimed")
+		close(guardsPassed)
+		<-proceed
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RecoverInterruptedTurns(ctx, params)
+	}()
+	select {
+	case <-guardsPassed:
+	case <-done:
+		t.Fatal("PreWriteSeam never reached the stamp window")
+	}
+	close(proceed)
+	<-done
+
+	list, err := msgs.List(ctx, childID)
+	require.NoError(t, err)
+	require.False(t, list[0].IsFinished(),
+		"stamp write must be fenced by the adoption claim naming the child session")
+	require.EqualValues(t, 1, diagnostics.listCalls.Load(),
+		"only the child candidate is processed; the adopted-tree owner is not a candidate")
+}

@@ -468,6 +468,41 @@ func (s *service) Delete(ctx context.Context, id string) error {
 	return s.DeleteTree(ctx, []string{id})
 }
 
+// ErrSessionHasActiveAdoption is the typed sentinel wrapped (fmt.Errorf %w)
+// into the error DeleteTreeGuarded returns when an all-or-nothing tree
+// deletion touches a session that belongs to an actively adopted batch root;
+// classify with errors.Is. The wrapped message names the adoption root.
+var ErrSessionHasActiveAdoption = errors.New("session tree has an active adoption")
+
+// activeAdoptionRootForSessions returns the root id of the first ACTIVE
+// (claimed/imported) adoption whose batch root's owner_session_id or any
+// delegated child session (batch_nodes.child_session_id) is one of ids, read
+// on the caller's transaction; "" means no active adoption fences the tree.
+func activeAdoptionRootForSessions(ctx context.Context, tx *sql.Tx, ids []string) (string, error) {
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, 0, 2*len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	args = append(args, args...)
+	q := `SELECT a.root_id FROM batch_adoptions a
+JOIN batch_nodes r ON r.node_id = a.root_id AND r.root_id = a.root_id
+WHERE a.state IN ('claimed', 'imported')
+  AND (r.owner_session_id IN (` + ph + `)
+   OR EXISTS (SELECT 1 FROM batch_nodes d WHERE d.root_id = a.root_id
+     AND d.child_session_id IN (` + ph + `)))
+LIMIT 1`
+	var root string
+	err := tx.QueryRowContext(ctx, q, args...).Scan(&root)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("delete session tree: adoption fence unavailable: %w", err)
+	}
+	return root, nil
+}
+
 // DeleteTree removes a set of sessions in one transaction using the same
 // message/file/session deletion sequence as Delete. The caller must provide
 // the complete set of rows to remove (for example, a delegation tree).
@@ -490,6 +525,18 @@ func (s *service) DeleteTreeGuarded(ctx context.Context, ids []string, guard fun
 			if err := guard(ctx, tx); err != nil {
 				return err
 			}
+		}
+		// ADOPT-D: adoption fence, in the SAME transaction as the row
+		// deletion: an all-or-nothing tree deletion is refused when any
+		// session in the tree is the owner or a delegated child of an
+		// actively adopted (claimed/imported) batch root. Released rows and
+		// trees without an adoption row keep the legacy behavior.
+		root, ferr := activeAdoptionRootForSessions(ctx, tx, ids)
+		if ferr != nil {
+			return ferr
+		}
+		if root != "" {
+			return fmt.Errorf("delete session tree: root %s has an active adoption: %w", root, ErrSessionHasActiveAdoption)
 		}
 		qtx := s.q.WithTx(tx)
 		for _, id := range ids {

@@ -503,9 +503,13 @@ type batchHostVerdict struct {
 // batchRecoveryCandidateSQL mirrors the canonical BatchRecoveryRoots
 // predicate (internal/db/sql/batch_recovery.sql) with its intentional CLI-root
 // exclusion: CLI roots remain history until ordinary retention, while pending
-// descendants and controls still select them for recovery.
+// descendants and controls still select them for recovery. ADOPT-D: the
+// active-adoption (claimed/imported) exclusion is mirrored too; the
+// in-transaction BatchRecoveryAdoptionFence stays the atomic authority.
 const batchRecoveryCandidateSQL = `SELECT r.root_id, r.owner_session_id, r.host_id FROM batch_nodes r
 WHERE r.node_id = r.root_id
+  AND NOT EXISTS (SELECT 1 FROM batch_adoptions a WHERE a.root_id = r.root_id
+    AND a.state IN ('claimed', 'imported') AND a.claim_host_id <> r.host_id)
   AND ((r.announced = 0 AND r.origin_cli = 0) OR EXISTS (
     SELECT 1 FROM batch_nodes n WHERE n.root_id = r.root_id
       AND n.state IN ('pending', 'starting', 'running', 'cancelling'))

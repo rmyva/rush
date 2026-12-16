@@ -435,6 +435,10 @@ func apiDeleteSessionHandler(store APIWriteStore) http.HandlerFunc {
 				ApiNotFound(w, r, "session")
 				return
 			}
+			if errors.Is(err, core.ErrSessionHasActiveAdoption) {
+				WriteAPIProblem(w, r, http.StatusConflict, "Conflict", "session has an active adoption", "", nil)
+				return
+			}
 			ApiReadFailure(w, r, err)
 			return
 		}
