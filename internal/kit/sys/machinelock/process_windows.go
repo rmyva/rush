@@ -18,8 +18,16 @@ import (
 const stillActive = 259
 
 type windowsProcessValue struct {
-	cpu uint64
-	io  uint64
+	user   uint64
+	kernel uint64
+	io     uint64
+}
+
+type windowsTreeSample struct {
+	user   uint64
+	kernel uint64
+	io     uint64
+	pids   []int
 }
 
 type windowsTreeState struct {
@@ -67,17 +75,41 @@ func rootCounterValue(pid int) uint64 {
 		return 0
 	}
 	defer windows.CloseHandle(h)
-	return processCPUValue(h)
+	user, kernel := processTimes(h)
+	return user + kernel
 }
 
-func processCPUValue(h windows.Handle) uint64 {
-	var creation, exit, kernel, user windows.Filetime
-	if windows.GetProcessTimes(h, &creation, &exit, &kernel, &user) != nil {
-		return 0
+func processTimes(h windows.Handle) (user, kernel uint64) {
+	var creation, exit, kern, usr windows.Filetime
+	if windows.GetProcessTimes(h, &creation, &exit, &kern, &usr) != nil {
+		return 0, 0
 	}
-	kernelTicks := uint64(kernel.HighDateTime)<<32 | uint64(kernel.LowDateTime)
-	userTicks := uint64(user.HighDateTime)<<32 | uint64(user.LowDateTime)
-	return kernelTicks + userTicks
+	return filetimeTicks(usr), filetimeTicks(kern)
+}
+
+func filetimeTicks(ft windows.Filetime) uint64 {
+	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
+}
+
+// processCreationUnix converts the Windows FILETIME creation time (100ns
+// ticks since 1601) into a comparable wall-clock time: no second probe.
+func processCreationUnix(pid int) (time.Time, bool) {
+	key, ok := startKeyOf(pid)
+	if !ok {
+		return time.Time{}, false
+	}
+	ticks, err := strconv.ParseUint(key, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	const epochDiff = 116444736000000000 // 100ns ticks between 1601 and 1970
+	if ticks < epochDiff {
+		return time.Time{}, false
+	}
+	since := ticks - epochDiff
+	secs := int64(since / 10000000)
+	nsecs := int64((since % 10000000) * 100)
+	return time.Unix(secs, nsecs), true
 }
 
 func processCreationTime(pid int) (uint64, bool) {
@@ -101,22 +133,20 @@ func processStartKey(pid int) (string, bool) {
 	return strconv.FormatUint(creation, 10), true
 }
 
-func processIOValue(h windows.Handle) uint64 {
-	var counters processIOCounters
-	r1, _, _ := getProcessIoCounters.Call(uintptr(h), uintptr(unsafe.Pointer(&counters)))
-	if r1 == 0 {
-		return 0
-	}
-	return counters.ReadTransferCount + counters.WriteTransferCount + counters.OtherTransferCount
-}
-
 func processCurrentValue(pid int) windowsProcessValue {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		return windowsProcessValue{}
 	}
 	defer windows.CloseHandle(h)
-	return windowsProcessValue{cpu: processCPUValue(h), io: processIOValue(h)}
+	user, kernel := processTimes(h)
+	var counters processIOCounters
+	r1, _, _ := getProcessIoCounters.Call(uintptr(h), uintptr(unsafe.Pointer(&counters)))
+	io := uint64(0)
+	if r1 != 0 {
+		io = counters.ReadTransferCount + counters.WriteTransferCount + counters.OtherTransferCount
+	}
+	return windowsProcessValue{user: user, kernel: kernel, io: io}
 }
 
 func processTreePIDs(root int) ([]int, bool) {
@@ -175,45 +205,11 @@ func ProcessAlive(pid int) bool { return processAlive(pid) }
 func ProcessTreeCPU(pid int) uint64 { value, _, _ := ProcessTreeCPUSample(pid); return value }
 
 func ProcessTreeCPUSample(pid int) (uint64, []int, bool) {
-	if !processAlive(pid) {
-		return 0, nil, false
-	}
-	pids, ok := processTreePIDs(pid)
+	sample, ok := sampleWindowsTree(pid)
 	if !ok {
 		return rootCounterValue(pid), nil, false
 	}
-	windowsTreeStates.Lock()
-	defer windowsTreeStates.Unlock()
-	state := windowsTreeStates.roots[pid]
-	if state == nil {
-		state = &windowsTreeState{last: make(map[int]windowsProcessValue)}
-		windowsTreeStates.roots[pid] = state
-	}
-	current := make(map[int]bool, len(pids))
-	for _, processID := range pids {
-		current[processID] = true
-		value := processCurrentValue(processID)
-		previous := state.last[processID]
-		if value.cpu < previous.cpu {
-			value.cpu = previous.cpu
-		}
-		if value.io < previous.io {
-			value.io = previous.io
-		}
-		state.last[processID] = value
-	}
-	for processID, value := range state.last {
-		if !current[processID] {
-			state.gone.cpu += value.cpu
-			state.gone.io += value.io
-			delete(state.last, processID)
-		}
-	}
-	total := state.gone.cpu
-	for _, value := range state.last {
-		total += value.cpu
-	}
-	return total, pids, true
+	return sample.user + sample.kernel, sample.pids, true
 }
 
 func ForgetProcessTree(pids []int) {
@@ -224,10 +220,15 @@ func ForgetProcessTree(pids []int) {
 	}
 }
 
-func processCounters(pid int) uint64 {
+// sampleWindowsTree maintains the per-root monotonic accumulator and returns
+// the split user/kernel CPU, I/O and the tree PID set for one sample.
+func sampleWindowsTree(pid int) (windowsTreeSample, bool) {
+	if !processAlive(pid) {
+		return windowsTreeSample{}, false
+	}
 	pids, ok := processTreePIDs(pid)
 	if !ok {
-		return rootCounterValue(pid)
+		return windowsTreeSample{pids: []int{pid}}, false
 	}
 	windowsTreeStates.Lock()
 	defer windowsTreeStates.Unlock()
@@ -241,8 +242,11 @@ func processCounters(pid int) uint64 {
 		current[processID] = true
 		value := processCurrentValue(processID)
 		previous := state.last[processID]
-		if value.cpu < previous.cpu {
-			value.cpu = previous.cpu
+		if value.user < previous.user {
+			value.user = previous.user
+		}
+		if value.kernel < previous.kernel {
+			value.kernel = previous.kernel
 		}
 		if value.io < previous.io {
 			value.io = previous.io
@@ -251,16 +255,42 @@ func processCounters(pid int) uint64 {
 	}
 	for processID, value := range state.last {
 		if !current[processID] {
-			state.gone.cpu += value.cpu
+			state.gone.user += value.user
+			state.gone.kernel += value.kernel
 			state.gone.io += value.io
 			delete(state.last, processID)
 		}
 	}
-	total := state.gone.cpu + state.gone.io
+	sample := windowsTreeSample{pids: pids, user: state.gone.user, kernel: state.gone.kernel, io: state.gone.io}
 	for _, value := range state.last {
-		total += value.cpu + value.io
+		sample.user += value.user
+		sample.kernel += value.kernel
+		sample.io += value.io
 	}
-	return total
+	return sample, true
+}
+
+// processProgressSample is the production progress sampler: split user and
+// kernel CPU, I/O and the tree PID signature for two-poll classification.
+func processProgressSample(pid int) (progressSample, bool) {
+	sample, ok := sampleWindowsTree(pid)
+	if !ok {
+		return progressSample{}, false
+	}
+	return progressSample{
+		io:        sample.io,
+		userCPU:   sample.user,
+		kernelCPU: sample.kernel,
+		childKey:  treeChildKey(sample.pids),
+	}, true
+}
+
+func processCounters(pid int) uint64 {
+	sample, ok := sampleWindowsTree(pid)
+	if !ok {
+		return rootCounterValue(pid)
+	}
+	return sample.user + sample.kernel + sample.io
 }
 
 func processSnapshot(pid int, record Record, started time.Time) string {

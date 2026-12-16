@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
@@ -42,6 +43,31 @@ func treeCounterSample(pid int) (uint64, []int, bool) {
 		}
 	}
 	return total, pids, len(pids) > 0
+}
+
+// processProgressSample is the production lock-progress sampler on this
+// platform: ps reports only combined CPU time (kernel folded into user),
+// so the sample is marked combined and the old any-CPU-change rule applies.
+func processProgressSample(pid int) (progressSample, bool) {
+	value, pids, ok := treeCounterSample(pid)
+	if !ok {
+		return progressSample{}, false
+	}
+	return progressSample{userCPU: value, childKey: treeChildKey(pids), childPIDs: pids, combined: true}, true
+}
+
+// processCreationUnix parses the existing TZ=UTC/LC_ALL=C lstart start key
+// into a comparable wall-clock time: no second probe.
+func processCreationUnix(pid int) (time.Time, bool) {
+	key, ok := processStartKey(pid)
+	if !ok {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("Mon Jan _2 15:04:05 2006", key)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // processStartKey returns the process start time from portable ps. The

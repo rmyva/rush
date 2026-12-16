@@ -128,7 +128,7 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 				return nil, err
 			}
 			var held Record
-			if readJSON(lockPath, &held) == nil && !recordAlive(held.PID, held.StartKey) {
+			if readJSON(lockPath, &held) == nil && !recordAliveFrom(held) {
 				_ = os.Remove(lockPath)
 			}
 		}
@@ -177,7 +177,7 @@ func (h *Handle) Release() error {
 	if r.Token != h.token {
 		return nil
 	}
-	if r.Stuck && (r.Quarantined || recordAlive(r.PID, r.StartKey)) {
+	if r.Stuck && (r.Quarantined || recordAliveFrom(r)) {
 		return nil
 	}
 	return removeRetry(h.path)
@@ -218,13 +218,13 @@ func List() ([]Entry, error) {
 		var e Entry
 		e.Name = d.Name()
 		holderPath := filepath.Join(root, d.Name(), "holder.json")
-		if readJSON(holderPath, &e.Holder) != nil || (e.Holder != nil && !recordAlive(e.Holder.PID, e.Holder.StartKey)) {
+		if readJSON(holderPath, &e.Holder) != nil || (e.Holder != nil && !recordAliveFrom(*e.Holder)) {
 			e.Holder = nil
 		}
 		files, _ := os.ReadDir(filepath.Join(root, d.Name(), "quarantine"))
 		for _, f := range files {
 			var r Record
-			if readJSON(filepath.Join(root, d.Name(), "quarantine", f.Name()), &r) == nil && recordAlive(r.PID, r.StartKey) {
+			if readJSON(filepath.Join(root, d.Name(), "quarantine", f.Name()), &r) == nil && recordAliveFrom(r) {
 				e.Quarantined = append(e.Quarantined, r)
 			}
 		}
@@ -291,7 +291,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	started := time.Now()
 	result := make(chan error, 1)
 	go func() { result <- cmd.Wait() }()
-	idle := newIdleTracker(started, processProgress(cmd.Process.Pid), options.Idle)
+	idle := newProgressTracker(started, firstProgressSample(cmd.Process.Pid), options.Idle)
 	warned := time.Time{}
 	diagnosed := false
 	var timeoutAt time.Time
@@ -304,7 +304,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 			return commandExit(err)
 		default:
 		}
-		progress := processProgress(cmd.Process.Pid)
+		progress := currentProgressSample(cmd.Process.Pid, &idle)
 		stuck := idle.expired(time.Now(), progress) || (!timeoutAt.IsZero() && time.Now().After(timeoutAt))
 		if stuck {
 			if !diagnosed {
@@ -451,6 +451,26 @@ func readJSON(path string, v any) error {
 // processProgress reports CPU/I/O activity where supported; unsupported systems return a stable value.
 func processProgress(pid int) uint64 { return processCounters(pid) }
 
+// firstProgressSample returns the initial sample, or a zero sample when the
+// tree cannot be sampled (the tracker then treats the tree as stable).
+func firstProgressSample(pid int) progressSample {
+	sample, ok := processProgressSample(pid)
+	if !ok {
+		return progressSample{}
+	}
+	return sample
+}
+
+// currentProgressSample returns the latest sample; a failed sample keeps the
+// previous one so a vanished tree counts as stable, never as progress.
+func currentProgressSample(pid int, tracker *progressTracker) progressSample {
+	sample, ok := processProgressSample(pid)
+	if !ok {
+		return tracker.last
+	}
+	return sample
+}
+
 func diagnosticSnapshot(pid int, record Record, started time.Time) string {
 	return processSnapshot(pid, record, started)
 }
@@ -486,6 +506,20 @@ func recordChildPID(r *Record, pid int) {
 	}
 }
 
+// legacyStartKeyTolerance is how much later than a legacy record's StartedAt a
+// live PID may have been created and still count as its holder. StartedAt is
+// stamped when the lock is acquired, before AfterAcquire and before the command
+// starts, and a retarget to the child never refreshes it, so a genuine child
+// can be created a while after the record. A reused PID is created hours or
+// days later, so a generous bound loses nothing and never frees a live holder.
+const legacyStartKeyTolerance = 5 * time.Minute
+
+// processCreationOf is a seam so tests can inject a PID creation time.
+var processCreationOf = processCreationUnix
+
+// processAliveOf is a seam so tests can inject liveness.
+var processAliveOf = processAlive
+
 // recordAlive reports whether a record's holder process is still the one
 // that wrote the record: alive, and when the record carries a start key, the
 // same process start. An empty key is a legacy record; an unreadable start
@@ -502,6 +536,28 @@ func recordAlive(pid int, key string) bool {
 		return true
 	}
 	return got == key
+}
+
+// recordAliveFrom is recordAlive over a full record. A legacy record (empty
+// start key) whose live PID was created after the record was written is
+// dead: the PID was reused by a younger process. A zero StartedAt or
+// unreadable creation info cannot prove reuse and stays conservatively alive.
+func recordAliveFrom(r Record) bool {
+	if !processAliveOf(r.PID) {
+		return false
+	}
+	if r.StartKey != "" {
+		got, ok := startKeyOf(r.PID)
+		return !ok || got == r.StartKey
+	}
+	if r.StartedAt.IsZero() {
+		return true
+	}
+	created, ok := processCreationOf(r.PID)
+	if !ok {
+		return true
+	}
+	return !created.After(r.StartedAt.Add(legacyStartKeyTolerance))
 }
 
 // lockDirPathForTest exposes no additional public surface.

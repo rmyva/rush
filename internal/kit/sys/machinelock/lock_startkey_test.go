@@ -83,6 +83,28 @@ func TestAcquireTakeoverByStartKey(t *testing.T) {
 	}
 }
 
+// TestAcquireTakeoverStaleEmptyKeyHolder proves that a legacy (empty
+// StartKey) holder whose StartedAt is well before this test process's
+// creation is taken over by Acquire, and that takeover does not kill the
+// (own) PID: processAlive(os.Getpid()) stays true before and after.
+func TestAcquireTakeoverStaleEmptyKeyHolder(t *testing.T) {
+	self := os.Getpid()
+	require.True(t, processAlive(self))
+	isolateLockEnv(t)
+	shortenPoll(t)
+	name := "startkey-stale-legacy-" + uniqueSuffix(t)
+	base := lockDir(name)
+	require.NoError(t, os.MkdirAll(base, 0o755))
+	t.Cleanup(func() { os.RemoveAll(base) })
+	holder := Record{PID: self, Token: "stale", Command: "fixture", StartedAt: time.Now().Add(-24 * time.Hour)}
+	require.NoError(t, writeJSONExclusive(filepath.Join(base, "holder.json"), holder))
+
+	h, err := Acquire(context.Background(), name, Record{Command: "second"}, 5*time.Second)
+	require.NoError(t, err, "a legacy holder started long before this process must be taken over")
+	require.NoError(t, h.Release())
+	require.True(t, processAlive(self), "takeover must not kill the acquiring process")
+}
+
 func TestListFiltersByStartKey(t *testing.T) {
 	isolateLockEnv(t)
 	self := os.Getpid()
@@ -317,7 +339,10 @@ func TestLegacyRecordWithoutStartKey(t *testing.T) {
 	name := "legacy-json-" + uniqueSuffix(t)
 	base := lockDir(name)
 	require.NoError(t, os.MkdirAll(base, 0o755))
-	raw := fmt.Sprintf(`{"pid":%d,"command":"legacy","started_at":"2026-01-01T00:00:00Z","token":"legacy-token"}`, os.Getpid())
+	// StartedAt is "now": the record was written by this live process, so the
+	// PID's creation time is NOT later than the record and the legacy holder
+	// stays alive (a pre-2026 timestamp would now mean a reused PID).
+	raw := fmt.Sprintf(`{"pid":%d,"command":"legacy","started_at":%q,"token":"legacy-token"}`, os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
 	require.NoError(t, os.WriteFile(filepath.Join(base, "holder.json"), []byte(raw), 0o600))
 	var held Record
 	require.NoError(t, json.Unmarshal([]byte(raw), &held))

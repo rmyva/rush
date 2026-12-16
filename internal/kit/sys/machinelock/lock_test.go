@@ -399,7 +399,10 @@ func TestMachinelockFixtureProgress(t *testing.T) {
 		t.Fatal("RUSH_MACHINELOCK_PROGRESS_FILE is not set")
 	}
 	for i := 0; i < 120; i++ {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+		// O_SYNC makes every append reach the disk, so /proc io write_bytes (and
+		// Windows I/O counters) move on every line: the lock's I/O-based progress
+		// classification sees the writes without any CPU growth.
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE|os.O_SYNC, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}

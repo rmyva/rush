@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func writeFixture(t *testing.T, root string, pid int, stat, io string) {
@@ -226,5 +227,28 @@ func TestProcessStartKeyProcStat(t *testing.T) {
 	}
 	if key != "987654321" {
 		t.Errorf("processStartKey = %q, want 987654321", key)
+	}
+}
+
+func TestProcessCreationUnixProc(t *testing.T) {
+	root := t.TempDir()
+	// starttime (remainder index 19) = 123456 ticks; btime = 1765000000 s.
+	writeFixture(t, root, 88, "88 (proc) S 1 88 88 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 123456 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n", "")
+	if err := os.WriteFile(filepath.Join(root, "stat"), []byte("cpu info\nbtime 1765000000\nprocs 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origRoot, origTicks := procRoot, procClockTicksOf
+	procRoot, procClockTicksOf = root, func() int64 { return 100 }
+	t.Cleanup(func() { procRoot, procClockTicksOf = origRoot, origTicks })
+
+	created, ok := processCreationUnix(88)
+	if !ok || !created.Equal(time.Unix(1765000000+123456/100, 0)) {
+		t.Errorf("processCreationUnix = (%v, %v), want (%v, true)", created, ok, time.Unix(1765000012, 0))
+	}
+	if err := os.Remove(filepath.Join(root, "stat")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := processCreationUnix(88); ok {
+		t.Errorf("processCreationUnix without /proc/stat btime = ok, want not ok (conservative)")
 	}
 }
