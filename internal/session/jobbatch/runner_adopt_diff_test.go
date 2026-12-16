@@ -1,0 +1,514 @@
+package jobbatch
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	"github.com/stretchr/testify/require"
+)
+
+// exportAdopted is test-only: it reads the live Engine and Runner the way a
+// store reader would hold them, rather than hand-building the expected state.
+// It must only be called at a resting checkpoint (no executor in flight). The
+// projection sequence is the engine transition sequence, never the feed cursor
+// (one transition may append several feed records).
+func exportAdopted(t *testing.T, r *Runner) AdoptedRoot {
+	t.Helper()
+	var image AdoptedRoot
+	r.onLoop(t, runtimeTestContext(t), func() { image = exportAdoptedOnLoop(r) })
+	return image
+}
+
+// onLoop runs fn on the owner loop and returns when it finished, so Runner
+// internals are read without racing the loop.
+func (r *Runner) onLoop(t *testing.T, ctx context.Context, fn func()) {
+	t.Helper()
+	require.NoError(t, r.request(ctx, &runnerRequest{op: runnerRequestProbe, probe: fn}).err)
+}
+
+// identityOf returns the physical identity the live attempt of token carries.
+func (r *Runner) identityOf(t *testing.T, ctx context.Context, token uint64) runnerIdentity {
+	t.Helper()
+	var id runnerIdentity
+	r.onLoop(t, ctx, func() {
+		a := r.attempts[token]
+		id = runnerIdentity{epoch: a.epoch, dispatchID: a.dispatchID, node: a.launch.ID}
+	})
+	return id
+}
+
+func exportAdoptedOnLoop(r *Runner) AdoptedRoot {
+	rootID := r.engine.roots[0].view.ID
+	image := AdoptedRoot{RootID: rootID, Epoch: 4, DispatchID: "source-export", SeqFloor: r.engine.sequence, TokenFloor: r.engine.token, ProjectionFloor: r.engine.sequence, DispatchFloor: r.nextDispatchID}
+	nodes := make([]ID, 0, len(r.engine.nodes))
+	for id := range r.engine.nodes {
+		nodes = append(nodes, id)
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i] < nodes[j] })
+	for _, id := range nodes {
+		node := r.engine.nodes[id]
+		spec := Spec{}
+		if node.task != nil {
+			task := *node.task
+			spec.Task = &task
+		} else {
+			batch := BatchSpec{Mode: node.view.Mode, OnFail: node.view.OnFail, Notify: node.view.Notify, MaxParallel: node.view.MaxParallel}
+			spec.Batch = &batch
+		}
+		adopted := AdoptedNode{ID: node.view.ID, Parent: node.view.Parent, Ordinal: node.view.Ordinal, Spec: spec, State: node.view.State, Cause: node.view.Cause, Outcome: node.view.Outcome, Token: node.view.Token, Attempts: node.view.Attempts, Control: node.view.Control, ControlError: node.view.ControlError, ControlPending: node.view.ControlPending, ResumePending: node.parkResume}
+		if node.park != nil {
+			saved := park.ImageOf(*node.park, string(rootID), string(node.view.ID))
+			saved.Cursor = 1
+			adopted.Park = &park.SavedImage{Version: park.AdoptImageVersion, Image: saved, Cursor: 1, Steps: 1, Epoch: image.Epoch, ClaimHostID: "source-host", DispatchID: fmt.Sprintf("source-%s", node.view.ID), ProjectionSeq: r.engine.sequence}
+			if saved.Seq > image.ParkSeqFloor {
+				image.ParkSeqFloor = saved.Seq
+			}
+		}
+		image.Nodes = append(image.Nodes, adopted)
+	}
+	return image
+}
+
+// adoptHookRec is what the durable commit hook saw for one transition.
+type adoptHookRec struct {
+	Seq      uint64
+	Event    EventType
+	Node     ID
+	Changed  []ID
+	Notices  []ID
+	Commands []string
+}
+
+type adoptHookLog struct {
+	mu   sync.Mutex
+	recs []adoptHookRec
+}
+
+func (l *adoptHookLog) commit(_ context.Context, tr Transition) error {
+	rec := adoptHookRec{Seq: tr.Sequence, Event: tr.Event.Type, Node: tr.Event.Node}
+	for _, v := range tr.Changed {
+		rec.Changed = append(rec.Changed, v.ID)
+	}
+	for _, n := range tr.Notices {
+		rec.Notices = append(rec.Notices, n.Node)
+	}
+	for _, c := range tr.Commands {
+		rec.Commands = append(rec.Commands, fmt.Sprintf("%s:%s:%d", c.Type, c.Node, c.Token))
+	}
+	l.mu.Lock()
+	l.recs = append(l.recs, rec)
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *adoptHookLog) take() []adoptHookRec {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]adoptHookRec(nil), l.recs...)
+}
+
+func (l *adoptHookLog) reset() {
+	l.mu.Lock()
+	l.recs = nil
+	l.mu.Unlock()
+}
+
+// adoptSide is one Runner under comparison, with its commit-hook log and the
+// messages its owner loop has processed.
+type adoptSide struct {
+	r     *Runner
+	exec  *runtimeTestExecutor
+	ctx   context.Context
+	log   *adoptHookLog
+	msgs  chan runnerMessage
+	floor uint64 // feed head at the checkpoint
+}
+
+func adoptSideNew(t *testing.T) *adoptSide {
+	t.Helper()
+	s := &adoptSide{log: &adoptHookLog{}, msgs: make(chan runnerMessage, 64), exec: &runtimeTestExecutor{starts: make(chan *runtimeTestAttempt, 32)}, ctx: runtimeTestContext(t)}
+	clock := &runtimeTestClock{armed: make(chan *runtimeTestTimer, 128)}
+	hooks := &runnerRequestHooks{afterMessage: func(m runnerMessage) {
+		select {
+		case s.msgs <- m:
+		default:
+		}
+	}}
+	r, err := newRunnerWithClockAndHooks(context.Background(), RunnerConfig{
+		Limits: Limits{MaxConcurrent: 2, MaxDepth: 16, MaxNodes: 128}, Executor: s.exec, ControlTimeout: 50 * time.Second,
+		RecordRetention: 128, CommitHook: s.log.commit, CommitTimeout: time.Second,
+	}, clock, hooks)
+	require.NoError(t, err)
+	s.r = r
+	return s
+}
+
+func (s *adoptSide) head() uint64 {
+	s.r.mu.Lock()
+	defer s.r.mu.Unlock()
+	return s.r.feed.head
+}
+
+// waitMessage waits until the owner loop has processed a message matching kind and identity.
+func (s *adoptSide) waitMessage(t *testing.T, kind runnerMessageKind, id runnerIdentity) {
+	t.Helper()
+	for {
+		m := runtimeTestReceive(t, s.ctx, s.msgs)
+		if m.kind == kind && m.identity == id {
+			return
+		}
+	}
+}
+
+func (s *adoptSide) start(t *testing.T) *runtimeTestAttempt {
+	t.Helper()
+	return runtimeTestReceive(t, s.ctx, s.exec.starts)
+}
+
+func (s *adoptSide) accept(t *testing.T, a *runtimeTestAttempt) {
+	t.Helper()
+	a.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
+	runtimeTestRecordToken(t, s.ctx, s.r, RecordStarted, a.launch.ID, a.launch.Token)
+}
+
+func (s *adoptSide) settle(t *testing.T, a *runtimeTestAttempt, state State) {
+	t.Helper()
+	a.report(Result{State: state})
+	runtimeTestRecordToken(t, s.ctx, s.r, RecordSettled, a.launch.ID, a.launch.Token)
+}
+
+// adoptDiffMixed leaves a resting checkpoint: dr.1 failed, dr.2 asked and
+// answered (parked, unconsumed), dr.3 completed, dr.4 refused for capacity.
+// dr.4 is admitted after the last settlement, so its refusal keeps the group
+// blocked (a later settlement would release it at once).
+func adoptDiffMixed(t *testing.T, s *adoptSide) *Batch {
+	t.Helper()
+	b := runtimeTestSubmit(t, s.ctx, s.r, "dr", runtimeTestBatch(ModeParallel, NotifyEach, runtimeTestTask(), runtimeTestTask(), runtimeTestTask(), runtimeTestTask()))
+	first := map[ID]*runtimeTestAttempt{}
+	for range 2 {
+		a := s.start(t)
+		first[a.launch.ID] = a
+	}
+	l1, l2 := first["dr.1"], first["dr.2"]
+	require.NotNil(t, l1)
+	require.NotNil(t, l2)
+	s.accept(t, l1)
+	s.accept(t, l2)
+	s.settle(t, l1, StateFailed)
+	l3 := s.start(t)
+	require.Equal(t, ID("dr.3"), l3.launch.ID)
+	s.accept(t, l3)
+	s.settle(t, l3, StateCompleted)
+	l4 := s.start(t)
+	require.Equal(t, ID("dr.4"), l4.launch.ID)
+	token := l2.launch.Token
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkPublished, Node: "dr.2", Token: token, Seq: 1}))
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: "dr.2", Token: token, Seq: 1}))
+	l2.report(Result{State: StateCompleted}) // a stale completion retires the suspended driver
+	s.waitMessage(t, runnerCompletion, s.r.identityOf(t, s.ctx, token))
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkAcknowledged, Node: "dr.2", Token: token, Seq: 1}))
+	l4.decision <- runtimeTestDecision{err: ErrCapacity}
+	waitRecordAfter(t, s.ctx, s.r, RecordStartRejected, "dr.4", 1)
+	return b
+}
+
+// adoptDiffSequential leaves sq.1 completed and sq.2, sq.3 pending (sq.2 was
+// refused for capacity) in a stop-on-failure sequential batch.
+func adoptDiffSequential(t *testing.T, s *adoptSide) *Batch {
+	t.Helper()
+	b := runtimeTestSubmit(t, s.ctx, s.r, "sq", runtimeTestBatch(ModeSequential, NotifyAll, runtimeTestTask(), runtimeTestTask(), runtimeTestTask()))
+	a1 := s.start(t)
+	require.Equal(t, ID("sq.1"), a1.launch.ID)
+	s.accept(t, a1)
+	s.settle(t, a1, StateCompleted)
+	a2 := s.start(t)
+	require.Equal(t, ID("sq.2"), a2.launch.ID)
+	a2.decision <- runtimeTestDecision{err: ErrCapacity}
+	waitRecordAfter(t, s.ctx, s.r, RecordStartRejected, "sq.2", 1)
+	return b
+}
+
+// adoptDiffClone exports the source at its checkpoint and imports the image
+// into a fresh Runner; the source keeps running and is not closed first.
+func adoptDiffClone(t *testing.T, src *adoptSide) (*adoptSide, []ID) {
+	t.Helper()
+	image := exportAdopted(t, src.r)
+	for _, rec := range src.log.take() {
+		for _, id := range rec.Notices {
+			for i := range image.Nodes {
+				if image.Nodes[i].ID == id {
+					image.Nodes[i].Announced = true
+				}
+			}
+		}
+	}
+	dst := adoptSideNew(t)
+	require.NoError(t, dst.r.importAdopted(dst.ctx, image))
+	src.floor, dst.floor = src.head(), dst.head()
+	src.log.reset()
+	ids := make([]ID, 0, len(image.Nodes))
+	for _, n := range image.Nodes {
+		ids = append(ids, n.ID)
+	}
+	return dst, ids
+}
+
+func adoptDiffRecords(t *testing.T, s *adoptSide) []Record {
+	t.Helper()
+	if s.head() == 0 {
+		return nil // Events would wait for the first record of an empty feed
+	}
+	var out []Record
+	for _, rec := range runtimeTestPage(t, s.ctx, s.r).Records {
+		if rec.Cursor > s.floor {
+			rec.Cursor = 0 // the receiver's cursors restart; history is not imported
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// adoptDiffCompare asserts every observable of the two Runners is equal.
+func adoptDiffCompare(t *testing.T, step string, src, dst *adoptSide, root ID, ids []ID) {
+	t.Helper()
+	// The snapshot sequence of the checkpoint is the last transition that touched
+	// the root, which is history the image does not carry; it must agree from the
+	// first shared transition on.
+	atCheckpoint := step == "checkpoint"
+	for _, id := range ids {
+		require.Equal(t, runtimeTestView(t, src.ctx, src.r, id), runtimeTestView(t, dst.ctx, dst.r, id), "%s: view of %s", step, id)
+	}
+	ss, err := src.r.Snapshot(src.ctx, root)
+	require.NoError(t, err)
+	ds, err := dst.r.Snapshot(dst.ctx, root)
+	require.NoError(t, err)
+	if atCheckpoint {
+		ss.Sequence, ds.Sequence = 0, 0
+	}
+	require.Equal(t, ss, ds, "%s: snapshot", step)
+	require.Equal(t, src.log.take(), dst.log.take(), "%s: commit-hook transitions", step)
+	require.Equal(t, adoptDiffRecords(t, src), adoptDiffRecords(t, dst), "%s: feed records", step)
+}
+
+// adoptDiffBothStart receives the next launch on both sides, requires the same
+// node and logical token, and accepts both.
+func adoptDiffBothStart(t *testing.T, src, dst *adoptSide, want ID) (*runtimeTestAttempt, *runtimeTestAttempt) {
+	t.Helper()
+	a, b := src.start(t), dst.start(t)
+	require.Equal(t, want, a.launch.ID)
+	require.Equal(t, a.launch.ID, b.launch.ID)
+	require.Equal(t, a.launch.Token, b.launch.Token, "the next logical token is above the same floor")
+	src.accept(t, a)
+	dst.accept(t, b)
+	return a, b
+}
+
+func TestAdoptDifferentialMixedCheckpoint(t *testing.T) {
+	t.Parallel()
+	src := adoptSideNew(t)
+	srcBatch := adoptDiffMixed(t, src)
+	require.Equal(t, StateRunning, runtimeTestView(t, src.ctx, src.r, "dr.2").State)
+	require.Equal(t, StatePending, runtimeTestView(t, src.ctx, src.r, "dr.4").State)
+	dst, ids := adoptDiffClone(t, src)
+	adoptDiffCompare(t, "checkpoint", src, dst, "dr", ids)
+
+	require.NoError(t, src.r.CapacityAvailable(src.ctx, ""))
+	require.NoError(t, dst.r.CapacityAvailable(dst.ctx, ""))
+	a4s, a4d := adoptDiffBothStart(t, src, dst, "dr.4")
+	adoptDiffCompare(t, "dr.4 started", src, dst, "dr", ids)
+	src.settle(t, a4s, StateCompleted)
+	dst.settle(t, a4d, StateCompleted)
+	adoptDiffCompare(t, "dr.4 settled", src, dst, "dr", ids)
+
+	token := runtimeTestView(t, src.ctx, src.r, "dr.2").Token
+	for _, s := range []*adoptSide{src, dst} {
+		require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventAnswerConsumed, Node: "dr.2", Token: token, Seq: 1}))
+	}
+	a2s, a2d := adoptDiffBothStart(t, src, dst, "dr.2")
+	adoptDiffCompare(t, "dr.2 continued", src, dst, "dr", ids)
+	src.settle(t, a2s, StateCompleted)
+	dst.settle(t, a2d, StateCompleted)
+	sumSrc, sumDst := runtimeTestWait(t, src.ctx, srcBatch), runtimeTestWait(t, dst.ctx, dst.r.batches["dr"])
+	require.Equal(t, sumSrc, sumDst)
+	require.Equal(t, StateFailed, sumDst.State, "the failed sibling decides the root")
+	adoptDiffCompare(t, "root settled", src, dst, "dr", ids)
+	runtimeTestClose(t, src.ctx, src.r)
+	runtimeTestClose(t, dst.ctx, dst.r)
+}
+
+func TestAdoptDifferentialSequentialStopOnFailure(t *testing.T) {
+	t.Parallel()
+	src := adoptSideNew(t)
+	srcBatch := adoptDiffSequential(t, src)
+	dst, ids := adoptDiffClone(t, src)
+	adoptDiffCompare(t, "checkpoint", src, dst, "sq", ids)
+
+	require.NoError(t, src.r.CapacityAvailable(src.ctx, ""))
+	require.NoError(t, dst.r.CapacityAvailable(dst.ctx, ""))
+	a2s, a2d := adoptDiffBothStart(t, src, dst, "sq.2")
+	adoptDiffCompare(t, "sq.2 started", src, dst, "sq", ids)
+	src.settle(t, a2s, StateFailed)
+	dst.settle(t, a2d, StateFailed)
+	sumSrc, sumDst := runtimeTestWait(t, src.ctx, srcBatch), runtimeTestWait(t, dst.ctx, dst.r.batches["sq"])
+	require.Equal(t, sumSrc, sumDst)
+	require.Equal(t, StateFailed, sumDst.State)
+	require.Equal(t, StateSkipped, runtimeTestView(t, dst.ctx, dst.r, "sq.3").State, "stop-on-failure reaches the imported pending sibling")
+	adoptDiffCompare(t, "root settled", src, dst, "sq", ids)
+	runtimeTestClose(t, src.ctx, src.r)
+	runtimeTestClose(t, dst.ctx, dst.r)
+}
+
+// adoptStaleVariants are the identities a callback must NOT be accepted with.
+func adoptStaleVariants(good runnerIdentity) map[string]runnerIdentity {
+	return map[string]runnerIdentity{
+		"wrong epoch":    {epoch: good.epoch + 1, dispatchID: good.dispatchID, node: good.node},
+		"wrong dispatch": {epoch: good.epoch, dispatchID: good.dispatchID + 1, node: good.node},
+		"wrong node":     {epoch: good.epoch, dispatchID: good.dispatchID, node: "ar.3"},
+	}
+}
+
+// adoptLiveLeaf imports the standard image, launches ar.4 and returns its
+// attempt plus the identity the real callbacks carry.
+func adoptLiveLeaf(t *testing.T, s *adoptSide, img AdoptedRoot) (*runtimeTestAttempt, runnerIdentity) {
+	t.Helper()
+	require.NoError(t, s.r.importAdopted(s.ctx, img))
+	require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+	a := s.start(t)
+	require.Equal(t, ID("ar.4"), a.launch.ID)
+	s.accept(t, a)
+	return a, s.r.identityOf(t, s.ctx, a.launch.Token)
+}
+
+// adoptInjectStale sends every stale variant of every callback kind through the
+// real intake and asserts nothing observable changed.
+func adoptInjectStale(t *testing.T, s *adoptSide, a *runtimeTestAttempt, good runnerIdentity) {
+	t.Helper()
+	headBefore, hooksBefore := s.head(), len(s.log.take())
+	for name, id := range adoptStaleVariants(good) {
+		for _, kind := range []runnerMessageKind{runnerCompletion, runnerStartReturned, runnerDeadline} {
+			s.r.enqueue(runnerMessage{kind: kind, token: a.launch.Token, identity: id, result: Result{State: StateCompleted}})
+			s.waitMessage(t, kind, id)
+			require.Equal(t, StateRunning, runtimeTestView(t, s.ctx, s.r, a.launch.ID).State, "%s kind %v changed the state", name, kind)
+		}
+	}
+	require.Equal(t, headBefore, s.head(), "a stale callback appended a feed record")
+	require.Equal(t, hooksBefore, len(s.log.take()), "a stale callback reached the commit hook")
+}
+
+func TestAdoptStaleCallbacksThroughIntake(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage()
+	a, good := adoptLiveLeaf(t, s, img)
+	require.Equal(t, img.Epoch, good.epoch, "the attempt carries the adopted epoch")
+	adoptInjectStale(t, s, a, good)
+	hooksBefore := len(s.log.take())
+	s.settle(t, a, StateCompleted) // the correct identity is applied
+	require.Equal(t, StateCompleted, runtimeTestView(t, s.ctx, s.r, a.launch.ID).State)
+	require.Greater(t, len(s.log.take()), hooksBefore)
+	runtimeTestClose(t, s.ctx, s.r)
+}
+
+func TestAdoptTwoHostsRejectEachOthersIdentity(t *testing.T) {
+	t.Parallel()
+	img3 := adoptTestImage()
+	img1 := adoptTestImage()
+	img1.Epoch, img1.DispatchID = 1, "d1"
+	img1.Nodes[3].Park.Epoch, img1.Nodes[3].Park.DispatchID = 1, "d1p"
+	s1, s3 := adoptSideNew(t), adoptSideNew(t)
+	a1, id1 := adoptLiveLeaf(t, s1, img1)
+	a3, id3 := adoptLiveLeaf(t, s3, img3)
+	require.Equal(t, a1.launch.Token, a3.launch.Token, "equal logical tokens on both hosts")
+	require.Equal(t, id1.dispatchID, id3.dispatchID, "equal numeric dispatch ids on both hosts")
+	require.NotEqual(t, id1.epoch, id3.epoch)
+	// Host 1's real identity, delivered to host 3 for the same token, changes nothing.
+	headBefore, hooksBefore := s3.head(), len(s3.log.take())
+	for _, kind := range []runnerMessageKind{runnerCompletion, runnerDeadline} {
+		s3.r.enqueue(runnerMessage{kind: kind, token: a3.launch.Token, identity: id1, result: Result{State: StateCompleted}})
+		s3.waitMessage(t, kind, id1)
+	}
+	require.Equal(t, StateRunning, runtimeTestView(t, s3.ctx, s3.r, "ar.4").State)
+	require.Equal(t, headBefore, s3.head())
+	require.Equal(t, hooksBefore, len(s3.log.take()))
+	s1.settle(t, a1, StateCompleted)
+	s3.settle(t, a3, StateCompleted)
+	runtimeTestClose(t, s1.ctx, s1.r)
+	runtimeTestClose(t, s3.ctx, s3.r)
+}
+
+func TestAdoptFirstTransitionIsAboveEveryFloor(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage() // SeqFloor 40, ProjectionFloor 9, park projection 65, TokenFloor 50
+	require.NoError(t, s.r.importAdopted(s.ctx, img))
+	require.Empty(t, s.log.take(), "import reached the commit hook")
+	require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+	recs := s.log.take()
+	require.Len(t, recs, 1)
+	require.Equal(t, EventCapacityAvailable, recs[0].Event)
+	require.Equal(t, uint64(66), recs[0].Seq, "the first new transition is exactly one above the highest imported floor")
+	a := s.start(t)
+	require.Equal(t, img.TokenFloor+1, a.launch.Token, "the first new token is exactly one above the token floor")
+	s.accept(t, a)
+	s.settle(t, a, StateCompleted)
+	runtimeTestClose(t, s.ctx, s.r)
+}
+
+func TestAdoptTerminalReceiptNeverSeedsFloors(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage()
+	stale := *img.Nodes[3].Park
+	stale.Image.Charged, stale.Image.Quiesced, stale.ProjectionSeq = true, false, math.MaxUint64
+	img.Nodes[1].Park = &stale // ar.1 is terminal: its stale receipt is history
+	require.NoError(t, s.r.importAdopted(s.ctx, img))
+	require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+	recs := s.log.take()
+	require.Len(t, recs, 1)
+	require.Equal(t, uint64(66), recs[0].Seq, "a terminal receipt must not move the floors")
+	a := s.start(t)
+	s.accept(t, a)
+	s.settle(t, a, StateCompleted)
+	runtimeTestClose(t, s.ctx, s.r)
+}
+
+// TestAdoptEachFloorSeedsTheSequence: whichever floor is the highest decides the
+// first new sequence (one above it), so each floor needs its own proof.
+func TestAdoptEachFloorSeedsTheSequence(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		mutate func(*AdoptedRoot)
+	}{
+		{"engine sequence floor", func(a *AdoptedRoot) { a.SeqFloor = 300 }},
+		{"projection floor without parked leaf", func(a *AdoptedRoot) {
+			a.ProjectionFloor = 300
+			a.Nodes[3].State, a.Nodes[3].Park = StateCompleted, nil
+			a.Nodes[3].Outcome = Outcome{State: StateCompleted}
+		}},
+		{"park projection", func(a *AdoptedRoot) { a.Nodes[3].Park.ProjectionSeq = 300 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := adoptSideNew(t)
+			img := adoptTestImage()
+			tc.mutate(&img)
+			require.NoError(t, s.r.importAdopted(s.ctx, img))
+			require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+			recs := s.log.take()
+			require.Len(t, recs, 1)
+			require.Equal(t, uint64(301), recs[0].Seq)
+			a := s.start(t)
+			s.accept(t, a)
+			s.settle(t, a, StateCompleted)
+			runtimeTestClose(t, s.ctx, s.r)
+		})
+	}
+}

@@ -127,6 +127,15 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 		}
 		return runnerAnswer{err: ErrClosed}
 	}
+	if q.op == runnerRequestProbe {
+		q.probe()
+		return runnerAnswer{}
+	}
+	if q.op == runnerRequestAdopt {
+		// ADOPT-C dormant import: validate-then-seed on the owner loop; no
+		// dispatch, no feed record, no commit hook call.
+		return runnerAnswer{err: r.importAdoptedOnLoop(q.adopt)}
+	}
 	if q.op == runnerRequestClose {
 		if !r.closing {
 			r.closing = true

@@ -11,6 +11,8 @@ import (
 
 type runnerAttempt struct {
 	ctx                    context.Context
+	epoch                  uint64
+	dispatchID             uint64
 	dispatched             bool
 	root                   ID
 	launch                 Launch
@@ -86,15 +88,24 @@ const (
 	runnerFaultSignal
 )
 
+type runnerIdentity struct {
+	epoch      uint64
+	dispatchID uint64
+	node       ID
+}
+
 type runnerMessage struct {
-	kind      runnerMessageKind
-	token     uint64
-	node      ID // deadline messages may be node-keyed (park refusal re-arm)
-	execution Execution
-	reason    RejectReason
-	code      string
-	result    Result
-	control   *runnerStopCall
+	kind       runnerMessageKind
+	token      uint64
+	node       ID // deadline messages may be node-keyed (park refusal re-arm)
+	identity   runnerIdentity
+	execution  Execution
+	reason     RejectReason
+	code       string
+	result     Result
+	control    *runnerStopCall
+	epoch      uint64
+	dispatchID uint64
 }
 
 func (r *Runner) dispatchStart(l Launch) {
@@ -109,6 +120,11 @@ func (r *Runner) dispatchStart(l Launch) {
 	if a.dispatched || a.retired {
 		return
 	}
+	if a.dispatchID == 0 {
+		r.nextDispatchID++
+		a.dispatchID = r.nextDispatchID
+		a.epoch = r.adoptEpoch
+	}
 	if r.dispatchProbe != nil {
 		r.dispatchProbe(l)
 	}
@@ -121,6 +137,7 @@ func (r *Runner) dispatchStart(l Launch) {
 	ctx := a.ctx
 	token := l.Token
 	reported := &atomic.Bool{}
+	identity := runnerIdentity{epoch: a.epoch, dispatchID: a.dispatchID, node: l.ID}
 	if l.Task.Timeout > 0 {
 		// The item deadline is ABSOLUTE from the first Start: a PARK
 		// continuation (or a re-admission after a capacity-refused claim)
@@ -139,7 +156,7 @@ func (r *Runner) dispatchStart(l Launch) {
 			a.resumeDeadline = r.clock.Now().Add(timeout)
 		}
 		a.timer = r.clock.AfterFunc(timeout, func() {
-			r.enqueue(runnerMessage{kind: runnerDeadline, token: token, node: l.ID})
+			r.enqueue(runnerMessage{kind: runnerDeadline, token: token, node: l.ID, identity: identity})
 		})
 	}
 	report := func(result Result) {
@@ -152,10 +169,10 @@ func (r *Runner) dispatchStart(l Launch) {
 			result.State = StateFailed
 			result.Code = CodeExecutorInvalidState
 		}
-		r.enqueue(runnerMessage{kind: runnerCompletion, token: token, result: result})
+		r.enqueue(runnerMessage{kind: runnerCompletion, token: token, result: result, identity: identity})
 	}
 	go func() {
-		m := runnerMessage{kind: runnerStartReturned, token: l.Token}
+		m := runnerMessage{kind: runnerStartReturned, token: l.Token, identity: identity}
 		func() {
 			defer func() {
 				if recover() != nil {
@@ -235,6 +252,9 @@ func (r *Runner) handleMessage(m runnerMessage) {
 	}
 	a := r.attempts[m.token]
 	if a == nil && !(m.kind == runnerDeadline && m.node != "") {
+		return
+	}
+	if a != nil && (m.kind == runnerStartReturned || m.kind == runnerCompletion || m.kind == runnerDeadline) && (m.identity.epoch != a.epoch || m.identity.dispatchID != a.dispatchID || m.identity.node != a.launch.ID) {
 		return
 	}
 	if a != nil && a.retired && !fault {

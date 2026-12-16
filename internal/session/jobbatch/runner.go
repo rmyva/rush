@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
 
 // Runner serializes engine inputs; physical executor calls never run on its loop.
@@ -53,6 +55,13 @@ type Runner struct {
 	// the owner loop before any executor handoff, so observations are
 	// ordered with publication without channel sampling or global state.
 	dispatchProbe func(Launch)
+
+	// Epoch is retained for host-local callback fencing across adoption.
+	adoptEpoch     uint64
+	nextDispatchID uint64
+	adoptParks     map[ID]park.SavedImage
+	adoptAnnounced map[ID]bool
+	adoptSeedFault func() error
 
 	// Published state and lifetime cleanup survive the engine loop.
 	mu             sync.Mutex
@@ -148,7 +157,9 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
 		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool),
-		views: make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
+		adoptAnnounced: make(map[ID]bool),
+		views:          make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
+		feed: runnerFeed{known: make(map[ID]bool)},
 	}
 	if cfg.CommitHook != nil {
 		r.commitInput = make(chan *runnerPublication)
@@ -156,7 +167,7 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		r.speculativeReleased = make(map[ID]bool)
 		go r.committer()
 	}
-	r.feed = runnerFeed{retention: cfg.RecordRetention, changed: make(chan struct{})}
+	r.feed = runnerFeed{retention: cfg.RecordRetention, changed: make(chan struct{}), known: make(map[ID]bool)}
 	go r.loop()
 	return r, nil
 }
@@ -366,6 +377,19 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		}
 	case EventSettled:
 		delete(r.resumeDeadlines, e.Node)
+	}
+	// Imported announcements are historical: omit them from the transition
+	// handed to both the durable hook and feed, not merely at feed capture.
+	if len(t.Notices) > 0 && len(r.adoptAnnounced) > 0 {
+		kept := t.Notices[:0]
+		for _, notice := range t.Notices {
+			if r.adoptAnnounced[notice.Node] {
+				continue
+			}
+			r.adoptAnnounced[notice.Node] = true
+			kept = append(kept, notice)
+		}
+		t.Notices = kept
 	}
 	if r.commitHook != nil {
 		return r.applyDurable(t, undo)
@@ -587,6 +611,8 @@ type runnerRequest struct {
 	op            runnerRequestOp
 	event         Event
 	node          ID
+	adopt         *AdoptedRoot
+	probe         func()
 	reply         chan runnerAnswer
 }
 type runnerRequestOp uint8
@@ -597,6 +623,8 @@ const (
 	runnerRequestSnapshot
 	runnerRequestOutput
 	runnerRequestInject
+	runnerRequestAdopt
+	runnerRequestProbe // test-only: run probe on the owner loop
 	runnerRequestClose
 )
 

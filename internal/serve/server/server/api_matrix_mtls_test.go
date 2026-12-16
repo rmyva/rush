@@ -168,9 +168,13 @@ func TestAPIMatrixMTLSOnTLSChannels(t *testing.T) {
 
 			block, _ := pem.Decode(clientCertPEM)
 			sum := sha256.Sum256(block.Bytes)
+			fingerprint := "certificate_fingerprint=" + hex.EncodeToString(sum[:])
+			// A WebSocket's audit line is written when its handler returns, which
+			// happens after the client has closed: wait for it instead of racing it.
+			require.Eventually(t, func() bool { return strings.Contains(logs.String(), fingerprint) }, 5*time.Second, 10*time.Millisecond,
+				"the audit line must carry the verified client certificate fingerprint")
 			audit := logs.String()
 			require.Contains(t, audit, "token_id="+tokenRecord.ID)
-			require.Contains(t, audit, "certificate_fingerprint="+hex.EncodeToString(sum[:]), "the audit line must carry the verified client certificate fingerprint")
 			require.NotContains(t, audit, token)
 			require.NotContains(t, audit, token[strings.IndexByte(token, '.')+1:])
 		})
