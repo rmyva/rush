@@ -413,10 +413,12 @@ const (
 )
 
 // SettingsDocument pairs one settings file's raw on-disk bytes with the
-// JSON-shaped bytes used by decoders and mutations.
+// JSON-shaped bytes used by decoders and mutations. The raw document is retained
+// only for verified in-place settings edits; journals and caches encode canonically.
 type SettingsDocument struct {
 	Path           string
 	JSONBytes      []byte
+	RawBytes       []byte
 	RawFingerprint Fingerprint
 	Format         SettingsDocumentFormat
 }
@@ -436,7 +438,7 @@ func DecodeSettingsDocument(path string, rawBytes []byte, rawFingerprint Fingerp
 		return SettingsDocument{}, err
 	}
 	return SettingsDocument{
-		Path: path, JSONBytes: jsonBytes,
+		Path: path, JSONBytes: jsonBytes, RawBytes: append([]byte(nil), rawBytes...),
 		RawFingerprint: rawFingerprint, Format: SettingsDocumentFormatOf(path),
 	}, nil
 }
@@ -453,6 +455,34 @@ func ReadSettingsDocument(path string) (SettingsDocument, error) {
 		return SettingsDocument{}, err
 	}
 	return DecodeSettingsDocument(selected, rawBytes, rawFingerprint)
+}
+
+// ktavEditFallbackWarnings holds the files already warned about.
+var ktavEditFallbackWarnings sync.Map
+
+// EncodeUpdate encodes an edited document for the selected format. A Ktav file
+// that exists is edited in place so comments and layout survive; a new file, or
+// an edit the source editor refuses, is regenerated canonically (one warning
+// per file and process, path only).
+func (d SettingsDocument) EncodeUpdate(data []byte) ([]byte, error) {
+	if d.Format == settingsDocumentJSON || len(d.RawBytes) == 0 {
+		return EncodeSettingsDocument(data, d.Format)
+	}
+	tree, err := ktavcodec.ParseJSONLossless(data)
+	if err != nil {
+		return nil, err
+	}
+	edited, err := ktavcodec.EditKtav(d.RawBytes, tree)
+	if err == nil {
+		return edited, nil
+	}
+	if !errors.Is(err, ktavcodec.ErrEditFallback) {
+		return nil, err
+	}
+	if _, warned := ktavEditFallbackWarnings.LoadOrStore(d.Path, struct{}{}); !warned {
+		slog.Warn("Ktav source edit fell back to canonical encoding", "path", d.Path)
+	}
+	return EncodeSettingsDocument(data, d.Format)
 }
 
 // EncodeSettingsDocument converts JSON-shaped bytes to the selected disk format.

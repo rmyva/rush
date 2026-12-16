@@ -75,9 +75,28 @@ func heartbeatMtimeAdvances(lk *sessionlock.SessionLock, before time.Time) (bool
 
 func mustAcquireLock(t *testing.T, id string) *sessionlock.SessionLock {
 	t.Helper()
-	lk, err := sessionlock.TryAcquireSessionLockWithOptions(t.TempDir(), id, sessionlock.WithHeartbeatInterval(testHeartbeatInterval))
+	return acquireHeartbeatLock(t, t.TempDir(), id)
+}
+
+// acquireHeartbeatLock takes the lock and registers a cleanup that joins the
+// COMPLETE release. Release alone may return while a slow heartbeat touch still
+// owns the handle (the finalizer then closes it), and on Windows TempDir's
+// RemoveAll fails on the open lock file; WithCleanupDone closes only after the
+// unlock and close finished. t.TempDir's cleanup runs after this one (LIFO).
+func acquireHeartbeatLock(t *testing.T, dir, id string) *sessionlock.SessionLock {
+	t.Helper()
+	cleaned := make(chan struct{})
+	lk, err := sessionlock.TryAcquireSessionLockWithOptions(dir, id,
+		sessionlock.WithHeartbeatInterval(testHeartbeatInterval), sessionlock.WithCleanupDone(cleaned))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = lk.Release() })
+	t.Cleanup(func() {
+		_ = lk.Release()
+		select {
+		case <-cleaned:
+		case <-time.After(30 * time.Second):
+			t.Errorf("lock %s: release did not finish", id)
+		}
+	})
 	return lk
 }
 
@@ -331,9 +350,7 @@ func TestParentHeartbeat_StaysAliveFromSubAgentActivity(t *testing.T) {
 	parentSession, err := env.sessions.Create(t.Context(), "parent session")
 	require.NoError(t, err)
 
-	parentLk, err := sessionlock.TryAcquireSessionLockWithOptions(parentDataDir, parentSession.ID, sessionlock.WithHeartbeatInterval(testHeartbeatInterval))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = parentLk.Release() })
+	parentLk := acquireHeartbeatLock(t, parentDataDir, parentSession.ID)
 
 	info, err := os.Stat(parentLk.Path)
 	require.NoError(t, err)

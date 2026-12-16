@@ -1,4 +1,4 @@
-# Rush-owned configuration migration to Ktav 0.8.1
+# Rush-owned configuration migration to Ktav 0.9.0
 
 **Status:** design proposal; implementation and runtime verification pending.  
 **Review baseline:** the repository root, current `main` checkout, 2026-10-22.
@@ -23,7 +23,7 @@ The **only permitted Ktav import** is:
 github.com/ktav-lang/golang/pure
 ```
 
-at version **v0.8.1**. The root `github.com/ktav-lang/golang` package, its Rust C-ABI implementation, and `github.com/ebitengine/purego` are forbidden in shipped dependency graphs.
+at version **v0.9.0**. The root `github.com/ktav-lang/golang` package, its Rust C-ABI implementation, and `github.com/ebitengine/purego` are forbidden in shipped dependency graphs.
 
 ### Backend availability
 
@@ -122,7 +122,10 @@ The observed cache names are **not** evidence of a separate file per configured 
 
 The checked-in `rush.json` should be converted only after inspecting it for secrets; this review deliberately did not print its contents. `schema.json` remains a JSON Schema artifact, not a runtime Rush config.
 
-### 2.5 Tidwall inventory and pinned behavior
+### 2.5 Source editing (0.9.0 update)
+
+Decision 2's original canonical-rewrite-only settings-write assumption is superseded for updates to an existing `rush.ktav`: the pure v0.9.0 source editor applies literal-segment edits with full-result semantic verification, preserving bytes outside edited ranges. The settings-document encoder uses this for supported writes; unsupported/mismatching edits fall back to the existing canonical conversion with a path-only, once-per-file warning. Creation, migration and cache/journal encodes without a prior document remain canonical. JSON write behavior is unchanged.
+
 
 **OBSERVED: 17 production function-call expressions in Rush-owned config code:**
 

@@ -1,5 +1,5 @@
 // Package ktavcodec converts Rush-owned configuration documents between
-// JSON and Ktav 0.8.1 without semantic loss. It is the only place in
+// JSON and Ktav 0.9.0 without semantic loss. It is the only place in
 // the repository allowed to import a Ktav package, and the only
 // permitted import is the pure, standard-library-only backend
 // github.com/ktav-lang/golang/pure.

@@ -43,6 +43,7 @@ type FileRecord struct {
 	Key          string
 	CommitPath   string
 	Data         []byte
+	RawBytes     []byte
 	Identity     fileid.FileIdentity
 	SelectedPath string
 	Expectation  docread.Fingerprint
@@ -376,7 +377,7 @@ func (s *Store) WithMCPLocksUsingCaseSensitivity(
 			if err := dw.VerifyTargetBinding(target, fingerprint, nil); err != nil {
 				return fmt.Errorf("%w: config target %q changed while reading", ErrMCPStale, path)
 			}
-			files.BindMCPPath(path, decoded, true, fingerprint)
+			files.BindMCPPath(path, decoded, true, fingerprint).RawBytes = data
 		}
 		return fn(files)
 	})

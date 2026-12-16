@@ -1,8 +1,6 @@
 // Ktav write-path tests: SetConfigFields / RemoveConfigField / HasConfigField
-// on a rush.ktav target now SUCCEED through the settings-document layer
-// (decode Ktav -> mutate JSON -> re-encode Ktav -> commit against the raw
-// fingerprint). These tests replace the former (D) write-guard tests that
-// asserted errKtavWriteNotSupported.
+// exercise selected-slot mutation, supported source preservation, raw-fingerprint CAS,
+// and canonical fallback for unsupported edits.
 //
 // Revert-checks (orchestrator runs the mutants):
 //   - TestKtavWriteSetRemoveHasRoundTrip -> making SetConfigFields route
@@ -24,15 +22,19 @@
 package config
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/config/store/settings"
-
+	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -53,20 +55,125 @@ func ktavDecodedJSON(t *testing.T, path string) []byte {
 	return mustDecodeTestKtav(t, fileBytes(t, path))
 }
 
+func TestKtavConfigStorePreservesSourceAndReloads(t *testing.T) {
+	ktavIsolateGlobals(t)
+	path := filepath.Join(t.TempDir(), "rush.ktav")
+	raw := []byte("## opening comment\n\noptions: {\n  z_last: keep\n  debug: false\n}\n\"literal.dotted\": keep\n")
+	// Ktav's supported comment syntax is ##; retain blank lines, dotted key,
+	// and intentionally non-sorted source order around an edited scalar.
+	raw = bytes.Replace(raw, []byte("  z_last: keep\n"), []byte("  ## inner comment\n  z_last: keep\n"), 1)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	store := ktavWriteStore(t, path)
+	require.NoError(t, store.SetConfigField(ScopeGlobal, "options.debug", true))
+	written := string(fileBytes(t, path))
+	for _, preserved := range []string{"## opening comment\n\n", "## inner comment", "z_last: keep", `"literal.dotted": keep`} {
+		require.Contains(t, written, preserved)
+	}
+	require.Less(t, strings.Index(written, "z_last"), strings.Index(written, "debug"), "source key order must remain stable")
+	loaded, err := Load(filepath.Dir(path), filepath.Dir(path), false)
+	require.NoError(t, err)
+	*loaded.GlobalDataPathForTest() = path
+	require.NoError(t, loaded.ReloadFromDisk(context.Background()))
+	require.True(t, loaded.Config().Options.Debug)
+}
+
+func TestKtavModelsWritePreservesCommentIntegrity(t *testing.T) {
+	ktavIsolateGlobals(t)
+	path := filepath.Join(t.TempDir(), "rush.ktav")
+	seed := `{"models":{"smart":{"provider":"p","model":"old"}},"providers":{"p":{"api_key":"k"}}}`
+	signed, err := applyModelsIntegrity(seed)
+	require.NoError(t, err)
+	canonical, err := ktavcodec.ConvertJSONToKtav([]byte(signed))
+	require.NoError(t, err)
+	raw := append([]byte("## model settings\n\n"), canonical...)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	store := ktavWriteStore(t, path)
+	require.NoError(t, store.SetConfigField(ScopeGlobal, "models.smart.model", "new"))
+	require.Contains(t, string(fileBytes(t, path)), "## model settings\n\n")
+	fresh := ktavWriteStore(t, path)
+	require.NoError(t, fresh.ModelsIntegrity())
+}
+
+// TestKtavStoreWritesAreSurgical pins the exact bytes: a set and a remove
+// change only their own lines; comments, blank lines, the dotted key and the
+// unsorted order stay byte-identical, and a reload sees the new values.
+func TestKtavStoreWritesAreSurgical(t *testing.T) {
+	ktavIsolateGlobals(t)
+	path := filepath.Join(t.TempDir(), "rush.ktav")
+	raw := "## header\n\noptions: {\n    ## inner\n    z_last: keep\n    debug: false\n}\n\"literal.dotted\": keep\ntail: 1\n"
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+	store := ktavWriteStore(t, path)
+
+	require.NoError(t, store.SetConfigField(ScopeGlobal, "options.debug", true))
+	require.Equal(t, strings.Replace(raw, "debug: false", "debug: true", 1), string(fileBytes(t, path)))
+
+	require.NoError(t, store.RemoveConfigField(ScopeGlobal, "tail"))
+	want := "## header\n\noptions: {\n    ## inner\n    z_last: keep\n    debug: true\n}\n\"literal.dotted\": keep\n"
+	require.Equal(t, want, string(fileBytes(t, path)))
+	require.False(t, store.HasConfigField(ScopeGlobal, "tail"))
+	require.True(t, store.HasConfigField(ScopeGlobal, "options.z_last"))
+}
+
+// TestJSONStoreWritesStayJSON pins the unchanged JSON slot: same file, same
+// format, only the target value changes.
+func TestJSONStoreWritesStayJSON(t *testing.T) {
+	ktavIsolateGlobals(t)
+	path := filepath.Join(t.TempDir(), "rush.json")
+	raw := "{\n  \"options\": {\"debug\": false},\n  \"x\": 1\n}\n"
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+	store := ktavWriteStore(t, path)
+	require.NoError(t, store.SetConfigField(ScopeGlobal, "options.debug", true))
+	require.Equal(t, strings.Replace(raw, "false", "true", 1), string(fileBytes(t, path)))
+	require.NoFileExists(t, filepath.Join(filepath.Dir(path), "rush.ktav"))
+}
+
+func TestKtavSourceFallbackWarningOncePerFile(t *testing.T) {
+	ktavIsolateGlobals(t)
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	paths := []string{filepath.Join(t.TempDir(), "same.ktav"), filepath.Join(t.TempDir(), "other.ktav")}
+	for _, path := range paths {
+		raw := []byte("## top note\na: {\n  ## nested note\n  x: one\n}\n")
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		store := ktavWriteStore(t, path)
+		// Replacing the nested object crosses its comment-bearing structure.
+		require.NoError(t, store.SetConfigField(ScopeGlobal, "a", "replacement"))
+	}
+	// Repeat fallback on same.ktav: only the first fallback per file warns.
+	require.NoError(t, ktavWriteStore(t, paths[0]).SetConfigField(ScopeGlobal, "a", "second replacement"))
+	output := logs.String()
+	require.Equal(t, 2, strings.Count(output, "Ktav source edit fell back to canonical encoding"), output)
+	require.Contains(t, output, paths[0])
+	require.Contains(t, output, paths[1])
+	require.NotContains(t, output, "nested note")
+}
+
+func TestKtavSettingsLockPreservesComment(t *testing.T) {
+	ktavIsolateGlobals(t)
+	path := filepath.Join(t.TempDir(), "rush.ktav")
+	raw := append([]byte("## lock note\n\n"), testKtavBytes(t, `{"providers":{"p":{"api_key":"k"}}}`)...)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	require.NoError(t, lockStore(t, path).LockSettings(ScopeGlobal, "secret"))
+	require.Contains(t, string(fileBytes(t, path)), "## lock note\n\n")
+}
+
 // TestKtavWriteSetRemoveHasRoundTrip is the rewritten (D) guard test: a write
-// to a .ktav target succeeds, lands in the SAME file as valid Ktav, decodes
-// back to the expected JSON-shaped content, preserves MCP records and unknown
-// future top-level fields, and never creates or modifies the sibling
-// rush.json.
+// lands in the same selected slot, preserves supported source presentation,
+// updates semantic fields and retains canonical fallback safety.
 func TestKtavWriteSetRemoveHasRoundTrip(t *testing.T) {
+	ktavIsolateGlobals(t)
 	dir := t.TempDir()
 	ktavPath := filepath.Join(dir, "rush.ktav")
 	legacyPath := filepath.Join(dir, "rush.json")
 	seed := `{"providers":{"p":{"api_key":"seed-key"}},` +
 		`"mcp":{"srv":{"type":"http","url":"http://x.example"}},` +
 		`"future_unknown_field":{"nested":[1,2,"three"]}}`
-	require.NoError(t, os.WriteFile(ktavPath, testKtavBytes(t, seed), 0o600))
-
+	rawSeed := testKtavBytes(t, seed)
+	rawSeed = append([]byte("## preserved hand note\n\n"), rawSeed...)
+	require.NoError(t, os.WriteFile(ktavPath, rawSeed, 0o600))
 	store := ktavWriteStore(t, ktavPath)
 
 	// Set: succeeds (the old guard refused with errKtavWriteNotSupported).
@@ -84,10 +191,12 @@ func TestKtavWriteSetRemoveHasRoundTrip(t *testing.T) {
 	require.Equal(t, "rewritten", gjson.Get(doc, "providers.p.api_key").String())
 	require.True(t, gjson.Get(doc, "options.debug").Bool())
 
-	// The committed bytes must still decode as Ktav (mustDecodeTestKtav
-	// requires ktavcodec.DecodeKtav to succeed, which plain JSON does not):
-	// the write must land in the SAME file, re-encoded to the target format.
-	ktavDecodedJSON(t, ktavPath)
+	// The hand-authored comment and blank line are outside the edited ranges.
+	written := fileBytes(t, ktavPath)
+	require.Contains(t, string(written), "## preserved hand note\n\n")
+	// The bytes remain decodable as valid Ktav after the surgical updates.
+	_, decodeErr := ktavcodec.DecodeKtav(written)
+	require.NoError(t, decodeErr)
 
 	// Unknown future top-level fields survive byte-semantically.
 	var before, after any
@@ -328,6 +437,9 @@ func TestKtavCreationRespectsAutoMigrateGate(t *testing.T) {
 	require.FileExists(t, ktavPath, "with neither file present, the Ktav slot is created")
 	require.NoFileExists(t, jsonPath)
 	require.Equal(t, "true", gjson.Get(string(ktavDecodedJSON(t, ktavPath)), "options.debug").String())
+	canonical, convErr := ktavcodec.ConvertJSONToKtav(ktavDecodedJSON(t, ktavPath))
+	require.NoError(t, convErr)
+	require.Equal(t, string(canonical), string(fileBytes(t, ktavPath)), "a new file is the canonical document")
 
 	// Gate off (explicitly): the legacy JSON slot is created instead, and no
 	// Ktav file appears. NOT parallel: mutates the shared gate global.

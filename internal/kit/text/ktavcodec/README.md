@@ -1,6 +1,6 @@
 # internal/kit/text/ktavcodec
 
-Lossless JSON ⇄ Ktav 0.8.1 codec for Rush-owned configuration documents.
+Lossless JSON ⇄ Ktav 0.9.0 codec for Rush-owned configuration documents.
 This is the K0 lane deliverable: later migration lanes call
 `ConvertJSONToKtav` and nothing else.
 
@@ -14,7 +14,8 @@ forbidden in all code, tests included. The gate lives in `.golangci.yml`
 (depguard) and `.github/workflows/ktav-purity.yml`. `pure` is
 standard-library-only; public API: `Loads`, `LoadsStrict`, `LoadsInto`,
 `Dumps`, `DumpsForceStrings`, `EmitCanonical`, `FormatSource`,
-`CanonicalFromSource`.
+`CanonicalFromSource`, and the source editors `EditValueSegments`,
+`InsertValueSegments`, `RemoveValueSegments`.
 
 ## API
 
@@ -34,6 +35,14 @@ standard-library-only; public API: `Loads`, `LoadsStrict`, `LoadsInto`,
 - `Equivalent(a, b Tree) error` — exact semantic equality; numbers by
   exact mathematical value via `math/big`; the error names the JSON
   path of the first difference and never prints values.
+- `EditKtav(prev []byte, next Tree) ([]byte, error)` — applies the
+  difference between the document in `prev` and `next` as literal-segment
+  source edits (removals, replacements, then insertions, sorted keys), so
+  comments, spelling, layout, BOM and line endings outside the edited
+  ranges survive. The result is decoded and compared with `next`; an
+  equivalent tree returns `prev` unchanged. Any refusal or mismatch is
+  `ErrEditFallback` (never partial bytes, never values in the message);
+  the caller regenerates canonically with `ConvertJSONToKtav`.
 - `ConvertJSONToKtav(jsonBytes []byte) ([]byte, error)` — parse → encode
   → strict decode → equivalent; any failure returns an error and no bytes.
 

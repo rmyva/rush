@@ -91,6 +91,9 @@ func TestOAuthKtavCredentialSetAndDeleteOnKtavConfig(t *testing.T) {
 		"mcpServers": map[string]any{"srv": map[string]any{"url": "u"}},
 		"custom_top": []string{"a"},
 	})
+	raw, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(configPath, append([]byte("## OAuth settings note\n\n"), raw...), 0o600))
 
 	providers := csync.NewMap[string, ProviderConfig]()
 	providers.Set("custom-x", ProviderConfig{ID: "custom-x"})
@@ -102,6 +105,7 @@ func TestOAuthKtavCredentialSetAndDeleteOnKtavConfig(t *testing.T) {
 	trackOAuthJournalTestStore(t, store)
 
 	require.NoError(t, store.SetProviderAPIKey(ScopeGlobal, "custom-x", "key-1"))
+	require.Contains(t, string(decodeKtavFixtureRaw(t, configPath)), "## OAuth settings note\n\n")
 	jsonBytes := decodeKtavFixtureJSON(t, configPath)
 	require.Equal(t, "key-1", gjson.Get(string(jsonBytes), "providers.custom-x.api_key").String())
 	want := `{"custom_top":["a"],"mcpServers":{"srv":{"url":"u"}},` +
@@ -167,6 +171,9 @@ func TestOAuthKtavStaleCredentialCASRefusalOnKtavConfig(t *testing.T) {
 			"p1": map[string]any{"oauth": &tokenB, "api_key": tokenB.AccessToken},
 		},
 	})
+	withNote, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(configPath, append([]byte("## OAuth CAS note\n\n"), withNote...), 0o600))
 	rawExpected, err := os.ReadFile(configPath)
 	require.NoError(t, err)
 
@@ -199,6 +206,9 @@ func TestOAuthKtavStaleCredentialCASRefusalOnKtavConfig(t *testing.T) {
 	jsonBytes := decodeKtavFixtureJSON(t, configPath)
 	require.Equal(t, tokenC.RefreshToken, gjson.Get(string(jsonBytes), "providers.p1.oauth.refresh_token").String())
 	require.Equal(t, tokenC.AccessToken, gjson.Get(string(jsonBytes), "providers.p1.api_key").String())
+	written, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	require.Contains(t, string(written), "## OAuth CAS note\n\n", "the credential rewrite keeps the hand-written comment")
 }
 
 // Two stores rotating one single-use refresh token through ONE rush.ktav

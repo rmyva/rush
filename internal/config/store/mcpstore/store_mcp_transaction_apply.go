@@ -32,7 +32,8 @@ func (s *Store) writeMCPFileChanges(files *LockedFiles, audit *settingsWriteAudi
 		// commit bytes are encoded for the target slot's format: Ktav for a
 		// rush.ktav target, byte-identical JSON for everything else. The
 		// commit expectation stays the ORIGINAL raw fingerprint.
-		physicalData, encodeErr := docread.EncodeSettingsDocument(record.Data, docread.SettingsDocumentFormatOf(record.SelectedPath))
+		doc := docread.SettingsDocument{Path: record.SelectedPath, RawBytes: record.RawBytes, Format: docread.SettingsDocumentFormatOf(record.SelectedPath)}
+		physicalData, encodeErr := doc.EncodeUpdate(record.Data)
 		if encodeErr != nil {
 			return fmt.Errorf("failed to encode config file %s: %w", record.SelectedPath, encodeErr)
 		}

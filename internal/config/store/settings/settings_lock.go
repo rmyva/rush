@@ -446,7 +446,7 @@ func (s *Store) writeSettingsLockRaw(path string, mutate func(data []byte) (stri
 		if err := os.MkdirAll(filepath.Dir(target.Path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)
 		}
-		written, err := docread.EncodeSettingsDocument([]byte(newJSON), doc.Format)
+		written, err := doc.EncodeUpdate([]byte(newJSON))
 		if err != nil {
 			return err
 		}

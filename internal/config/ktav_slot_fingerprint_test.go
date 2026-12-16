@@ -290,7 +290,7 @@ func TestMCPGlobalKtavSlotWritableAfterInit(t *testing.T) {
 	ktav, err := ktavcodec.ConvertJSONToKtav([]byte(signed))
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.ktav"), ktav, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.ktav"), append([]byte("## MCP slot note\n\n"), ktav...), 0o600))
 
 	s, err := Init(root, root, false)
 	require.NoError(t, err)
@@ -303,4 +303,7 @@ func TestMCPGlobalKtavSlotWritableAfterInit(t *testing.T) {
 	require.Equal(t, ScopeGlobal, scope)
 	require.NoError(t, s.PersistMCPDisabledOverride(ScopeGlobal, "testsvc", true))
 	require.NoError(t, s.PersistMCPDisabledOverride(ScopeGlobal, "testsvc", false))
+	written, err := os.ReadFile(filepath.Join(dataDir, "rush.ktav"))
+	require.NoError(t, err)
+	require.Contains(t, string(written), "## MCP slot note\n\n", "the MCP transaction edits the source in place")
 }

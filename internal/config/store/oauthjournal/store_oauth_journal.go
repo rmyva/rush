@@ -155,6 +155,7 @@ func WriteJournalOnce(path string, record *docread.OAuthJournalRecord) error {
 	if err != nil {
 		return ErrOAuthJournalInvalid
 	}
+	// Rush-owned record written whole: canonical encoding, no source edit.
 	data, encErr := docread.EncodeSettingsDocument(data, docread.SettingsDocumentFormatOf(path))
 	if encErr != nil {
 		return ErrOAuthJournalInvalid

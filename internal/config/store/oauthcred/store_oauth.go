@@ -416,7 +416,7 @@ func (s *Store) setOAuthTokenIfCurrentWithLock(scope cfgmodel.Scope, providerID 
 		if err := os.MkdirAll(filepath.Dir(target.Path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)
 		}
-		written, encErr := docread.EncodeSettingsDocument([]byte(newValue), doc.Format)
+		written, encErr := doc.EncodeUpdate([]byte(newValue))
 		if encErr != nil {
 			return encErr
 		}

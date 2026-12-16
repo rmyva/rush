@@ -1,7 +1,7 @@
-# Ktav 0.8.1 configuration migration — operator and user guide
+# Ktav 0.9.0 configuration migration — operator and user guide
 
 This document describes Rush's migration of its own configuration files from
-JSON to the Ktav 0.8.1 format. **Important:** the automatic migration gate
+JSON to the Ktav 0.9.0 format. **Important:** the automatic migration gate
 (`ktavAutoMigrate`) is `true` in the code
 (`internal/config/io/slotmigrate/ktav_migration.go`; it was disabled at
 introduction and a separate PR flipped it). Everything
@@ -244,10 +244,11 @@ is the in-memory (or explicitly provided) database.
   for the format switch.
 - **No system-config slot on Windows.** `systemConfigPath` is `""` on Windows
   (`config_windows.go`); the `/etc/rush/rush.json` slot exists on Unix only.
-- **Comments are lost on Rush writes.** Ktav itself supports `##` comments,
-  but the settings document layer re-encodes via `ConvertJSONToKtav` and the
-  in-memory model carries no comments, so hand-written comments do not
-  survive a Rush rewrite.
+- **Settings updates usually preserve Ktav comments, subject to editor limits.** The pure Ktav
+  0.9.0 editor patches supported requested fields in place. Structural edits
+  crossing comment-bearing containers or other unsupported shapes fall back to
+  canonical conversion and log a path-only warning. New files and cache/migration serialization
+  remain canonical; such rewrites can lose comments and formatting.
 - **`schema.json` cannot validate `rush.ktav`.** The repository-root
   `schema.json` is a JSON Schema artifact describing `rush.json`; Ktav is a
   different syntax and is not supported by it.

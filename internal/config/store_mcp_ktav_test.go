@@ -106,7 +106,8 @@ func TestMCPKtavRushDocumentRoundTrip(t *testing.T) {
 	legacyPath := filepath.Join(dataDir, "rush.json")
 	name := "ktav.srv#one"
 	seed := mcpKtavFixture(`{"`+name+`":{"type":"http","url":"http://seed.example"}}`, mcpKtavSecret)
-	require.NoError(t, os.WriteFile(ktavPath, testKtavBytes(t, seed), 0o600))
+	rawSeed := append([]byte("## MCP operator note\n\n"), testKtavBytes(t, seed)...)
+	require.NoError(t, os.WriteFile(ktavPath, rawSeed, 0o600))
 	seedRoot := mcpKtavDecodedSeed(t, seed)
 
 	store, err := Init(root, root, false)
@@ -121,6 +122,8 @@ func TestMCPKtavRushDocumentRoundTrip(t *testing.T) {
 		require.JSONEq(t, string(seedRoot["future_unknown_field"]), string(current["future_unknown_field"]),
 			"unknown top-level fields must survive the round trip")
 	}
+	// MCP converted writes preserve comments outside the edited value spans.
+	require.Contains(t, string(fileBytes(t, ktavPath)), "## MCP operator note\n\n")
 
 	// Add.
 	require.NoError(t, store.PersistMCPConfig(ScopeGlobal, "added", MCPConfig{

@@ -526,6 +526,7 @@ func (s *APITokenStore) mutate(fn func(*apiTokenDocument) error) error {
 	}
 	data = append(data, '\n')
 	format := docread.SettingsDocumentFormatOf(path)
+	// API-token cache files are intentionally canonical/wholesale, not source-edited.
 	encoded, err := docread.EncodeSettingsDocument(data, format)
 	if err != nil {
 		return err

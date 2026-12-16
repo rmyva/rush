@@ -509,7 +509,7 @@ func (s *ConfigStore) setConfigFieldsAuthority(scope Scope, kv map[string]any, a
 		if err := os.MkdirAll(filepath.Dir(target.path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)
 		}
-		written, err := docread.EncodeSettingsDocument([]byte(newValue), doc.Format)
+		written, err := doc.EncodeUpdate([]byte(newValue))
 		if err != nil {
 			return err
 		}
@@ -701,7 +701,7 @@ func (s *ConfigStore) removeConfigFieldAt(ctx context.Context, path, key string,
 		if err := os.MkdirAll(filepath.Dir(target.path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)
 		}
-		written, err := docread.EncodeSettingsDocument([]byte(newValue), doc.Format)
+		written, err := doc.EncodeUpdate([]byte(newValue))
 		if err != nil {
 			return err
 		}
