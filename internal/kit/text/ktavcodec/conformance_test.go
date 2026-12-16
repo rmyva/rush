@@ -1,8 +1,11 @@
 package ktavcodec
 
-// Spec-conformance runner for the vendored Ktav 0.8.1 corpus
-// (testdata/spec-0.8.1). It mirrors upstream's ref-conformance_test.go
-// and ref-corpus_manifest_test.go for the pure backend, using
+// Spec-conformance runner for the vendored Ktav 0.9 corpus
+// (testdata/spec-0.9, pinned upstream commit
+// e946fa0a2c4fbc0529c4f47c6f0ee516c0216a76 — the spec gitlink of
+// github.com/ktav-lang/golang v0.9.0; the spec repo has no v0.9 tag).
+// It mirrors upstream's corpus_manifest_test.go and
+// ref-corpus_manifest_test.go for the pure backend, using
 // github.com/ktav-lang/golang/pure directly: every category is
 // executed, every discovered fixture runs exactly once, and the
 // manifest's exact per-category counts are enforced. Unknown
@@ -29,18 +32,22 @@ import (
 )
 
 // corpusRoot is the vendored corpus, relative to this package.
-var corpusRoot = filepath.Join("testdata", "spec-0.8.1")
+var corpusRoot = filepath.Join("testdata", "spec-0.9")
 
 // expectedCounts pins the manifest counts the runner implements; a
 // manifest with a different shape or count must fail rather than be
 // guessed at.
 var expectedCounts = map[string]int{
-	"valid":                     228,
-	"invalid":                   90,
+	"valid":                     240,
+	"invalid":                   165,
 	"unrepresentable":           5,
 	"parseable-unrepresentable": 4,
 	"strict-lossy":              13,
 }
+
+// diagnostics09Count pins the 75 new 0.9 diagnostics09 fixtures under
+// invalid/diagnostics09 (mirrors upstream's corpus_manifest_test.go).
+const diagnostics09Count = 75
 
 // knownCategories is the closed set of category directory names.
 var knownCategories = map[string]bool{
@@ -178,11 +185,26 @@ func TestCorpusShape(t *testing.T) {
 		require.Contains(t, knownCategories, name,
 			"unknown corpus category directory %q", name)
 	}
+	var invalidStems map[string]bool
 	for category := range expectedCounts {
-		discoverFixtures(t, m, category, seen)
+		discovered := discoverFixtures(t, m, category, seen)
+		if category == "invalid" {
+			invalidStems = discovered
+		}
 	}
 	require.Len(t, seen, len(expectedCounts),
 		"a declared category directory is missing")
+
+	// Spec 0.9 pins the 75 new diagnostics09 fixtures; drift here
+	// means the vendored corpus is not the pinned 0.9 tree.
+	diagnostics := 0
+	for stem := range invalidStems {
+		if strings.HasPrefix(stem, "diagnostics09/") {
+			diagnostics++
+		}
+	}
+	require.Equal(t, diagnostics09Count, diagnostics,
+		"vendored corpus is not the pinned spec-0.9 diagnostics09 set")
 }
 
 // categoryCounts extracts the declared count map.
@@ -360,7 +382,7 @@ func liftMarker(tb testing.TB, v any) any {
 // assertInvalidOracle compares a parse error against the invalid
 // fixture's full error-envelope oracle (optional fields checked only
 // when present; expected_* takes precedence).
-func assertInvalidOracle(t *testing.T, err error, raw []byte) {
+func assertInvalidOracle(t *testing.T, err error, src []byte, raw []byte) {
 	t.Helper()
 	var oracle struct {
 		ExpectedError     string     `json:"expected_error"`
@@ -424,6 +446,74 @@ func assertInvalidOracle(t *testing.T, err error, raw []byte) {
 	}
 	if want := firstSpan(oracle.ExpectedSpan, oracle.Span); want != nil {
 		require.Equal(t, *want, got.Span, "error span")
+	}
+	// Spec 0.9: when the oracle carries expected_location, the class
+	// plus the pinned 1-based line and raw-byte UTF-8 span (exact end
+	// or minimum_end) must hold. InvalidUtf8 must additionally leave
+	// line_text null (port of upstream's assertExpectedLocation).
+	assertExpectedLocation(t, got, oracle.ExpectedError, src, raw)
+}
+
+// expectedLocationShape is the 0.9 expected_location metadata: a
+// 1-based line, a raw-byte UTF-8 start offset (BOM included, never
+// normalised), and EXACTLY ONE of end (exact span end) or minimum_end
+// (the span must cover at least this offset). Both absent, or both
+// present, is a malformed oracle — rejected, never ignored.
+type expectedLocationShape struct {
+	Line       *int `json:"line"`
+	Start      *int `json:"start"`
+	End        *int `json:"end"`
+	MinimumEnd *int `json:"minimum_end"`
+}
+
+// assertExpectedLocation validates the 0.9 expected_location metadata
+// against the structured error's line and span (line >= 1, nonempty
+// covering span, exact end OR minimum_end respected). It never skips:
+// when the oracle carries expected_location every field must hold.
+// InvalidUtf8 additionally must leave line_text null — replacement
+// characters must never be decoded as if the source were valid.
+func assertExpectedLocation(t *testing.T, got *pure.Error,
+	class string, src []byte, raw []byte,
+) {
+	t.Helper()
+	var oracle struct {
+		ExpectedLocation *expectedLocationShape `json:"expected_location"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &oracle),
+		"decode expected_location oracle")
+	loc := oracle.ExpectedLocation
+	if loc == nil {
+		return
+	}
+	require.NotNil(t, loc.Line, "expected_location metadata needs line")
+	require.NotNil(t, loc.Start, "expected_location metadata needs start")
+	require.True(t,
+		(loc.End == nil) != (loc.MinimumEnd == nil),
+		"expected_location metadata needs exactly one of end/minimum_end")
+	require.GreaterOrEqual(t, *loc.Line, 1,
+		"expected_location line must be >= 1")
+	require.GreaterOrEqual(t, *loc.Start, 0,
+		"expected_location start out of range")
+	require.LessOrEqual(t, *loc.Start, len(src),
+		"expected_location start %d out of range (source is %d bytes)",
+		*loc.Start, len(src))
+	require.Equal(t, *loc.Line, got.Line, "error line")
+	require.NotNil(t, got.Span,
+		"error has null span; expected_location pins start=%d", *loc.Start)
+	require.Equal(t, *loc.Start, got.Span.Start,
+		"error span start (raw-byte UTF-8)")
+	require.Greater(t, got.Span.End, got.Span.Start,
+		"error span [%d,%d) is empty; spans must be nonempty and covering",
+		got.Span.Start, got.Span.End)
+	if loc.End != nil {
+		require.Equal(t, *loc.End, got.Span.End, "error span end (exact)")
+	} else {
+		require.GreaterOrEqual(t, got.Span.End, *loc.MinimumEnd,
+			"error span end below expected_location minimum_end")
+	}
+	if class == "InvalidUtf8" {
+		require.Empty(t, got.LineText,
+			"InvalidUtf8 must leave line_text null")
 	}
 }
 
@@ -557,7 +647,7 @@ func runInvalidFixture(t *testing.T, stem string, rawBytes map[string]bool) {
 	oracle := readFixture(t, "invalid", stem, "json", rawBytes)
 	_, err := pure.Loads(string(src))
 	require.Error(t, err, "expected parse error\n---\n%s", src)
-	assertInvalidOracle(t, err, oracle)
+	assertInvalidOracle(t, err, src, oracle)
 }
 
 // runUnrepresentableFixture: pure.Dumps and pure.EmitCanonical must
@@ -641,6 +731,21 @@ func runStrictLossyFixture(t *testing.T, stem string,
 // exists. A runner that skips a fixture or early-returns before
 // recording therefore fails here rather than silently narrowing the
 // gate.
+//
+// The recorder counts only completion: the record call is deferred and
+// gated on !t.Skipped(), so a SkipNow anywhere in a subtest — including
+// as its first statement — leaves the fixture unrecorded and the
+// cleanup reports it as unexecuted. Revert-checks (orchestrator runs
+// the mutants):
+//   - diagnostic SkipNow mutant: insert `t.SkipNow()` immediately
+//     before runConformanceFixture in the leaf subtest — the ungated
+//     pre-fix recorder counted the skipped fixture as executed and the
+//     gate wrongly passed; with the gate the cleanup fails naming that
+//     fixture as executed 0 times.
+//   - valid SkipNow mutant: insert `t.SkipNow()` as the subtest's
+//     first statement after t.Parallel() — the gate must still fail
+//     (fixture executed 0 times), proving first-statement skips cannot
+//     hide from the corpus coverage ratchet.
 func TestConformanceCorpus(t *testing.T) {
 	m := loadCorpusManifest(t)
 	rawBytes := rawBytesFixtures(m)
@@ -653,7 +758,11 @@ func TestConformanceCorpus(t *testing.T) {
 				stem := stem
 				t.Run(stem, func(t *testing.T) {
 					t.Parallel()
-					rec.record(category, stem)
+					defer func() {
+						if !t.Skipped() {
+							rec.record(category, stem)
+						}
+					}()
 					runConformanceFixture(t, category, stem, rawBytes)
 				})
 			}

@@ -41,7 +41,7 @@ WHERE batch_nodes.owner_session_id = @owner AND batch_nodes.root_id = @root_id A
   AND batch_nodes.announced = 0 AND batch_nodes.notice_selected = 1 AND batch_nodes.delivery = 'pending'
   AND batch_nodes.state IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted', 'skipped')
   AND (SELECT count(*) FROM batch_nodes c WHERE c.root_id = batch_nodes.root_id AND c.node_id != c.root_id) = 1
-  AND EXISTS (SELECT 1 FROM batch_nodes c WHERE c.parent_id = batch_nodes.root_id AND c.kind = 'task');
+  AND EXISTS (SELECT 1 FROM batch_nodes c WHERE c.root_id = batch_nodes.root_id AND c.parent_id = batch_nodes.root_id AND c.kind = 'task');
 
 -- name: BatchOutboxInlineElect :one
 -- Only an unannounced one-task root can elect its result as completion.
@@ -50,7 +50,7 @@ WHERE batch_nodes.owner_session_id = @owner AND batch_nodes.root_id = @root_id A
   AND batch_nodes.announced = 0 AND batch_nodes.notice_selected = 1 AND batch_nodes.delivery = 'pending'
   AND batch_nodes.state IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted', 'skipped')
   AND (SELECT count(*) FROM batch_nodes c WHERE c.root_id = batch_nodes.root_id AND c.node_id != c.root_id) = 1
-  AND EXISTS (SELECT 1 FROM batch_nodes c WHERE c.parent_id = batch_nodes.root_id AND c.kind = 'task')
+  AND EXISTS (SELECT 1 FROM batch_nodes c WHERE c.root_id = batch_nodes.root_id AND c.parent_id = batch_nodes.root_id AND c.kind = 'task')
 RETURNING *;
 
 -- name: BatchOutboxDebtNodes :many

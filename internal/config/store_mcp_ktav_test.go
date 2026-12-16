@@ -316,7 +316,7 @@ func TestMCPKtavCorruptDocumentAbortsAndHidesSecret(t *testing.T) {
 // and indentation. Syntax is modeled on the codec's own canonical examples
 // (codec_test.go TestEncodeKtavExactCanonicalText: `key: value`, nested
 // `key: {\n    k: v\n}`, arrays `[\n    x\n]`, inline `k: {a: 1}` and
-// `[a, b]` per testdata/spec-0.8.1/valid) and on the spec's comment and
+// `[a, b]` per testdata/spec-0.9/valid) and on the spec's comment and
 // inline examples.
 const mcpKtavRevisionsVariantA = `## rush config variant A
 future_unknown_field: {

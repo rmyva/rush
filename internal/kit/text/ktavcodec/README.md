@@ -48,19 +48,41 @@ standard-library-only; public API: `Loads`, `LoadsStrict`, `LoadsInto`,
 
 ## Corpus (vendoring + refresh)
 
-`testdata/spec-0.8.1` is vendored from the Ktav spec conformance corpus:
-repo `github.com/ktav-lang/spec`, tag `v0.8.1`, path `versions/0.8/tests`.
+`testdata/spec-0.9` is vendored from the Ktav spec conformance corpus:
+repo `github.com/ktav-lang/spec`, path `versions/0.9/tests`, pinned to
+commit `e946fa0a2c4fbc0529c4f47c6f0ee516c0216a76` — the spec gitlink of
+the pinned `github.com/ktav-lang/golang v0.9.0` module (the spec repo
+has no `v0.9` tag; that commit is the 0.9 release tree).
 `LICENSE-MIT` and `LICENSE-APACHE` are kept byte-for-byte from the corpus
 root; fixture files must never be modified by hand. Categories: `valid`,
 `invalid`, `unrepresentable`, `parseable-unrepresentable`, `strict-lossy`.
+The 0.9 tree adds the 75 `invalid/diagnostics09` source-diagnostics
+fixtures (30 EOF + 42 malformed UTF-8 + 3 escape spans), whose oracles
+pin `expected_location` (1-based line, raw-byte UTF-8 start, exactly one
+of `end` or `minimum_end`).
 
-To refresh, re-copy from the tag:
+To refresh, clone the pinned commit into a NEW EMPTY, untracked directory
+inside the worktree (never clone into the current directory and never
+into an existing tracked directory), copy only the corpus tests plus the
+two license files into `testdata/spec-0.9`, then delete the clone:
 
 ```sh
-git clone --branch v0.8.1 https://github.com/ktav-lang/spec
-rm -rf internal/kit/text/ktavcodec/testdata/spec-0.8.1
-cp -R spec/versions/0.8/tests internal/kit/text/ktavcodec/testdata/spec-0.8.1
+# From the worktree root. .spec-0.9-vendor must not exist beforehand; git
+# clone fails if the path is nonempty, so nothing is ever deleted before
+# cloning. It is scratch space only and is removed at the end. Do NOT run
+# `git clone` inside internal/kit/text/ktavcodec or any other tracked directory.
+git clone https://github.com/ktav-lang/spec .spec-0.9-vendor
+git -C .spec-0.9-vendor checkout e946fa0a2c4fbc0529c4f47c6f0ee516c0216a76
+rm -rf internal/kit/text/ktavcodec/testdata/spec-0.9
+cp -R .spec-0.9-vendor/versions/0.9/tests/. internal/kit/text/ktavcodec/testdata/spec-0.9/
+cp .spec-0.9-vendor/LICENSE-MIT .spec-0.9-vendor/LICENSE-APACHE internal/kit/text/ktavcodec/testdata/spec-0.9/
+# testdata/spec-0.9/.gitattributes is Rush-local (not in the corpus): recreate it, or
+# the repository rule `* text=auto eol=lf` rewrites the CRLF fixtures.
+printf '%s\n' '# Conformance fixtures are byte-exact (CRLF, BOM, invalid UTF-8): never normalize.' '* -text -diff' > internal/kit/text/ktavcodec/testdata/spec-0.9/.gitattributes
+rm -rf .spec-0.9-vendor
 ```
+
+After a refresh, `git check-attr text diff -- <a CRLF fixture>` must print `text: unset` and `diff: unset`.
 
 Then keep `manifest.json` (exact per-category counts; the conformance runner
 fails on drift, unknown/empty category, or skipped fixture) and the pinned
