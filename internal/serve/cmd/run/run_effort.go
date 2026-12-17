@@ -8,6 +8,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// applyRunModelTargets lifts the parsed --model/--fast-model/--effort
+// overrides out of app.RunOverrides into the RunE locals (seam for the
+// model-effort lane).
+func applyRunModelTargets(o app.RunOverrides) (string, string, string) {
+	return o.SmartModel, o.FastModel, o.ReasoningEffort
+}
+
 func runModelOverrides(cmd *cobra.Command) (app.RunOverrides, error) {
 	model, err := cmd.Flags().GetString("model")
 	if err != nil {

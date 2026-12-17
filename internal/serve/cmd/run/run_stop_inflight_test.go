@@ -82,8 +82,23 @@ func writeStopRecord(dataDir, reason string) error {
 // provider handler runs while RunE is still executing, so the caller
 // cannot learn the directory any other way), the raw request (so handlers
 // can gate on request-context cancellation) and the raw body.
-func runStopFixture(t *testing.T, sessionID string, serveModel func(requestNo int32, dataDir string, w http.ResponseWriter, r *http.Request, body []byte)) stopRunFixture {
+//
+// runStopFixtureWithFlags is the parameterized form: extra runs inside the
+// inner run closure (once per RunE invocation, after the standard flags are
+// set and before RunE executes) so callers can override the role or add
+// model/effort flags; serveModel is variadic so callers that do not care
+// about model requests may omit it (a plain completing handler is used).
+func runStopFixtureWithFlags(t *testing.T, sessionID string, extra func(*cobra.Command), serveModel ...func(requestNo int32, dataDir string, w http.ResponseWriter, r *http.Request, body []byte)) stopRunFixture {
 	t.Helper()
+	var handler func(requestNo int32, dataDir string, w http.ResponseWriter, r *http.Request, body []byte)
+	if len(serveModel) > 0 {
+		handler = serveModel[0]
+	} else {
+		handler = func(_ int32, _ string, w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, sseChatChunk("c1", "answer")+sseFinishChunk("c1", "stop"))
+		}
+	}
 	var totalRequests, modelRequests atomic.Int32
 	// The workspace and its data directory exist before the server so the
 	// handler closure below can hand the directory to serveModel.
@@ -109,10 +124,10 @@ func runStopFixture(t *testing.T, sessionID string, serveModel func(requestNo in
 			_, _ = io.WriteString(w, sseChatChunk("title", "title")+sseFinishChunk("title", "stop"))
 			return
 		}
-		serveModel(modelRequests.Add(1), dataDir, w, r, body)
+		handler(modelRequests.Add(1), dataDir, w, r, body)
 	}))
 	t.Cleanup(server.Close)
-	fixture := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"m","name":"M","context_window":200000,"default_max_tokens":128}]}},"models":{"smart":{"provider":"local","model":"m"},"fast":{"provider":"local","model":"m"}}}`, server.URL)
+	fixture := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"m","name":"M","context_window":200000,"default_max_tokens":128,"can_reason":true,"reasoning_levels":["low","medium","high"]},{"id":"f","name":"F","context_window":200000,"default_max_tokens":128,"can_reason":true,"reasoning_levels":["low","medium","high"]}]}},"models":{"smart":{"provider":"local","model":"m"},"fast":{"provider":"local","model":"m"}}}`, server.URL)
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(fixture), 0o600))
 	old, err := os.Getwd()
 	require.NoError(t, err)
@@ -138,6 +153,9 @@ func runStopFixture(t *testing.T, sessionID string, serveModel func(requestNo in
 		require.NoError(t, cmd.Flags().Set("agents", "agent-allow"))
 		require.NoError(t, cmd.Flags().Set("stream", "false"))
 		require.NoError(t, cmd.Flags().Set("quiet", "false"))
+		if extra != nil {
+			extra(cmd)
+		}
 		var stdout bytes.Buffer
 		cmd.SetOut(&stdout)
 		cmd.SetErr(&bytes.Buffer{})
@@ -179,6 +197,13 @@ func runStopFixture(t *testing.T, sessionID string, serveModel func(requestNo in
 			return run(id)
 		},
 	}
+}
+
+// runStopFixture is the thin wrapper over runStopFixtureWithFlags used by
+// the existing stop tests: no extra flags, one serveModel handler.
+func runStopFixture(t *testing.T, sessionID string, serveModel func(requestNo int32, dataDir string, w http.ResponseWriter, r *http.Request, body []byte)) stopRunFixture {
+	t.Helper()
+	return runStopFixtureWithFlags(t, sessionID, nil, serveModel)
 }
 
 // decodeProviderRequest reads the wire fields the fake provider branches on.

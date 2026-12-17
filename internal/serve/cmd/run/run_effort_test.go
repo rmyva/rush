@@ -1,9 +1,14 @@
 package run
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
 	"os"
+	"sync"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,4 +88,87 @@ func TestRunHelpModelEffortSyntax(t *testing.T) {
 	docs, err := os.ReadFile("../../../../docs/run-model-effort.md")
 	require.NoError(t, err)
 	require.Contains(t, string(docs), "openai/gpt-5@high")
+}
+
+// ---- Lane RUN-EFFORT #467: model/effort overrides must reach the provider wire ----
+
+func TestRunEModelEffortSuffixReachesProviderWire(t *testing.T) {
+	// Production revert checks (one line each): drop the RunE hand-off
+	// `smartModel, fastModel, effort = applyRunModelTargets(modelOverrides)`
+	// (run.go) so the parsed --model/--fast-model/--effort overrides never
+	// reach app.RunOverrides and the smart slot falls back to the configured
+	// model without effort; or swap smart/fast in applyRunModelTargets; or
+	// ignore the `effort = source.value` lift in parseRunModelEffort
+	// (run_effort.go). Any of these leaves the first model request without
+	// model "m" or without reasoning_effort "high" on the wire, failing the
+	// handler's t.Errorf below.
+	var once sync.Once
+	provider := func(requestNo int32, _ string, w http.ResponseWriter, r *http.Request, body []byte) {
+		once.Do(func() {
+			var payload map[string]any
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Errorf("decode provider request: %v", err)
+				return
+			}
+			model, _ := payload["model"].(string)
+			effort, _ := payload["reasoning_effort"].(string)
+			if model != "m" {
+				t.Errorf("first model request wire: model=%q, want \"m\"", model)
+			}
+			if effort != "high" {
+				t.Errorf("first model request wire: reasoning_effort=%q, want \"high\" (the --model suffix effort must reach the provider)", effort)
+			}
+		})
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseChatChunk("c1", "answer")+sseFinishChunk("c1", "stop"))
+	}
+	runStopFixtureWithFlags(t, "", func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("role", "smart"))
+		require.NoError(t, cmd.Flags().Set("model", "local/m@high"))
+		require.NoError(t, cmd.Flags().Set("fast-model", "local/f@high"))
+	}, provider)
+}
+
+func TestRunENoModelOverrideDefaultsWire(t *testing.T) {
+	// Control for the wire test above: with NO model/effort flags the smart
+	// slot resolves to the fixture's configured model "m" and no reasoning
+	// effort is sent, so the assertions below are satisfiable by default.
+	var once sync.Once
+	provider := func(requestNo int32, _ string, w http.ResponseWriter, r *http.Request, body []byte) {
+		once.Do(func() {
+			var payload map[string]any
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Errorf("decode provider request: %v", err)
+				return
+			}
+			model, _ := payload["model"].(string)
+			effort, _ := payload["reasoning_effort"].(string)
+			if model != "m" {
+				t.Errorf("first model request wire: model=%q, want \"m\"", model)
+			}
+			// The fixture model is reasoning-capable, so with NO effort flag
+			// the run may fall back to the model's levels[0] ("low") — but it
+			// must never send an explicit high without a flag (no override
+			// leak: the whole point of this control).
+			if effort == "high" {
+				t.Errorf("first model request wire: reasoning_effort=%q, want no explicit high without a --model/--effort flag", effort)
+			}
+		})
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseChatChunk("c1", "answer")+sseFinishChunk("c1", "stop"))
+	}
+	runStopFixtureWithFlags(t, "", func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("role", "smart"))
+	}, provider)
+}
+
+func TestRunERejectsInvalidEffort(t *testing.T) {
+	// The --effort validation happens in runModelOverrides BEFORE any app
+	// setup (cheap): an invalid value must refuse through RunE with the
+	// exact flag-parse refusal text.
+	cmd := NewRunCmd()
+	require.NoError(t, cmd.Flags().Set("role", "smart"))
+	require.NoError(t, cmd.Flags().Set("effort", "bogus"))
+	err := cmd.RunE(cmd, nil)
+	require.EqualError(t, err, `--effort: invalid value "bogus" (allowed: low|medium|high)`)
 }

@@ -107,7 +107,7 @@ var runCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		smartModel, fastModel, effort = modelOverrides.SmartModel, modelOverrides.FastModel, modelOverrides.ReasoningEffort
+		smartModel, fastModel, effort = applyRunModelTargets(modelOverrides)
 
 		modelType, err := runfinish.ValidateRunRole(role)
 		if err != nil {
