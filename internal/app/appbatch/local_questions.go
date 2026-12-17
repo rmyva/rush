@@ -1,0 +1,148 @@
+package appbatch
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strconv"
+
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+)
+
+// localQuestionKind is the only record kind this reader returns; the
+// durable rows it reads are always batch ask questions.
+const localQuestionKind = "question"
+
+// LocalQuestionScope is the explicit typed reader identity of the local
+// question inbox. It is built ONLY by the CLI adapter from the
+// already-authenticated local workspace operator; it is never read from row
+// data, a stored ref, --session or an owner id in a row. Chunk 1 keeps the
+// narrowest version: the scope is passed in explicitly, and the CLI adapter
+// supplies it only when it can be built from existing authenticated state.
+type LocalQuestionScope struct {
+	kind string
+	id   string
+}
+
+// NewLocalQuestionScope validates and wraps an explicit reader identity.
+func NewLocalQuestionScope(kind, id string) (LocalQuestionScope, error) {
+	if kind != "human" && kind != "session" && kind != "token" {
+		return LocalQuestionScope{}, fmt.Errorf("appbatch: invalid local question scope kind %q", kind)
+	}
+	if id == "" {
+		return LocalQuestionScope{}, fmt.Errorf("appbatch: empty local question scope id")
+	}
+	return LocalQuestionScope{kind: kind, id: id}, nil
+}
+
+// IsZero reports that no scope could be built from authenticated state; the
+// reader then returns no questions instead of inventing a credential.
+func (s LocalQuestionScope) IsZero() bool { return s.kind == "" || s.id == "" }
+
+// Principal exposes the scope as the route principal it must match.
+func (s LocalQuestionScope) Principal() resume.RoutePrincipal {
+	return resume.RoutePrincipal{Kind: s.kind, ID: s.id}
+}
+
+// LocalQuestionScopeFromOperator builds the reader identity from the
+// already-authenticated local workspace operator. An empty operator id
+// yields the zero scope (no questions) rather than a guessed credential.
+func LocalQuestionScopeFromOperator(operatorID string) (LocalQuestionScope, error) {
+	if operatorID == "" {
+		return LocalQuestionScope{}, nil
+	}
+	return NewLocalQuestionScope("human", operatorID)
+}
+
+// LocalQuestion is the whitelisted projection of one persisted question.
+// No database row is ever serialized and no answer body is returned.
+type LocalQuestion struct {
+	RootID        string   `json:"root_id"`
+	NodeID        string   `json:"node_id"`
+	Token         string   `json:"token"`
+	Sequence      string   `json:"sequence"`
+	RouteRevision string   `json:"route_revision"`
+	Kind          string   `json:"kind"`
+	QuestionText  string   `json:"question_text"`
+	Options       []string `json:"options"`
+	Deadline      int64    `json:"deadline"`
+	Phase         string   `json:"phase"`
+	// Actionable is true when the scope is the current assignee.
+	Actionable bool `json:"actionable"`
+	// ReadOnly is true for a reached prior hop that is no longer current.
+	ReadOnly bool `json:"read_only"`
+}
+
+// ReadLocalRootQuestions returns the exact questions of one root that the
+// explicit scope was actually reached by: actionable when the scope is the
+// current assignee, read_only for a prior hop, and nothing (without
+// disclosing existence) for a foreign, revoked or unreached scope.
+// A database error is an error, never an empty inbox. Truncated reports that
+// more matching questions exist beyond the cap.
+func ReadLocalRootQuestions(ctx context.Context, conn *sql.DB, scope LocalQuestionScope, rootID string, cap int) ([]LocalQuestion, bool, error) {
+	if scope.IsZero() {
+		// No authenticated local operator identity: no questions, no disclosure.
+		return []LocalQuestion{}, false, nil
+	}
+	principal := scope.Principal()
+	routed, truncated, err := resume.EnumerateRootQuestionsByHop(ctx, conn, rootID, principal, cap,
+		func(_ context.Context, p resume.RoutePrincipal, _ db.BatchQuestion) (bool, error) {
+			return p.Kind == principal.Kind && p.ID == principal.ID, nil
+		})
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]LocalQuestion, 0, len(routed))
+	for _, r := range routed {
+		options, err := decodeLocalOptions(r.Question.OptionsJson)
+		if err != nil {
+			return nil, false, err
+		}
+		// Actionable only while the question still waits AND the scope is
+		// the current assignee; a reached prior hop (or a disarmed marker
+		// with a saved status) is read-only.
+		current := r.Question.Phase == resume.PhaseWaiting &&
+			r.Current.AssigneeKind == principal.Kind && r.Current.AssigneeID == principal.ID
+		out = append(out, LocalQuestion{
+			RootID:        r.Question.RootID,
+			NodeID:        r.Question.NodeID,
+			Token:         strconv.FormatInt(r.Question.LogicalToken, 10),
+			Sequence:      strconv.FormatInt(r.Question.QuestionSeq, 10),
+			RouteRevision: strconv.FormatInt(r.Question.RouteRevision, 10),
+			Kind:          localQuestionKind,
+			QuestionText:  r.Question.QuestionText,
+			Options:       options,
+			Deadline:      effectiveLocalDeadline(r.Question.ExpiresAt.Int64, r.Question.HardDeadline.Int64, r.Question.HardDeadline.Valid),
+			Phase:         r.Question.Phase,
+			Actionable:    current,
+			ReadOnly:      !current,
+		})
+	}
+	return out, truncated, nil
+}
+
+// decodeLocalOptions parses the stored options JSON into plain strings.
+func decodeLocalOptions(optionsJSON string) ([]string, error) {
+	if optionsJSON == "" {
+		return []string{}, nil
+	}
+	var options []string
+	if err := json.Unmarshal([]byte(optionsJSON), &options); err != nil {
+		return nil, fmt.Errorf("appbatch: invalid question options: %w", err)
+	}
+	return options, nil
+}
+
+// effectiveLocalDeadline is min(question TTL, hard deadline); 0 is unbounded.
+func effectiveLocalDeadline(expiresAt, hardDeadline int64, hardValid bool) int64 {
+	deadline := int64(0)
+	if expiresAt > 0 {
+		deadline = expiresAt
+	}
+	if hardValid && hardDeadline > 0 && (deadline == 0 || hardDeadline < deadline) {
+		deadline = hardDeadline
+	}
+	return deadline
+}

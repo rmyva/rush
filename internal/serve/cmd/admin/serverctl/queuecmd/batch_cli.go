@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/spf13/cobra"
 )
@@ -212,27 +213,27 @@ func batchLeafLine(leaf batchRunLeafResult) string {
 	return line
 }
 
-func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, func(), error) {
+func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, *sql.DB, func(), error) {
 	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
 	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	conn, err := db.Connect(cmd.Context(), dataDir)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	read, err := db.ConnectRead(cmd.Context(), dataDir)
 	if err != nil {
 		_ = db.ReleaseConn(conn)
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	closeStore := func() { _ = db.ReleaseConn(read); _ = db.ReleaseConn(conn) }
-	return session.NewBatchStore(conn), session.NewBatchLiveReader(db.New(read), dataDir), closeStore, nil
+	return session.NewBatchStore(conn), session.NewBatchLiveReader(db.New(read), dataDir), read, closeStore, nil
 }
 
 type (
@@ -250,6 +251,10 @@ type (
 		Incarnation    string          `json:"incarnation"`
 		Complete       bool            `json:"complete"`
 		Nodes          []batchShowNode `json:"nodes"`
+		// Questions carries the whitelisted local-question projection and is
+		// set ONLY when the authenticated scope may read at least one
+		// persisted question; omitempty keeps the bytes otherwise identical.
+		Questions []appbatch.LocalQuestion `json:"questions,omitempty"`
 	}
 )
 
@@ -275,8 +280,45 @@ func renderBatchShow(identity session.BatchCLIIdentity, level session.BatchLevel
 	return tree, nil
 }
 
+// batchCLIQuestionScope builds the local question reader identity from the
+// already-authenticated local workspace operator — the same gate every local
+// command passes. It NEVER reads an identity from a ref, --session or row
+// data. The offline batch CLI holds no authenticated operator credential in
+// its state, so it returns the ZERO scope: the reader then reports no
+// questions and show bytes stay unchanged (dormant wiring). OPEN POINT:
+// when the app grows an offline operator identity, build it here with
+// appbatch.LocalQuestionScopeFromOperator.
+func batchCLIQuestionScope() appbatch.LocalQuestionScope {
+	scope, err := appbatch.LocalQuestionScopeFromOperator("")
+	if err != nil {
+		return appbatch.LocalQuestionScope{}
+	}
+	return scope
+}
+
+// batchShowQuestionLines renders the show text questions section. An empty
+// inbox renders NOTHING, so roots without persisted questions keep today's
+// exact bytes.
+func batchShowQuestionLines(qs []appbatch.LocalQuestion) []string {
+	if len(qs) == 0 {
+		return nil
+	}
+	lines := []string{"questions:"}
+	for _, q := range qs {
+		status := "read_only"
+		if q.Actionable {
+			status = "actionable"
+		}
+		lines = append(lines, fmt.Sprintf("  node=%s seq=%s token=%s status=%s deadline=%d", q.NodeID, q.Sequence, q.Token, status, q.Deadline))
+		if q.QuestionText != "" {
+			lines = append(lines, "    "+q.QuestionText)
+		}
+	}
+	return lines
+}
+
 func batchShow(cmd *cobra.Command, args []string) error {
-	store, reader, closeStore, err := batchReadStore(cmd)
+	store, reader, readConn, closeStore, err := batchReadStore(cmd)
 	if err != nil {
 		return err
 	}
@@ -296,6 +338,17 @@ func batchShow(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Read-only question inbox: the read handle only (never the writer, no
+	// migration), zero scope renders nothing at all.
+	if scope := batchCLIQuestionScope(); !scope.IsZero() {
+		questions, _, err := appbatch.ReadLocalRootQuestions(cmd.Context(), readConn, scope, identity.Root, resume.LocalInboxMax)
+		if err != nil {
+			return err
+		}
+		if len(questions) > 0 {
+			tree.Questions = questions
+		}
+	}
 	if j, _ := cmd.Flags().GetBool("json"); j {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(tree)
 	}
@@ -304,6 +357,11 @@ func batchShow(cmd *cobra.Command, args []string) error {
 	}
 	for _, node := range tree.Nodes {
 		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s%s %s %s\n", strings.Repeat("  ", node.Depth), node.NodeID, node.Kind, node.State); err != nil {
+			return err
+		}
+	}
+	for _, line := range batchShowQuestionLines(tree.Questions) {
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
 			return err
 		}
 	}
@@ -337,7 +395,7 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 		return owner.BatchAdd(cmd.Context(), identity.Root, nodeID, spec.Batch.Items)
 	}
 	// A CLI invocation is a separate process and cannot possess the owner's runtime.
-	store, _, closeStore, err := batchReadStore(cmd)
+	store, _, _, closeStore, err := batchReadStore(cmd)
 	if err == nil {
 		defer closeStore()
 		_, _, err = findBatchCLIIdentity(cmd.Context(), store, args[0])
@@ -349,7 +407,7 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 }
 
 func batchStop(cmd *cobra.Command, args []string) error {
-	store, reader, closeStore, err := batchReadStore(cmd)
+	store, reader, _, closeStore, err := batchReadStore(cmd)
 	if err != nil {
 		return err
 	}

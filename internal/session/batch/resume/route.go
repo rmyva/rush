@@ -483,6 +483,118 @@ func ReadQuestionByHop(ctx context.Context, conn *sql.DB, ref QuestionRef, princ
 	return RoutedQuestion{Question: question, Current: current, Reached: reached}, nil
 }
 
+// LocalInboxMax bounds one enumeration pass regardless of the caller's cap.
+const LocalInboxMax = 128
+
+// EnumerateRootQuestionsByHop lists ONE root's persisted questions in
+// deterministic (node_id, logical_token, question_seq) order, applying the
+// same reached-hop and current-grant checks as ReadQuestionByHop per row.
+// Questions whose outstanding marker is disarmed keep their saved status and
+// are still returned with that phase; questions the principal was never
+// reached by are skipped without disclosing their existence. Any database
+// error is returned as an error, never as an empty inbox. At most cap
+// questions are returned; truncated reports that more matching rows exist.
+func EnumerateRootQuestionsByHop(ctx context.Context, conn *sql.DB, rootID string, principal RoutePrincipal, cap int, authorized func(context.Context, RoutePrincipal, db.BatchQuestion) (bool, error)) ([]RoutedQuestion, bool, error) {
+	if err := validID("root_id", rootID, MaxIDBytes); err != nil {
+		return nil, false, err
+	}
+	if err := validateRoutePrincipal(principal); err != nil {
+		return nil, false, err
+	}
+	if authorized == nil {
+		return nil, false, ErrRouteUnauthorized
+	}
+	if cap <= 0 {
+		return nil, false, fmt.Errorf("resume: invalid inbox cap: %w", ErrValidation)
+	}
+	if cap > LocalInboxMax {
+		cap = LocalInboxMax
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	q := db.New(tx)
+	rows, err := tx.QueryContext(ctx, `SELECT root_id, node_id, owner_session_id, logical_token, question_seq,
+		child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json,
+		export_id, route_revision, phase, disposition_reason, created_at, expires_at, endpoint_kind, endpoint_id,
+		hard_deadline, resume_by, time_floor, recovery_decision_id
+		FROM batch_questions WHERE root_id=? ORDER BY node_id, logical_token, question_seq LIMIT ?`, rootID, cap+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var fetched []db.BatchQuestion
+	for rows.Next() {
+		var question db.BatchQuestion
+		if err := rows.Scan(&question.RootID, &question.NodeID, &question.OwnerSessionID, &question.LogicalToken,
+			&question.QuestionSeq, &question.ChildSessionID, &question.ParentKey, &question.AssistantMessageID,
+			&question.ToolCallID, &question.CallPosition, &question.QuestionText, &question.OptionsJson,
+			&question.ExportID, &question.RouteRevision, &question.Phase, &question.DispositionReason,
+			&question.CreatedAt, &question.ExpiresAt, &question.EndpointKind, &question.EndpointID,
+			&question.HardDeadline, &question.ResumeBy, &question.TimeFloor, &question.RecoveryDecisionID); err != nil {
+			return nil, false, err
+		}
+		fetched = append(fetched, question)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := len(fetched) > cap
+	var out []RoutedQuestion
+	for _, question := range fetched {
+		if len(out) == cap {
+			break
+		}
+		ref := QuestionRef{RootID: question.RootID, NodeID: question.NodeID, Token: question.LogicalToken, Sequence: question.QuestionSeq}
+		routes, err := loadRoutes(ctx, q, ref)
+		if err != nil {
+			return nil, false, err
+		}
+		var reached []RouteHop
+		for _, route := range routes {
+			hops, err := reachedHops(route)
+			if err != nil {
+				return nil, false, err
+			}
+			for _, hop := range hops {
+				if samePrincipal(hop, principal) {
+					reached = hops
+				}
+			}
+		}
+		if reached == nil {
+			continue
+		}
+		ok, err := authorized(ctx, principal, question)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		if principal.Kind == "session" {
+			ok, err := reachedSession(ctx, tx, question.OwnerSessionID, principal.ID)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		current, err := q.GetBatchQuestionRoute(ctx, db.GetBatchQuestionRouteParams{
+			RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token,
+			QuestionSeq: ref.Sequence, RouteRevision: question.RouteRevision,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, RoutedQuestion{Question: question, Current: current, Reached: reached})
+	}
+	return out, truncated, nil
+}
+
 // ExpireQuestion records exactly one expiry receipt. At equality the
 // deadline has elapsed; hard timeout wins over a question TTL.
 func ExpireQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observedAt int64) (string, error) {

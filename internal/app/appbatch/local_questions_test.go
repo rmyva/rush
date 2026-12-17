@@ -1,0 +1,326 @@
+package appbatch
+
+// LOCAL-Q increment A (dormant, read-only): the typed local question reader.
+// Questions are seeded through the REAL store path (db.Connect + resume
+// Publish + ForwardQuestion/Accept, the same primitives production uses),
+// then read through ReadLocalRootQuestions with explicit typed scopes.
+
+import (
+	"context"
+	"database/sql"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/stretchr/testify/require"
+)
+
+func nullText(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
+
+// localFixture opens the real migrated store and seeds the owner/child
+// ancestry plus one published question assigned to session "owner".
+func localFixture(t *testing.T) (*sql.DB, context.Context, string) {
+	t.Helper()
+	conn, ctx, root, _ := localFixtureDir(t)
+	return conn, ctx, root
+}
+
+// localFixtureDir is localFixture that also returns the data directory, so a
+// test can open a second, read-only handle on the same store.
+func localFixtureDir(t *testing.T) (*sql.DB, context.Context, string, string) {
+	t.Helper()
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	conn, err := db.Connect(ctx, dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	q := db.New(conn)
+	for _, id := range []string{"owner", "child"} {
+		_, err := q.CreateSession(ctx, db.CreateSessionParams{ID: id, Title: id})
+		require.NoError(t, err)
+	}
+	_, err = q.ReserveBatchNode(ctx, db.ReserveBatchNodeParams{
+		NodeID: "root1", RootID: "root1", OwnerSessionID: "owner",
+		HostID: "host-1", RunnerID: "runner-1", Ordinal: 0, Kind: "batch",
+		ToolCallID: nullText("call-root"), InputHash: nullText("hash-root"),
+		OriginCli: 1, Mode: nullText("parallel"), Notify: nullText("all"),
+		TaskGroup: "", State: "pending", ControlState: "none", RootSequence: 1, ProjectionSequence: 1,
+		Token: 1, ChildSessionID: nullText("child"), CreatedAt: 1, UpdatedAt: 1,
+	})
+	require.NoError(t, err)
+	return conn, ctx, "root1", dir
+}
+
+// seedChild reserves an additional child node on the root.
+func seedChild(t *testing.T, ctx context.Context, conn *sql.DB, nodeID string) {
+	t.Helper()
+	var ordinal int64
+	require.NoError(t, conn.QueryRowContext(ctx,
+		"SELECT count(*) FROM batch_nodes WHERE root_id='root1' AND node_id != root_id").Scan(&ordinal))
+	_, err := db.New(conn).ReserveBatchNode(ctx, db.ReserveBatchNodeParams{
+		NodeID: nodeID, RootID: "root1", OwnerSessionID: "owner",
+		HostID: "host-1", RunnerID: "runner-1", ParentID: nullText("root1"), Ordinal: ordinal, Kind: "batch",
+		OriginCli: 1, Mode: nullText("parallel"), Notify: nullText("all"),
+		TaskGroup: "", State: "pending", ControlState: "none", RootSequence: 0, ProjectionSequence: 0,
+		Token: 1, ChildSessionID: nullText("child"), CreatedAt: 1, UpdatedAt: 1,
+	})
+	require.NoError(t, err)
+}
+
+// publishQuestion reserves the child ask message and publishes one question
+// through the real Publish primitive, initially assigned to session "owner".
+func publishQuestion(t *testing.T, ctx context.Context, conn *sql.DB, nodeID, callID, text string, options []string, expiresAt int64) resume.QuestionRef {
+	t.Helper()
+	parts := `[{"type":"tool_call","data":{"id":"` + callID +
+		`","name":"question","input":"{}","provider_executed":false,"finished":true}}]`
+	_, err := db.New(conn).CreateMessage(ctx, db.CreateMessageParams{
+		ID: "assistant-" + callID, SessionID: "child", Role: "assistant", Parts: parts,
+	})
+	require.NoError(t, err)
+	_, err = db.New(conn).CreateMessage(ctx, db.CreateMessageParams{
+		ID: "tool-result-" + callID, SessionID: "child", Role: "tool",
+		Parts: `[{"type":"tool_result","data":{"tool_call_id":"` + callID +
+			`","name":"question","content":"","data":"","mime_type":"","metadata":"","is_error":false}}]`,
+	})
+	require.NoError(t, err)
+	res, err := resume.Publish(ctx, conn, resume.Ask{
+		RootID: "root1", NodeID: nodeID, OwnerSessionID: "owner", Token: 1, AttemptOrdinal: 1,
+		ChildSessionID: "child", AssistantMessageID: "assistant-" + callID, ToolCallID: callID,
+		CallPosition: 0, QuestionText: text, Options: options, RouteRevision: 1,
+		RoutePrincipalKind: "session", RoutePrincipalID: "owner", RouteReason: "initial",
+		EndpointKind: resume.EndpointParentBatch, CreatedAt: 100, ExpiresAt: expiresAt,
+	})
+	require.NoError(t, err)
+	require.False(t, res.Replayed)
+	return res.Ref
+}
+
+// seedOwnerChain builds the real parent ancestry owner -> owner-parent ->
+// root-agent used by forwarding.
+func seedOwnerChain(t *testing.T, ctx context.Context, conn *sql.DB) {
+	t.Helper()
+	q := db.New(conn)
+	for _, id := range []string{"owner-parent", "root-agent"} {
+		_, err := q.CreateSession(ctx, db.CreateSessionParams{ID: id, Title: id})
+		require.NoError(t, err)
+	}
+	_, err := conn.ExecContext(ctx, `UPDATE sessions SET parent_session_id='owner-parent' WHERE id='owner'`)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, `UPDATE sessions SET parent_session_id='root-agent' WHERE id='owner-parent'`)
+	require.NoError(t, err)
+}
+
+func localScope(t *testing.T, kind, id string) LocalQuestionScope {
+	t.Helper()
+	scope, err := NewLocalQuestionScope(kind, id)
+	require.NoError(t, err)
+	return scope
+}
+
+// TestLocalQuestionFieldWhitelist pins the projection to the whitelisted
+// fields only: no answer body, no DB row passthrough.
+func TestLocalQuestionFieldWhitelist(t *testing.T) {
+	t.Parallel()
+	allowed := map[string]bool{
+		"root_id": true, "node_id": true, "token": true, "sequence": true,
+		"route_revision": true, "kind": true, "question_text": true, "options": true,
+		"deadline": true, "phase": true, "actionable": true, "read_only": true,
+	}
+	typ := reflect.TypeOf(LocalQuestion{})
+	got := map[string]bool{}
+	for i := 0; i < typ.NumField(); i++ {
+		tag := strings.SplitN(typ.Field(i).Tag.Get("json"), ",", 2)[0]
+		require.NotEmpty(t, tag, "every projected field must carry a json tag")
+		got[tag] = true
+	}
+	require.Equal(t, allowed, got)
+	scope, err := NewLocalQuestionScope("bogus", "x")
+	require.Error(t, err)
+	require.True(t, scope.IsZero())
+	zero, err := LocalQuestionScopeFromOperator("")
+	require.NoError(t, err)
+	require.True(t, zero.IsZero(), "no authenticated operator: no invented credential")
+	op, err := LocalQuestionScopeFromOperator("operator-1")
+	require.NoError(t, err)
+	require.False(t, op.IsZero())
+	require.Equal(t, "operator-1", op.Principal().ID)
+	require.Equal(t, "human", op.Principal().Kind)
+}
+
+// TestLocalInboxExactScopeAndHops: current assignee sees actionable, prior
+// hop read-only, saved status survives the disarmed marker, and
+// unreached/foreign scopes see nothing without existence disclosure.
+func TestLocalInboxExactScopeAndHops(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedOwnerChain(t, ctx, conn)
+	ref := publishQuestion(t, ctx, conn, "root1", "call-1", "Which port?", []string{"8080", "9090"}, 0)
+
+	ownerScope := localScope(t, "session", "owner")
+	qs, truncated, err := ReadLocalRootQuestions(ctx, conn, ownerScope, root, 16)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, ref.RootID, qs[0].RootID)
+	require.Equal(t, ref.NodeID, qs[0].NodeID)
+	require.Equal(t, "1", qs[0].Token)
+	require.Equal(t, "1", qs[0].Sequence)
+	require.Equal(t, "1", qs[0].RouteRevision)
+	require.Equal(t, "question", qs[0].Kind)
+	require.Equal(t, "Which port?", qs[0].QuestionText)
+	require.Equal(t, []string{"8080", "9090"}, qs[0].Options)
+	require.Equal(t, resume.PhaseWaiting, qs[0].Phase)
+	require.True(t, qs[0].Actionable)
+	require.False(t, qs[0].ReadOnly)
+
+	// The root-agent session is in the ancestry but was never reached: it
+	// must not even learn the question exists.
+	qs, err = readInbox(ctx, conn, localScope(t, "session", "root-agent"), root)
+	require.NoError(t, err)
+	require.Empty(t, qs, "unreached ancestry sees nothing")
+	qs, err = readInbox(ctx, conn, localScope(t, "token", "foreign-token"), root)
+	require.NoError(t, err)
+	require.Empty(t, qs, "foreign scope sees nothing")
+	qs, err = readInbox(ctx, conn, LocalQuestionScope{}, root)
+	require.NoError(t, err)
+	require.Empty(t, qs, "zero scope (no authenticated operator) sees nothing")
+
+	// A forward makes the parent the one current assignee; the old owner
+	// stays a reached read hop.
+	require.NoError(t, resume.ForwardQuestion(ctx, conn, resume.RouteAssignment{
+		Ref: ref, ExpectedRevision: 1, Assignee: resume.RoutePrincipal{Kind: "session", ID: "owner-parent"},
+		EndpointKind: resume.EndpointParentBatch, Reason: "escalate", At: 120,
+	}, resume.RoutePrincipal{Kind: "session", ID: "owner"}))
+
+	current, err := readInbox(ctx, conn, localScope(t, "session", "owner-parent"), root)
+	require.NoError(t, err)
+	require.Len(t, current, 1)
+	require.True(t, current[0].Actionable, "the current assignee sees the question actionable")
+	require.False(t, current[0].ReadOnly)
+	require.Equal(t, "2", current[0].RouteRevision)
+
+	prior, err := readInbox(ctx, conn, ownerScope, root)
+	require.NoError(t, err)
+	require.Len(t, prior, 1)
+	require.False(t, prior[0].Actionable, "a prior hop is not actionable")
+	require.True(t, prior[0].ReadOnly)
+
+	// A1 by the current assignee disarms the outstanding marker, but the
+	// saved status stays readable to the reached scopes.
+	in := resume.AnswerInput{
+		Ref: ref, Text: "8080", ActorSessionID: "owner-parent", ActorKind: "session",
+		RouteRevision: 2, AcceptedRevision: 2, AcceptedAt: 200,
+	}
+	_, err = resume.Accept(ctx, conn, in)
+	require.NoError(t, err)
+	answered, err := readInbox(ctx, conn, localScope(t, "session", "owner-parent"), root)
+	require.NoError(t, err)
+	require.Len(t, answered, 1, "saved status after the marker is disarmed is still listed")
+	require.Equal(t, resume.PhaseAnswered, answered[0].Phase)
+	require.False(t, answered[0].Actionable, "an answered question is no longer actionable")
+
+	// A question routed only to "answerer" (a revoked/reassigned style row
+	// the owner was never reached by) is invisible to the owner scope.
+	seedChild(t, ctx, conn, "n2")
+	_, err = conn.ExecContext(ctx, `UPDATE sessions SET parent_session_id=NULL WHERE id='owner'`)
+	require.NoError(t, err)
+	ref2 := publishQuestion(t, ctx, conn, "n2", "call-2", "Deploy?", nil, 0)
+	_, err = conn.ExecContext(ctx, `UPDATE batch_question_routes SET principal_kind='human', principal_id='answerer',
+		assignee_kind='human', assignee_id='answerer',
+		reached_hops_json='[{"kind":"human","id":"answerer","endpoint_kind":"parent_batch"}]'
+		WHERE root_id=? AND route_revision=1`, ref2.RootID)
+	require.NoError(t, err)
+	hidden, err := readInbox(ctx, conn, ownerScope, root)
+	require.NoError(t, err)
+	for _, h := range hidden {
+		require.NotEqual(t, ref2.NodeID, h.NodeID, "an unreached question is not disclosed: no existence leak")
+	}
+	require.Len(t, hidden, 1, "only the reached question is listed")
+	require.Equal(t, ref.NodeID, hidden[0].NodeID)
+}
+
+// TestLocalInboxRevokedAncestryHidden: a reached session that is no longer
+// in the owner's ancestry (the grant was revoked) sees nothing, even though
+// the route still lists it as a hop.
+func TestLocalInboxRevokedAncestryHidden(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedOwnerChain(t, ctx, conn)
+	ref := publishQuestion(t, ctx, conn, "root1", "call-1", "Which port?", nil, 0)
+	require.NoError(t, resume.ForwardQuestion(ctx, conn, resume.RouteAssignment{
+		Ref: ref, ExpectedRevision: 1, Assignee: resume.RoutePrincipal{Kind: "session", ID: "owner-parent"},
+		EndpointKind: resume.EndpointParentBatch, Reason: "escalate", At: 120,
+	}, resume.RoutePrincipal{Kind: "session", ID: "owner"}))
+	parent := localScope(t, "session", "owner-parent")
+	visible, err := readInbox(ctx, conn, parent, root)
+	require.NoError(t, err)
+	require.Len(t, visible, 1, "the reached ancestor sees the forwarded question")
+
+	_, err = conn.ExecContext(ctx, `UPDATE sessions SET parent_session_id=NULL WHERE id='owner'`)
+	require.NoError(t, err)
+	revoked, err := readInbox(ctx, conn, parent, root)
+	require.NoError(t, err)
+	require.Empty(t, revoked, "a hop outside the owner's current ancestry sees nothing")
+}
+
+// TestLocalInboxReadOnlyHandle runs the reader on a genuine read-only
+// handle, the one the CLI show command holds.
+func TestLocalInboxReadOnlyHandle(t *testing.T) {
+	conn, ctx, root, dir := localFixtureDir(t)
+	publishQuestion(t, ctx, conn, "root1", "call-1", "Which port?", nil, 0)
+	read, err := db.ConnectRead(ctx, dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(read)) })
+	qs, truncated, err := ReadLocalRootQuestions(ctx, read, localScope(t, "session", "owner"), root, 16)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, "Which port?", qs[0].QuestionText)
+	require.True(t, qs[0].Actionable)
+	_, err = read.ExecContext(ctx, `UPDATE batch_questions SET phase=phase`)
+	require.Error(t, err, "the read handle must refuse writes")
+}
+
+// TestLocalInboxCapTruncated pins the hard cap and the truncated flag.
+func TestLocalInboxCapTruncated(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedChild(t, ctx, conn, "n2")
+	seedChild(t, ctx, conn, "n3")
+	publishQuestion(t, ctx, conn, "root1", "call-1", "q1", nil, 0)
+	publishQuestion(t, ctx, conn, "n2", "call-2", "q2", nil, 0)
+	publishQuestion(t, ctx, conn, "n3", "call-3", "q3", nil, 0)
+	scope := localScope(t, "session", "owner")
+	qs, truncated, err := ReadLocalRootQuestions(ctx, conn, scope, root, 2)
+	require.NoError(t, err)
+	require.Len(t, qs, 2, "the cap bounds the returned inbox")
+	require.True(t, truncated, "more matching questions exist beyond the cap")
+	require.Equal(t, "q2", qs[0].QuestionText, "deterministic (node, token, seq) order")
+	require.Equal(t, "q3", qs[1].QuestionText)
+	qs, truncated, err = ReadLocalRootQuestions(ctx, conn, scope, root, 16)
+	require.NoError(t, err)
+	require.Len(t, qs, 3)
+	require.False(t, truncated)
+	for _, q := range qs {
+		require.True(t, q.Actionable, "owner is the current assignee of every question")
+	}
+	_, _, err = ReadLocalRootQuestions(ctx, conn, scope, root, 0)
+	require.Error(t, err, "cap must be positive")
+}
+
+// TestLocalInboxDBErrorIsError: a database failure is an error, never an
+// empty inbox.
+func TestLocalInboxDBErrorIsError(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	publishQuestion(t, ctx, conn, "root1", "call-1", "Which port?", nil, 0)
+	scope := localScope(t, "session", "owner")
+	require.NoError(t, conn.Close())
+	qs, _, err := ReadLocalRootQuestions(ctx, conn, scope, root, 16)
+	require.Error(t, err, "unreadable store is not evidence of an empty inbox")
+	require.Nil(t, qs)
+}
+
+func readInbox(ctx context.Context, conn *sql.DB, scope LocalQuestionScope, root string) ([]LocalQuestion, error) {
+	qs, _, err := ReadLocalRootQuestions(ctx, conn, scope, root, 16)
+	return qs, err
+}

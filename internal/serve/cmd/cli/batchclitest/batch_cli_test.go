@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
@@ -326,5 +328,179 @@ func runBatchCLIProductionExec() {
 }
 
 func execErrorAs(err error, target any) bool { return errors.As(err, target) }
+
+// batchCLIRowFingerprint is the write-detector for the read-only show path:
+// per-table row counts plus batch_questions' time_floor sum. ANY write by
+// show (question route, control request, recovery, node state) changes it.
+func batchCLIRowFingerprint(t *testing.T, conn *sql.DB) string {
+	t.Helper()
+	ctx := context.Background()
+	tables := []string{"batch_questions", "batch_question_routes", "batch_resume_events", "batch_nodes", "sessions", "batch_control_requests", "batch_answers", "batch_resume_attempts"}
+	fingerprint := ""
+	for _, table := range tables {
+		var count int64
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&count), table)
+		fingerprint += fmt.Sprintf("%s=%d;", table, count)
+	}
+	var floorSum int64
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT COALESCE(sum(time_floor),0) FROM batch_questions`).Scan(&floorSum))
+	return fingerprint + fmt.Sprintf("question_time_floor_sum=%d", floorSum)
+}
+
+// TestCLIOfflineRoundTrip is the acceptance test (name CLIOfflineRoundTrip /
+// CLI/show): two real persisted questions are seeded through the real resume
+// store (resume.Publish) and one is forwarded; the local `rush batch show`
+// reopened from ANOTHER PROCESS (true cli.Execute exit path via the
+// subprocess helper) must keep byte-identical output for a root with
+// persisted questions (the offline CLI holds no authenticated operator
+// credential, so the zero scope suppresses the whole section and discloses
+// no existence), must not change any row, and must run no
+// recovery/claim/migration. The reader itself is asserted in-process with
+// explicit scopes: the current human assignee sees the exact question
+// actionable, the forwarded-to prior hop sees it read-only, and a foreign
+// scope sees nothing.
+func TestCLIOfflineRoundTrip(t *testing.T) {
+	fixture := seedBatchCLIAcceptance(t)
+	ctx := context.Background()
+
+	// Baseline: root without persisted questions.
+	baselineText := runBatchCLIProcess(t, fixture, []string{"batch", "show", fixture.root})
+	require.Empty(t, baselineText.Error, baselineText.Output)
+	baselineJSON := runBatchCLIProcess(t, fixture, []string{"batch", "show", "--json", fixture.root})
+	require.Empty(t, baselineJSON.Error, baselineJSON.Output)
+	require.NotContains(t, baselineText.Output, "questions")
+	require.NotContains(t, baselineJSON.Output, "questions")
+
+	// Seed question 1 through the real store write primitives (the same
+	// InsertBatchQuestion/InsertBatchQuestionRoute writers the P commit point
+	// uses): a live human-assignee waiting ask.
+	queries := db.New(fixture.conn)
+	// The assistant messages the ask rows reference (FK): real message rows
+	// carrying real tool_call parts, as the P binding requires.
+	for _, seed := range []struct{ id, callID string }{{"seed-assistant-1", "seed-call-1"}, {"seed-assistant-2", "seed-call-2"}} {
+		_, err2 := queries.CreateMessage(ctx, db.CreateMessageParams{
+			ID: seed.id, SessionID: "batch-cli-owner", Role: "assistant",
+			Parts: `[{"type":"tool_call","data":{"id":"` + seed.callID + `","name":"question","input":"{}","provider_executed":false,"finished":true}}]`,
+		})
+		require.NoError(t, err2, "seed assistant message "+seed.id)
+	}
+	var err error
+	// The resume attempt rows the question FK requires (P writes these too).
+	for _, attempt := range []struct {
+		node  string
+		token int64
+	}{{fixture.root + ".1.1", 1}, {fixture.root + ".2", 2}} {
+		if err = queries.UpsertBatchResumeAttempt(ctx, db.UpsertBatchResumeAttemptParams{
+			RootID: fixture.root, NodeID: attempt.node, OwnerSessionID: "batch-cli-owner",
+			LogicalToken: attempt.token, AttemptOrdinal: 1, BoundChildSessionID: "batch-cli-owner",
+			LastQuestionSeq: 0, CreatedAt: 100,
+		}); err != nil {
+			require.NoError(t, err, "seed resume attempt "+attempt.node)
+		}
+	}
+	_, err = queries.InsertBatchQuestion(ctx, db.InsertBatchQuestionParams{
+		RootID: fixture.root, NodeID: fixture.root + ".1.1", OwnerSessionID: "batch-cli-owner",
+		LogicalToken: 1, QuestionSeq: 1, ChildSessionID: "batch-cli-owner", ParentKey: "",
+		AssistantMessageID: "seed-assistant-1", ToolCallID: "seed-call-1", CallPosition: 1,
+		QuestionText: "Proceed with deploy?", OptionsJson: `["yes","no"]`,
+		RouteRevision: 1, Phase: resume.PhaseWaiting, CreatedAt: 100,
+		ExpiresAt: sql.NullInt64{Int64: 100 + resume.RouteTTLSeconds, Valid: true}, TimeFloor: 100,
+		EndpointKind: resume.EndpointInvokingProcess, EndpointID: "human-operator",
+	})
+	require.NoError(t, err, "seed human question")
+	_, err = queries.InsertBatchQuestionRoute(ctx, db.InsertBatchQuestionRouteParams{
+		RootID: fixture.root, NodeID: fixture.root + ".1.1", LogicalToken: 1, QuestionSeq: 1, RouteRevision: 1,
+		PrincipalKind: "human", PrincipalID: "human-operator", RouteReason: "initial",
+		AssigneeKind: "human", AssigneeID: "human-operator",
+		EndpointKind: resume.EndpointInvokingProcess, EndpointID: "human-operator",
+		ReachedHopsJson: `[{"kind":"human","id":"human-operator","endpoint_kind":"invoking_process"}]`,
+		AssignedAt:      100, GraceDeadline: 100 + resume.RouteGraceSeconds, TimeFloor: 100,
+	})
+	require.NoError(t, err, "seed human question route")
+
+	// Seed question 2 routed to the owner session, then forward it to the
+	// owner's parent (a reached ancestor in the same workspace) through the
+	// real resume.ForwardQuestion CAS.
+	_, err = queries.InsertBatchQuestion(ctx, db.InsertBatchQuestionParams{
+		RootID: fixture.root, NodeID: fixture.root + ".2", OwnerSessionID: "batch-cli-owner",
+		LogicalToken: 2, QuestionSeq: 1, ChildSessionID: "batch-cli-owner", ParentKey: "",
+		AssistantMessageID: "seed-assistant-2", ToolCallID: "seed-call-2", CallPosition: 1,
+		QuestionText: "Rotate keys?", OptionsJson: `[]`,
+		RouteRevision: 1, Phase: resume.PhaseWaiting, CreatedAt: 100,
+		ExpiresAt: sql.NullInt64{Int64: 100 + resume.RouteTTLSeconds, Valid: true}, TimeFloor: 100,
+		EndpointKind: resume.EndpointParentBatch, EndpointID: "batch-cli-owner",
+	})
+	require.NoError(t, err, "seed session question")
+	_, err = queries.InsertBatchQuestionRoute(ctx, db.InsertBatchQuestionRouteParams{
+		RootID: fixture.root, NodeID: fixture.root + ".2", LogicalToken: 2, QuestionSeq: 1, RouteRevision: 1,
+		PrincipalKind: "session", PrincipalID: "batch-cli-owner", RouteReason: "initial",
+		AssigneeKind: "session", AssigneeID: "batch-cli-owner",
+		EndpointKind: resume.EndpointParentBatch, EndpointID: "batch-cli-owner",
+		ReachedHopsJson: `[{"kind":"session","id":"batch-cli-owner","endpoint_kind":"parent_batch"}]`,
+		AssignedAt:      100, GraceDeadline: 100 + resume.RouteGraceSeconds, TimeFloor: 100,
+	})
+	require.NoError(t, err, "seed session question route")
+	_, err = fixture.conn.ExecContext(ctx, `UPDATE sessions SET parent_session_id='batch-cli-owner-parent' WHERE id='batch-cli-owner'`)
+	require.NoError(t, err)
+	_, err = fixture.conn.ExecContext(ctx, `INSERT INTO sessions (id, parent_session_id, title, workspace_root, updated_at, created_at)
+		VALUES ('batch-cli-owner-parent', NULL, 'batch cli owner parent', (SELECT workspace_root FROM sessions WHERE id='batch-cli-owner'), 1, 1)`)
+	require.NoError(t, err)
+	require.NoError(t, resume.ForwardQuestion(ctx, fixture.conn, resume.RouteAssignment{
+		Ref: resume.QuestionRef{RootID: fixture.root, NodeID: fixture.root + ".2", Token: 2, Sequence: 1}, ExpectedRevision: 1, Assignee: resume.RoutePrincipal{Kind: "session", ID: "batch-cli-owner-parent"},
+		EndpointKind: resume.EndpointParentBatch, Reason: "delegate", At: 150,
+	}, resume.RoutePrincipal{Kind: "session", ID: "batch-cli-owner"}), "forward the session question")
+
+	// Snapshot AFTER seeding: the subprocess CLI must not change any row of
+	// any table from this point (read-only show).
+	before := batchCLIRowFingerprint(t, fixture.conn)
+
+	// Reader truth (in-process, explicit scopes built by NewLocalQuestionScope
+	// — the same typed identity the CLI adapter would build when an
+	// authenticated operator credential exists).
+	operator, err := appbatch.NewLocalQuestionScope("human", "human-operator")
+	require.NoError(t, err)
+	inbox, truncated, err := appbatch.ReadLocalRootQuestions(ctx, fixture.conn, operator, fixture.root, resume.LocalInboxMax)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	require.Len(t, inbox, 1, "the current human assignee sees exactly its question")
+	require.Equal(t, "Proceed with deploy?", inbox[0].QuestionText)
+	require.True(t, inbox[0].Actionable)
+	require.False(t, inbox[0].ReadOnly)
+	parentScope, err := appbatch.NewLocalQuestionScope("session", "batch-cli-owner-parent")
+	require.NoError(t, err)
+	inbox, _, err = appbatch.ReadLocalRootQuestions(ctx, fixture.conn, parentScope, fixture.root, resume.LocalInboxMax)
+	require.NoError(t, err)
+	require.Len(t, inbox, 1, "the forwarded-to scope sees exactly the forwarded question")
+	require.Equal(t, "Rotate keys?", inbox[0].QuestionText)
+	require.True(t, inbox[0].Actionable, "the current assignee after the forward is actionable")
+	require.False(t, inbox[0].ReadOnly)
+	ownerScope, err := appbatch.NewLocalQuestionScope("session", "batch-cli-owner")
+	require.NoError(t, err)
+	inbox, _, err = appbatch.ReadLocalRootQuestions(ctx, fixture.conn, ownerScope, fixture.root, resume.LocalInboxMax)
+	require.NoError(t, err)
+	require.Len(t, inbox, 1, "the reached prior hop still sees its question")
+	require.False(t, inbox[0].Actionable, "a reached prior hop is never actionable")
+	require.True(t, inbox[0].ReadOnly)
+	require.NotContains(t, inbox[0].QuestionText, "Proceed", "the prior hop sees only its own question")
+	foreign, err := appbatch.NewLocalQuestionScope("human", "someone-else")
+	require.NoError(t, err)
+	inbox, _, err = appbatch.ReadLocalRootQuestions(ctx, fixture.conn, foreign, fixture.root, resume.LocalInboxMax)
+	require.NoError(t, err)
+	require.Empty(t, inbox, "a foreign scope sees nothing: existence is not disclosed")
+	_, _, err = appbatch.ReadLocalRootQuestions(ctx, fixture.conn, appbatch.LocalQuestionScope{}, fixture.root, resume.LocalInboxMax)
+	require.NoError(t, err)
+
+	// The CLI subprocess helper (another process, root command Execute) must
+	// be byte-identical with persisted questions present: dormant wiring.
+	afterText := runBatchCLIProcess(t, fixture, []string{"batch", "show", fixture.root})
+	require.Equal(t, baselineText.Output, afterText.Output, "show bytes must be unchanged for a root with persisted questions under a zero scope")
+	afterJSON := runBatchCLIProcess(t, fixture, []string{"batch", "show", "--json", fixture.root})
+	require.Equal(t, baselineJSON.Output, afterJSON.Output, "show --json bytes must be unchanged under a zero scope")
+
+	// Read-only requirement: no row of any table changed, no recovery/claim/
+	// migration side effect.
+	require.Equal(t, before, batchCLIRowFingerprint(t, fixture.conn), "show must not write any row")
+	assertNoBatchControlWrites(t, fixture)
+}
 
 var _ io.Reader = (*bytes.Buffer)(nil)

@@ -20,6 +20,7 @@ import (
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -258,6 +259,46 @@ func TestBatchAddNestedParentCommandAppendsUnderResolvedTarget(t *testing.T) {
 	require.ErrorIs(t, settledErr, jobbatch.ErrTerminal)
 	require.Len(t, snapshotNodes(t, settledRoot), len(beforeSettled), "terminal add must not mutate the tree")
 	_ = owner.BatchRelease(ctx, sess.ID, settledRoot)
+}
+
+// TestBatchCLIShowQuestionsSectionTextAndJSON pins the show questions
+// section: a root with NO persisted questions keeps today's exact bytes (no
+// "questions" JSON key, no text section), and a question the scope may read
+// adds the section to both shapes with the exact actionable/read_only split.
+// Revert-check: dropping the omitempty on batchShowTree.Questions, the
+// empty-inbox early return in batchShowQuestionLines, or the status split
+// fails the respective assertion.
+func TestBatchCLIShowQuestionsSectionTextAndJSON(t *testing.T) {
+	identity := session.BatchCLIIdentity{Owner: "owner", Host: "host", Root: "root", Runner: "runner"}
+	node := session.BatchLiveNode{NodeID: "root.1", ParentID: "root", Kind: "task", State: "pending"}
+	level := session.BatchLevelResult{Node: node, Subtree: []session.BatchLiveNode{node}, Complete: true}
+	tree, err := renderBatchShow(identity, level)
+	require.NoError(t, err)
+
+	// Dormant: no questions, no authenticated operator identity.
+	require.True(t, batchCLIQuestionScope().IsZero(), "no authenticated offline operator: zero scope, no invented credential")
+	emptyJSON, err := json.Marshal(tree)
+	require.NoError(t, err)
+	require.NotContains(t, string(emptyJSON), "questions", "a root without persisted questions must keep today's bytes")
+	require.Nil(t, batchShowQuestionLines(tree.Questions))
+
+	// One actionable and one read-only question the scope may read.
+	tree.Questions = []appbatch.LocalQuestion{
+		{RootID: "root", NodeID: "root.1", Token: "7", Sequence: "1", Kind: "question", QuestionText: "Proceed with deploy?", Actionable: true},
+		{RootID: "root", NodeID: "root.1", Token: "8", Sequence: "1", Kind: "question", QuestionText: "Rotate keys?", ReadOnly: true},
+	}
+	fullJSON, err := json.Marshal(tree)
+	require.NoError(t, err)
+	require.Contains(t, string(fullJSON), `"questions":[`)
+	require.Contains(t, string(fullJSON), `"actionable":true`)
+	require.Contains(t, string(fullJSON), `"read_only":true`)
+	lines := batchShowQuestionLines(tree.Questions)
+	require.Len(t, lines, 5)
+	require.Equal(t, "questions:", lines[0])
+	require.Contains(t, lines[1], "node=root.1 seq=1 token=7 status=actionable deadline=0")
+	require.Contains(t, lines[2], "Proceed with deploy?")
+	require.Contains(t, lines[3], "status=read_only")
+	require.Contains(t, lines[4], "Rotate keys?")
 }
 
 func TestBatchCLIShowIncompleteTreeRefusesTerminalShape(t *testing.T) {
