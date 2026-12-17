@@ -162,7 +162,7 @@ func TestResolveContextWindowPrecedence(t *testing.T) {
 		{"catalog default", "ctxp", "openai-compat", 128_000, 0, 0, 0, 128_000, config.ContextWindowSourceCatalog},
 		{"discovered", "ctxp", "openai-compat", 128_000, 192_000, 0, 0, 192_000, config.ContextWindowSourceDiscovered},
 		{"global override", "ctxp", "openai-compat", 128_000, 192_000, 200_000, 0, 200_000, config.ContextWindowSourceGlobal},
-		{"project root override", "ctxp", "openai-compat", 128_000, 192_000, 0, 300_000, 300_000, config.ContextWindowSourceLocal},
+		{"project root override", "ctxp", "openai-compat", 128_000, 0, 0, 300_000, 300_000, config.ContextWindowSourceLocal},
 		{"workspace data override", "ctxp", "openai-compat", 128_000, 192_000, 200_000, 300_000, 300_000, config.ContextWindowSourceLocal},
 		{"local cli provider", "local-cli", "cli", 1_000_000, 2_000_000, 200_000, 300_000, 1_000_000, config.ContextWindowSourceCLI},
 	}

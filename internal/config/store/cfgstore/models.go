@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -121,11 +120,18 @@ func (s *ConfigStore) ResolveModelContextWindow(providerID, modelID string) (int
 	cfg := s.Config()
 	key := cfgmodel.ModelContextWindowKey(providerID, modelID)
 	if local[key] <= 0 && cfg != nil {
-		projectConfigPath := datadir.CanonicalConfigPath(slots.ActiveConfigFileName(filepath.Join(datadir.ProjectBoundary(s.workingDir), "rush.json")))
-		workspaceConfigPath := datadir.CanonicalConfigPath(s.loadSnapshot().workspacePath)
+		// The display resolves from the same files the loader merged
+		// (LoadedPaths is root-first, nearest-last): the nearest project
+		// file with a positive value wins. The workspace path was already
+		// folded into `local` above; the global path is not a project
+		// override. The loader reads THREE global slots (system, home config,
+		// home data); none of them is a project file.
+		notProject := map[string]bool{datadir.CanonicalConfigPath(s.loadSnapshot().workspacePath): true}
+		for _, slot := range []string{datadir.SystemConfigSlot(), datadir.GlobalConfig(), datadir.GlobalConfigData()} {
+			notProject[datadir.CanonicalConfigPath(slots.ActiveConfigFileName(slot))] = true
+		}
 		for _, path := range s.LoadedPaths() {
-			loadedConfigPath := datadir.CanonicalConfigPath(path)
-			if loadedConfigPath != projectConfigPath || loadedConfigPath == workspaceConfigPath {
+			if notProject[datadir.CanonicalConfigPath(path)] {
 				continue
 			}
 			data, readErr := slots.ReadConfigDocumentLight(path)
