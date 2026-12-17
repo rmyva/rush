@@ -102,11 +102,15 @@ func RefuseDurableQuestionAction(ctx context.Context, facts any, id string, scop
 type BatchHeldQuestionRoute struct {
 	NoticeID       int64
 	ChildSessionID string
+	RootID         string
 	NodeID         string
 	Token          int64
 	Depth          int
 	Sequence       int64
 	Question       string // bounded body line after the marker
+	// RouteRevision is the durable route fence read from batch_questions;
+	// 0 when the hold has no durable route (live-only).
+	RouteRevision int64
 }
 
 // ErrBatchAwaitHeldQuestion marks a refusal to sleep/await while a held
@@ -225,9 +229,10 @@ func ActionableHeldQuestionRoutes(ctx context.Context, writer *sql.DB, owner str
 		var rowToken int64
 		var state string
 		var rootDelivery string
+		var rootID string
 		if err := writer.QueryRowContext(ctx,
-			`SELECT n.token, n.state, r.delivery FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id WHERE n.node_id = ?1 AND n.owner_session_id = ?2`,
-			node, owner).Scan(&rowToken, &state, &rootDelivery); err != nil {
+			`SELECT n.token, n.state, r.delivery, r.node_id FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id WHERE n.node_id = ?1 AND n.owner_session_id = ?2`,
+			node, owner).Scan(&rowToken, &state, &rootDelivery, &rootID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue // Удалённая incarnation больше не владеет вопросом.
 			}
@@ -240,14 +245,24 @@ func ActionableHeldQuestionRoutes(ctx context.Context, writer *sql.DB, owner str
 		if !deps.NodeStateLive(state) || rowToken != token || rootDelivery == "void" {
 			continue
 		}
+		// Durable route fence, best-effort: 0 means no durable route (or an
+		// unreadable one); the exact path refuses revision 0.
+		var routeRev int64
+		if dq, qerr := db.New(writer).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+			RootID: rootID, NodeID: node, LogicalToken: token, QuestionSeq: seq,
+		}); qerr == nil && dq.OwnerSessionID == owner {
+			routeRev = dq.RouteRevision
+		}
 		out = append(out, BatchHeldQuestionRoute{
 			NoticeID:       r.id,
 			ChildSessionID: deps.MarkerChild(r.text),
+			RootID:         rootID,
 			NodeID:         node,
 			Token:          token,
 			Depth:          depth,
 			Sequence:       seq,
 			Question:       batchQuestionMarkerBody(r.text),
+			RouteRevision:  routeRev,
 		})
 	}
 	return out, firstErr

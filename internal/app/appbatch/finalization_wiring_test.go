@@ -15,6 +15,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -208,6 +210,62 @@ func TestInstallRuntimeTypedEffectOptIn(t *testing.T) {
 			`SELECT decision_id FROM batch_effect_decisions`).Scan(&decision))
 		require.NotEmpty(t, decision)
 	})
+}
+
+// markerSink is an identity-only held-answer sink.
+type markerSink struct{ agent.BatchHeldAnswerSink }
+
+type noopInjectRunner struct{}
+
+func (noopInjectRunner) Inject(context.Context, jobbatch.ID, json.RawMessage) error { return nil }
+
+func TestExactOrLegacySinkOptIn(t *testing.T) {
+	legacy, exact := &markerSink{}, &markerSink{}
+	build := func(built *int, err error) func() (agent.BatchHeldAnswerSink, error) {
+		return func() (agent.BatchHeldAnswerSink, error) {
+			*built++
+			return exact, err
+		}
+	}
+	t.Run("off never builds the exact sink", func(t *testing.T) {
+		var built int
+		got := exactOrLegacySink(false, legacy, build(&built, nil))
+		require.Same(t, legacy, got)
+		require.Zero(t, built, "the opt-in OFF attempts no exact build")
+	})
+	t.Run("on installs the exact sink", func(t *testing.T) {
+		var built int
+		got := exactOrLegacySink(true, legacy, build(&built, nil))
+		require.Same(t, exact, got)
+		require.Equal(t, 1, built)
+	})
+	t.Run("on keeps the legacy sink when the build fails closed", func(t *testing.T) {
+		var built int
+		got := exactOrLegacySink(true, legacy, build(&built, errors.New("park half unavailable")))
+		require.Same(t, legacy, got)
+		require.Equal(t, 1, built)
+	})
+}
+
+func TestNewExactCapableSinkNeedsParkHalf(t *testing.T) {
+	conn, err := db.Connect(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	deps := agent.BatchInstallDeps{Store: session.NewBatchStore(conn), Host: "host-exact"}
+
+	_, err = newExactCapableSink(conn, noopInjectRunner{}, deps)
+	require.Error(t, err, "production deps leave the park half unassigned: fail closed")
+
+	deps.AgentDeps.Park = childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil })
+	deps.AgentDeps.ParkRegistry = childagent.NewResumeRegistry()
+	sink, err := newExactCapableSink(conn, noopInjectRunner{}, deps)
+	require.NoError(t, err)
+	_, ok := sink.(batchlife.BatchExactQuestionAnswerer)
+	require.True(t, ok, "the one binding value carries the exact capability")
+
+	deps.Store = nil
+	_, err = newExactCapableSink(conn, noopInjectRunner{}, deps)
+	require.Error(t, err, "no batch store: fail closed")
 }
 
 func waitInstalledTerminal(t *testing.T, conn *sql.DB, root jobbatch.ID) (string, string) {

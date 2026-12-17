@@ -10,8 +10,10 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
@@ -24,11 +26,22 @@ type EffectInstall struct {
 	Adapters *batchexec.AdapterRegistry
 }
 
+// ExactModelAnswerInstall is the explicit typed opt-in for the exact-model-
+// answer route: when ON, the batch install additionally builds the exact
+// parked-question answerer beside the legacy held-answer sink and inject_agent
+// may address ONE held question by its full published identity. Zero means
+// OFF: every behavior, model-visible string and hash stays byte-identical to
+// the legacy path. No config key, no env.
+type ExactModelAnswerInstall struct {
+	Enable bool
+}
+
 // InstallParams is the explicit input of the Sh5 install port:
 // InstallRuntime, ReleaseBatchRuntimeGate and their release seams.
 type InstallParams struct {
 	CLI                    BatchCLIParams
 	Effects                EffectInstall
+	ExactModelAnswer       ExactModelAnswerInstall
 	HostEnsure             func(context.Context) (string, error)
 	HostRelease            func(context.Context) error
 	HostReleaseKeepLock    func()
@@ -219,7 +232,9 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 		if serr != nil {
 			slog.Warn("app: batch held-answer sink unavailable; inject_agent keeps the legacy path", "err", serr)
 		} else {
-			p.SetBatchHeldAnswerSink(sink)
+			p.SetBatchHeldAnswerSink(exactOrLegacySink(p.ExactModelAnswer.Enable, sink, func() (agent.BatchHeldAnswerSink, error) {
+				return newExactCapableSink(CutoverWriter(p.CLI), runner, factory.Deps)
+			}))
 		}
 	}
 	// H4 W2: arm the App-owned dead-host maintenance (startup pass + 60s
@@ -425,4 +440,75 @@ func (f *BatchRuntimeFactory) Build(ctx context.Context) (rt *BatchRuntime, inst
 		return install.BuildRunner(context.Background())
 	}
 	return rt, install, nil
+}
+
+// exactOrLegacySink picks the held-answer sink to bind: with the opt-in OFF
+// the legacy sink and no exact build at all; ON, the exact-capable sink
+// (ONE binding value), or the legacy sink when the exact build fails closed
+// (the park half is unassigned in production).
+func exactOrLegacySink(enable bool, legacy agent.BatchHeldAnswerSink, build func() (agent.BatchHeldAnswerSink, error)) agent.BatchHeldAnswerSink {
+	if !enable {
+		return legacy
+	}
+	exact, err := build()
+	if err != nil {
+		slog.Warn("app: batch exact answer sink unavailable; inject_agent keeps the legacy path", "err", err)
+		return legacy
+	}
+	return exact
+}
+
+// newExactCapableSink wires the exact parked-question answerer (opt-in
+// ExactModelAnswer) beside the legacy held-answer sink as ONE binding value.
+// Accept/StopProbe run over the batch session store, the read-only receipt
+// and park-image rereads over the cutover writer; Park, the resume registry
+// and the retry wait come from AgentDeps and stay nil (fail closed) until
+// the park half is wired. The sink
+// value satisfies both the legacy BatchHeldAnswerSink and the exact
+// answerer, so the coordinator's type assertion sees the exact capability.
+func newExactCapableSink(writer *sql.DB, runner batchlife.BatchInjectRunner, deps agent.BatchInstallDeps) (agent.BatchHeldAnswerSink, error) {
+	if deps.Store == nil || writer == nil {
+		return nil, errors.New("batch exact answer: store or writer unavailable")
+	}
+	store := deps.Store
+	return batchlife.NewBatchHeldAnswerSinkExact(writer, runner, batchlife.ExactAnswerDeps{
+		Accept: func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
+			return store.BatchAcceptChildAnswerExact(ctx, owner, in)
+		},
+		ReplayRead: func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
+			q, qerr := db.New(writer).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+				RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+			})
+			if qerr != nil || q.OwnerSessionID != owner || q.ChildSessionID != childSessionID {
+				return db.BatchAnswer{}, false, nil
+			}
+			ans, aerr := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+				RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+			})
+			if errors.Is(aerr, sql.ErrNoRows) {
+				return db.BatchAnswer{}, false, nil
+			}
+			if aerr != nil {
+				return db.BatchAnswer{}, false, aerr
+			}
+			return ans, true, nil
+		},
+		ReadImages: func(ctx context.Context, owner, root string) ([]db.BatchParkImageRow, error) {
+			return db.New(writer).ReadBatchParkImages(ctx, owner, root)
+		},
+		StopProbe: func(ctx context.Context, owner, host, root, node string) (bool, error) {
+			rows, err := store.PendingControls(ctx, owner, host, root)
+			if err != nil {
+				return false, err
+			}
+			for _, r := range rows {
+				if r.Status == "pending" && r.NodeID == node {
+					return true, nil
+				}
+			}
+			return false, nil
+		},
+		Host: deps.Host, Park: deps.AgentDeps.Park, Registry: deps.AgentDeps.ParkRegistry,
+		Wait: deps.AgentDeps.ParkRetryWait,
+	})
 }

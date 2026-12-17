@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -27,6 +28,75 @@ import (
 // not c.currentAgent — answers busy checks, injects and cancels.
 
 var _ tools.AgentControl = (*coordinator)(nil)
+
+// ErrBatchHeldInterruptRefused: with the exact capability installed,
+// inject_agent(interrupt=true) on a child holding an actionable batch
+// question is refused BEFORE the interrupt branch — the interrupt would
+// discard the held ask instead of answering it.
+var ErrBatchHeldInterruptRefused = errors.New("inject_agent interrupt is refused: this child holds an actionable batch question; answer it through the exact question address, never by interrupting")
+
+// childActionableHeldRoutes is the route-set test shared with
+// BatchHeldQuestionResumeRefusal (batchflow/batch_glue.go): the owner's
+// ActionableHeldQuestions filtered to THIS child. A read error is fail-closed
+// (unknown is never absence); facts without the capability return an empty
+// set.
+func (c *coordinator) childActionableHeldRoutes(ctx context.Context, owner, childSessionID string) ([]batchlife.BatchHeldQuestionRoute, error) {
+	src, ok := coordinatorBatchCutoverFacts(c).(batchlife.BatchHeldQuestionSource)
+	if !ok {
+		return nil, nil
+	}
+	routes, err := src.ActionableHeldQuestions(ctx, owner)
+	if err != nil {
+		return nil, fmt.Errorf("held-question state is unavailable: %w", err)
+	}
+	var childRoutes []batchlife.BatchHeldQuestionRoute
+	for _, route := range routes {
+		if route.ChildSessionID == childSessionID {
+			childRoutes = append(childRoutes, route)
+		}
+	}
+	return childRoutes, nil
+}
+
+// InjectAgentExact implements tools.AgentBatchExactAnswerer (opt-in
+// ExactModelAnswer): the address must match a live actionable route of this
+// child, then AnswerBatchQuestionExact delivers. A stale address refuses
+// (ErrBatchExactStaleAddress), a live-held question without a parked entry
+// refuses (ErrBatchExactUnsupportedKind); never a legacy mailbox fallback.
+func (c *coordinator) InjectAgentExact(ctx context.Context, callerSessionID, childSessionID string, addr tools.AgentExactAddress, text string) (string, error) {
+	routes, err := c.childActionableHeldRoutes(ctx, callerSessionID, childSessionID)
+	if err != nil {
+		return "", err
+	}
+	var hit *batchlife.BatchHeldQuestionRoute
+	for i := range routes {
+		if routes[i].NodeID == addr.NodeID && routes[i].Token == addr.Token && routes[i].Sequence == addr.Sequence {
+			hit = &routes[i]
+			break
+		}
+	}
+	if hit == nil || hit.RootID != addr.RootID {
+		return "", fmt.Errorf("%w: no live held question of child %q matches the exact address (root %q node %q token %d sequence %d)", batchlife.ErrBatchExactStaleAddress, childSessionID, addr.RootID, addr.NodeID, addr.Token, addr.Sequence)
+	}
+	res, aerr := c.AnswerBatchQuestionExact(ctx, callerSessionID, ExactQuestionAddress{
+		Kind:           ExactQuestionParked,
+		Ref:            resume.QuestionRef{RootID: addr.RootID, NodeID: addr.NodeID, Token: addr.Token, Sequence: addr.Sequence},
+		ChildSessionID: childSessionID, Depth: hit.Depth, RouteRevision: addr.RouteRevision,
+	}, text)
+	if aerr != nil {
+		if errors.Is(aerr, batchlife.ErrBatchExactNotReady) {
+			// The address matched a LIVE notice route but has no parked
+			// registry entry: this question cannot be answered by the exact
+			// route — typed refusal, never a silent legacy fallback.
+			return "", fmt.Errorf("%w: held question %s/%s (sequence %d) is live-held without a parked entry and cannot be answered by this route", batchlife.ErrBatchExactUnsupportedKind, addr.RootID, addr.NodeID, addr.Sequence)
+		}
+		return "", aerr
+	}
+	return fmt.Sprintf(
+		"Answer accepted for the exact held question of batch node %s (token %d, sequence %d, depth %d); progress %d. The sub-agent continues in the SAME batch execution - no new generation.",
+		res.Address.Ref.NodeID, res.Address.Ref.Token, res.Address.Ref.Sequence, res.Address.Depth, res.Progress,
+	), nil
+}
 
 // controlChild is the shared ownership check (§4): the child must exist and
 // be a direct child of the caller's session. Same wording as runSubAgent's
@@ -152,6 +222,9 @@ func (c *coordinator) InspectAgent(ctx context.Context, callerSessionID, childSe
 		insp.HeldQuestion = &tools.AgentHeldQuestion{
 			NodeID: heldRoute.NodeID, Token: heldRoute.Token,
 			Depth: heldRoute.Depth, Sequence: heldRoute.Sequence,
+		}
+		if h := insp.HeldQuestion; coordinatorExactAnswerSinkFor(c) != nil { // opt-in only: OFF output is unchanged
+			h.RootID, h.RouteRevision, h.Question = heldRoute.RootID, heldRoute.RouteRevision, heldRoute.Question
 		}
 	case durableHeld:
 		insp.Status = "awaiting_answer"
@@ -303,8 +376,20 @@ func (c *coordinator) InjectAgent(ctx context.Context, callerSessionID, childSes
 	if err := batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
 		return "", err
 	}
-	busy := c.agentFor(childSessionID).IsSessionBusy(childSessionID)
-	if !interrupt {
+	exactInstalled := coordinatorExactAnswerSinkFor(c) != nil
+	if !interrupt && exactInstalled {
+		// Exact opt-in ON: the legacy child-only answer is refused ONLY when
+		// this child has an actionable held route set (same route-set test as
+		// BatchHeldQuestionResumeRefusal); ordinary children keep the mailbox
+		// bridge path byte-identically.
+		routes, rerr := c.childActionableHeldRoutes(ctx, callerSessionID, childSessionID)
+		if rerr != nil {
+			return "", rerr
+		}
+		if len(routes) > 0 {
+			return "", fmt.Errorf("%w: child %s holds %d actionable batch question(s); answer through inject_agent's exact question address (exact_root_id/exact_node_id/exact_token/exact_sequence/exact_route_revision), not the child-only message", errBatchExactIdentityRequired, childSessionID, len(routes))
+		}
+	} else if !interrupt {
 		// Batch held-question bridge (D1): a committed, CURRENT-incarnation
 		// held question of this child releases through the node's execution
 		// (Runner.Inject) instead of the mailbox. A sink-less coordinator or
@@ -319,6 +404,22 @@ func (c *coordinator) InjectAgent(ctx context.Context, callerSessionID, childSes
 		if !errors.Is(batchErr, errBatchInjectBridgeMiss) {
 			return "", batchErr
 		}
+	}
+	if interrupt && exactInstalled {
+		// Exact opt-in ON, BEFORE the interrupt branch: a child with an
+		// actionable held route set (live AND durable) may never be
+		// interrupted — the interrupt would discard the held ask. Same
+		// route-set test as BatchHeldQuestionResumeRefusal.
+		routes, rerr := c.childActionableHeldRoutes(ctx, callerSessionID, childSessionID)
+		if rerr != nil {
+			return "", rerr
+		}
+		if len(routes) > 0 {
+			return "", fmt.Errorf("%w: child %s (question node %s, sequence %d)", ErrBatchHeldInterruptRefused, childSessionID, routes[0].NodeID, routes[0].Sequence)
+		}
+	}
+	if !interrupt {
+		busy := c.agentFor(childSessionID).IsSessionBusy(childSessionID)
 		if _, err := c.InjectMessage(ctx, childSessionID, msg); err != nil {
 			return "", err
 		}

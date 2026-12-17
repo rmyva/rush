@@ -40,15 +40,23 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -505,4 +513,328 @@ func TestBatchInjectBridge_SinkAbsentLegacyPath(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "Message saved to the sub-agent's session",
 		"a cleared sink keeps the legacy path")
+}
+
+// ---- MODEL-Q lane (opt-in ExactModelAnswer): with the exact capability
+// installed, a child holding an actionable batch question is neither
+// injectable nor sealable (interruptible) by child session alone; ordinary
+// children and the flag-OFF shape keep the legacy path byte-identically.
+
+// exactCapableCountingSink pairs the counting legacy sink with a refusing
+// exact answerer: any exact delivery in these tests is a failure.
+type exactCapableCountingSink struct {
+	legacy *bridgeFakeSink
+}
+
+func (s *exactCapableCountingSink) DeliverHeldAnswer(ctx context.Context, owner, child, text string) (BatchHeldQuestionFact, error) {
+	return s.legacy.DeliverHeldAnswer(ctx, owner, child, text)
+}
+
+func (s *exactCapableCountingSink) Close() { s.legacy.Close() }
+
+func (s *exactCapableCountingSink) AnswerExact(context.Context, string, batchlife.ExactQuestionAddress, string) (batchlife.ExactAnswerResult, error) {
+	return batchlife.ExactAnswerResult{}, errors.New("unexpected exact delivery")
+}
+
+// heldQuestionChild publishes a REAL held question and re-parents the child
+// (the shared HappyPath shape), returning the fixture pieces.
+func heldQuestionChild(t *testing.T) (env *questionInstall, childID, node string, token int64) {
+	t.Helper()
+	env = newQuestionInstall(t)
+	env.submitAgentRoot()
+	ctx := context.Background()
+	var text string
+	require.Eventually(t, func() bool {
+		return env.conn.QueryRowContext(ctx,
+			`SELECT text FROM session_notices WHERE owner = ?1 AND kind = ?2 AND delivery = 'pending'`,
+			env.sessionID, session.NoticeKindChildQuestion).Scan(&text) == nil
+	}, 5*time.Second, 5*time.Millisecond, "the held question is published")
+	var ok bool
+	node, token, ok = parseBatchQuestionMarker(text)
+	require.True(t, ok, "the notice carries the production marker: %q", text)
+	require.NoError(t, env.conn.QueryRowContext(ctx,
+		`SELECT id FROM sessions WHERE title = 'q8 child' LIMIT 1`).Scan(&childID))
+	_, err := env.conn.ExecContext(ctx,
+		`UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2`, env.sessionID, childID)
+	require.NoError(t, err)
+	return env, childID, node, token
+}
+
+// TestHeldIsNotInjectOrSeal: opt-in ON, the held child refuses BOTH the
+// legacy child-only answer (non-interrupt) and the interrupt seal, before
+// any delivery.
+func TestHeldIsNotInjectOrSeal(t *testing.T) {
+	t.Parallel()
+	env, childID, _, _ := heldQuestionChild(t)
+	// A bare coordinator (no config isolation): both refusals fire BEFORE
+	// any mailbox/model path, so sessions+messages suffice. newControlCoordinator
+	// cannot be used here: its t.Setenv isolation is parallel-unsafe.
+	coord := &coordinator{sessions: env.sessions, messages: env.messages}
+	coord.subAgentDrivers = toolwrap.NewRegistry()
+	// A CREDENTIALED driver keeps a dropped interrupt refusal inside the
+	// ordinary interrupt branch (driver replacement), never model resolution.
+	intDriver := &controlStubAgent{}
+	intDriver.setBusy(true)
+	intModel := Model{Model: mqFakeLanguageModel{}}
+	intCreds := &CredentialSet{
+		Credentials: []Credential{{Provider: "tenant", Type: ProviderTypeOpenAI, APIKey: "tenant-key"}},
+		Models:      map[Role]ModelChoice{RoleSmart: {Provider: "tenant", Model: "tenant-model"}},
+	}
+	intOpts := &CallOptions{}
+	EnsureCallBuildScope(intOpts)
+	coord.subAgentDrivers.Register(childID, toolwrap.Driver{
+		Agent: intDriver, ParentSessionID: env.sessionID,
+		Call: SessionAgentCall{SessionID: childID, SmartModel: &intModel, Credentials: intCreds, CallOptions: intOpts},
+	})
+	bindBatchNodeFacts(t, coord, env.conn, t.TempDir())
+	legacy := &bridgeFakeSink{}
+	SetCoordinatorBatchHeldAnswerSink(coord, &exactCapableCountingSink{legacy: legacy})
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+
+	_, err := coord.InjectAgent(t.Context(), env.sessionID, childID, "yes, proceed", false)
+	require.ErrorIs(t, err, errBatchExactIdentityRequired, "the child-only answer is refused")
+	require.Contains(t, err.Error(), "exact question address",
+		"the refusal names the exact-address surface")
+	require.Zero(t, legacy.callCount(), "no legacy delivery behind the refusal")
+
+	_, err = coord.InjectAgent(t.Context(), env.sessionID, childID, "yes, proceed", true)
+	require.ErrorIs(t, err, ErrBatchHeldInterruptRefused, "the interrupt seal is refused")
+	require.Contains(t, err.Error(), childID, "the refusal names the held child")
+	require.Zero(t, legacy.callCount(), "no legacy delivery behind either refusal")
+}
+
+// mqFakeLanguageModel is the minimal fantasy.LanguageModel the OFF-test
+// credentialed driver needs (never streamed).
+type mqFakeLanguageModel struct{}
+
+func (mqFakeLanguageModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
+	return nil, errors.New("not used")
+}
+
+func (mqFakeLanguageModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+	return nil, errors.New("not used")
+}
+
+func (mqFakeLanguageModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
+	return nil, errors.New("not used")
+}
+
+func (mqFakeLanguageModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
+	return nil, errors.New("not used")
+}
+
+func (mqFakeLanguageModel) Provider() string { return "fake" }
+func (mqFakeLanguageModel) Model() string    { return "mq-fake" }
+
+// TestExactModelAnswerOffUnchanged: opt-in OFF (no exact capability on the
+// sink), the held child answers through the legacy bridge exactly as before
+// and the interrupt branch is NOT refused.
+func TestExactModelAnswerOffUnchanged(t *testing.T) {
+	t.Parallel()
+	env, childID, node, token := heldQuestionChild(t)
+	coord := &coordinator{sessions: env.sessions, messages: env.messages}
+	coord.subAgentDrivers = toolwrap.NewRegistry()
+	bindBatchNodeFacts(t, coord, env.conn, t.TempDir())
+	SetCoordinatorBatchHeldAnswerSink(coord, bridgeSuccessSink{fact: BatchHeldQuestionFact{
+		Owner: env.sessionID, NodeID: node, Token: token, Depth: 1,
+	}})
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+
+	out, err := coord.InjectAgent(t.Context(), env.sessionID, childID, "yes, proceed", false)
+	require.NoError(t, err, "OFF: the legacy bridge answers the held question as before")
+	require.Contains(t, out, "SAME batch execution")
+	require.Contains(t, out, node)
+
+	// OFF interrupt: with a CREDENTIALED driver the interrupt branch runs
+	// (model resolution never reached) and must NOT be refused — the same
+	// branch outcome as before the opt-in existed.
+	driver := &controlStubAgent{}
+	driver.setBusy(true)
+	creds := &CredentialSet{
+		Credentials: []Credential{{Provider: "tenant", Type: ProviderTypeOpenAI, APIKey: "tenant-key"}},
+		Models:      map[Role]ModelChoice{RoleSmart: {Provider: "tenant", Model: "tenant-model"}},
+	}
+	options := &CallOptions{}
+	EnsureCallBuildScope(options)
+	model := Model{Model: mqFakeLanguageModel{}}
+	coord.subAgentDrivers.Register(childID, toolwrap.Driver{
+		Agent: driver, ParentSessionID: env.sessionID,
+		Call: SessionAgentCall{SessionID: childID, SmartModel: &model, Credentials: creds, CallOptions: options},
+	})
+	out, err = coord.InjectAgent(t.Context(), env.sessionID, childID, "later", true)
+	require.NotErrorIs(t, err, ErrBatchHeldInterruptRefused,
+		"OFF: the interrupt branch is never refused by the held-question guard")
+	require.Contains(t, out, "Interrupted the sub-agent's current turn",
+		"OFF: the interrupt reached the driver as before")
+}
+
+// ---- MODEL-Q lane: inject_agent exact-address routing over the REAL
+// parked-question fixture (root id / route fence / typed refusals).
+
+// exactInjectAddr is the literal address of the fixture's FIRST published
+// question (sequence 1, park route revision 1).
+func exactInjectAddr(f *exactAnswerFixture) tools.AgentExactAddress {
+	return tools.AgentExactAddress{
+		RootID: f.rootID, NodeID: f.nodeID,
+		Token: f.nodeToken, Sequence: 1, RouteRevision: 1,
+	}
+}
+
+// TestExactQuestionNotChild: the exact address of one child's held question
+// is refused typed for any other session and for any other sequence — the
+// address never leaks across children.
+func TestExactQuestionNotChild(t *testing.T) {
+	t.Parallel()
+	f := newExactAnswerFixture(t, "exact-not-child")
+	bindBatchNodeFacts(t, f.coord, f.env.conn, t.TempDir())
+	other, oerr := f.env.sessions.CreateTaskSession(t.Context(), f.ownerID+"$$other", f.ownerID, "other child")
+	require.NoError(t, oerr)
+
+	_, aerr := f.coord.InjectAgentExact(t.Context(), f.ownerID, other.ID, exactInjectAddr(f), "8080")
+	require.ErrorIs(t, aerr, batchlife.ErrBatchExactStaleAddress,
+		"another child never inherits the question address")
+
+	bad := exactInjectAddr(f)
+	bad.Sequence = 2
+	_, aerr = f.coord.InjectAgentExact(t.Context(), f.ownerID, f.childID, bad, "8080")
+	require.ErrorIs(t, aerr, batchlife.ErrBatchExactStaleAddress, "a wrong sequence is a stale address")
+	require.Equal(t, 0, f.answerRowCount(t, f.nodeID), "no answer row behind either refusal")
+}
+
+// TestCLIOfflineRoundTrip: the scripted round trip — an answer WITHOUT the
+// exact address is refused (identity required), the assigned control with
+// the exact address is accepted and commits exactly one answer row.
+func TestCLIOfflineRoundTrip(t *testing.T) {
+	t.Parallel()
+	f := newExactAnswerFixture(t, "exact-roundtrip")
+	bindBatchNodeFacts(t, f.coord, f.env.conn, t.TempDir())
+
+	// The fixture parks DURABLY, so the child-only answer hits the durable
+	// guard before any delivery — refused either way, nothing committed.
+	_, ierr := f.coord.InjectAgent(t.Context(), f.ownerID, f.childID, "8080", false)
+	require.Error(t, ierr, "no grant: the child-only answer is refused")
+	require.Equal(t, 0, f.answerRowCount(t, f.nodeID), "nothing committed behind the refusal")
+
+	// The model loop: the address comes from inspect_agent's held_question
+	// (inspect reads the child's history and driver registry).
+	f.coord.messages = f.env.messages
+	f.coord.subAgentDrivers = toolwrap.NewRegistry()
+	insp, nerr := f.coord.InspectAgent(t.Context(), f.ownerID, f.childID)
+	require.NoError(t, nerr)
+	require.NotNil(t, insp.HeldQuestion, "inspect reports the held question")
+	h := insp.HeldQuestion
+	require.Equal(t, int64(1), h.RouteRevision, "inspect reports the durable route revision")
+	require.Contains(t, h.Question, "Which port?", "inspect reports the question text")
+	addr := tools.AgentExactAddress{RootID: h.RootID, NodeID: h.NodeID, Token: h.Token, Sequence: h.Sequence, RouteRevision: h.RouteRevision}
+	require.Equal(t, exactInjectAddr(f), addr, "the inspected identity is the exact address")
+	require.Equal(t, 0, f.answerRowCount(t, f.nodeID), "inspect creates no answer")
+
+	out, aerr := f.coord.InjectAgentExact(t.Context(), f.ownerID, f.childID, addr, "8080")
+	require.NoError(t, aerr, "the assigned control with the exact address is accepted")
+	require.Contains(t, out, f.nodeID)
+	require.Contains(t, out, "SAME batch execution")
+	require.Equal(t, 1, f.answerRowCount(t, f.nodeID), "exactly ONE answer row committed")
+}
+
+// TestExactParkedNotReadyTypedRefusal: a durable question whose parked
+// registry entry is absent is refused typed, never a silent legacy fallback
+// and never a notice retirement.
+func TestExactParkedNotReadyTypedRefusal(t *testing.T) {
+	t.Parallel()
+	f := newExactAnswerFixtureOpts(t, "exact-parked-refuse", exactFixtureOpts{})
+	f.reg.Remove(childagent.ResumeRef{Owner: f.ownerID, Root: f.rootID, Node: f.nodeID})
+	bindBatchNodeFacts(t, f.coord, f.env.conn, t.TempDir())
+
+	_, aerr := f.coord.InjectAgentExact(t.Context(), f.ownerID, f.childID, exactInjectAddr(f), "8080")
+	require.ErrorIs(t, aerr, batchlife.ErrBatchExactUnsupportedKind)
+	require.Contains(t, aerr.Error(), "cannot be answered by this route")
+	require.Equal(t, 1, f.noticeWake(t, f.nodeID), "the live notice is never retired")
+	require.Equal(t, 0, f.answerRowCount(t, f.nodeID), "no writes behind the refusal")
+}
+
+// TestExactLiveHeldTypedRefusal: a LIVE-only hold (notice, no durable row,
+// no parked registry entry — the production shape today) behind a real
+// exact sink is refused typed; the notice is untouched. Not parallel
+// (newControlCoordinator isolates through t.Setenv).
+func TestExactLiveHeldTypedRefusal(t *testing.T) {
+	coord, owner, child, conn := heldInspectFixture(t, false)
+	_, nodeID := seedDelegation(t, conn, owner, "call-exact-live", child, 7)
+	commitMarkerNotice(t, conn, owner, nodeID, child, 7)
+	sink, serr := batchlife.NewBatchHeldAnswerSinkExact(conn, &bridgeFakeRunner{}, batchlife.ExactAnswerDeps{
+		Accept: func(context.Context, string, sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
+			return resume.Receipt{}, errors.New("accept must not run")
+		},
+		Park:     childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+		Registry: childagent.NewResumeRegistry(),
+		ReplayRead: func(context.Context, string, string, resume.QuestionRef) (db.BatchAnswer, bool, error) {
+			return db.BatchAnswer{}, false, nil
+		},
+		ReadImages: func(context.Context, string, string) ([]db.BatchParkImageRow, error) { return nil, nil },
+		StopProbe:  func(context.Context, string, string, string, string) (bool, error) { return false, nil },
+		Host:       "host-live",
+	})
+	require.NoError(t, serr)
+	SetCoordinatorBatchHeldAnswerSink(coord, sink)
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+	routes, rerr := coord.childActionableHeldRoutes(t.Context(), owner, child)
+	require.NoError(t, rerr)
+	require.Len(t, routes, 1)
+	require.Zero(t, routes[0].RouteRevision, "a live-only hold has no durable route revision")
+
+	r := routes[0]
+	_, aerr := coord.InjectAgentExact(t.Context(), owner, child, tools.AgentExactAddress{
+		RootID: r.RootID, NodeID: r.NodeID, Token: r.Token, Sequence: r.Sequence, RouteRevision: 1,
+	}, "8080")
+	require.ErrorIs(t, aerr, batchlife.ErrBatchExactUnsupportedKind)
+	require.Contains(t, aerr.Error(), "cannot be answered by this route")
+	var wake int
+	require.NoError(t, conn.QueryRowContext(t.Context(),
+		`SELECT wake FROM session_notices WHERE owner = ?1 AND kind = ?2`,
+		owner, session.NoticeKindChildQuestion).Scan(&wake))
+	require.Equal(t, 1, wake, "the live notice is never retired")
+}
+
+// TestExactOrdinaryChildMailboxUnderOptIn: opt-in ON, an ordinary child's
+// non-interrupt inject keeps the legacy mailbox path byte-identically (the
+// refusal fires ONLY for a non-empty route set). Uses newControlCoordinator,
+// so it cannot be parallel (t.Setenv isolation).
+func TestExactOrdinaryChildMailboxUnderOptIn(t *testing.T) {
+	coord, env := newControlCoordinator(t)
+	parent, child := controlChild(t, env, "exact-mailbox")
+	bindBatchNodeFacts(t, coord, env.conn, t.TempDir())
+	spy := &bridgeCountingAgent{}
+	coord.subAgentDrivers.Register(child, toolwrap.Driver{Agent: spy, ParentSessionID: parent})
+	SetCoordinatorBatchHeldAnswerSink(coord, &exactCapableCountingSink{legacy: &bridgeFakeSink{}})
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+
+	out, err := coord.InjectAgent(t.Context(), parent, child, "hello", false)
+	require.NoError(t, err, "an ordinary child keeps the mailbox path")
+	require.Equal(t, "Message saved to the sub-agent's session; it is idle, so nothing runs until you call agent with resume_session_id=\""+child+"\".", out,
+		"the legacy idle text is byte-identical")
+	require.Equal(t, 1, spy.injectCount(), "exactly one mailbox delivery")
+	require.Zero(t, sinkCallCountOf(coord), "the legacy sink is never consulted")
+}
+
+// sinkCallCountOf reads the counting sink installed on the coordinator.
+func sinkCallCountOf(c *coordinator) int {
+	if v, ok := coordinatorHeldAnswerSinks.Load(c); ok {
+		if s, ok := v.(*exactCapableCountingSink); ok {
+			return s.legacy.callCount()
+		}
+	}
+	return 0
+}
+
+// TestExactAddressRevisionFence: a wrong route revision is a stale address
+// (fenced BEFORE any accept), never a delivery.
+func TestExactAddressRevisionFence(t *testing.T) {
+	t.Parallel()
+	f := newExactAnswerFixture(t, "exact-revision")
+	bindBatchNodeFacts(t, f.coord, f.env.conn, t.TempDir())
+	addr := exactInjectAddr(f)
+	addr.RouteRevision = 2
+	_, aerr := f.coord.InjectAgentExact(t.Context(), f.ownerID, f.childID, addr, "8080")
+	require.ErrorIs(t, aerr, batchlife.ErrBatchExactStaleAddress,
+		"a wrong route revision is refused as a stale address")
+	require.Equal(t, 0, f.answerRowCount(t, f.nodeID), "no answer row behind the stale revision")
 }

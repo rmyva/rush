@@ -29,6 +29,9 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -79,6 +82,47 @@ func TestInspectAgentHeldQuestionBeatsBusyAndClearsOnAnswer(t *testing.T) {
 		require.Equal(t, int64(7), insp.HeldQuestion.Token)
 		require.Equal(t, 1, insp.HeldQuestion.Depth)
 		require.Equal(t, int64(1), insp.HeldQuestion.Sequence)
+		// Opt-in OFF: the serialized identity is byte-identical to the legacy shape.
+		raw, merr := json.Marshal(insp.HeldQuestion)
+		require.NoError(t, merr)
+		require.JSONEq(t, fmt.Sprintf(`{"node_id":%q,"token":7,"depth":1,"sequence":1}`, nodeID), string(raw),
+			"OFF: root id, route revision and question text are not reported")
+	})
+
+	t.Run("exact opt-in reports root and question", func(t *testing.T) {
+		coord, owner, child, conn := heldInspectFixture(t, true)
+		_, nodeID := seedDelegation(t, conn, owner, "call-insp-exact", child, 7)
+		commitMarkerNotice(t, conn, owner, nodeID, child, 7)
+		SetCoordinatorBatchHeldAnswerSink(coord, &exactCapableCountingSink{legacy: &bridgeFakeSink{}})
+		t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+		insp, err := coord.InspectAgent(ctx, owner, child)
+		require.NoError(t, err)
+		require.NotNil(t, insp.HeldQuestion)
+		require.NotEmpty(t, insp.HeldQuestion.RootID, "ON: the identity names the owning batch root")
+		require.NotEmpty(t, insp.HeldQuestion.Question, "ON: the identity carries the question text")
+		require.Zero(t, insp.HeldQuestion.RouteRevision, "a live-only hold has no durable route revision")
+	})
+
+	t.Run("inspect stays read-only", func(t *testing.T) {
+		coord, owner, child, conn := heldInspectFixture(t, true)
+		_, nodeID := seedDelegation(t, conn, owner, "call-insp-readonly", child, 7)
+		commitMarkerNotice(t, conn, owner, nodeID, child, 7)
+		// The held-answer sink with a FAILING runner is installed: inspect
+		// must never route an answer through it (read-only, no new turn).
+		runner := &bridgeFakeRunner{err: errors.New("inspect must never inject")}
+		sink, serr := NewBatchHeldAnswerSink(conn, runner)
+		require.NoError(t, serr)
+		SetCoordinatorBatchHeldAnswerSink(coord, sink)
+		t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+		insp, ierr := coord.InspectAgent(ctx, owner, child)
+		require.NoError(t, ierr, "inspect never answers")
+		require.Equal(t, "awaiting_answer", insp.Status)
+		require.Zero(t, runner.count(), "the sink runner is never called by inspect")
+		var wake int
+		require.NoError(t, conn.QueryRowContext(ctx,
+			`SELECT wake FROM session_notices WHERE owner = ?1 AND kind = ?2`,
+			owner, session.NoticeKindChildQuestion).Scan(&wake))
+		require.Equal(t, 1, wake, "the held notice is untouched by inspect")
 	})
 
 	t.Run("reacted but unanswered", func(t *testing.T) {

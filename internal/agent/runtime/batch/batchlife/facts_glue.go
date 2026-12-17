@@ -1,6 +1,8 @@
 package batchlife
 
 import (
+	"context"
+	"database/sql"
 	"strconv"
 	"strings"
 )
@@ -72,4 +74,36 @@ func BatchQuestionMarkerChild(text string) string {
 		}
 	}
 	return ""
+}
+
+// exactCapableSink wraps the production legacy mailbox sink with the
+// OPTIONAL exact parked-question answerer (opt-in ExactModelAnswer). The
+// value satisfies both BatchHeldAnswerSink (delegated) and
+// BatchExactQuestionAnswerer, so the coordinator's type assertion sees the
+// exact capability without a second binding entry.
+type exactCapableSink struct {
+	BatchHeldAnswerSink
+	exact *ExactAnswerSink
+}
+
+// AnswerExact implements BatchExactQuestionAnswerer over the wrapped exact
+// sink.
+func (s *exactCapableSink) AnswerExact(ctx context.Context, owner string, addr ExactQuestionAddress, text string) (ExactAnswerResult, error) {
+	return s.exact.AnswerExact(ctx, owner, addr, text)
+}
+
+// NewBatchHeldAnswerSinkExact builds the production sink plus the exact
+// answerer as ONE binding value. Nil required exact deps fail closed (the
+// caller then installs the legacy sink alone); the legacy half is built
+// first so an exact construction failure never disturbs the legacy path.
+func NewBatchHeldAnswerSinkExact(writer *sql.DB, runner BatchInjectRunner, exact ExactAnswerDeps) (BatchHeldAnswerSink, error) {
+	legacy, err := NewBatchHeldAnswerSink(writer, runner)
+	if err != nil {
+		return nil, err
+	}
+	exactSink, err := NewExactAnswerSink(exact)
+	if err != nil {
+		return nil, err
+	}
+	return &exactCapableSink{BatchHeldAnswerSink: legacy, exact: exactSink}, nil
 }

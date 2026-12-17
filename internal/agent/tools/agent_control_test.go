@@ -21,6 +21,8 @@ type fakeAgentControl struct {
 	answer        string
 	err           error
 	calls         int
+	exactAddr     AgentExactAddress
+	exactCalls    int
 	delegations   []AgentDelegationSummary
 }
 
@@ -40,6 +42,49 @@ func (f *fakeAgentControl) InjectAgent(_ context.Context, caller, child, msg str
 	f.calls++
 	f.caller, f.child, f.msg, f.interrupt = caller, child, msg, interrupt
 	return f.answer, f.err
+}
+
+func (f *fakeAgentControl) InjectAgentExact(_ context.Context, caller, child string, addr AgentExactAddress, msg string) (string, error) {
+	f.calls++
+	f.exactCalls++
+	f.caller, f.child, f.msg = caller, child, msg
+	f.exactAddr = addr
+	return f.answer, f.err
+}
+
+// noExactControl has NO exact capability (it does NOT embed
+// fakeAgentControl, whose InjectAgentExact would be promoted): it pins the
+// fail-closed refusal for an exact-addressed call against a
+// capability-absent control.
+type noExactControl struct {
+	caller, child string
+	msg           string
+	interrupt     bool
+	calls         int
+}
+
+func (f *noExactControl) InspectAgent(_ context.Context, caller, child string) (AgentInspection, error) {
+	f.calls++
+	f.caller, f.child = caller, child
+	return AgentInspection{}, nil
+}
+
+func (f *noExactControl) ListDelegations(_ context.Context, caller string) ([]AgentDelegationSummary, error) {
+	f.calls++
+	f.caller = caller
+	return nil, nil
+}
+
+func (f *noExactControl) InjectAgent(_ context.Context, caller, child, msg string, interrupt bool) (string, error) {
+	f.calls++
+	f.caller, f.child, f.msg, f.interrupt = caller, child, msg, interrupt
+	return "", nil
+}
+
+func (f *noExactControl) StopAgent(_ context.Context, caller, child string) (string, error) {
+	f.calls++
+	f.caller, f.child = caller, child
+	return "", nil
 }
 
 func (f *fakeAgentControl) StopAgent(_ context.Context, caller, child string) (string, error) {
@@ -159,4 +204,68 @@ func TestStopAgentTool_ModelSafeErrorNotGoError(t *testing.T) {
 	require.True(t, resp.IsError)
 	require.Contains(t, resp.Content, "no active turn or pending delegation")
 	require.Equal(t, "parent-1", ctrl.caller)
+}
+
+// TestInjectAgentTool_ExactAddressRouted: a FULL exact address routes to
+// InjectAgentExact verbatim; the legacy InjectAgent is never consulted.
+func TestInjectAgentTool_ExactAddressRouted(t *testing.T) {
+	t.Parallel()
+	ctrl := &fakeAgentControl{answer: "accepted"}
+	resp := runToolTool(t, NewInjectAgentTool(ctrl), agentControlContext("parent-1"),
+		InjectAgentParams{
+			ChildSessionID: "child-1", Message: "8080",
+			ExactRootID: "root-9", ExactNodeID: "node-9",
+			ExactToken: 7, ExactSequence: 1, ExactRouteRevision: 1,
+		})
+	require.False(t, resp.IsError)
+	require.Equal(t, "accepted", resp.Content)
+	require.Equal(t, 1, ctrl.exactCalls)
+	require.Equal(t, AgentExactAddress{RootID: "root-9", NodeID: "node-9", Token: 7, Sequence: 1, RouteRevision: 1}, ctrl.exactAddr)
+	require.Zero(t, ctrl.interrupt, "the exact route is interrupt-independent")
+}
+
+// TestInjectAgentTool_PartialExactAddressRefused: any exact member requires
+// the FULL address; a partial address is refused before any control call.
+func TestInjectAgentTool_PartialExactAddressRefused(t *testing.T) {
+	t.Parallel()
+	drops := map[string]func(*InjectAgentParams){
+		"root":     func(p *InjectAgentParams) { p.ExactRootID = "" },
+		"node":     func(p *InjectAgentParams) { p.ExactNodeID = "" },
+		"token":    func(p *InjectAgentParams) { p.ExactToken = 0 },
+		"sequence": func(p *InjectAgentParams) { p.ExactSequence = 0 },
+		"revision": func(p *InjectAgentParams) { p.ExactRouteRevision = 0 },
+		"negative": func(p *InjectAgentParams) { p.ExactSequence = -1 },
+	}
+	for name, drop := range drops {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := &fakeAgentControl{}
+			params := InjectAgentParams{
+				ChildSessionID: "child-1", Message: "8080",
+				ExactRootID: "root-9", ExactNodeID: "node-9",
+				ExactToken: 7, ExactSequence: 1, ExactRouteRevision: 1,
+			}
+			drop(&params)
+			resp := runToolTool(t, NewInjectAgentTool(ctrl), agentControlContext("parent-1"), params)
+			require.True(t, resp.IsError)
+			require.Contains(t, resp.Content, "all required together")
+			require.Zero(t, ctrl.calls)
+		})
+	}
+}
+
+// TestInjectAgentTool_ExactAddressCapabilityAbsentRefused: an exact call
+// against a control WITHOUT the exact capability fails closed.
+func TestInjectAgentTool_ExactAddressCapabilityAbsentRefused(t *testing.T) {
+	t.Parallel()
+	ctrl := &noExactControl{}
+	resp := runToolTool(t, NewInjectAgentTool(ctrl), agentControlContext("parent-1"),
+		InjectAgentParams{
+			ChildSessionID: "child-1", Message: "8080",
+			ExactRootID: "root-9", ExactNodeID: "node-9",
+			ExactToken: 7, ExactSequence: 1, ExactRouteRevision: 1,
+		})
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "exact question address is not available")
+	require.Zero(t, ctrl.calls)
 }

@@ -38,6 +38,27 @@ type AgentControl interface {
 	StopAgent(ctx context.Context, callerSessionID, childSessionID string) (string, error)
 }
 
+// AgentExactAddress is the OPTIONAL exact question address inject_agent may
+// carry (opt-in ExactModelAnswer): one held batch question addressed by its
+// full published identity instead of by child session only.
+type AgentExactAddress struct {
+	RootID        string `json:"root_id"`
+	NodeID        string `json:"node_id"`
+	Token         int64  `json:"token"`
+	Sequence      int64  `json:"sequence"`
+	RouteRevision int64  `json:"route_revision"`
+}
+
+// AgentBatchExactAnswerer is the OPTIONAL exact-answer capability of the
+// coordinator (installed only when the batch ExactModelAnswer opt-in is ON).
+// Tools type-assert it; an exact-addressed call without it is refused.
+type AgentBatchExactAnswerer interface {
+	// InjectAgentExact delivers an answer to ONE held batch question
+	// addressed by the exact address; stale/mismatched/unsupported
+	// addresses are typed errors, never a legacy fallback.
+	InjectAgentExact(ctx context.Context, callerSessionID, childSessionID string, addr AgentExactAddress, text string) (string, error)
+}
+
 // AgentInspection is inspect_agent's JSON output (§4.1).
 type AgentInspection struct {
 	ChildSessionID      string `json:"child_session_id"`
@@ -60,6 +81,13 @@ type AgentHeldQuestion struct {
 	Token    int64  `json:"token"`
 	Depth    int    `json:"depth"`
 	Sequence int64  `json:"sequence"`
+	// RootID is the batch root owning the held node (empty when the fence
+	// could not resolve it).
+	RootID string `json:"root_id,omitempty"`
+	// RouteRevision is the durable route fence; 0/absent when the held
+	// question has no durable route.
+	RouteRevision int64  `json:"route_revision,omitempty"`
+	Question      string `json:"question,omitempty"`
 }
 
 // AgentDelegationSummary is one live delegation in ListDelegations' output.
@@ -211,6 +239,15 @@ type InjectAgentParams struct {
 	ChildSessionID string `json:"child_session_id" description:"Full delegated child session id, including any $$call_ suffix. Take it from the child_question notice or inspect_agent listing."`
 	Message        string `json:"message" description:"The message to deliver into the sub-agent's session."`
 	Interrupt      bool   `json:"interrupt,omitempty" description:"Cancel the sub-agent's current turn and hand it this message immediately instead of waiting for the turn to end. Default false."`
+	// Optional exact question address (opt-in ExactModelAnswer): when ALL
+	// members are given, the answer is delivered to exactly that held
+	// question, never to the child's newest notice and never via the
+	// mailbox.
+	ExactRootID        string `json:"exact_root_id,omitempty" description:"With the other exact_* fields: root id of the batch owning the held question (inspect_agent held_question.root_id)."`
+	ExactNodeID        string `json:"exact_node_id,omitempty" description:"With the other exact_* fields: node id of the held question (inspect_agent held_question.node_id)."`
+	ExactToken         int64  `json:"exact_token,omitempty" description:"With the other exact_* fields: publishing token of the held question (inspect_agent held_question.token)."`
+	ExactSequence      int64  `json:"exact_sequence,omitempty" description:"With the other exact_* fields: published question sequence (inspect_agent held_question.sequence)."`
+	ExactRouteRevision int64  `json:"exact_route_revision,omitempty" description:"With the other exact_* fields: route revision fence (inspect_agent held_question.route_revision)."`
 }
 
 // NewInjectAgentTool builds inject_agent (contract §4.2).
@@ -229,6 +266,28 @@ func NewInjectAgentTool(control AgentControl) fantasy.AgentTool {
 			}
 			if strings.TrimSpace(params.Message) == "" {
 				return fantasy.NewTextErrorResponse("message is required"), nil
+			}
+			// Exact-addressed answer (opt-in ExactModelAnswer): any exact
+			// member requires the FULL address and an exact-capable control.
+			if params.ExactRootID != "" || params.ExactNodeID != "" || params.ExactToken != 0 ||
+				params.ExactSequence != 0 || params.ExactRouteRevision != 0 {
+				if params.ExactRootID == "" || params.ExactNodeID == "" || params.ExactToken <= 0 ||
+					params.ExactSequence <= 0 || params.ExactRouteRevision <= 0 {
+					return fantasy.NewTextErrorResponse("exact_root_id, exact_node_id, exact_token, exact_sequence and exact_route_revision are all required together to address one held question exactly"), nil
+				}
+				exact, ok := control.(AgentBatchExactAnswerer)
+				if !ok {
+					return fantasy.NewTextErrorResponse("the exact question address is not available on this binding; answer through the held-question surface reported by inspect_agent"), nil
+				}
+				text, err := exact.InjectAgentExact(ctx, sessionID, childSessionID, AgentExactAddress{
+					RootID: params.ExactRootID, NodeID: params.ExactNodeID,
+					Token: params.ExactToken, Sequence: params.ExactSequence,
+					RouteRevision: params.ExactRouteRevision,
+				}, params.Message)
+				if err != nil {
+					return fantasy.NewTextErrorResponse(err.Error()), nil
+				}
+				return fantasy.NewTextResponse(text), nil
 			}
 			text, err := control.InjectAgent(ctx, sessionID, childSessionID, params.Message, params.Interrupt)
 			if err != nil {

@@ -424,6 +424,9 @@ func NewCoordinator(
 			return nil, err
 		}
 	}
+	// Exact opt-in (ExactModelAnswer): an exact-capable sink value
+	// carries BOTH capabilities; the coordinator type-asserts the exact
+	// answerer on this same entry (coordinatorExactAnswerSinkFor).
 	if batchCaps.HeldAnswerSink != nil {
 		SetCoordinatorBatchHeldAnswerSink(c, batchCaps.HeldAnswerSink)
 	}
