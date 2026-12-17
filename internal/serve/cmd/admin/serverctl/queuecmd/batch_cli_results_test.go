@@ -11,6 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// batchCLIResult is a byte-identical local copy of the type in
+// cli/batchclitest/batch_cli_test.go.
+type batchCLIResult struct {
+	Output           string
+	Error            string
+	RunIncompleteErr bool
+}
+
 // TestBatchRunResultIncludesEveryLeafOutcome proves the leaf-result mapping:
 // batchLeafResults turns stored nodes plus the per-node output and status maps
 // into leaves that carry each node's state, outcome code, summary, exact

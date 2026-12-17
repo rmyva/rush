@@ -275,8 +275,12 @@ func TestBatchCLIShowQuestionsSectionTextAndJSON(t *testing.T) {
 	tree, err := renderBatchShow(identity, level)
 	require.NoError(t, err)
 
-	// Dormant: no questions, no authenticated operator identity.
-	require.True(t, batchCLIQuestionScope().IsZero(), "no authenticated offline operator: zero scope, no invented credential")
+	// Dormant: no questions this root's routes reached. The local operator
+	// principal ALWAYS builds a scope (a deterministic hash never fails), so
+	// suppression comes from ROUTE MATCHING (ReadLocalRootQuestions returns
+	// nothing for a principal the question never reached), never from a
+	// zero-scope shortcut.
+	require.False(t, batchCLIQuestionScope().IsZero(), "LocalOperatorPrincipal is deterministic and never yields a zero scope")
 	emptyJSON, err := json.Marshal(tree)
 	require.NoError(t, err)
 	require.NotContains(t, string(emptyJSON), "questions", "a root without persisted questions must keep today's bytes")

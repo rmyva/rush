@@ -280,16 +280,15 @@ func renderBatchShow(identity session.BatchCLIIdentity, level session.BatchLevel
 	return tree, nil
 }
 
-// batchCLIQuestionScope builds the local question reader identity from the
-// already-authenticated local workspace operator — the same gate every local
-// command passes. It NEVER reads an identity from a ref, --session or row
-// data. The offline batch CLI holds no authenticated operator credential in
-// its state, so it returns the ZERO scope: the reader then reports no
-// questions and show bytes stay unchanged (dormant wiring). OPEN POINT:
-// when the app grows an offline operator identity, build it here with
-// appbatch.LocalQuestionScopeFromOperator.
+// batchCLIQuestionScope builds the local question reader identity from THE
+// local operator principal (appbatch.LocalOperatorPrincipal: kind human, id
+// = deterministic hash of the OS user's id). It NEVER reads an identity from
+// a ref, --session or row data. The principal grants nothing by itself: the
+// reader lists a question only when its persisted route reached or currently
+// assigns exactly this principal, so roots without such questions keep
+// today's exact bytes.
 func batchCLIQuestionScope() appbatch.LocalQuestionScope {
-	scope, err := appbatch.LocalQuestionScopeFromOperator("")
+	scope, err := appbatch.NewLocalQuestionScopeFromPrincipal(appbatch.LocalOperatorPrincipal())
 	if err != nil {
 		return appbatch.LocalQuestionScope{}
 	}

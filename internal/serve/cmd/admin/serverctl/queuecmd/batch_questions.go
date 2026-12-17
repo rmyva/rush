@@ -1,0 +1,291 @@
+package queuecmd
+
+// batch_questions.go holds the OFFLINE, store-only `batch answer` command
+// (typed fixture composition only; NEVER registered in the default command
+// tree). It saves exactly one answer from a second process and executes
+// nothing: it never drives or claims a model, never starts a provider, and
+// makes no delivery claim. Owner, child and marker depth are read from
+// persisted state (batch_nodes root row, batch_questions row, the persisted
+// canonical question marker's depth field) — never from a flag or a
+// "newest hold" guess. The actor is THE local operator principal
+// (appbatch.LocalOperatorPrincipal), which grants nothing by itself: the
+// store accepts only when the question's persisted route currently assigns
+// exactly that principal.
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/spf13/cobra"
+)
+
+// batchAnswerError is THE single typed refusal type of the offline answer
+// command. Exit codes (never 0/1/6/70, which keep their existing meanings):
+// 2 malformed input (bad ref, missing --stdin, blank/invalid-UTF-8/oversize
+// answer), 3 denied (the local operator is not the current assignee),
+// 4 foreign or unknown question (no existence disclosure), 7 stale or
+// conflict (stale sequence/token/route revision; different bytes after a
+// first answer), 8 unavailable (marker depth not derivable from persisted
+// state, or a store error).
+type batchAnswerError struct {
+	code   int
+	reason string
+	err    error
+}
+
+func (e *batchAnswerError) Error() string {
+	if e.err == nil {
+		return fmt.Sprintf("batch answer: %s", e.reason)
+	}
+	return fmt.Sprintf("batch answer: %s: %s", e.reason, e.err)
+}
+
+func (e *batchAnswerError) Unwrap() error { return e.err }
+
+// ExitCode is honored by the production exit classifier (out.TokensExitCode).
+func (e *batchAnswerError) ExitCode() int { return e.code }
+
+func batchAnswerFail(code int, reason string, err error) error {
+	return &batchAnswerError{code: code, reason: reason, err: err}
+}
+
+func flagValue(cmd *cobra.Command, name string) string { v, _ := cmd.Flags().GetString(name); return v }
+
+func batchAnswerDataDir(cmd *cobra.Command) (string, error) {
+	cwd, err := cmdkit.ResolveCwd(cmd)
+	if err != nil {
+		return "", err
+	}
+	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
+	return config.ResolveDataDirectory(cwd, dataDirFlag)
+}
+
+var batchAnswerCmd = &cobra.Command{
+	Use:   "answer <root-id> <node-id>",
+	Short: "Save one exact answer to a held batch question (offline, store-only)",
+	Args:  cobra.ExactArgs(2),
+}
+
+// NewBatchAnswerCmd returns the batch answer command with its flags
+// registered. It is composed into a command tree ONLY by tests; the default
+// `rush batch` tree stays unchanged.
+func NewBatchAnswerCmd() *cobra.Command {
+	batchAnswerCmd.Flags().String("token", "", "Publishing logical token of the question (exact)")
+	batchAnswerCmd.Flags().String("sequence", "", "Question sequence (exact, positive)")
+	batchAnswerCmd.Flags().String("route-revision", "", "Observed route revision (fence)")
+	batchAnswerCmd.Flags().Bool("stdin", false, "Read the answer bytes from standard input (required)")
+	batchAnswerCmd.Flags().Bool("json", false, "Emit structured JSON")
+	batchAnswerCmd.RunE = batchAnswer
+	return batchAnswerCmd
+}
+
+type batchAnswerReceipt struct {
+	RootID           string `json:"root_id"`
+	NodeID           string `json:"node_id"`
+	Token            string `json:"token"`
+	Sequence         string `json:"sequence"`
+	Accepted         bool   `json:"accepted"`
+	AcceptedAt       int64  `json:"accepted_at"`
+	AcceptedRevision int64  `json:"accepted_revision"`
+	Replayed         bool   `json:"replayed"`
+}
+
+func batchAnswer(cmd *cobra.Command, args []string) error {
+	if stdin, _ := cmd.Flags().GetBool("stdin"); !stdin {
+		// Never read stdin implicitly.
+		return batchAnswerFail(2, "malformed_input", errors.New("--stdin is required"))
+	}
+	rootID, nodeID := args[0], args[1]
+	token, err := resume.ParsePositiveDecimal(flagValue(cmd, "token"))
+	if err != nil {
+		return batchAnswerFail(2, "malformed_input", fmt.Errorf("token: %w", err))
+	}
+	sequence, err := resume.ParsePositiveDecimal(flagValue(cmd, "sequence"))
+	if err != nil {
+		return batchAnswerFail(2, "malformed_input", fmt.Errorf("sequence: %w", err))
+	}
+	revision, err := resume.ParsePositiveDecimal(flagValue(cmd, "route-revision"))
+	if err != nil {
+		return batchAnswerFail(2, "malformed_input", fmt.Errorf("route-revision: %w", err))
+	}
+	// Read at most limit+1 bytes so oversize is detected before any store
+	// call; valid bytes (including a final newline) are preserved untouched.
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, resume.MaxAnswerBytes+1))
+	if err != nil {
+		return batchAnswerFail(2, "malformed_input", err)
+	}
+	text := string(raw)
+	if err := resume.ValidateAnswerText(text); err != nil {
+		return batchAnswerFail(2, "malformed_input", err)
+	}
+	ref := resume.QuestionRef{RootID: rootID, NodeID: nodeID, Token: token, Sequence: sequence}
+
+	dir, err := batchAnswerDataDir(cmd)
+	if err != nil {
+		return batchAnswerFail(8, "unavailable", err)
+	}
+	conn, err := db.Connect(cmd.Context(), dir)
+	if err != nil {
+		return batchAnswerFail(8, "unavailable", err)
+	}
+	defer func() { _ = db.ReleaseConn(conn) }()
+	store := session.NewBatchStore(conn)
+
+	owner, err := batchAnswerRootOwner(cmd.Context(), conn, rootID)
+	if err != nil {
+		return err
+	}
+	child, err := batchAnswerChildSession(cmd.Context(), conn, ref)
+	if err != nil {
+		return err
+	}
+	depth, err := batchAnswerMarkerDepth(cmd.Context(), conn, owner, ref, child)
+	if err != nil {
+		return err
+	}
+	principal := appbatch.LocalOperatorPrincipal()
+	receipt, err := store.BatchAcceptChildAnswerExact(cmd.Context(), owner, sessionbatch.BatchAcceptAnswerInput{
+		Ref: ref, ChildSessionID: child, ActorSessionID: principal.ID, ActorKind: principal.Kind,
+		Text: text, RouteRevision: revision, Depth: depth, AcceptedAt: time.Now().Unix(),
+	})
+	if err != nil {
+		return classifyBatchAnswerError(err)
+	}
+	out := batchAnswerReceipt{
+		RootID: ref.RootID, NodeID: ref.NodeID,
+		Token: flagValue(cmd, "token"), Sequence: flagValue(cmd, "sequence"),
+		Accepted: true, AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision, Replayed: receipt.Replayed,
+	}
+	if j, _ := cmd.Flags().GetBool("json"); j {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "accepted node=%s sequence=%s token=%s accepted_at=%d accepted_revision=%d replayed=%t\n",
+		out.NodeID, out.Sequence, out.Token, out.AcceptedAt, out.AcceptedRevision, out.Replayed)
+	return err
+}
+
+// classifyBatchAnswerError maps store outcomes onto the typed refusal codes.
+func classifyBatchAnswerError(err error) error {
+	switch {
+	case errors.Is(err, resume.ErrUnknownQuestion):
+		return batchAnswerFail(4, "unknown_question", err)
+	case errors.Is(err, resume.ErrNotOriginalActor),
+		errors.Is(err, resume.ErrRouteNotReached),
+		errors.Is(err, resume.ErrRouteUnauthorized):
+		return batchAnswerFail(3, "denied", err)
+	case errors.Is(err, resume.ErrValidation):
+		return batchAnswerFail(2, "malformed_input", err)
+	case errors.Is(err, resume.ErrRouteStale),
+		errors.Is(err, resume.ErrConflict),
+		errors.Is(err, resume.ErrNotWaiting),
+		errors.Is(err, sessionbatch.ErrBatchChildAnswerStaleQuestion):
+		return batchAnswerFail(7, "conflict", err)
+	default:
+		return batchAnswerFail(8, "unavailable", err)
+	}
+}
+
+// batchAnswerRootOwner resolves the exact root row's owner session. A
+// missing root is a foreign/unknown refusal without disclosure of anything
+// else.
+func batchAnswerRootOwner(ctx context.Context, conn *sql.DB, rootID string) (string, error) {
+	var owner string
+	err := conn.QueryRowContext(ctx,
+		`SELECT owner_session_id FROM batch_nodes WHERE node_id = ? AND root_id = ?`, rootID, rootID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", batchAnswerFail(4, "unknown_question", errors.New("unknown batch root"))
+	}
+	if err != nil {
+		return "", batchAnswerFail(8, "unavailable", err)
+	}
+	return owner, nil
+}
+
+func batchAnswerChildSession(ctx context.Context, conn *sql.DB, ref resume.QuestionRef) (string, error) {
+	question, err := db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		// Same typed stale-vs-unknown split the store applies: another
+		// sequence/token of this node's question is stale (7), anything
+		// else is unknown (4) without disclosing existence.
+		var one int
+		serr := conn.QueryRowContext(ctx,
+			`SELECT 1 FROM batch_questions WHERE root_id=? AND node_id=? LIMIT 1`,
+			ref.RootID, ref.NodeID).Scan(&one)
+		if serr == nil {
+			return "", batchAnswerFail(7, "conflict", sessionbatch.ErrBatchChildAnswerStaleQuestion)
+		}
+		return "", batchAnswerFail(4, "unknown_question", resume.ErrUnknownQuestion)
+	}
+	if err != nil {
+		return "", batchAnswerFail(8, "unavailable", err)
+	}
+	return question.ChildSessionID, nil
+}
+
+// batchAnswerMarkerDepth derives the marker depth from the PERSISTED
+// canonical question marker in session_notices (never a flag, never a
+// "newest hold" guess). No persisted marker, an unparseable depth, or
+// inconsistent depths across rows are a typed refusal: unavailable.
+func batchAnswerMarkerDepth(ctx context.Context, conn *sql.DB, owner string, ref resume.QuestionRef, child string) (int64, error) {
+	prefix := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d ", ref.NodeID, ref.Token, ref.Sequence)
+	rows, err := conn.QueryContext(ctx,
+		`SELECT text FROM session_notices WHERE kind = ? AND owner = ? AND substr(text, 1, ?) = ?`,
+		sessionnotice.NoticeKindChildQuestion, owner, len(prefix), prefix)
+	if err != nil {
+		return 0, batchAnswerFail(8, "unavailable", err)
+	}
+	defer rows.Close()
+	depth := int64(0)
+	matches := 0
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return 0, batchAnswerFail(8, "unavailable", err)
+		}
+		header, _, _ := strings.Cut(text, "]\n")
+		var rowDepth int64
+		var rowChild string
+		sawDepth := false
+		for _, field := range strings.Fields(strings.TrimPrefix(header, "[batch-question ")) {
+			if value, ok := strings.CutPrefix(field, "depth="); ok {
+				sawDepth = true
+				rowDepth, _ = resume.ParsePositiveDecimal(value)
+			}
+			if value, ok := strings.CutPrefix(field, "child="); ok {
+				rowChild = value
+			}
+		}
+		if !sawDepth || rowDepth <= 0 || rowChild != child {
+			return 0, batchAnswerFail(8, "unavailable", errors.New("question marker depth not derivable from persisted state"))
+		}
+		if matches > 0 && rowDepth != depth {
+			return 0, batchAnswerFail(8, "unavailable", errors.New("question marker depth not derivable from persisted state"))
+		}
+		depth = rowDepth
+		matches++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, batchAnswerFail(8, "unavailable", err)
+	}
+	if matches == 0 {
+		return 0, batchAnswerFail(8, "unavailable", errors.New("no persisted question marker"))
+	}
+	return depth, nil
+}

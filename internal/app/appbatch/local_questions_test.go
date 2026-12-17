@@ -8,6 +8,7 @@ package appbatch
 import (
 	"context"
 	"database/sql"
+	"os/user"
 	"reflect"
 	"strings"
 	"testing"
@@ -323,4 +324,32 @@ func TestLocalInboxDBErrorIsError(t *testing.T) {
 func readInbox(ctx context.Context, conn *sql.DB, scope LocalQuestionScope, root string) ([]LocalQuestion, error) {
 	qs, _, err := ReadLocalRootQuestions(ctx, conn, scope, root, 16)
 	return qs, err
+}
+
+// TestLocalOperatorPrincipalDeterministic proves the ONE local operator
+// principal builder: kind human, a stable nonempty hashed id (never the raw
+// OS user id), identical across repeated calls.
+func TestLocalOperatorPrincipalDeterministic(t *testing.T) {
+	p1 := LocalOperatorPrincipal()
+	p2 := LocalOperatorPrincipal()
+	require.Equal(t, p1, p2, "the local operator principal must be deterministic across calls")
+	require.Equal(t, "human", p1.Kind)
+	require.NotEmpty(t, p1.ID)
+	require.Len(t, p1.ID, 32, "the id is a truncated SHA-256 hex hash")
+	require.NotContains(t, p1.ID, string(osUserRawID(t)), "the raw OS user id must never be the principal id")
+	scope, err := NewLocalQuestionScopeFromPrincipal(p1)
+	require.NoError(t, err)
+	require.Equal(t, p1, scope.Principal())
+}
+
+// osUserRawID returns the raw OS user id the principal builder hashes (test
+// mirror of the builder's raw input selection).
+func osUserRawID(t *testing.T) string {
+	t.Helper()
+	u, err := user.Current()
+	require.NoError(t, err)
+	if u.Uid != "" {
+		return u.Uid
+	}
+	return u.Username
 }

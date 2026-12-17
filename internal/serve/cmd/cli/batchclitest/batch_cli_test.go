@@ -10,6 +10,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -504,3 +507,230 @@ func TestCLIOfflineRoundTrip(t *testing.T) {
 }
 
 var _ io.Reader = (*bytes.Buffer)(nil)
+
+// ---- CLIOfflineRoundTrip/CLI/answer: the offline, store-only `batch answer`
+// command through REAL subprocesses on the true cli.Execute exit path
+// (batchCLIAnswerExecEnv). Seeding is direct: the question route principal is
+// THE local operator human (appbatch.LocalOperatorPrincipal), the canonical
+// child_question marker is inserted armed, and a first process holds the
+// store open while a second, provider-less process answers.
+
+type batchAnswerFixture struct {
+	fixture batchCLIAcceptanceFixture
+	node    string
+	marker  string
+}
+
+// seedBatchAnswerQuestion seeds one persisted waiting question on the
+// acceptance fixture, routed to principal, plus its armed canonical marker
+// (depth 1, child = the owner session). Assistant message + resume attempt
+// rows satisfy the P-column FKs exactly as TestCLIOfflineRoundTrip does.
+func seedBatchAnswerQuestion(t *testing.T, f batchCLIAcceptanceFixture, node string, token int64, principal resume.RoutePrincipal) string {
+	t.Helper()
+	ctx := context.Background()
+	queries := db.New(f.conn)
+	_, err := queries.CreateMessage(ctx, db.CreateMessageParams{
+		ID: "seed-assistant-" + node, SessionID: "batch-cli-owner", Role: "assistant",
+		Parts: `[{"type":"tool_call","data":{"id":"seed-call-` + node + `","name":"question","input":"{}","provider_executed":false,"finished":true}}]`,
+	})
+	require.NoError(t, err, "seed assistant message for "+node)
+	require.NoError(t, queries.UpsertBatchResumeAttempt(ctx, db.UpsertBatchResumeAttemptParams{
+		RootID: f.root, NodeID: node, OwnerSessionID: "batch-cli-owner",
+		LogicalToken: token, AttemptOrdinal: 1, BoundChildSessionID: "batch-cli-owner",
+		LastQuestionSeq: 0, CreatedAt: 100,
+	}), "seed resume attempt "+node)
+	_, err = queries.InsertBatchQuestion(ctx, db.InsertBatchQuestionParams{
+		RootID: f.root, NodeID: node, OwnerSessionID: "batch-cli-owner",
+		LogicalToken: token, QuestionSeq: 1, ChildSessionID: "batch-cli-owner", ParentKey: "",
+		AssistantMessageID: "seed-assistant-" + node, ToolCallID: "seed-call-" + node, CallPosition: 1,
+		QuestionText: "Proceed with deploy?", OptionsJson: `["yes","no"]`,
+		RouteRevision: 1, Phase: resume.PhaseWaiting, CreatedAt: 100,
+		ExpiresAt: sql.NullInt64{Int64: time.Now().Add(time.Hour).Unix(), Valid: true}, TimeFloor: 100,
+		EndpointKind: resume.EndpointInvokingProcess, EndpointID: principal.ID,
+	})
+	require.NoError(t, err, "seed question "+node)
+	_, err = queries.InsertBatchQuestionRoute(ctx, db.InsertBatchQuestionRouteParams{
+		RootID: f.root, NodeID: node, LogicalToken: token, QuestionSeq: 1, RouteRevision: 1,
+		PrincipalKind: principal.Kind, PrincipalID: principal.ID, RouteReason: "initial",
+		AssigneeKind: principal.Kind, AssigneeID: principal.ID,
+		EndpointKind: resume.EndpointInvokingProcess, EndpointID: principal.ID,
+		ReachedHopsJson: `[{"kind":"` + principal.Kind + `","id":"` + principal.ID + `","endpoint_kind":"invoking_process"}]`,
+		AssignedAt:      100, GraceDeadline: 100 + resume.RouteGraceSeconds, TimeFloor: 100,
+	})
+	require.NoError(t, err, "seed question route "+node)
+	// The live fence fences the answer against the NODE's current token;
+	// align it with the publishing token (a P-reserved node carries 0).
+	_, err = f.conn.ExecContext(ctx, `UPDATE batch_nodes SET token=? WHERE node_id=?`, token, node)
+	require.NoError(t, err, "align node token for "+node)
+	// The live fence also requires the node's LATEST park image to be the
+	// held question (token/sequence match, phase waiting).
+	_, err = f.conn.ExecContext(ctx, `INSERT INTO batch_park_images (root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase, question_token, charged, quiesced, projection_sequence, created_at)
+		VALUES (?, ?, 'batch-cli-owner', ?, 1, 'park_acknowledged', 'waiting_for_answer', ?, 0, 0, 1, 100)`, f.root, node, token, token)
+	require.NoError(t, err, "seed held park image for "+node)
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=batch-cli-owner]\nSUB-AGENT QUESTION: Proceed with deploy?\nAnswer with inject_agent ...", node, token)
+	_, err = f.conn.ExecContext(ctx, `INSERT INTO session_notices (owner, kind, text, wake, delivery, job_tool_call_id, created_at, updated_at)
+		VALUES ('batch-cli-owner', 'child_question', ?, 1, 'pending', NULL, 100, 100)`, marker)
+	require.NoError(t, err, "seed armed question marker for "+node)
+	return marker
+}
+
+type batchAnswerRun struct {
+	code   int
+	stdout string
+	stderr string
+}
+
+// runBatchAnswerProcessEnv runs the answer command in a real subprocess on
+// the production exit path. globalConfigDir "" uses an unlocked temp global
+// config; non-empty points RUSH_GLOBAL_CONFIG at it (a test may pre-write a
+// locked rush.json there). stdinData goes to the child's stdin verbatim;
+// stdinFile, when non-nil, is passed as the child's OS stdin handle (its
+// shared file offset survives the child, which is how the bounded-read
+// assertion works).
+func runBatchAnswerProcessEnv(t *testing.T, dir, stdinData string, stdinFile *os.File, globalConfigDir string, args ...string) batchAnswerRun {
+	t.Helper()
+	workspace := batchCLIWorkspace(dir)
+	// The provider-less workspace directory must exist: the CLI resolves
+	// --cwd (and the answer command's data dir through it).
+	require.NoError(t, os.MkdirAll(workspace, 0o700))
+	encoded, err := json.Marshal(append([]string{"--data-dir", dir, "--cwd", workspace}, args...))
+	require.NoError(t, err)
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := platform.Command(ctx, exe, "-test.run=^TestBatchCLIAnswerProductionExec$")
+	// The password gate (settingsPasswordPreRun -> config.CheckPasswordAgainstDisk)
+	// reads the GLOBAL DATA slot (RUSH_GLOBAL_DATA/rush.json), so a locked
+	// fixture dir is pinned there as well as in the config slot.
+	if globalConfigDir == "" {
+		globalConfigDir = t.TempDir()
+	}
+	cmd.Env = append(os.Environ(),
+		batchCLIAnswerExecEnv+"=1", "R14_BATCH_CLI_ARGS="+string(encoded),
+		"RUSH_GLOBAL_DATA="+globalConfigDir, "RUSH_GLOBAL_CONFIG="+globalConfigDir)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if stdinFile != nil {
+		cmd.Stdin = stdinFile
+	} else {
+		cmd.Stdin = strings.NewReader(stdinData)
+	}
+	runErr := cmd.Run()
+	code := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		require.True(t, errors.As(runErr, &exitErr), "subprocess failed to start: %v stderr: %s", runErr, stderr.String())
+		code = exitErr.ExitCode()
+	}
+	return batchAnswerRun{code: code, stdout: stdout.String(), stderr: stderr.String()}
+}
+
+func runBatchAnswerProcess(t *testing.T, dir, stdinData string, args ...string) batchAnswerRun {
+	return runBatchAnswerProcessEnv(t, dir, stdinData, nil, "", args...)
+}
+
+// runBatchAnswerProcessLockedAt runs the answer subprocess with the global
+// config pinned to the directory CONTAINING lockPath (a test-written locked
+// rush.json).
+func runBatchAnswerProcessLockedAt(t *testing.T, dir, stdinData, lockPath string, args ...string) batchAnswerRun {
+	return runBatchAnswerProcessEnv(t, dir, stdinData, nil, filepath.Dir(lockPath), args...)
+}
+
+func batchAnswerArgs(root, node string, token int64) []string {
+	return []string{
+		"batch", "answer", root, node,
+		"--token", strconv.FormatInt(token, 10), "--sequence", "1",
+		"--route-revision", "1", "--stdin",
+	}
+}
+
+func batchAnswerSeeded(t *testing.T) batchAnswerFixture {
+	t.Helper()
+	af := seedBatchCLIAcceptance(t)
+	operator := appbatch.LocalOperatorPrincipal()
+	require.Equal(t, "human", operator.Kind)
+	node := af.root + ".1"
+	marker := seedBatchAnswerQuestion(t, af, node, 1, operator)
+	return batchAnswerFixture{fixture: af, node: node, marker: marker}
+}
+
+func countQuery(t *testing.T, conn *sql.DB, query string, args ...any) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, conn.QueryRowContext(context.Background(), query, args...).Scan(&n), query)
+	return n
+}
+
+// TestCLIOfflineRoundTripSubAnswer is the CLIOfflineRoundTrip/CLI/answer
+// acceptance: a first process holds the store; a second process with NO
+// provider config (workspace has no rush.json) and NO password answers on
+// the true exit path. Exactly one immutable answer row + one event; only
+// this question's marker disarmed; zero child messages, zero claims, zero
+// new hosts, no provider/tool start, no settings change.
+func TestCLIOfflineRoundTripSubAnswer(t *testing.T) {
+	f := batchAnswerSeeded(t)
+	ctx := context.Background()
+
+	beforeShow := runBatchCLIProcess(t, f.fixture, []string{"batch", "show", "--json", f.fixture.root})
+	require.Empty(t, beforeShow.Error, beforeShow.Output)
+	require.Contains(t, beforeShow.Output, `"questions":[`, "the local operator must see its question in show --json before answering")
+	require.Contains(t, beforeShow.Output, `"actionable":true`)
+	require.Contains(t, beforeShow.Output, "Proceed with deploy?")
+
+	messagesBefore := countQuery(t, f.fixture.conn, `SELECT count(*) FROM messages`)
+	sessionsBefore := countQuery(t, f.fixture.conn, `SELECT count(*) FROM sessions`)
+	hostsBefore := countQuery(t, f.fixture.conn, `SELECT count(*) FROM async_hosts`)
+
+	run := runBatchAnswerProcess(t, f.fixture.dir, "yes\n", batchAnswerArgs(f.fixture.root, f.node, 1)...)
+	require.Equal(t, 0, run.code, "stdout: %s stderr: %s", run.stdout, run.stderr)
+	require.Contains(t, run.stdout, "accepted node="+f.node)
+	require.Contains(t, run.stdout, "replayed=false")
+	require.NotContains(t, run.stdout, "delivered", "an offline receipt makes NO delivery claim")
+
+	require.Equal(t, int64(1), countQuery(t, f.fixture.conn, `SELECT count(*) FROM batch_answers WHERE root_id=?`, f.fixture.root), "exactly one immutable answer row")
+	var text, actorKind string
+	var actorID string
+	require.NoError(t, f.fixture.conn.QueryRowContext(ctx,
+		`SELECT answer_text, actor_kind, actor_session_id FROM batch_answers WHERE root_id=?`, f.fixture.root).Scan(&text, &actorKind, &actorID))
+	require.Equal(t, "yes\n", text, "the answer bytes are preserved untouched")
+	require.Equal(t, "human", actorKind)
+	require.Equal(t, appbatch.LocalOperatorPrincipal().ID, actorID)
+	require.Equal(t, int64(1), countQuery(t, f.fixture.conn, `SELECT count(*) FROM batch_resume_events WHERE root_id=? AND kind='answer_accepted'`, f.fixture.root), "exactly one answer event")
+	var phase string
+	require.NoError(t, f.fixture.conn.QueryRowContext(ctx,
+		`SELECT phase FROM batch_questions WHERE root_id=? AND node_id=?`, f.fixture.root, f.node).Scan(&phase))
+	require.Equal(t, resume.PhaseAnswered, phase)
+	require.Equal(t, int64(1), countQuery(t, f.fixture.conn,
+		`SELECT count(*) FROM session_notices WHERE kind='child_question' AND delivery='void' AND wake=0 AND substr(text,1,?)=?`,
+		len(f.marker), f.marker), "exactly this question's marker is disarmed")
+	require.Equal(t, int64(0), countQuery(t, f.fixture.conn,
+		`SELECT count(*) FROM session_notices WHERE kind='child_question' AND delivery IN ('pending','done') AND wake=1`), "no armed marker survives")
+	require.Equal(t, messagesBefore, countQuery(t, f.fixture.conn, `SELECT count(*) FROM messages`), "zero child messages written")
+	require.Equal(t, sessionsBefore, countQuery(t, f.fixture.conn, `SELECT count(*) FROM sessions`), "no session/provider process started")
+	require.Equal(t, hostsBefore, countQuery(t, f.fixture.conn, `SELECT count(*) FROM async_hosts`), "zero new hosts")
+	assertNoBatchControlWrites(t, f.fixture)
+
+	afterShow := runBatchCLIProcess(t, f.fixture, []string{"batch", "show", "--json", f.fixture.root})
+	require.Empty(t, afterShow.Error, afterShow.Output)
+	require.Contains(t, afterShow.Output, `"read_only":true`, "an answered question stays visible but read-only")
+	require.NotContains(t, afterShow.Output, `"actionable":true`)
+}
+
+// TestCLIOfflineAnswerShowPositivePath is the show POSITIVE path subprocess
+// test: the operator (the real local operator principal, computed fresh in
+// the child process) reads its own question in both shapes, while a second
+// question routed to ANOTHER principal is never disclosed.
+func TestCLIOfflineAnswerShowPositivePath(t *testing.T) {
+	f := batchAnswerSeeded(t)
+	// A second question routed to a different human: the operator's show
+	// must not print it.
+	seedBatchAnswerQuestion(t, f.fixture, f.fixture.root+".2", 2, resume.RoutePrincipal{Kind: "human", ID: "someone-else"})
+	text := runBatchCLIProcess(t, f.fixture, []string{"batch", "show", f.fixture.root})
+	require.Empty(t, text.Error, text.Output)
+	require.Contains(t, text.Output, "questions:")
+	require.Contains(t, text.Output, "status=actionable")
+	require.Contains(t, text.Output, "Proceed with deploy?")
+	require.NotContains(t, text.Output, "someone-else")
+	require.NotContains(t, text.Output, "status=read_only", "a foreign principal's question is not disclosed")
+}

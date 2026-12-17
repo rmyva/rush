@@ -2,9 +2,12 @@ package appbatch
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os/user"
 	"strconv"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -54,6 +57,30 @@ func LocalQuestionScopeFromOperator(operatorID string) (LocalQuestionScope, erro
 		return LocalQuestionScope{}, nil
 	}
 	return NewLocalQuestionScope("human", operatorID)
+}
+
+// LocalOperatorPrincipal builds THE local operator actor principal: kind
+// "human", id = a deterministic SHA-256 hash of the OS user's id (stable
+// across processes and runs; never a path, never stored or printed raw).
+// It grants nothing by itself: a question is readable or answerable only
+// when its persisted route reached or currently assigns exactly this
+// principal.
+func LocalOperatorPrincipal() resume.RoutePrincipal {
+	raw := ""
+	if u, err := user.Current(); err == nil {
+		raw = u.Uid
+		if raw == "" {
+			raw = u.Username
+		}
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return resume.RoutePrincipal{Kind: "human", ID: hex.EncodeToString(sum[:16])}
+}
+
+// NewLocalQuestionScopeFromPrincipal wraps an explicit route principal as a
+// local question scope (same validation as NewLocalQuestionScope).
+func NewLocalQuestionScopeFromPrincipal(p resume.RoutePrincipal) (LocalQuestionScope, error) {
+	return NewLocalQuestionScope(p.Kind, p.ID)
 }
 
 // LocalQuestion is the whitelisted projection of one persisted question.
