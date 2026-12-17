@@ -59,6 +59,23 @@ func LocalQuestionScopeFromOperator(operatorID string) (LocalQuestionScope, erro
 	return NewLocalQuestionScope("human", operatorID)
 }
 
+// localOSUserID is the seam for the OS user lookup: it returns the raw user
+// id (uid, or the username fallback when the uid is empty) and ok=false when
+// the lookup fails or both fields are empty.
+var localOSUserID = func() (string, bool) {
+	u, err := user.Current()
+	if err != nil {
+		return "", false
+	}
+	if u.Uid != "" {
+		return u.Uid, true
+	}
+	if u.Username != "" {
+		return u.Username, true
+	}
+	return "", false
+}
+
 // LocalOperatorPrincipal builds THE local operator actor principal: kind
 // "human", id = a deterministic SHA-256 hash of the OS user's id (stable
 // across processes and runs; never a path, never stored or printed raw).
@@ -66,15 +83,22 @@ func LocalQuestionScopeFromOperator(operatorID string) (LocalQuestionScope, erro
 // when its persisted route reached or currently assigns exactly this
 // principal.
 func LocalOperatorPrincipal() resume.RoutePrincipal {
-	raw := ""
-	if u, err := user.Current(); err == nil {
-		raw = u.Uid
-		if raw == "" {
-			raw = u.Username
-		}
-	}
+	raw, _ := localOSUserID()
 	sum := sha256.Sum256([]byte(raw))
 	return resume.RoutePrincipal{Kind: "human", ID: hex.EncodeToString(sum[:16])}
+}
+
+// LocalOperatorPrincipalChecked is LocalOperatorPrincipal with the failure
+// made explicit: when the OS user lookup fails or yields no id, it refuses
+// with an error instead of returning a principal derived from the empty
+// string (which would look like a valid credential for every such process).
+func LocalOperatorPrincipalChecked() (resume.RoutePrincipal, error) {
+	raw, ok := localOSUserID()
+	if !ok || raw == "" {
+		return resume.RoutePrincipal{}, fmt.Errorf("appbatch: local operator identity unavailable")
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return resume.RoutePrincipal{Kind: "human", ID: hex.EncodeToString(sum[:16])}, nil
 }
 
 // NewLocalQuestionScopeFromPrincipal wraps an explicit route principal as a

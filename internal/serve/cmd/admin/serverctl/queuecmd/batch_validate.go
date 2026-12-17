@@ -1,6 +1,7 @@
 package queuecmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,27 @@ rush batch validate jobs.ktav --json
 rush batch validate - < spec.json`,
 }
 
+// NewBatchValidateCmdWithQuestions composes the fixture `validate` command
+// used ONLY by tests: a fresh command reusing the production batchValidate
+// with the fixture-only --questions flag registered. The default tree stays
+// unchanged; validate opens no DB/App/store on any path.
+func NewBatchValidateCmdWithQuestions(result *batchQuestionsFixtureResult) *cobra.Command {
+	cmd := &cobra.Command{
+		Use: "validate [FILE|-]", Short: "Check a batch spec structure offline without running it (fixture)",
+		Args: cobra.MaximumNArgs(1), SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if result != nil {
+				cmd.SetContext(context.WithValue(cmd.Context(), batchQuestionsFixtureKey{}, result))
+			}
+			return batchValidate(cmd, args)
+		},
+	}
+	cmd.Flags().StringP("spec", "f", "-", "BatchSpec JSON or Ktav file (default stdin)")
+	cmd.Flags().Bool("json", false, "Emit structured JSON")
+	cmd.Flags().String("questions", "", "Questions profile; only the value durable is accepted")
+	return cmd
+}
+
 // batchValidateDiagnostic is the typed offline validation report.
 type batchValidateDiagnostic struct {
 	Valid   bool   `json:"valid"`
@@ -66,10 +88,28 @@ func batchValidate(cmd *cobra.Command, args []string) error {
 		return renderBatchValidateDiagnostic(cmd, err)
 	}
 	spec, err := agent.ParseBatchExternalSpecJSONWithLogic(raw)
-	if err == nil {
-		err = validateBatchSpecLogic(spec)
+	if err != nil {
+		return renderBatchValidateDiagnostic(cmd, err)
 	}
-	return renderBatchValidateDiagnostic(cmd, err)
+	// Fixture-only questions-profile resolution (same contract as batchRun):
+	// the declaration is read only after the strict parser accepted the
+	// document; refusals are the typed exit-2 error, and a durable request
+	// is recorded ONLY in the fixture's result struct. Success rendering is
+	// unchanged and no DB/App/store is ever opened.
+	decl, err := batchSpecResumableFromRaw(raw)
+	if err != nil {
+		return renderBatchValidateDiagnostic(cmd, err)
+	}
+	durable, err := resolveBatchQuestionsProfile(cmd, decl)
+	if err != nil {
+		return err
+	}
+	if durable {
+		if fixture, ok := cmd.Context().Value(batchQuestionsFixtureKey{}).(*batchQuestionsFixtureResult); ok && fixture != nil {
+			fixture.DurableRequested = true
+		}
+	}
+	return renderBatchValidateDiagnostic(cmd, validateBatchSpecLogic(spec))
 }
 
 func renderBatchValidateDiagnostic(cmd *cobra.Command, err error) error {

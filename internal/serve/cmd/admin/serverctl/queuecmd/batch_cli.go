@@ -141,9 +141,23 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 	if detach {
 		return errors.New("--detach is unsupported: no durable external host is available")
 	}
-	spec, depth, err := parseBatchSpecWithDepth(cmd)
+	spec, depth, decl, err := parseBatchSpecWithDepthAndResumable(cmd)
 	if err != nil {
 		return err
+	}
+	// Fixture-only questions-profile resolution: refusals happen BEFORE any
+	// App or store is opened; a durable request is recorded ONLY in the
+	// fixture's result struct (absent without the fixture context) and never
+	// changes submission, routing or execution. The default tree registers no
+	// --questions flag, so resolveBatchQuestionsProfile is a no-op there.
+	durable, err := resolveBatchQuestionsProfile(cmd, decl)
+	if err != nil {
+		return err
+	}
+	if durable {
+		if fixture, ok := cmd.Context().Value(batchQuestionsFixtureKey{}).(*batchQuestionsFixtureResult); ok && fixture != nil {
+			fixture.DurableRequested = true
+		}
 	}
 	a, err := batchApp(cmd, false)
 	if err != nil {
@@ -258,6 +272,10 @@ type (
 	}
 )
 
+// batchShowPrincipalChecked is the test seam for the local operator identity
+// lookup; production always uses appbatch.LocalOperatorPrincipalChecked.
+var batchShowPrincipalChecked = appbatch.LocalOperatorPrincipalChecked
+
 func findBatchCLIIdentity(ctx context.Context, store *session.BatchStore, target string) (session.BatchCLIIdentity, string, error) {
 	identity, nodeID, err := store.BatchCLIFind(ctx, target)
 	if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such table") {
@@ -288,7 +306,11 @@ func renderBatchShow(identity session.BatchCLIIdentity, level session.BatchLevel
 // assigns exactly this principal, so roots without such questions keep
 // today's exact bytes.
 func batchCLIQuestionScope() appbatch.LocalQuestionScope {
-	scope, err := appbatch.NewLocalQuestionScopeFromPrincipal(appbatch.LocalOperatorPrincipal())
+	principal, err := batchShowPrincipalChecked()
+	if err != nil {
+		return appbatch.LocalQuestionScope{}
+	}
+	scope, err := appbatch.NewLocalQuestionScopeFromPrincipal(principal)
 	if err != nil {
 		return appbatch.LocalQuestionScope{}
 	}
@@ -370,13 +392,26 @@ func batchShow(cmd *cobra.Command, args []string) error {
 type batchCLIAppContextKey struct{}
 
 func batchAdd(cmd *cobra.Command, args []string) error {
+	// The Add fragment wrapper is dropped by the parser (its items become the
+	// fragment), so a root-level resumable declaration on the wrapper would
+	// silently vanish. Refuse any wrapper declaration (true OR false) BEFORE
+	// dropping it: decode and strict-parse ONCE (the walker already refuses
+	// nested or malformed spellings) and then read the root declaration. The
+	// parsed spec is reused below — the stdin reader is consumed.
+	raw, err := decodeBatchSpecRaw(cmd)
+	if err != nil {
+		return err
+	}
+	spec, _, decl, err := parseBatchSpecRawParsed(raw)
+	if err != nil {
+		return err
+	}
+	if decl != resumableAbsent {
+		return &batchQuestionsError{reason: "invalid_spec: invalid resumable placement"}
+	}
 	if owner, ok := cmd.Context().Value(batchCLIAppContextKey{}).(*app.App); ok && owner != nil {
 		if !owner.BatchOwnerRuntime() {
 			return errors.New("batch add is owner-process-only; use 'rush batch stop' from another process")
-		}
-		spec, err := parseBatchSpec(cmd)
-		if err != nil {
-			return err
 		}
 		if spec.Batch == nil {
 			return errors.New("batch add spec must contain batch items")
@@ -403,6 +438,38 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 		}
 	}
 	return errors.New("batch add is owner-process-only; use 'rush batch stop' for cross-process control")
+}
+
+// batchQuestionsFixtureKey carries the fixture's result struct into the
+// shared RunE implementations. Only the fixture command constructors below
+// set it; the default NewBatchCmd tree never does.
+type batchQuestionsFixtureKey struct{}
+
+// batchQuestionsFixtureResult records the resolved durable-questions request
+// for tests. Nothing in production writes or reads it.
+type batchQuestionsFixtureResult struct {
+	DurableRequested bool
+}
+
+// NewBatchRunCmdWithQuestions composes the fixture `run` command used ONLY
+// by tests: a fresh command that reuses the production batchRun with the
+// fixture-only --questions flag registered. The DEFAULT NewBatchCmd tree is
+// untouched: batchRun reads the flag by lookup, and commands without it
+// resolve nothing.
+func NewBatchRunCmdWithQuestions(result *batchQuestionsFixtureResult) *cobra.Command {
+	cmd := &cobra.Command{
+		Use: "run", Short: "Run a batch spec in this process and wait for it (fixture)",
+		Args: cobra.NoArgs, SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if result != nil {
+				cmd.SetContext(context.WithValue(cmd.Context(), batchQuestionsFixtureKey{}, result))
+			}
+			return batchRun(cmd, args)
+		},
+	}
+	cmd.Flags().StringP("spec", "f", "-", "BatchSpec JSON or Ktav file (default stdin)")
+	cmd.Flags().String("questions", "", "Questions profile; only the value durable is accepted")
+	return cmd
 }
 
 func batchStop(cmd *cobra.Command, args []string) error {

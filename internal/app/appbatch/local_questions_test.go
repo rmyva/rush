@@ -342,6 +342,46 @@ func TestLocalOperatorPrincipalDeterministic(t *testing.T) {
 	require.Equal(t, p1, scope.Principal())
 }
 
+// forceLocalOSUserID swaps the OS user lookup seam for the duration of the
+// test and restores it via t.Cleanup. The swap mutates package state, so
+// tests using it must NOT be parallel.
+func forceLocalOSUserID(t *testing.T, fn func() (string, bool)) {
+	t.Helper()
+	prev := localOSUserID
+	localOSUserID = fn
+	t.Cleanup(func() { localOSUserID = prev })
+}
+
+// TestLocalOperatorPrincipalCheckedRefusesFailedLookup pins the refusal: a
+// failed OS user lookup (or an empty id) must yield an ERROR from
+// LocalOperatorPrincipalChecked, never a principal derived from "".
+func TestLocalOperatorPrincipalCheckedRefusesFailedLookup(t *testing.T) {
+	forceLocalOSUserID(t, func() (string, bool) { return "", false })
+	p, err := LocalOperatorPrincipalChecked()
+	require.Error(t, err, "a failed OS user lookup must refuse, not hash the empty string")
+	require.Equal(t, resume.RoutePrincipal{}, p, "no principal may be returned without an identity")
+}
+
+// TestLocalOperatorPrincipalCheckedRefusesEmptyID: a lookup that "succeeds"
+// with an empty id is still a refusal.
+func TestLocalOperatorPrincipalCheckedRefusesEmptyID(t *testing.T) {
+	forceLocalOSUserID(t, func() (string, bool) { return "", true })
+	_, err := LocalOperatorPrincipalChecked()
+	require.Error(t, err, "an empty raw id must refuse, never hash \"\"")
+}
+
+// TestLocalOperatorPrincipalCheckedDeterministic: two successful derivations
+// for the same user give the SAME, nonempty id.
+func TestLocalOperatorPrincipalCheckedDeterministic(t *testing.T) {
+	p1, err1 := LocalOperatorPrincipalChecked()
+	require.NoError(t, err1)
+	p2, err2 := LocalOperatorPrincipalChecked()
+	require.NoError(t, err2)
+	require.Equal(t, p1, p2, "the checked principal must be deterministic across calls")
+	require.Equal(t, "human", p1.Kind)
+	require.NotEmpty(t, p1.ID)
+}
+
 // osUserRawID returns the raw OS user id the principal builder hashes (test
 // mirror of the builder's raw input selection).
 func osUserRawID(t *testing.T) string {

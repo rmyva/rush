@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/spf13/cobra"
@@ -832,4 +833,48 @@ func TestBatchAddCommandAdmitsLogicFragmentThroughCobra(t *testing.T) {
 	_, err = owner.BatchWait(waitCtx, sess.ID, root)
 	require.NoError(t, err)
 	require.NoError(t, owner.BatchRelease(ctx, sess.ID, root))
+}
+
+// forceQueuecmdPrincipalChecked swaps a queuecmd identity-lookup seam for the
+// duration of the test and restores it via t.Cleanup. The swap mutates
+// package state, so tests using it must NOT be parallel.
+func forceQueuecmdPrincipalChecked(t *testing.T, seam *func() (resume.RoutePrincipal, error), fn func() (resume.RoutePrincipal, error)) {
+	t.Helper()
+	prev := *seam
+	*seam = fn
+	t.Cleanup(func() { *seam = prev })
+}
+
+// TestBatchCLIQuestionScopeRefusesFailedIdentityLookup: a failed OS user
+// lookup must yield the ZERO scope (show then renders nothing) instead of a
+// credential hashed from the empty string.
+func TestBatchCLIQuestionScopeRefusesFailedIdentityLookup(t *testing.T) {
+	forceQueuecmdPrincipalChecked(t, &batchShowPrincipalChecked, func() (resume.RoutePrincipal, error) {
+		return resume.RoutePrincipal{}, errors.New("forced identity lookup failure")
+	})
+	require.True(t, batchCLIQuestionScope().IsZero(), "without an authenticated identity the scope is zero: show keeps today's bytes")
+}
+
+// TestBatchAnswerRefusesWithoutIdentityBeforeDBConnect: with the identity
+// lookup forced to fail, batch answer refuses with exit code 8 / reason
+// "unavailable" BEFORE opening the database — no database file is created
+// in a fresh data directory.
+func TestBatchAnswerRefusesWithoutIdentityBeforeDBConnect(t *testing.T) {
+	forceQueuecmdPrincipalChecked(t, &batchLocalPrincipalChecked, func() (resume.RoutePrincipal, error) {
+		return resume.RoutePrincipal{}, errors.New("forced identity lookup failure")
+	})
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	cmd := NewBatchAnswerCmd()
+	ensureRootFlagStandIns(cmd, dataDir)
+	cmd.SetArgs([]string{"root1", "root1", "--stdin"})
+	err := cmd.Execute()
+	require.Error(t, err)
+	var typed *batchAnswerError
+	require.ErrorAs(t, err, &typed)
+	require.Equal(t, 8, typed.ExitCode(), "identity failure is an unavailable refusal")
+	require.Equal(t, "unavailable", typed.reason)
+	entries, readErr := os.ReadDir(root)
+	require.NoError(t, readErr)
+	require.Empty(t, entries, "the refusal must happen BEFORE the database is created: nothing on disk")
 }

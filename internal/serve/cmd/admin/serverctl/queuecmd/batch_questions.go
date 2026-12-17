@@ -64,6 +64,10 @@ func batchAnswerFail(code int, reason string, err error) error {
 	return &batchAnswerError{code: code, reason: reason, err: err}
 }
 
+// batchLocalPrincipalChecked is the test seam for the local operator
+// identity lookup; production always uses appbatch.LocalOperatorPrincipalChecked.
+var batchLocalPrincipalChecked = appbatch.LocalOperatorPrincipalChecked
+
 func flagValue(cmd *cobra.Command, name string) string { v, _ := cmd.Flags().GetString(name); return v }
 
 func batchAnswerDataDir(cmd *cobra.Command) (string, error) {
@@ -110,6 +114,14 @@ func batchAnswer(cmd *cobra.Command, args []string) error {
 		// Never read stdin implicitly.
 		return batchAnswerFail(2, "malformed_input", errors.New("--stdin is required"))
 	}
+	// The actor principal is derived FIRST, before any input parsing, the
+	// database is opened or any store is touched: without an authenticated
+	// local operator identity the command refuses without creating a
+	// database file or writing a row.
+	principal, err := batchLocalPrincipalChecked()
+	if err != nil {
+		return batchAnswerFail(8, "unavailable", err)
+	}
 	rootID, nodeID := args[0], args[1]
 	token, err := resume.ParsePositiveDecimal(flagValue(cmd, "token"))
 	if err != nil {
@@ -133,6 +145,8 @@ func batchAnswer(cmd *cobra.Command, args []string) error {
 	if err := resume.ValidateAnswerText(text); err != nil {
 		return batchAnswerFail(2, "malformed_input", err)
 	}
+	// The actor principal is derived BEFORE the database is opened or any
+	// store write happens (the early check above); see batchLocalPrincipalChecked.
 	ref := resume.QuestionRef{RootID: rootID, NodeID: nodeID, Token: token, Sequence: sequence}
 
 	dir, err := batchAnswerDataDir(cmd)
@@ -158,7 +172,6 @@ func batchAnswer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	principal := appbatch.LocalOperatorPrincipal()
 	receipt, err := store.BatchAcceptChildAnswerExact(cmd.Context(), owner, sessionbatch.BatchAcceptAnswerInput{
 		Ref: ref, ChildSessionID: child, ActorSessionID: principal.ID, ActorKind: principal.Kind,
 		Text: text, RouteRevision: revision, Depth: depth, AcceptedAt: time.Now().Unix(),
