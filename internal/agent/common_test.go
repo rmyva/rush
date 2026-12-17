@@ -151,8 +151,13 @@ func TestSeedTestDBMatchesFreshMigration(t *testing.T) {
 	require.Equal(t, want, schema(seeded))
 }
 
+// Per-process-and-per-test root: t.TempDir() is unique per test (and per
+// call within one test: TestX, TestX/001, ...), so parallel worktree
+// processes running the same test no longer share — and delete — each
+// other's /tmp/rush-test/<TestName>. The name is not repeated in the path:
+// TempDir already carries it, and a doubled name can pass MAX_PATH on Windows.
 func testEnv(t *testing.T) fakeEnv {
-	workingDir := filepath.Join("/tmp/rush-test/", t.Name())
+	workingDir := filepath.Join(t.TempDir(), "rush-test")
 	os.RemoveAll(workingDir)
 
 	err := os.MkdirAll(workingDir, 0o755)
@@ -216,6 +221,42 @@ func testEnv(t *testing.T) fakeEnv {
 		cleanup:     t.Cleanup,
 		cleanupSafe: cleanupSafe,
 	}
+}
+
+// Two testEnv calls, even for the same test name, must get distinct
+// working directories so parallel processes (lane worktrees) can no
+// longer delete each other's dirs, and removing one must not remove the
+// other. A subtest also proves the cleanup registered by testEnv
+// removes the environment's dir when the test finishes (no leaks).
+func TestTestEnvWorkingDirUniqueAndCleaned(t *testing.T) {
+	var dir1, dir2 string
+	t.Run("create", func(t *testing.T) {
+		// Leak check. Note: this stat alone cannot catch a skipped
+		// os.RemoveAll in testEnv's cleanup, because the t.TempDir root
+		// (which contains workingDir) is torn down before any user
+		// cleanup runs. What DOES catch cleanup skips is the TempDir
+		// teardown itself: a cleanup that skips db.Release leaves
+		// rush.db open, and the TempDir RemoveAll then fails loudly
+		// (on Windows: "file is in use"). Registered before testEnv so
+		// it still runs for any leak the TempDir teardown misses.
+		t.Cleanup(func() {
+			_, err := os.Stat(dir2)
+			require.True(t, os.IsNotExist(err), "testEnv cleanup must remove the working dir, still exists: %s", dir2)
+		})
+		env1 := testEnv(t)
+		env2 := testEnv(t)
+		dir1, dir2 = env1.workingDir, env2.workingDir
+		require.NotEqual(t, dir1, dir2, "two envs for the same test name must get different working dirs")
+
+		marker := filepath.Join(dir2, "keep.txt")
+		require.NoError(t, os.WriteFile(marker, []byte("x"), 0o600))
+
+		// Removing env1's dir must not touch env2's.
+		require.NoError(t, os.RemoveAll(dir1))
+		_, err := os.Stat(marker)
+		require.NoError(t, err, "cleaning one env must not remove the other")
+	})
+	require.NotEmpty(t, dir1)
 }
 
 func testSessionAgent(env fakeEnv, smart, fast fantasy.LanguageModel, systemPrompt string, tools ...fantasy.AgentTool) SessionAgent {
