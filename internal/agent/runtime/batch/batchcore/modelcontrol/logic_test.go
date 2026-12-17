@@ -625,3 +625,83 @@ func TestModelRawGateAcceptsLegacyBytes(t *testing.T) {
 	require.Equal(t, fixture, string(remarshaled),
 		"decoded re-marshal of the no-logic legacy call must be byte-identical to the input document")
 }
+
+// ResumeIntakeShapes_Model pins the model lane's root-only resumable
+// declaration: accepted at the batch_run spec root, refused (null, type,
+// wrong-case, duplicate, placement) everywhere else; exports_answer and
+// answer_id stay later-lane rejections on both tools.
+func TestResumeIntakeShapes_Model(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, CheckModelCallLogic("batch_run", `{"spec":{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}}`))
+	require.NoError(t, CheckModelCallLogic("batch_run", `{"spec":{"mode":"parallel","resumable":false,"items":[{"tool":"view","input":{}}]}}`))
+	for _, tc := range []struct{ tool, raw, code, path string }{
+		{"batch_run", `{"spec":{"mode":"parallel","resumable":null,"items":[{"tool":"view","input":{}}]}}`, "invalid_null", "resumable"},
+		{"batch_run", `{"spec":{"mode":"parallel","resumable":1,"items":[{"tool":"view","input":{}}]}}`, "invalid_type", "resumable"},
+		{"batch_run", `{"spec":{"mode":"parallel","Resumable":true,"items":[{"tool":"view","input":{}}]}}`, "wrong_case_field", "Resumable"},
+		{"batch_run", `{"spec":{"mode":"parallel","resumable":true,"resumable":false,"items":[{"tool":"view","input":{}}]}}`, "duplicate_field", "resumable"},
+		{"batch_run", `{"spec":{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{},"resumable":true}]}}`, "invalid_placement", "items[0].resumable"},
+		{"batch_run", `{"spec":{"mode":"parallel","resumable":true,"items":[{"batch":{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}}]}}`, "invalid_placement", "items[0].batch.resumable"},
+		{"batch_add", `{"items":[{"batch":{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}}]}`, "invalid_placement", "items[0].batch.resumable"},
+		{"batch_run", `{"spec":{"mode":"parallel","items":[{"tool":"view","input":{}}],"answers":[1]}}`, "not_yet_available", "answers"},
+		{"batch_run", `{"spec":{"mode":"parallel","items":[{"tool":"view","input":{}}],"exports_answer":true}}`, "not_yet_available", "exports_answer"},
+		{"batch_run", `{"spec":{"mode":"parallel","items":[{"tool":"view","input":{}}],"answer_id":"a"}}`, "not_yet_available", "answer_id"},
+	} {
+		err := CheckModelCallLogic(tc.tool, tc.raw)
+		require.Error(t, err, "input %s", tc.raw)
+		d, ok := err.(*logic.Diagnostic)
+		require.True(t, ok, "input %s", tc.raw)
+		require.Equal(t, tc.code, d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.path, d.Path, "input %s", tc.raw)
+	}
+}
+
+// AddCannotUpgradeRootPolicy pins item 5: neither the mode spelling
+// (resumable) nor the later declaration spellings may ride an Add fragment
+// or a nested batch; the model invocation spec root is the only carrier.
+func TestAddCannotUpgradeRootPolicy(t *testing.T) {
+	t.Parallel()
+	err := CheckModelCallLogic("batch_add", `{"items":[{"resumable":true,"batch":{"mode":"parallel","items":[]}}]}`)
+	d, ok := err.(*logic.Diagnostic)
+	require.True(t, ok)
+	require.Equal(t, "invalid_placement", d.Code)
+	require.Equal(t, "items[0].resumable", d.Path)
+	for _, raw := range []string{
+		`{"items":[{"batch":{"mode":"parallel","exports_answer":true,"items":[]}}]}`,
+		`{"items":[{"batch":{"mode":"parallel","answer_id":"a","items":[]}}]}`,
+	} {
+		err := CheckModelCallLogic("batch_add", raw)
+		require.Error(t, err, "input %s", raw)
+		d, ok := err.(*logic.Diagnostic)
+		require.True(t, ok, "input %s", raw)
+		require.Equal(t, "not_yet_available", d.Code, "input %s", raw)
+	}
+}
+
+// BuildSpec stamps the dormant resumable declaration onto the true root
+// batch only: a nested batch container never carries it, and false stays
+// byte-identically omitted.
+func TestBuildSpecStampsResumableRootOnly(t *testing.T) {
+	t.Parallel()
+	root, err := BuildSpec(Spec{Mode: "parallel", Resumable: true, Items: []Item{
+		{Tool: "view", Input: json.RawMessage(`{}`)},
+		{Batch: &Spec{Mode: "parallel", Resumable: true, Items: []Item{{Tool: "view", Input: json.RawMessage(`{}`)}}}},
+	}}, 2, modelLogicSpecDeps(t))
+	require.NoError(t, err)
+	require.True(t, root.Batch.Resumable)
+	require.False(t, root.Batch.Items[1].Batch.Resumable,
+		"only the true root batch may carry the declaration, even when a nested container declares it")
+	falseSpec, err := BuildSpec(Spec{Mode: "parallel", Items: []Item{
+		{Tool: "view", Input: json.RawMessage(`{}`)},
+		{Batch: &Spec{Mode: "parallel", Items: []Item{{Tool: "view", Input: json.RawMessage(`{}`)}}}},
+	}}, 2, modelLogicSpecDeps(t))
+	require.NoError(t, err)
+	trueBytes, err := json.Marshal(root.Batch)
+	require.NoError(t, err)
+	require.Contains(t, string(trueBytes), `"resumable":true`)
+	falseBytes, err := json.Marshal(falseSpec.Batch)
+	require.NoError(t, err)
+	require.Equal(t,
+		strings.Replace(string(falseBytes), `"notify":"all",`, `"notify":"all","resumable":true,`, 1),
+		string(trueBytes),
+		"true must differ from the omitted baseline by exactly the inserted declaration")
+}

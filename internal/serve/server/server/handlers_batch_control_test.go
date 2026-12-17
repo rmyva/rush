@@ -348,3 +348,52 @@ func TestBatchAddTypedLeafKeepsTimeoutAndNestedLogic(t *testing.T) {
 	require.Equal(t, "inner", name)
 	require.Equal(t, []string{"outer"}, needs)
 }
+
+// Typed-WS pins for the dormant resumable declaration (contract lane 7): the
+// served batch_add path accepts the declaration nowhere — a nested batch
+// container and a task leaf are typed rejections before decode, and the
+// public answers spelling keeps its typed reservation.
+func TestBatchAddTypedWrapperRejectsNestedResumable(t *testing.T) {
+	a, owner, root, node := controlFixture(t)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	got := controlRequest(t, a, client, CmdBatchAdd, EventBatchControlResult, batchControlPayload{
+		SessionID: owner.ID, RootID: root, NodeID: node,
+		Items: []json.RawMessage{json.RawMessage(`{"batch":{"mode":"parallel","resumable":true,"items":[]}}`)},
+	})
+	var result BatchControlResult
+	require.NoError(t, json.Unmarshal(got.Payload, &result))
+	require.False(t, result.OK)
+	require.Contains(t, result.Result, "unknown_field")
+}
+
+func TestBatchAddTypedWrapperRejectsNestedAnswers(t *testing.T) {
+	a, owner, root, node := controlFixture(t)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	got := controlRequest(t, a, client, CmdBatchAdd, EventBatchControlResult, batchControlPayload{
+		SessionID: owner.ID, RootID: root, NodeID: node,
+		Items: []json.RawMessage{json.RawMessage(`{"batch":{"mode":"parallel","answers":[],"items":[]}}`)},
+	})
+	var result BatchControlResult
+	require.NoError(t, json.Unmarshal(got.Payload, &result))
+	require.False(t, result.OK)
+	require.Contains(t, result.Result, "not_yet_available")
+}
+
+func TestBatchAddTypedWrapperRejectsResumableOnTaskLeaf(t *testing.T) {
+	a, owner, root, node := controlFixture(t)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	got := controlRequest(t, a, client, CmdBatchAdd, EventBatchControlResult, batchControlPayload{
+		SessionID: owner.ID, RootID: root, NodeID: node,
+		Items: []json.RawMessage{json.RawMessage(`{"task":{"kind":"controlled","resumable":true}}`)},
+	})
+	var result BatchControlResult
+	require.NoError(t, json.Unmarshal(got.Payload, &result))
+	require.False(t, result.OK)
+	require.Contains(t, result.Result, "invalid_placement")
+}

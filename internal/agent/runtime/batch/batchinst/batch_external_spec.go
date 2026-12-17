@@ -32,6 +32,9 @@ type BatchExternalSpec struct {
 	ID    *string  `json:"id,omitempty"`
 	Needs []string `json:"needs,omitempty"`
 	If    *string  `json:"if,omitempty"`
+	// Resumable is a dormant root-level mode declaration. The walker accepts
+	// it only at the top-level batch root; specAt stamps it only there.
+	Resumable bool `json:"resumable,omitempty"`
 }
 
 // SpecWithAgentDepth translates an external tree under a trusted caller cap.
@@ -46,7 +49,7 @@ func (x BatchExternalSpec) SpecWithAgentDepth(trusted int) (jobbatch.Spec, error
 		}
 		depth = *x.MaxAgentDepth
 	}
-	return x.specAt(depth)
+	return x.specRoot(depth)
 }
 
 // Spec translates the external schema using the CLI default cap.
@@ -58,7 +61,21 @@ func (x BatchExternalSpec) Spec() (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, errors.New("max_agent_depth must be between 0 and 32")
 		}
 	}
-	return x.specAt(depth)
+	return x.specRoot(depth)
+}
+
+// specRoot translates the top-level document and stamps the root-only
+// Resumable declaration onto the root batch; nested batches never carry it
+// (the walker rejects them before decode).
+func (x BatchExternalSpec) specRoot(depth int) (jobbatch.Spec, error) {
+	spec, err := x.specAt(depth)
+	if err != nil {
+		return jobbatch.Spec{}, err
+	}
+	if spec.Batch != nil {
+		spec.Batch.Resumable = x.Resumable
+	}
+	return spec, nil
 }
 
 func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {

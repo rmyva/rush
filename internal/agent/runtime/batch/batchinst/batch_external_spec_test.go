@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -103,4 +104,104 @@ func TestParseBatchExternalSpecJSONPreservesNotifyAndOnFail(t *testing.T) {
 	spec, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"sequential","max_parallel":1,"items":[{"tool":"agent","input":{"prompt":"p"}}]}`))
 	require.NoError(t, err)
 	require.Equal(t, 1, spec.Batch.MaxParallel)
+}
+
+func TestResumeIntakeShapesJSON(t *testing.T) {
+	t.Parallel()
+	// Root true: accepted at the top-level batch root only.
+	spec, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}`))
+	require.NoError(t, err)
+	require.NotNil(t, spec.Batch)
+	require.True(t, spec.Batch.Resumable)
+	require.False(t, spec.Batch.Items[0].Batch != nil && spec.Batch.Items[0].Batch.Resumable)
+	// Root false normalizes to omission (byte-identical legacy marshal).
+	spec, err = ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","resumable":false,"items":[{"tool":"view","input":{}}]}`))
+	require.NoError(t, err)
+	require.False(t, spec.Batch.Resumable)
+	baseline, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"tool":"view","input":{}}]}`))
+	require.NoError(t, err)
+	absent, _ := json.Marshal(baseline.Batch)
+	explicitFalse, _ := json.Marshal(spec.Batch)
+	require.Equal(t, string(absent), string(explicitFalse))
+	// Null, non-boolean, wrong-case and duplicate spellings are typed refusals.
+	for _, tc := range []struct{ raw, code string }{
+		{`{"mode":"parallel","resumable":null,"items":[{"tool":"view","input":{}}]}`, "invalid_null"},
+		{`{"mode":"parallel","resumable":1,"items":[{"tool":"view","input":{}}]}`, "invalid_type"},
+		{`{"mode":"parallel","resumable":"yes","items":[{"tool":"view","input":{}}]}`, "invalid_type"},
+		{`{"mode":"parallel","Resumable":true,"items":[{"tool":"view","input":{}}]}`, "wrong_case_field"},
+		{`{"mode":"parallel","resumable":true,"resumable":false,"items":[{"tool":"view","input":{}}]}`, "duplicate_field"},
+		{`{"mode":"parallel","items":[{"tool":"view","input":{},"resumable":true}]}`, "invalid_placement"},
+		{`{"mode":"parallel","items":[{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}]}`, "invalid_placement"},
+		{`{"mode":"parallel","items":[{"tool":"view","input":{}}],"answers":[1]}`, "not_yet_available"},
+		{`{"mode":"parallel","items":[{"tool":"view","input":{}}],"exports_answer":true}`, "not_yet_available"},
+		{`{"mode":"parallel","items":[{"tool":"view","input":{}}],"answer_id":"a"}`, "not_yet_available"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		require.Error(t, err, "input %s", tc.raw)
+		require.Contains(t, err.Error(), tc.code, "input %s", tc.raw)
+	}
+	// A top-level task leaf is not a batch root.
+	_, err = ParseBatchExternalSpecJSONWithLogic([]byte(`{"tool":"view","input":{},"resumable":true}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid_placement")
+	// Plain served parser accepts the root declaration too.
+	spec, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}`))
+	require.NoError(t, err)
+	require.True(t, spec.Batch.Resumable)
+}
+
+func TestResumeIntakeShapesKtav(t *testing.T) {
+	t.Parallel()
+	ktav := "mode: parallel\nresumable: true\nitems: [\n    {\n        tool: view\n        input: {\n            path: x\n        }\n    }\n]\n"
+	tree, err := ktavcodec.DecodeKtav([]byte(ktav))
+	require.NoError(t, err)
+	raw, err := ktavcodec.ToJSON(tree)
+	require.NoError(t, err)
+	spec, err := ParseBatchExternalSpecJSONWithLogic(raw)
+	require.NoError(t, err)
+	require.NotNil(t, spec.Batch)
+	require.True(t, spec.Batch.Resumable)
+	// false through Ktav normalizes to omission exactly like JSON.
+	falseKtav := "mode: parallel\nresumable: false\nitems: [\n    {\n        tool: view\n        input: {\n            path: x\n        }\n    }\n]\n"
+	falseTree, err := ktavcodec.DecodeKtav([]byte(falseKtav))
+	require.NoError(t, err)
+	falseRaw, err := ktavcodec.ToJSON(falseTree)
+	require.NoError(t, err)
+	falseSpec, err := ParseBatchExternalSpecJSONWithLogic(falseRaw)
+	require.NoError(t, err)
+	require.False(t, falseSpec.Batch.Resumable)
+	falseBytes, err := json.Marshal(falseSpec.Batch)
+	require.NoError(t, err)
+	require.NotContains(t, string(falseBytes), "resumable")
+}
+
+// ResumeIntakeRootOnlyPlacement pins the root rule: the top-level batch root
+// is the only accepted placement; a nested batch, a task leaf and an Add
+// fragment item are all typed invalid_placement refusals.
+func TestResumeIntakeRootOnlyPlacement(t *testing.T) {
+	t.Parallel()
+	root, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}`))
+	require.NoError(t, err)
+	require.True(t, root.Batch.Resumable)
+	for _, tc := range []struct{ raw, path string }{
+		{`{"mode":"parallel","resumable":true,"items":[{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}]}`, "items[0].resumable"},
+		{`{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{},"resumable":true}]}`, "items[0].resumable"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		require.Error(t, err, "input %s", tc.raw)
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "invalid_placement", d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.path, d.Path, "input %s", tc.raw)
+	}
+	// A task leaf document is never a batch root.
+	_, err = ParseBatchExternalSpecJSONWithLogic([]byte(`{"tool":"view","input":{},"resumable":true}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "invalid_placement", d.Code)
+	// An Add fragment item walks under its fragment path (the served and
+	// model Add intakes wrap fragments, so fragment items never sit at the
+	// document root the declaration reserves).
+	_, err = walkExternalLogicNode([]byte(`{"mode":"parallel","resumable":true,"items":[]}`), "items[0]", true)
+	d = logicDiagnostic(t, err)
+	require.Equal(t, "invalid_placement", d.Code)
+	require.Equal(t, "items[0].resumable", d.Path)
 }

@@ -44,6 +44,8 @@ var laterModelLogicFields = map[string]string{
 	"inputs":            "inputs",
 	"env":               "env",
 	"answers":           "answers",
+	"exports_answer":    "exports_answer",
+	"answer_id":         "answer_id",
 }
 
 // logicModelFields are the P1 structural members this lane introduces.
@@ -58,7 +60,7 @@ var logicModelFields = map[string]bool{"id": true, "needs": true, "if": true}
 // would otherwise silently accept (e.g. "NEEDS" decoding into the needs
 // field).
 var canonicalModelKeys = func() map[string]bool {
-	m := map[string]bool{"items": true, "tool": true, "input": true, "batch": true, "spec": true}
+	m := map[string]bool{"items": true, "tool": true, "input": true, "batch": true, "spec": true, "resumable": true}
 	for k := range logicModelFields {
 		m[k] = true
 	}
@@ -183,6 +185,21 @@ func walkModelLogicNode(raw []byte, path string) error {
 			}
 			continue
 		}
+		if key == "resumable" {
+			// Root-only dormant declaration: accepted only at the batch_run
+			// spec root (never on a leaf, nested batch or Add fragment).
+			if path != "" || leaf {
+				return &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
+			}
+			switch string(jsonTrimSpace(value)) {
+			case "null":
+				return &logic.Diagnostic{Code: "invalid_null", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
+			case "true", "false":
+			default:
+				return &logic.Diagnostic{Code: "invalid_type", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
+			}
+			continue
+		}
 		if feature, later := laterModelLogicFields[key]; later {
 			return &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
 		}
@@ -277,6 +294,7 @@ func checkModelKeySpellings(raw []byte, path string) error {
 	seenItems := false
 	seenBatch := false
 	seenSpec := false
+	seenResumable := false
 	for _, k := range modelSchemaKeys(raw) {
 		fieldPath := k.name
 		if path != "" {
@@ -323,6 +341,15 @@ func checkModelKeySpellings(raw []byte, path string) error {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
 			}
 			seenBatch = true
+			continue
+		}
+		if k.name == "resumable" {
+			// The lenient decode keeps only the last duplicate, so an earlier
+			// spelling could hide from the walk; reject duplicates explicitly.
+			if seenResumable {
+				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "mode", Offset: k.off}
+			}
+			seenResumable = true
 			continue
 		}
 		for canonical := range canonicalModelKeys {

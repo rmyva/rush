@@ -152,7 +152,13 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 	} else if depth > deps.MaxDepth || nodes > deps.MaxNodes {
 		return jobbatch.Spec{}, errors.New("batch spec exceeds depth or node budget")
 	}
-	return jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: mode, OnFail: onFail, Notify: notify, MaxParallel: raw.MaxParallel, Items: items}}, nil
+	// Root-only dormant declaration: only the true root batch is stamped;
+	// nested batches never carry it (the walker rejects them upstream).
+	batch := &jobbatch.BatchSpec{Mode: mode, OnFail: onFail, Notify: notify, MaxParallel: raw.MaxParallel, Items: items}
+	if path == "" {
+		batch.Resumable = raw.Resumable
+	}
+	return jobbatch.Spec{Batch: batch}, nil
 }
 
 // RewriteLeaf preserves the host payload codec while assigning trusted call IDs.

@@ -1,15 +1,12 @@
 // Package jobbatch is a standalone engine and runtime for batches of tasks.
 // Every invocation is an ordinary batch; a one-task call uses OneItem. Design:
-// docs/plans/2026-10-07-job-batches-design.md (revision 4); this package
-// depends only on the standard library and the sibling pure value component
-// internal/session/jobbatch/logic (P1b decision definitions).
-//
+// docs/plans/2026-10-07-job-batches-design.md (revision 4); depends only on
+// the standard library and internal/session/jobbatch/logic (P1b).
 // # Frozen contract (phase A0)
 //
 // types.go, events.go, executor.go, runtime_types.go and errors.go hold the
 // shared data declarations and a few pure helpers every slice must answer
-// identically (State.Terminal/Active/Reportable, ValidCode, ReservedCode,
-// ValidRef). Only the integration owner changes them. A slice that needs a
+// identically. Only the integration owner changes them; a slice that needs a
 // missing field reports it instead of editing a contract file.
 //
 // The function and method signatures below are frozen by the design (section
@@ -30,8 +27,8 @@
 //	  (*Batch) ID, Done, Wait
 //
 // Slice-owned package-level test helpers carry the slice prefix: coreTest*
-// (testdata/core/) and runtimeTest* (testdata/runtime/). The laboratory
-// (lab/) and cmd/batchlab consume this package; it never imports them.
+// (testdata/core/) and runtimeTest* (testdata/runtime/); lab/ and cmd/batchlab
+// consume this package; it never imports them.
 package jobbatch
 
 import (
@@ -47,7 +44,7 @@ import (
 )
 
 // ID names a node. Roots are caller-supplied; descendants are deterministic
-// ordinal paths such as "root.1.2". Consumers never parse IDs for ownership.
+// ordinal paths such as "root.1.2".
 type ID string
 
 // Mode is how a batch schedules its direct children.
@@ -58,8 +55,7 @@ const (
 	ModeSequential Mode = "sequential"
 )
 
-// OnFail is a sequential batch's reaction to a failed child. Parallel
-// batches require it empty; a sequential batch with it empty uses stop.
+// OnFail: sequential batches only; empty means stop. Parallel requires empty.
 type OnFail string
 
 const (
@@ -67,7 +63,7 @@ const (
 	OnFailContinue OnFail = "continue"
 )
 
-// Notify selects which settlements become notices (absent means all).
+// Notify selects which settlements become notices (absent: all).
 type Notify string
 
 const (
@@ -129,8 +125,7 @@ const (
 	CauseStopOnFail  Cause = "stop_on_fail"
 )
 
-// NodeKind classifies a node. NodeView.Kind is task or batch; a Notice may
-// additionally name a root (a batch without a parent).
+// NodeKind classifies a node; a Notice may additionally name a root.
 type NodeKind string
 
 const (
@@ -140,9 +135,8 @@ const (
 )
 
 // logicDefinition is the internal typed decision definition of one task
-// leaf (P1b): declared direct sibling needs plus the compiled predicate.
-// Private to this package (no wire/intake/storage surface); the engine
-// clones Needs at ingress and treats Program as immutable.
+// leaf (P1b): declared needs plus the compiled predicate. Private to this
+// package; the engine clones Needs at ingress.
 type logicDefinition struct {
 	Name    string
 	Needs   []string
@@ -183,7 +177,7 @@ type logicFact struct {
 // logicFactSet is the immutable, ordered fact snapshot one leaf evaluation
 // consumes: gathered exactly once, after every explicit need is terminal,
 // in declaration order; each evaluation reads a fresh evaluator input map
-// built from these copied entries, never an ephemeral or partial snapshot.
+// built from these copied entries.
 type logicFactSet struct {
 	facts []logicFact
 }
@@ -287,7 +281,10 @@ type BatchSpec struct {
 	OnFail      OnFail `json:"on_fail,omitempty"`
 	Notify      Notify `json:"notify,omitempty"`
 	MaxParallel int    `json:"max_parallel,omitempty"` // 0: no cap of its own.
-	Items       []Spec `json:"items,omitempty"`
+	// Resumable is a dormant root-level intake declaration (mode lane). No
+	// execution path reads it; it only participates in spec hashes.
+	Resumable bool   `json:"resumable,omitempty"`
+	Items     []Spec `json:"items,omitempty"`
 }
 
 // Spec is exactly one of a task or a batch.
@@ -304,8 +301,8 @@ type Limits struct {
 	MaxNodes      int            `json:"max_nodes"` // Per root, nested batches included.
 }
 
-// Counts are leaf counts (nested batches never counted). The three park
-// fields count question phases; zero without park events, legacy JSON identical.
+// Counts are leaf counts (nested batches never counted); park fields count
+// question phases; zero without park events, legacy JSON identical.
 type Counts struct {
 	Pending     int `json:"pending"`
 	Active      int `json:"active"` // Starting, running and cancelling.
@@ -322,7 +319,7 @@ type Counts struct {
 }
 
 // Outcome is what an executor reported (or a start failure produced) for a
-// leaf. A zero State means no outcome yet. Details are never part of a view.
+// leaf; a zero State means no outcome yet. Details are never part of a view.
 type Outcome struct {
 	State   State  `json:"state,omitempty"`
 	Code    string `json:"code,omitempty"`

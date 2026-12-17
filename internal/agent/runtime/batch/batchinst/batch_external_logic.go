@@ -40,6 +40,8 @@ var laterExternalLogicFields = map[string]string{
 	"inputs":            "inputs",
 	"env":               "env",
 	"answers":           "answers",
+	"exports_answer":    "exports_answer",
+	"answer_id":         "answer_id",
 }
 
 // logicExternalFields are the P1 structural members this lane introduces.
@@ -54,6 +56,7 @@ var canonicalExternalKeys = func() map[string]bool {
 	m := map[string]bool{
 		"mode": true, "notify": true, "on_fail": true, "max_parallel": true,
 		"max_agent_depth": true, "items": true, "tool": true, "input": true,
+		"resumable": true,
 	}
 	for k := range logicExternalFields {
 		m[k] = true
@@ -160,6 +163,21 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 				if _, err := walkExternalLogicNode(child, childPath, allowLogic); err != nil {
 					return false, err
 				}
+			}
+			continue
+		}
+		if key == "resumable" {
+			// Root-only dormant declaration: accepted only at the top-level
+			// batch root (never on a task leaf, nested batch or Add fragment).
+			if path != "" || leaf {
+				return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
+			}
+			switch string(bytes.TrimSpace(value)) {
+			case "null":
+				return true, &logic.Diagnostic{Code: "invalid_null", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
+			case "true", "false":
+			default:
+				return true, &logic.Diagnostic{Code: "invalid_type", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
 			}
 			continue
 		}
@@ -278,6 +296,7 @@ func logicMemberTypeOK(key string, value []byte) (ok bool, badMember int) {
 func checkExternalKeySpellings(raw []byte, path string) error {
 	seenLogic := make(map[string]bool)
 	seenItems := false
+	seenResumable := false
 	for _, k := range schemaKeys(raw) {
 		fieldPath := k.name
 		if path != "" {
@@ -302,6 +321,15 @@ func checkExternalKeySpellings(raw []byte, path string) error {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
 			}
 			seenItems = true
+			continue
+		}
+		if k.name == "resumable" {
+			// The struct decoder keeps only the last duplicate, so an earlier
+			// spelling could hide from the walk; reject duplicates explicitly.
+			if seenResumable {
+				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "mode", Offset: k.off}
+			}
+			seenResumable = true
 			continue
 		}
 		for canonical := range canonicalExternalKeys {

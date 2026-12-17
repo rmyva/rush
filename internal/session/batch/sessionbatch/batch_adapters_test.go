@@ -91,3 +91,36 @@ func TestBatchProbeLiveRecomputesTaskSpecHash(t *testing.T) {
 	_, _, err = s.BatchProbeLive(ctx, BatchLiveProbe{Owner: "owner", Host: "host", RunnerID: "runner-1", ToolCallID: "call", InputHash: batchCommitSpecHash(other)})
 	require.ErrorIs(t, err, ErrBatchInputMismatch)
 }
+
+// ModeChangesReservationHash pins the dormant resumable declaration's hash
+// contract: true changes the reservation input hash (and the marshaled spec
+// bytes, which is also what batchInvocationHash canonicalizes in
+// internal/agent), while false and absence stay byte-identical.
+func TestModeChangesReservationHash(t *testing.T) {
+	base := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode:   jobbatch.ModeParallel,
+		Notify: jobbatch.NotifyAll,
+		Items:  []jobbatch.Spec{{Task: &jobbatch.TaskSpec{Kind: "shell"}}},
+	}}
+	withTrue := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.ModeParallel, Notify: jobbatch.NotifyAll, Resumable: true,
+		Items: []jobbatch.Spec{{Task: &jobbatch.TaskSpec{Kind: "shell"}}},
+	}}
+	withFalse := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.ModeParallel, Notify: jobbatch.NotifyAll, Resumable: false,
+		Items: []jobbatch.Spec{{Task: &jobbatch.TaskSpec{Kind: "shell"}}},
+	}}
+	require.NotEqual(t, batchCommitSpecHash(base), batchCommitSpecHash(withTrue),
+		"an explicit true declaration must enter the reservation hash")
+	require.Equal(t, batchCommitSpecHash(base), batchCommitSpecHash(withFalse),
+		"false normalizes to omission: the reservation hash must not change")
+	baseBytes, err := json.Marshal(base.Batch)
+	require.NoError(t, err)
+	require.NotContains(t, string(baseBytes), "resumable")
+	trueBytes, err := json.Marshal(withTrue.Batch)
+	require.NoError(t, err)
+	require.Contains(t, string(trueBytes), `"resumable":true`)
+	falseBytes, err := json.Marshal(withFalse.Batch)
+	require.NoError(t, err)
+	require.Equal(t, string(baseBytes), string(falseBytes))
+}

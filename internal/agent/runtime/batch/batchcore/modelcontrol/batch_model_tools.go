@@ -20,7 +20,10 @@ type (
 		OnFail        string `json:"on_fail,omitempty"`
 		Notify        string `json:"notify,omitempty"`
 		MaxParallel   int    `json:"max_parallel,omitempty"`
-		Items         []Item `json:"items"`
+		// Resumable is a dormant root-only mode declaration; the raw walker
+		// rejects it anywhere but the batch_run spec root.
+		Resumable bool   `json:"resumable,omitempty"`
+		Items     []Item `json:"items"`
 	}
 	Item struct {
 		Tool    string          `json:"tool,omitempty"`

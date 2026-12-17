@@ -11,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -341,6 +342,9 @@ func BatchAddWithQuestionRoute(p BatchCLIParams, ctx context.Context, root, node
 	if !BatchOwnerRuntime(p) {
 		return errors.New("batch add is owner-process-only; use rush batch stop for cross-process control")
 	}
+	if err := rejectAddedRootPolicy(items); err != nil {
+		return err
+	}
 	fac, err := NewBatchCLIStore(p)
 	if err != nil {
 		return err
@@ -514,3 +518,14 @@ func PersistSessionExecutionIntent(ctx context.Context, sessions coresession.Ser
 //     CLIActiveWork and the batch reset entry; the gate's fault/timeout
 //     retention semantics are unchanged.
 //   - No metrics, no configurable exit code (70 is fixed by D4).
+
+// rejectAddedRootPolicy: Add cannot upgrade a root, so the root-only
+// resumable declaration is never valid on an appended fragment item.
+func rejectAddedRootPolicy(items []jobbatch.Spec) error {
+	for i, item := range items {
+		if item.Batch != nil && item.Batch.Resumable {
+			return &logic.Diagnostic{Code: "invalid_placement", Path: fmt.Sprintf("items[%d]", i), Feature: "mode"}
+		}
+	}
+	return nil
+}
