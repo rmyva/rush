@@ -733,7 +733,7 @@ func maxCompletedGap(analyses []delegationWorkerAnalysis, now int64) (*int64, bo
 	return &maximum, true
 }
 
-// workerGaps pairs a step's last tool result with the next step's first issued call; missing result_at or stamps means unknown.
+// workerGaps pairs a step's last tool result with the next step's first issued call; missing result_at or stamps means unknown. A step provably older than the window is skipped instead.
 type delegationGap struct{ seconds int64 }
 
 func workerGaps(a *delegationWorkerAnalysis, now int64) ([]delegationGap, bool) {
@@ -765,14 +765,24 @@ func workerGaps(a *delegationWorkerAnalysis, now int64) ([]delegationGap, bool) 
 		}
 		// Call ids may be reused across steps; only this step's tool rows count.
 		stepResults := map[string]int64{}
+		prevNewest := a.messages[i].CreatedAt
 		for k := i + 1; k < j; k++ {
 			for _, part := range a.messages[k].Parts {
 				if part.Kind == "tool_result" && part.CallID != "" && part.ResultAt > 0 {
+					prevNewest = max(prevNewest, part.ResultAt)
 					if part.ResultAt > stepResults[part.CallID] {
 						stepResults[part.CallID] = part.ResultAt
 					}
 				}
 			}
+		}
+		// A step provably older than the window cannot make the pair unknown: skip it.
+		for _, call := range prevCalls {
+			prevNewest = max(prevNewest, call.IssuedAt)
+		}
+		if prevNewest > 0 && prevNewest < start {
+			i = j - 1
+			continue
 		}
 		var lastResult int64
 		for _, call := range prevCalls {
@@ -780,22 +790,14 @@ func workerGaps(a *delegationWorkerAnalysis, now int64) ([]delegationGap, bool) 
 			if !ok || at <= 0 {
 				return nil, false
 			}
-			if at > lastResult {
-				lastResult = at
-			}
+			lastResult = max(lastResult, at)
 		}
-		var firstIssued int64
+		firstIssued := int64(1 << 62)
 		for _, call := range nextCalls {
 			if call.IssuedAt <= 0 {
 				return nil, false
 			}
-			if firstIssued == 0 || call.IssuedAt < firstIssued {
-				firstIssued = call.IssuedAt
-			}
-		}
-		if firstIssued == 0 {
-			i = j - 1
-			continue
+			firstIssued = min(firstIssued, call.IssuedAt)
 		}
 		if lastResult >= start && lastResult <= now && firstIssued >= start && firstIssued <= now && firstIssued >= lastResult {
 			gaps = append(gaps, delegationGap{seconds: firstIssued - lastResult})

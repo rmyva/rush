@@ -6,6 +6,7 @@ package sesskit
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -819,6 +820,54 @@ func TestReduceDelegationActivity_LegacyUnstampedResultMakesGapUnknown(t *testin
 	require.Nil(t, got.MaxGap30mS)
 	require.Contains(t, got.UnknownFields, "gap_30m")
 	require.False(t, got.Complete)
+}
+
+// TestReduceDelegationActivity_OldUnstampedStepSkipped pins that a provably old unstamped step is skipped.
+func TestReduceDelegationActivity_OldUnstampedStepSkipped(t *testing.T) {
+	const now = int64(2_000_000_000)
+	legacy := func(off int64) []EvidenceMessage {
+		cid := "c" + strconv.Itoa(int(off))
+		return []EvidenceMessage{finishedAssistant("a"+cid[1:], now-off, now-off, legacyCall("bash", cid)), evidenceMessage("t"+cid[1:], "tool", now-off, now-off, EvidencePart{Kind: "tool_result", CallID: cid})}
+	}
+	issued := func(off int64) []EvidenceMessage {
+		cid := "c" + strconv.Itoa(int(off))
+		return []EvidenceMessage{finishedAssistant("a"+cid[1:], now-off, now-off, issuedCall("edit", cid, now-off)), evidenceMessage("t"+cid[1:], "tool", now-off, now-off, toolResult(cid, now-off))}
+	}
+	run := func(msgs ...[]EvidenceMessage) DelegationActivity {
+		return ReduceDelegationActivity(activityInput(now, completeEvidence(runningWorker("w1", slices.Concat(msgs...)...)), map[string]bool{"w1": true}))
+	}
+	slow := func(t *testing.T, got DelegationActivity) {
+		require.Equal(t, DelegationSlow, got.State)
+		require.Equal(t, "last result→call gap 4m30s", got.Reason)
+		require.Equal(t, int64ptr(270), got.LastGap30mS)
+		require.Equal(t, int64ptr(270), got.MaxGap30mS)
+	}
+	unknown := func(t *testing.T, got DelegationActivity, wantUnknown bool) {
+		require.Equal(t, DelegationActive, got.State)
+		require.Nil(t, got.LastGap30mS)
+		require.Nil(t, got.MaxGap30mS)
+		if wantUnknown {
+			require.Contains(t, got.UnknownFields, "gap_30m")
+			return
+		}
+		require.NotContains(t, got.UnknownFields, "gap_30m")
+	}
+	t.Run("unstamped result on old step is skipped", func(t *testing.T) { slow(t, run(legacy(3600), issued(320), issued(50))) })
+	t.Run("unstamped issue on old step is skipped", func(t *testing.T) { slow(t, run(issued(3500), legacy(3400), issued(320), issued(50))) })
+	t.Run("unstamped step inside window stays unknown", func(t *testing.T) { unknown(t, run(legacy(100), issued(320), issued(50)), true) })
+	t.Run("old unstamped steps then text step", func(t *testing.T) {
+		unknown(t, run(legacy(3500), legacy(3400), []EvidenceMessage{finishedAssistant("a9", now-20, now-20, EvidencePart{Kind: "text"})}), false)
+	})
+	t.Run("newest exactly at window start stays unknown", func(t *testing.T) {
+		unknown(t, run(legacy(1800), legacy(1800), []EvidenceMessage{finishedAssistant("a9", now-20, now-20, EvidencePart{Kind: "text"})}), true)
+	})
+	t.Run("the gap ends at the EARLIEST call of the next step", func(t *testing.T) {
+		two := []EvidenceMessage{
+			finishedAssistant("a8", now-50, now-50, issuedCall("edit", "cx1", now-50), issuedCall("edit", "cx2", now-10)),
+			evidenceMessage("t8", "tool", now-10, now-10, toolResult("cx1", now-50), toolResult("cx2", now-10)),
+		}
+		slow(t, run(issued(320), two))
+	})
 }
 
 // TestReduceDelegationActivity_CancellingLeafIsNotStalled pins that a leaf
