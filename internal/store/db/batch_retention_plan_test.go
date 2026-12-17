@@ -452,3 +452,156 @@ func TestBatchOutboxOldLiteralMatchesGenerated(t *testing.T) {
 		}
 	}
 }
+
+// TestBatchOutboxReactNodesPlanUsesDebtIndex pins the plan of the generated
+// BatchOutboxReactNodes statement: the redundant-but-planner-visible
+// `delivery != 'void'` fence term lets SQLite use the partial
+// idx_batch_nodes_debt (owner_session_id=?) instead of scanning batch_nodes.
+func TestBatchOutboxReactNodesPlanUsesDebtIndex(t *testing.T) {
+	t.Parallel()
+	conn, _ := newCallTreeTestDB(t)
+	positional := regexp.MustCompile(`\?(\d+)`).ReplaceAllString(batchOutboxReactNodes, "?")
+	plan := explainQueryPlan(t, conn, positional,
+		make([]any, strings.Count(positional, "?"))...)
+	joined := strings.Join(plan, "\n")
+	t.Logf("BatchOutboxReactNodes plan (generated SQL):\n%s", joined)
+	require.Contains(t, joined,
+		"SEARCH batch_nodes USING INDEX idx_batch_nodes_debt (owner_session_id=?)",
+		"react must drive the partial debt index; plan:\n%s", joined)
+	for _, line := range plan {
+		require.NotContains(t, line, "SCAN batch_nodes", "plan:\n%s", joined)
+	}
+}
+
+// TestBatchOutboxClearFailurePlan and TestBatchOutboxWakeZeroPlan pin the
+// plans of the two remaining outbox statements: both must be exactly
+// `SCAN batch_nodes`. No existing index can serve them, since their
+// predicates match no partial index WHERE clause (reacted_failed=1 matches
+// nothing; wake=1 without reacted=0 excludes idx_batch_nodes_debt and
+// idx_batch_nodes_owner_active; delivery IN ('pending','done') excludes
+// idx_batch_nodes_pending_notice), and a migration was ruled out for this
+// lane, so the full scans are intentional.
+func TestBatchOutboxClearFailurePlan(t *testing.T) {
+	t.Parallel()
+	conn, _ := newCallTreeTestDB(t)
+	positional := regexp.MustCompile(`\?(\d+)`).ReplaceAllString(batchOutboxClearFailure, "?")
+	plan := explainQueryPlan(t, conn, positional,
+		make([]any, strings.Count(positional, "?"))...)
+	require.Equal(t, []string{"SCAN batch_nodes"}, plan, "clear-failure plan must be a bare scan")
+}
+
+func TestBatchOutboxWakeZeroPlan(t *testing.T) {
+	t.Parallel()
+	conn, _ := newCallTreeTestDB(t)
+	positional := regexp.MustCompile(`\?(\d+)`).ReplaceAllString(batchOutboxWakeZero, "?")
+	plan := explainQueryPlan(t, conn, positional,
+		make([]any, strings.Count(positional, "?"))...)
+	require.Equal(t, []string{"SCAN batch_nodes"}, plan, "wake-zero plan must be a bare scan")
+}
+
+// oldBatchOutboxReactNodesSQL is the pre-fix named-parameter literal, kept
+// verbatim as the differential baseline for BatchOutboxReactNodes.
+const oldBatchOutboxReactNodesSQL = `-- name: BatchOutboxReactNodes :execrows
+UPDATE batch_nodes SET reacted = 1, updated_at = @updated_at
+WHERE batch_nodes.owner_session_id = @owner AND notice_selected = 1 AND batch_nodes.delivery = 'done' AND batch_nodes.wake = 1 AND batch_nodes.reacted = 0
+  AND EXISTS (SELECT 1 FROM batch_nodes r WHERE r.node_id = batch_nodes.root_id AND r.announced = 1)
+`
+
+// TestBatchOutboxReactNodesOldLiteralMatchesGenerated is a differential test:
+// the pre-fix old literal and the generated ?N SQL (which adds the logically
+// implied `delivery != 'void'` fence term) must behave identically on
+// identical seeded database copies. Four fixtures (matched, void delivery,
+// unannounced root, pending delivery) live in ONE database so widened
+// predicates are observable; per-owner subtests compare the affected count
+// and the entire resulting batch_nodes table.
+func TestBatchOutboxReactNodesOldLiteralMatchesGenerated(t *testing.T) {
+	t.Parallel()
+
+	// seedReactFixtures seeds the four react fixtures into conn.
+	seedReactFixtures := func(t *testing.T, conn *sql.DB) {
+		t.Helper()
+		const now = int64(1700000000)
+		insertNode := func(nodeID, rootID, owner, parentID, kind, delivery string, announced, noticeSelected int) {
+			t.Helper()
+			var announceMsg any
+			if announced == 1 {
+				announceMsg = nodeID + "-am"
+			}
+			var noticeKind, noticeState, noticeCause any
+			var noticeSeq, noticeOrd any
+			if noticeSelected == 1 {
+				noticeKind = "root"
+				noticeState = "completed"
+				noticeCause = "stop"
+				noticeSeq = int64(1)
+				noticeOrd = int64(0)
+			}
+			_, err := conn.ExecContext(t.Context(), `INSERT INTO batch_nodes (
+				node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind,
+				tool_call_id, input_hash, announced, announce_message_id, mode, task_kind,
+				state, cause, notice_selected, notice_kind, notice_state, notice_cause,
+				notice_sequence, notice_ordinal, delivery, wake, created_at, updated_at, runner_id
+			) VALUES (?, ?, ?, 'host-x', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'runner-x')`,
+				nodeID, rootID, owner, nullableStr(parentID), 0, kind,
+				rootOnly(nodeID, rootID, nodeID+"-tc"), rootOnly(nodeID, rootID, nodeID+"-ih"),
+				announced, announceMsg, kindMode(kind), kindTaskKind(kind), "completed",
+				noticeSelected, noticeKind, noticeState, noticeCause,
+				noticeSeq, noticeOrd, delivery, noticeSelected, now, now,
+			)
+			require.NoError(t, err, "seed %s", nodeID)
+		}
+		for _, f := range []struct {
+			owner, root, childDelivery string
+			rootAnnounced              int
+		}{
+			{"own-1", "root-1", "done", 1},
+			{"own-2", "root-2", "void", 1},
+			{"own-3", "root-3", "done", 0},
+			{"own-4", "root-4", "pending", 1},
+		} {
+			insertSession(t, conn, f.owner, "", now, now)
+			insertNode(f.root, f.root, f.owner, "", "batch", "none", f.rootAnnounced, 0)
+			insertNode(f.root+"-c1", f.root, f.owner, f.root, "task", f.childDelivery, 0, 1)
+		}
+	}
+
+	// Fixed and distinct from the seed time: a missing updated_at write shows.
+	const now = int64(1700000100)
+
+	for _, f := range []struct {
+		name  string
+		owner string
+	}{
+		{"matched", "own-1"},
+		{"void", "own-2"},
+		{"unannounced", "own-3"},
+		{"pending", "own-4"},
+	} {
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+			// Fresh independent old/new fixture copies per subtest, so no
+			// earlier subtest's mutations contaminate this one.
+			oldConn, _ := newCallTreeTestDB(t)
+			genConn, genQ := newCallTreeTestDB(t)
+			seedReactFixtures(t, oldConn)
+			seedReactFixtures(t, genConn)
+			// The two copies must start identical.
+			require.Equal(t, dumpBatchNodes(t, oldConn), dumpBatchNodes(t, genConn),
+				"seeded copies differ")
+
+			oldAffected, err := runOldLiteral(t, oldConn, oldBatchOutboxReactNodesSQL, map[string]any{
+				"updated_at": now, "owner": f.owner,
+			})
+			require.NoError(t, err)
+			genAffected, err := genQ.BatchOutboxReactNodes(t.Context(),
+				BatchOutboxReactNodesParams{UpdatedAt: now, Owner: f.owner})
+			require.NoError(t, err)
+			require.Equal(t, oldAffected, genAffected,
+				"react affected mismatch for %s (old=%d generated=%d)", f.name, oldAffected, genAffected)
+
+			// All resulting rows must match too.
+			require.Equal(t, dumpBatchNodes(t, oldConn), dumpBatchNodes(t, genConn),
+				"resulting rows mismatch for %s", f.name)
+		})
+	}
+}

@@ -66,6 +66,8 @@ SELECT * FROM session_notices WHERE owner = @owner AND wake = 1 AND reacted = 0
 -- name: BatchOutboxReactNodes :execrows
 UPDATE batch_nodes SET reacted = 1, updated_at = @updated_at
 WHERE batch_nodes.owner_session_id = @owner AND notice_selected = 1 AND batch_nodes.delivery = 'done' AND batch_nodes.wake = 1 AND batch_nodes.reacted = 0
+  -- logically implied by delivery = 'done'; lets the planner use the partial idx_batch_nodes_debt
+  AND batch_nodes.delivery != 'void'
   AND EXISTS (SELECT 1 FROM batch_nodes r WHERE r.node_id = batch_nodes.root_id AND r.announced = 1);
 
 -- name: BatchOutboxClearFailure :execrows

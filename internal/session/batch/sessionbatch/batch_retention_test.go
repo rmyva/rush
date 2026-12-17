@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -402,9 +403,17 @@ func TestPurgeRetentionStopsAtBudgetAndResumes(t *testing.T) {
 	a, _, conn, _, ctx := r9Stores(t)
 	const roots = 5
 	seedExpiredRoots(t, a, conn, ctx, roots)
-	oldBudget, oldPause := retentionChunkBudget, retentionChunkPause
-	t.Cleanup(func() { retentionChunkBudget, retentionChunkPause = oldBudget, oldPause })
+	oldBudget, oldPause, oldHook := retentionChunkBudget, retentionChunkPause, retentionAfterChunk
+	t.Cleanup(func() { retentionChunkBudget, retentionChunkPause, retentionAfterChunk = oldBudget, oldPause, oldHook })
 	retentionChunkBudget, retentionChunkPause = 0, 0
+	// A 1ns budget is spent only once the clock has moved: on a coarse
+	// clock (Windows) several chunks fit in one tick and the pass would not
+	// stop after the first. Let the clock pass the deadline after each chunk.
+	retentionAfterChunk = func() {
+		for started := time.Now(); time.Since(started) <= 0; {
+			runtime.Gosched()
+		}
+	}
 	first, err := a.BatchPurgeExpiredWithin(ctx, 50, time.Nanosecond)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, first, "the first chunk always commits, then the spent budget stops the pass")
