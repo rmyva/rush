@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -27,7 +28,8 @@ var (
 	ErrBatchRunnerMismatch = errors.New("batch store: live root held by another runner incarnation")
 )
 
-// pdcBatchRootFenceSQL is the root stop-fence probe inside the projection transactions; package-level so PD11C registration and the equivalence test pin the exact production text.
+// pdcBatchRootFenceSQL is the root stop-fence probe inside the projection transactions; package-level so PD11C
+// registration and the equivalence test pin the exact production text.
 var pdcBatchRootFenceSQL = `SELECT EXISTS(SELECT 1 FROM batch_control_requests WHERE owner_session_id = ? AND host_id = ? AND root_id = ? AND node_id = ? AND runner_id = ? AND ` + psfOwnerStopSQLPredicate("") + `)`
 
 // PD11C (e): register the fixed-text statements the batch transactions
@@ -40,15 +42,16 @@ func init() {
 	db.PdbBatchRegisterSQL(batchOutboxReactNodesVoidAware)
 }
 
-// BatchStore is inert persistence: no execution, no outcome choice, no store locks across I/O; the supplied DB is the single-connection writer.
+// BatchStore is inert persistence: no execution, no outcome choice, no store locks across I/O; the supplied DB is
+// the single-connection writer.
 type BatchStore struct {
 	writer    *sql.DB
 	busyRetry batchBeginRetry
-	// reader is the optional read pool for pure read snapshots; nil (or
-	// equal to writer, degraded) keeps pre-PD11B writer-routed read txs.
+	// reader is the optional read pool for pure read snapshots; nil (or equal to writer, degraded) keeps
+	// pre-PD11B writer-routed read txs.
 	reader *sql.DB
-	// snapshotFault is the test-only in-tx read-back injector (nil in
-	// production): an error aborts reserveIdentityTx post-insert, pre-read.
+	// snapshotFault is the test-only in-tx read-back injector (nil in production): an error aborts
+	// reserveIdentityTx post-insert, pre-read.
 	snapshotFault func() error
 }
 
@@ -162,12 +165,14 @@ type BatchReservation struct {
 	Root                                                 BatchReservationNode
 	Updates                                              []db.ProjectBatchNodeParams
 	Notices                                              []db.SelectBatchNodeNoticeParams
-	// Definitions and Decisions are detached per-leaf logic rows written in
-	// the SAME transaction; empty for legacy batches.
+	// Definitions and Decisions are detached per-leaf logic rows written in the SAME transaction; empty for legacy batches.
 	Definitions []db.BatchLogicDefinitionRow
 	Decisions   []db.BatchLogicDecisionRow
 	// Checkpoint is written inside the same transaction when non-nil.
 	Checkpoint *db.UpdateBatchRunnerCheckpointParams
+	// Stamp is the OPTIONAL local-question admission stamp (LOCAL-Q phase 2,
+	// dormant); nil keeps the pre-stamp reservation byte-for-byte.
+	Stamp *resume.RootProfile
 
 	finalizationAdmission *session.BatchFinalizationAdmission
 }
@@ -207,8 +212,8 @@ func (s *BatchStore) Reserve(ctx context.Context, p BatchReservation) (BatchRese
 // ReserveIdentity reserves the accepted tree under the caller's root ID and projects views, notices and
 // logic rows in ONE transaction; a live attach compares hash/host/runner and verifies the stored logic image both ways.
 func (s *BatchStore) ReserveIdentity(ctx context.Context, p BatchReservation) (BatchReservationResult, error) {
-	// Prepare the batch statement cache BEFORE the tx: the writer pool's one
-	// connection would deadlock if prepared under the tx (misses → raw SQL).
+	// Prepare the batch statement cache BEFORE the tx: the writer pool's one connection would deadlock if prepared
+	// under the tx (misses → raw SQL).
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhasePrepare)
 	if err := db.PdaBatchEnsure(ctx, s.writer); err != nil {
 		return BatchReservationResult{}, err
@@ -252,6 +257,14 @@ func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, 
 		if !db.BatchLogicSubmitDefinitionsMatch(image, p.Definitions) {
 			return BatchReservationResult{}, batchAttachMismatch(p, ErrBatchInputMismatch)
 		}
+		// LOCAL-Q attach fence (dormant): a stamped attach reads-and-compares
+		// the stored mode+profile both ways inside THIS tx; a nil stamp issues
+		// zero SQL statements here.
+		if p.Stamp != nil {
+			if err = resume.CheckRootProfileAttachTx(ctx, q, root, p.InputHash, p.Stamp); err != nil {
+				return BatchReservationResult{}, err
+			}
+		}
 		p.Definitions, p.Decisions = nil, nil
 	} else {
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -263,6 +276,11 @@ func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, 
 			return BatchReservationResult{}, err
 		}
 		if err = batchInsertTree(ctx, q, p.Root, p.Owner, p.Host, p.RunnerID, root, root, "", 0, p.Sequence, p.ToolCallID, p.InputHash, p.OriginCLI); err != nil {
+			return BatchReservationResult{}, err
+		}
+		// LOCAL-Q fresh-root intake (dormant): with a stamp, mode+profile are recorded in the SAME tx as the
+		// tree, OUTSIDE the checkpoint branch; a nil stamp is zero SQL. Failure rolls the reservation back.
+		if err = resume.ReserveRootProfileTx(ctx, q, root, p.Owner, p.InputHash, p.Stamp); err != nil {
 			return BatchReservationResult{}, err
 		}
 	}
@@ -346,8 +364,7 @@ type (
 
 // Project commits one accepted transition, including the (host, incarnation) sequence checkpoint. Any missing update rolls everything back.
 func (s *BatchStore) Project(ctx context.Context, p BatchProjection) error {
-	// See ReserveIdentity: prepare before the tx holds the pool's only
-	// connection.
+	// See ReserveIdentity: prepare before the tx holds the pool's only connection.
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhasePrepare)
 	if err := db.PdaBatchEnsure(ctx, s.writer); err != nil {
 		return err
@@ -367,8 +384,7 @@ func (s *BatchStore) projectTx(ctx context.Context, p BatchProjection, tx *sql.T
 		return err
 	}
 	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
-	// Roots project before the checkpoint, so a stale-sequence root fence
-	// fails on the very first statement — genuinely before any write.
+	// Roots project before the checkpoint, so a stale-sequence root fence fails on the very first statement.
 	for _, root := range p.Roots {
 		if err = batchProjectRoot(ctx, q, p.Host, p.RunnerID, root, p.Sequence, true); err != nil {
 			return err
@@ -379,8 +395,7 @@ func (s *BatchStore) projectTx(ctx context.Context, p BatchProjection, tx *sql.T
 			return err
 		}
 	}
-	// Injected read-back fault (test-only): aborts after every write, before
-	// the commit boundary, mirroring the reservation cut in reserveIdentityTx.
+	// Injected read-back fault (test-only): aborts after every write, before the commit boundary.
 	if s.snapshotFault != nil {
 		if err = s.snapshotFault(); err != nil {
 			return err
@@ -391,15 +406,13 @@ func (s *BatchStore) projectTx(ctx context.Context, p BatchProjection, tx *sql.T
 }
 
 func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p BatchRootProjection, sequence int64, advance bool) error {
-	// Reservation inserts carry their sequence already; every other
-	// projection fences the root sequence before touching rows.
+	// Reservation inserts carry their sequence already; every other projection fences the root sequence first.
 	if advance {
 		if err := session.BatchRequireRow(q.AdvanceBatchRootSequence(ctx, db.AdvanceBatchRootSequenceParams{RootID: p.Root, HostID: host, RunnerID: runner, OwnerSessionID: p.Owner, Sequence: sequence, UpdatedAt: time.Now().Unix()})); err != nil {
 			return err
 		}
 	}
-	// Additions precede updates: a fresh node's own Changed view must find
-	// its row (projection_sequence < sequence still holds).
+	// Additions precede updates: a fresh node's own Changed view must find its row.
 	for _, a := range p.Additions {
 		parent, e := q.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: p.Root, NodeID: a.Parent, OwnerSessionID: p.Owner})
 		if e != nil {
@@ -412,9 +425,8 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 			return err
 		}
 	}
-	// The park terminal fence must judge each delta node's PERSISTED PRE-transition state, so capture it BEFORE the node
-	// rows below are updated; afterwards it would see the state THIS transition itself creates and reject a legal
-	// same-transition containment Y. The union covers UPDATED and RECORD-ONLY delta nodes alike.
+	// The park terminal fence must judge each delta node's PERSISTED PRE-transition state (captured before the
+	// updates below), so a legal same-transition containment Y is not rejected; union covers both delta kinds.
 	var parkPreState map[string]string
 	if len(p.ParkRecords) > 0 {
 		parkPreState = make(map[string]string, len(p.Updates)+len(p.ParkRecords))
@@ -446,8 +458,7 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 		v.RootID, v.HostID, v.OwnerSessionID, v.RunnerID = p.Root, host, p.Owner, runner
 		v.NoticeSequence = sql.NullInt64{Int64: sequence, Valid: true}
 		v.UpdatedAt = time.Now().Unix()
-		// R12-F round 4: only a root durably retired by a rerun (delivery='void')
-		// tolerates zero selected notices; every other zero row stays hard.
+		// R12-F round 4: only a root durably retired by a rerun (delivery='void') tolerates zero selected notices.
 		root, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: p.Root, NodeID: p.Root, OwnerSessionID: p.Owner})
 		if err != nil {
 			return err
@@ -462,19 +473,13 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 		if fenced != 0 {
 			v.Wake = 0
 		}
-		// Settled nodes are always in the same transition's Changed set
-		// (engine.go), so 0 rows means notice_selected was already 1: an
-		// exact replay of THIS projection_sequence is a silent no-op
-		// (#347), anything else a projection identity conflict;
-		// batchNoticeSelectOrReplay (batch_delivery_store.go) decides.
+		// Settled nodes are always in this transition's Changed set (engine.go): 0 rows = notice_selected was
+		// already 1, an exact replay of THIS projection_sequence (#347); anything else a projection identity
+		// conflict; batchNoticeSelectOrReplay (batch_delivery_store.go) decides.
 		if err := batchNoticeSelectOrReplay(ctx, q, v, host, runner, sequence); err != nil {
 			return err
 		}
 	}
-	// Logic rows close the projection: definitions, decisions and the Add
-	// delta are written by the SAME transaction (D1 atomicity), and only
-	// when the transition carries logic — a legacy commit performs no
-	// INSERT at all.
 	// Park deltas close with the logic rows: same transaction, same fences.
 	if err := batchProjectParkTx(ctx, q, host, runner, p, sequence, parkPreState); err != nil {
 		return err
@@ -611,9 +616,10 @@ func (s *BatchStore) BatchCLIPollControl(ctx context.Context, t BatchControlTarg
 	return s.BatchWaitControl(ctx, t, id)
 }
 
-// BatchLiveProbe is one read-only live-attach lookup. The fences are exactly ReserveIdentity's attach block: input hash, owning host and Runner incarnation. A mismatch is an ERROR, never a resubmission. The
-// AnnounceMessageID-derived log key names the generated started-ack message, not the caller's policy message id.
-// SubmittedMessageID and SubmittedRegistryID are OPTIONAL probe diagnostics (review 4) logged on mismatch; never matched against.
+// BatchLiveProbe is one read-only live-attach lookup with exactly ReserveIdentity's attach fences (input hash, owning
+// host, Runner incarnation); a mismatch is an ERROR, never a resubmission. The AnnounceMessageID-derived log key names
+// the generated started-ack message; SubmittedMessageID/SubmittedRegistryID are OPTIONAL diagnostics (review 4), never
+// matched against.
 type BatchLiveProbe struct {
 	Owner, Host, RunnerID, ToolCallID, InputHash string
 	// SubmittedMessageID and SubmittedRegistryID are diagnostics only.
@@ -621,9 +627,9 @@ type BatchLiveProbe struct {
 	SubmittedRegistryID string
 }
 
-// BatchProbeLive reports the live root reserved for (owner, tool call id) under the caller's fences, WITHOUT inserting or
-// projecting anything: the commit hook reserves at engine Submit time, so a probe must stay read-only or a first caller
-// would create two reservations. attached=false with a nil error means no live root exists; the caller submits.
+// BatchProbeLive reports the live root reserved for (owner, tool call id) under the caller's fences, WITHOUT inserting
+// or projecting anything: the commit hook reserves at engine Submit time, so a probe must stay read-only or a first
+// caller would create two reservations. attached=false with nil error means no live root exists; the caller submits.
 func (s *BatchStore) BatchProbeLive(ctx context.Context, p BatchLiveProbe) (string, bool, error) {
 	tx, err := s.writer.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -682,7 +688,7 @@ func (s *BatchStore) BatchProbeLive(ctx context.Context, p BatchLiveProbe) (stri
 	return live.RootID, true, nil
 }
 
-// batchProbeTaskChildCount counts the root's direct task children for the mismatch diagnostics; it never reads payload content.
+// batchProbeTaskChildCount counts the root's direct task children for the mismatch diagnostics.
 func batchProbeTaskChildCount(live db.BatchNode, children []db.BatchNode) int {
 	count := 0
 	for _, n := range children {
@@ -701,7 +707,8 @@ func batchProbeMatchName(d batchProbeHashes) string {
 	return "fallback"
 }
 
-// batchProbeHashes is the outcome of the probe's two hash comparisons and the mismatch diagnostics.
+// batchProbeHashes is the outcome of the probe's two hash comparisons and the mismatch diagnostics (storedRegistryID
+// carries the stored task payload's registry_id for diagnostics only).
 type batchProbeHashes struct {
 	direct   bool
 	fallback bool
@@ -713,10 +720,9 @@ type batchProbeHashes struct {
 
 // batchProbeHashDetail compares the probe hash against the reserved rows and reports which comparison matched plus the
 // reconstructed task hash for diagnostics. The direct match covers probes carrying the commit hook's canonical Spec
-// hash; the recomputed match covers probes hashing the one-item TASK spec. The task kind and payload live ONLY on the
-// root's single TASK CHILD row (a root row has task_kind NULL by schema CHECK), so the spec is reconstructed from that
-// child — never from the root; zero or several task children is ambiguous and fails closed. The reconstruction carries
-// the child's stored group and timeout so callers hashing the FULL task spec match.
+// hash (via the shared resume.StampedSpecHash rule); the recomputed match covers probes hashing the one-item TASK
+// spec, reconstructed from the root's single TASK CHILD row (zero or several children fails closed), with the
+// child's stored group and timeout so callers hashing the FULL task spec match.
 func batchProbeHashDetail(live db.BatchNode, children []db.BatchNode, hash string) batchProbeHashes {
 	detail := batchProbeHashes{direct: live.InputHash.String == hash}
 	var task *db.BatchNode
@@ -746,22 +752,18 @@ func batchProbeHashDetail(live db.BatchNode, children []db.BatchNode, hash strin
 	return detail
 }
 
-// BatchDeliveryOneItemCompletion resolves THE completion of a one-item batch
-// (R11F P1-2). The commit hook writes the Settled envelope on the settled
-// NODE — for a one-item batch the single task child (root.1), not the root —
-// so the read is: the root envelope when present, else the single task
-// child's; more than one child of the root with an unreadable stored envelope
-// fails CLOSED. Read-only.
-//
-// Terminal-without-envelope roots (review 5a): the completion is derived from ONE consistent snapshot read: the root AND every direct child must be terminal, otherwise ok=false.
+// BatchDeliveryOneItemCompletion resolves THE completion of a one-item batch (R11F P1-2) from ONE consistent snapshot
+// read: the commit hook writes the Settled envelope on the settled NODE — for a one-item batch the single task child
+// (root.1), not the root — so the read is the root envelope when present, else the single task child's; more than one
+// child of the root with an unreadable stored envelope fails CLOSED. Terminal-without-envelope roots (review 5a): done
+// only when the root AND every direct child are terminal; a live root or task child stays live (ok=false). A missing
+// root row is "no persisted completion" (LoadDone ok=false), NOT an error; only GetBatchRoot (:one) yields no-rows.
 func (s *BatchStore) BatchDeliveryOneItemCompletion(ctx context.Context, owner, root string) (session.BatchDeliveryEnvelope, bool, error) {
 	snap, err := s.Read(ctx, owner, root)
 	if err != nil {
-		// A root row that does not exist (yet, or ever) is "no persisted
-		// completion", NOT an error: batchDoneSource (LoadDone) reports
-		// ok=false and AwaitDone keeps waiting. The no-rows error can only
-		// originate from batchSnapshot's FIRST query (GetBatchRoot, :one);
-		// ListBatchNodes is :many and never returns sql.ErrNoRows.
+		// A missing root row is "no persisted completion", NOT an error: LoadDone reports ok=false and AwaitDone
+		// keeps waiting. The no-rows error can only originate from batchSnapshot's FIRST query (GetBatchRoot,
+		// :one); ListBatchNodes is :many and never returns sql.ErrNoRows.
 		if errors.Is(err, sql.ErrNoRows) {
 			return session.BatchDeliveryEnvelope{}, false, nil
 		}
@@ -781,10 +783,8 @@ func (s *BatchStore) BatchDeliveryOneItemCompletion(ctx context.Context, owner, 
 			return e, ok, err
 		}
 	}
-	// No envelope anywhere. A terminal root WITHOUT an executor response
-	// (StartRejected, pending-stop terminal, recovery-interrupted) is
-	// delivered honestly from persisted terminal facts; a live root or a
-	// live task child stays live (ok=false) and keeps waiting.
+	// No envelope anywhere. A terminal root WITHOUT an executor response is delivered honestly from persisted
+	// terminal facts; a live root or a live task child stays live (ok=false) and keeps waiting.
 	return batchTerminalCompletion(snap.Root, children)
 }
 
@@ -809,9 +809,8 @@ var batchTerminalStates = map[string]bool{"completed": true, "failed": true, "ca
 
 func batchNodeTerminal(n db.BatchNode) bool { return batchTerminalStates[n.State] }
 
-// batchProbeStoredRegistryID extracts ONLY the registry_id metadata field
-// from the stored task payload, for mismatch diagnostics; empty when absent
-// or unparseable.
+// batchProbeStoredRegistryID extracts ONLY the registry_id metadata field from the stored task payload for mismatch
+// diagnostics; empty when absent or unparseable.
 func batchProbeStoredRegistryID(task db.BatchNode) string {
 	if !task.TaskPayload.Valid {
 		return ""
@@ -825,8 +824,8 @@ func batchProbeStoredRegistryID(task db.BatchNode) string {
 	return p.RegistryID
 }
 
-// batchTerminalEnvelope builds the derived envelope from the primary row's
-// terminal facts, falling back to the fallback row when the primary has none.
+// batchTerminalEnvelope builds the derived envelope from the primary row's terminal facts, falling back to the
+// fallback row when the primary has none.
 func batchTerminalEnvelope(primary, fallback db.BatchNode) session.BatchDeliveryEnvelope {
 	code := primary.OutcomeCode
 	if code == "" {
@@ -860,9 +859,7 @@ func batchTerminalEnvelope(primary, fallback db.BatchNode) session.BatchDelivery
 // root AND every direct child are terminal in the SAME snapshot. A ONE-ITEM
 // root derives from its single TASK CHILD's own terminal outcome; a
 // MULTI-ITEM root returns the ROOT-level outcome, the only honest aggregate
-// this scalar envelope can carry. The summary falls back through both
-// outcome summaries, the persisted causes, the code, then a plain
-// "<state> without executor response" note. No fabricated success.
+// this scalar envelope can carry. No fabricated success.
 func batchTerminalCompletion(root db.BatchNode, children []db.BatchNode) (session.BatchDeliveryEnvelope, bool, error) {
 	if !batchNodeTerminal(root) {
 		return session.BatchDeliveryEnvelope{}, false, nil

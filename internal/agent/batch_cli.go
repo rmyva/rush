@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
 	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/google/uuid"
@@ -546,12 +547,38 @@ type BatchInvocation struct {
 	QuestionRoute bool `json:"-"`
 	// roleConfig carries the admission config snapshot for model controls.
 	roleConfig *config.Config
+
+	// Stamp is the OPTIONAL admitted local-question admission stamp of the
+	// submitting surface (LOCAL-Q phase 2, dormant): a detached value carried
+	// onto the frozen submission separately from the Spec — not request
+	// context, not a global, not a serialized field. It is nil in production;
+	// only tests construct one. An attach refused on the stamp is a typed
+	// error derived from the HOST (the batch store's ErrConflict join), never
+	// reconstructed here from context values.
+	Stamp *jobbatch.AdmissionStamp `json:"-"`
 }
 
 // batchCallIdentity returns the live-attach key of an invocation: the owner
 // session and the tool call id (call.ID), exactly the pair R11B reserves.
 func batchCallIdentity(inv BatchInvocation, call fantasy.ToolCall) (string, string) {
 	return inv.SessionID, call.ID
+}
+
+// admissionProfile converts the invocation's admitted stamp into the store's
+// typed RootProfile value carried onto the reservation; nil stays nil.
+// Dormant plumbing: no production caller constructs a stamp.
+func (inv *BatchInvocation) admissionProfile() *resume.RootProfile {
+	if inv.Stamp == nil {
+		return nil
+	}
+	return &resume.RootProfile{
+		ProfileVersion: inv.Stamp.ProfileVersion,
+		EndpointKind:   inv.Stamp.EndpointKind,
+		PrincipalKind:  inv.Stamp.PrincipalKind,
+		PrincipalID:    inv.Stamp.PrincipalID,
+		ScopeKey:       inv.Stamp.ScopeKey,
+		CreatedAt:      inv.Stamp.CreatedAt,
+	}
 }
 
 // batchCanonicalInput compacts the model's raw tool input once. Two retries

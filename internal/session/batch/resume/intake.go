@@ -9,11 +9,15 @@ package resume
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -72,7 +76,143 @@ func RecordRootMode(ctx context.Context, conn *sql.DB, rootID string, mode RootM
 	if conn == nil {
 		return fmt.Errorf("resume: root mode record: %w", ErrValidation)
 	}
-	q := db.New(conn)
+	return RecordRootModeTx(ctx, db.New(conn), rootID, mode, specHash)
+}
+
+// LOCAL-Q per-root local-question profile lane (phase 2, dormant): typed
+// value, transaction-bound writer/reader and the attach comparator. No
+// production code writes a profile row; only tests construct stamps.
+
+// Profile vocabulary, pinned to the migration CHECKs exactly.
+const (
+	ProfileVersionV1               = "v1"
+	ProfileEndpointInvokingProcess = "invoking_process"
+	ProfilePrincipalHuman          = "human"
+)
+
+// RootProfile is the typed value of one batch_local_question_profiles row
+// (and of the detached admission stamp a caller may carry onto a durable
+// submission). CreatedAt is writer-supplied, never now() inside SQL.
+type RootProfile struct {
+	ProfileVersion string
+	EndpointKind   string
+	PrincipalKind  string
+	PrincipalID    string
+	ScopeKey       string
+	CreatedAt      int64
+}
+
+// ValidateRootProfile enforces the closed vocabulary and the non-empty
+// identity fields before any row is written or compared.
+func ValidateRootProfile(p RootProfile) error {
+	switch p.ProfileVersion {
+	case ProfileVersionV1:
+	default:
+		return fmt.Errorf("resume: profile_version %q: %w", p.ProfileVersion, ErrValidation)
+	}
+	switch p.EndpointKind {
+	case ProfileEndpointInvokingProcess:
+	default:
+		return fmt.Errorf("resume: endpoint_kind %q: %w", p.EndpointKind, ErrValidation)
+	}
+	switch p.PrincipalKind {
+	case ProfilePrincipalHuman:
+	default:
+		return fmt.Errorf("resume: principal_kind %q: %w", p.PrincipalKind, ErrValidation)
+	}
+	if err := validID("principal_id", p.PrincipalID, MaxIDBytes); err != nil {
+		return err
+	}
+	if err := validID("scope_key", p.ScopeKey, MaxIDBytes); err != nil {
+		return err
+	}
+	if p.CreatedAt <= 0 {
+		return fmt.Errorf("resume: profile created_at: %w", ErrValidation)
+	}
+	return nil
+}
+
+// profileOf maps one stored row onto the typed value.
+func profileOf(row db.BatchLocalQuestionProfile) RootProfile {
+	return RootProfile{
+		ProfileVersion: row.ProfileVersion, EndpointKind: row.EndpointKind,
+		PrincipalKind: row.PrincipalKind, PrincipalID: row.PrincipalID,
+		ScopeKey: row.ScopeKey, CreatedAt: row.CreatedAt,
+	}
+}
+
+// ReadRootProfileTx reads the stored profile of one root inside the caller's
+// transaction. found=false means no row exists; nothing is ever created.
+func ReadRootProfileTx(ctx context.Context, q *db.Queries, rootID string) (RootProfile, bool, error) {
+	if q == nil || rootID == "" {
+		return RootProfile{}, false, fmt.Errorf("resume: root profile read: %w", ErrValidation)
+	}
+	row, err := q.BatchLocalQuestionProfileByRootID(ctx, rootID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RootProfile{}, false, nil
+	}
+	if err != nil {
+		return RootProfile{}, false, fmt.Errorf("resume: root profile read: %w", err)
+	}
+	return profileOf(row), true, nil
+}
+
+// RecordRootProfileTx records the local-question profile of one REAL root
+// inside the caller's transaction: the address must name an actual
+// batch_nodes root row (node_id = root_id) and, when owner is non-empty,
+// that root's owner must match. An identical existing row is a no-op
+// success; any different stored row is a hard ErrConflict — the first
+// committed winner is never overwritten. Absent row: inserted.
+func RecordRootProfileTx(ctx context.Context, q *db.Queries, rootID, owner string, p RootProfile) error {
+	if q == nil || rootID == "" {
+		return fmt.Errorf("resume: root profile record: %w", ErrValidation)
+	}
+	if err := ValidateRootProfile(p); err != nil {
+		return fmt.Errorf("resume: root profile record: %w", err)
+	}
+	n, err := q.CountBatchAdoptionRootNodes(ctx, rootID)
+	if err != nil {
+		return fmt.Errorf("resume: root profile membership: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("resume: root %s is not a batch_nodes root row: %w", rootID, ErrAddressNotInTree)
+	}
+	if owner != "" {
+		ident, err := q.GetBatchRootIdentity(ctx, rootID)
+		if err != nil {
+			return fmt.Errorf("resume: root profile owner: %w", err)
+		}
+		if ident.OwnerSessionID != owner {
+			return fmt.Errorf("resume: root %s owned by %q not %q: %w",
+				rootID, ident.OwnerSessionID, owner, ErrConflict)
+		}
+	}
+	existing, found, err := ReadRootProfileTx(ctx, q, rootID)
+	if err != nil {
+		return fmt.Errorf("resume: root profile record: %w", err)
+	}
+	if found {
+		if existing == p {
+			return nil
+		}
+		return fmt.Errorf("resume: root %s already carries profile %+v: %w", rootID, existing, ErrConflict)
+	}
+	if err := q.BatchLocalQuestionProfileInsert(ctx, db.BatchLocalQuestionProfileInsertParams{
+		RootID: rootID, ProfileVersion: p.ProfileVersion, EndpointKind: p.EndpointKind,
+		PrincipalKind: p.PrincipalKind, PrincipalID: p.PrincipalID,
+		ScopeKey: p.ScopeKey, CreatedAt: p.CreatedAt,
+	}); err != nil {
+		return fmt.Errorf("resume: root profile record: %w", err)
+	}
+	return nil
+}
+
+// RecordRootModeTx is the transactional core of RecordRootMode on a
+// caller-supplied handle (the reservation adapter composes it).
+func RecordRootModeTx(ctx context.Context, q *db.Queries, rootID string, mode RootMode, specHash string) error {
+	if q == nil || rootID == "" || !validRootMode(string(mode)) {
+		return fmt.Errorf("resume: root mode record: %w", ErrValidation)
+	}
 	existing, err := q.BatchResumeRootByRootID(ctx, rootID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("resume: root mode record: %w", err)
@@ -90,4 +230,99 @@ func RecordRootMode(ctx context.Context, conn *sql.DB, rootID string, mode RootM
 		return fmt.Errorf("resume: root mode record: %w", err)
 	}
 	return nil
+}
+
+// RootProfileMatches is the pure attach comparator. It checks BOTH
+// directions across version, scope, endpoint kind, principal kind, principal
+// id, root mode and spec hash: a stamped attach (stamp non-nil) requires a
+// stored profile that equals it in every profile field AND a stored mode row
+// equal to (mode, specHash); an unstamped attach (stamp zero-valued) against
+// a stored profile, and a stamped attach against a missing profile or mode
+// row, both refuse. A missing profile is never repaired here.
+func RootProfileMatches(root *db.BatchResumeRoot, prof *db.BatchLocalQuestionProfile, mode RootMode, specHash string, stamp *RootProfile) bool {
+	if stamp == nil {
+		return prof == nil
+	}
+	if root == nil || prof == nil {
+		return false
+	}
+	p := *stamp
+	if RootMode(root.Mode) != mode || root.SpecHash != specHash {
+		return false
+	}
+	return p.ProfileVersion == prof.ProfileVersion && p.ScopeKey == prof.ScopeKey &&
+		p.EndpointKind == prof.EndpointKind && p.PrincipalKind == prof.PrincipalKind &&
+		p.PrincipalID == prof.PrincipalID
+}
+
+// CheckRootProfileAttachTx is the attach-side read-and-compare inside the
+// caller's transaction: it reads the mode row and the profile row and refuses
+// via ErrConflict on any mismatch in either direction. It never writes, so a
+// missing profile is never repaired on attach. Callers MUST short-circuit a
+// nil stamp before calling (the no-stamp path issues zero SQL statements).
+func CheckRootProfileAttachTx(ctx context.Context, q *db.Queries, rootID, specHash string, stamp *RootProfile) error {
+	if q == nil || rootID == "" || stamp == nil {
+		return fmt.Errorf("resume: root profile attach: %w", ErrValidation)
+	}
+	if err := ValidateRootProfile(*stamp); err != nil {
+		return fmt.Errorf("resume: root profile attach: %w", err)
+	}
+	root, err := q.BatchResumeRootByRootID(ctx, rootID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("resume: root %s has no mode row: %w", rootID, ErrConflict)
+		}
+		return fmt.Errorf("resume: root profile attach: %w", err)
+	}
+	prof, err := q.BatchLocalQuestionProfileByRootID(ctx, rootID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("resume: root %s has no question profile: %w", rootID, ErrConflict)
+		}
+		return fmt.Errorf("resume: root profile attach: %w", err)
+	}
+	if !RootProfileMatches(&root, &prof, ModeResumable, specHash, stamp) {
+		return fmt.Errorf("resume: root %s profile/mode does not match the admission stamp: %w", rootID, ErrConflict)
+	}
+	return nil
+}
+
+// ReserveRootProfileTx is the SINGLE transaction-bound admission adapter of
+// the reservation path: stamp == nil short-circuits with ZERO SQL statements
+// (byte-for-byte the pre-stamp behavior); with a stamp it records the root
+// mode AND the profile in the caller's transaction, so any failure rolls the
+// whole reservation back. Must be called only on a freshly inserted tree.
+func ReserveRootProfileTx(ctx context.Context, q *db.Queries, rootID, owner, specHash string, stamp *RootProfile) error {
+	if stamp == nil {
+		return nil
+	}
+	if err := RecordRootModeTx(ctx, q, rootID, ModeResumable, specHash); err != nil {
+		return fmt.Errorf("resume: reservation profile: %w", err)
+	}
+	if err := RecordRootProfileTx(ctx, q, rootID, owner, *stamp); err != nil {
+		return fmt.Errorf("resume: reservation profile: %w", err)
+	}
+	return nil
+}
+
+// StampedSpecHash is THE canonical hash rule of a durable request: the
+// SHA-256 of the canonical spec JSON when unstamped (byte-identical to the
+// historical rule), and of a spec-plus-stamp envelope when a stamp is
+// carried. Both the reserve and the probe/replay sides MUST derive their
+// input hash through this one function.
+func StampedSpecHash(s jobbatch.Spec, stamp *RootProfile) string {
+	var raw []byte
+	if stamp == nil {
+		raw, _ = json.Marshal(s)
+	} else {
+		raw, _ = json.Marshal(struct {
+			Spec  jobbatch.Spec `json:"spec"`
+			Stamp RootProfile   `json:"stamp"`
+		}{s, *stamp})
+	}
+	if raw == nil {
+		raw = []byte("unmarshalable")
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }

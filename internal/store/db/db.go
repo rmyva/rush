@@ -57,6 +57,15 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchLiveNodesForOwnersStmt, err = db.PrepareContext(ctx, batchLiveNodesForOwners); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchLiveNodesForOwners: %w", err)
 	}
+	if q.batchLocalQuestionProfileByRootIDStmt, err = db.PrepareContext(ctx, batchLocalQuestionProfileByRootID); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchLocalQuestionProfileByRootID: %w", err)
+	}
+	if q.batchLocalQuestionProfileDeleteStmt, err = db.PrepareContext(ctx, batchLocalQuestionProfileDelete); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchLocalQuestionProfileDelete: %w", err)
+	}
+	if q.batchLocalQuestionProfileInsertStmt, err = db.PrepareContext(ctx, batchLocalQuestionProfileInsert); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchLocalQuestionProfileInsert: %w", err)
+	}
 	if q.batchOutboxAccountNodeStmt, err = db.PrepareContext(ctx, batchOutboxAccountNode); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchOutboxAccountNode: %w", err)
 	}
@@ -844,6 +853,21 @@ func (q *Queries) Close() error {
 	if q.batchLiveNodesForOwnersStmt != nil {
 		if cerr := q.batchLiveNodesForOwnersStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchLiveNodesForOwnersStmt: %w", cerr)
+		}
+	}
+	if q.batchLocalQuestionProfileByRootIDStmt != nil {
+		if cerr := q.batchLocalQuestionProfileByRootIDStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchLocalQuestionProfileByRootIDStmt: %w", cerr)
+		}
+	}
+	if q.batchLocalQuestionProfileDeleteStmt != nil {
+		if cerr := q.batchLocalQuestionProfileDeleteStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchLocalQuestionProfileDeleteStmt: %w", cerr)
+		}
+	}
+	if q.batchLocalQuestionProfileInsertStmt != nil {
+		if cerr := q.batchLocalQuestionProfileInsertStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchLocalQuestionProfileInsertStmt: %w", cerr)
 		}
 	}
 	if q.batchOutboxAccountNodeStmt != nil {
@@ -2111,6 +2135,9 @@ type Queries struct {
 	batchLevelNodesStmt                                  *sql.Stmt
 	batchListBoundNoticesByToolCallIDStmt                *sql.Stmt
 	batchLiveNodesForOwnersStmt                          *sql.Stmt
+	batchLocalQuestionProfileByRootIDStmt                *sql.Stmt
+	batchLocalQuestionProfileDeleteStmt                  *sql.Stmt
+	batchLocalQuestionProfileInsertStmt                  *sql.Stmt
 	batchOutboxAccountNodeStmt                           *sql.Stmt
 	batchOutboxAccountNoticeStmt                         *sql.Stmt
 	batchOutboxAnnounceStmt                              *sql.Stmt
@@ -2371,6 +2398,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchLevelNodesStmt:                                  q.batchLevelNodesStmt,
 		batchListBoundNoticesByToolCallIDStmt:                q.batchListBoundNoticesByToolCallIDStmt,
 		batchLiveNodesForOwnersStmt:                          q.batchLiveNodesForOwnersStmt,
+		batchLocalQuestionProfileByRootIDStmt:                q.batchLocalQuestionProfileByRootIDStmt,
+		batchLocalQuestionProfileDeleteStmt:                  q.batchLocalQuestionProfileDeleteStmt,
+		batchLocalQuestionProfileInsertStmt:                  q.batchLocalQuestionProfileInsertStmt,
 		batchOutboxAccountNodeStmt:                           q.batchOutboxAccountNodeStmt,
 		batchOutboxAccountNoticeStmt:                         q.batchOutboxAccountNoticeStmt,
 		batchOutboxAnnounceStmt:                              q.batchOutboxAnnounceStmt,

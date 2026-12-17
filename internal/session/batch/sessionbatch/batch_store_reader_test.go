@@ -8,13 +8,19 @@ package sessionbatch
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/stretchr/testify/require"
 )
 
@@ -364,4 +370,365 @@ func TestBatchStoreLogicSubmitReplayAfterAddAttaches(t *testing.T) {
 	// KNOWN GAP (#345): an identical Submit replay after a NotifyEach Submit
 	// that selected a notice conflicts on the already-selected notice row
 	// (SelectBatchNodeNotice matches 0 rows); not covered here.
+}
+
+func batchStoreTestStamp() *resume.RootProfile {
+	return &resume.RootProfile{
+		ProfileVersion: resume.ProfileVersionV1, EndpointKind: resume.ProfileEndpointInvokingProcess,
+		PrincipalKind: resume.ProfilePrincipalHuman, PrincipalID: "human-1",
+		ScopeKey: "scope-1", CreatedAt: 42,
+	}
+}
+
+// LOCAL-Q phase-2 reservation wiring (dormant): a stamped fresh root records
+// mode+profile in the SAME tx (rollback proof included); attach compares the
+// stamp against the stored rows and never repairs; the no-stamp path makes
+// zero new rows anywhere.
+func TestBatchStoreLocalQuestionProfileWiring(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fresh_root_records_mode_and_profile", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rq1", "call-q1", "hash-q1"
+		p.Checkpoint = nil // checkpoint-less attach exists; the profile write must not depend on it
+		p.Stamp = batchStoreTestStamp()
+		_, err := s.ReserveIdentity(ctx, p)
+		require.NoError(t, err)
+		var mode, spec string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			`SELECT mode, spec_hash FROM batch_resume_roots WHERE root_id='rq1'`).Scan(&mode, &spec),
+			"the mode row is committed in the SAME tx as the tree")
+		require.Equal(t, "resumable", mode)
+		require.Equal(t, "hash-q1", spec)
+		var version, endpoint, principalKind, principalID, scopeKey string
+		var createdAt int64
+		require.NoError(t, conn.QueryRowContext(ctx, `
+			SELECT profile_version, endpoint_kind, principal_kind, principal_id, scope_key, created_at
+			FROM batch_local_question_profiles WHERE root_id='rq1'`).
+			Scan(&version, &endpoint, &principalKind, &principalID, &scopeKey, &createdAt))
+		require.Equal(t, "v1", version)
+		require.Equal(t, "invoking_process", endpoint)
+		require.Equal(t, "human", principalKind)
+		require.Equal(t, "human-1", principalID)
+		require.Equal(t, "scope-1", scopeKey)
+		require.EqualValues(t, 42, createdAt)
+	})
+
+	t.Run("profile_failure_rolls_back_reservation", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rq2", "call-q2", "hash-q2"
+		stamp := batchStoreTestStamp()
+		stamp.ProfileVersion = "v2" // outside the migration CHECK vocabulary
+		p.Stamp = stamp
+		_, err := s.ReserveIdentity(ctx, p)
+		require.Error(t, err)
+		require.ErrorIs(t, err, resume.ErrValidation)
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id='rq2'`),
+			"the whole reservation rolled back with the failed profile write")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rq2'`))
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rq2'`))
+	})
+
+	t.Run("attach_compare_both_directions", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rq3", "call-q3", "hash-q3"
+		p.Checkpoint = nil
+		p.Stamp = batchStoreTestStamp()
+		_, err := s.ReserveIdentity(ctx, p)
+		require.NoError(t, err)
+		// Identical stamped replay attaches.
+		replay := p
+		replay.Checkpoint = nil
+		res, err := s.ReserveIdentity(ctx, replay)
+		require.NoError(t, err)
+		require.True(t, res.Attached)
+		// A differently-scoped stamp on the live root refuses (host-derived
+		// typed conflict, not a resubmission).
+		other := p
+		other.Stamp = batchStoreTestStamp()
+		other.Stamp.ScopeKey = "scope-2"
+		_, err = s.ReserveIdentity(ctx, other)
+		require.ErrorIs(t, err, resume.ErrConflict)
+		// An unstamped live root refuses a stamped attach outright: the mode
+		// row is missing, nothing is read into existence.
+		plain := batchStoreTestReservation()
+		plain.RootID, plain.ToolCallID, plain.InputHash = "rq4", "call-q4", "hash-q4"
+		plain.Checkpoint = nil
+		_, err = s.ReserveIdentity(ctx, plain)
+		require.NoError(t, err)
+		stamped := plain
+		stamped.Stamp = batchStoreTestStamp()
+		_, err = s.ReserveIdentity(ctx, stamped)
+		require.ErrorIs(t, err, resume.ErrConflict)
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rq4'`),
+			"a refused stamped attach never creates the missing mode row")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rq4'`),
+			"a missing profile is never repaired on attach")
+	})
+
+	t.Run("no_stamp_zero_rows", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots`))
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles`))
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID = "rq5", "call-q5"
+		p.Checkpoint = nil
+		_, err := s.ReserveIdentity(ctx, p)
+		require.NoError(t, err)
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots`),
+			"the no-stamp path writes zero mode rows")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles`),
+			"the no-stamp path writes zero profile rows")
+	})
+}
+
+// TestBatchStoreLocalQuestionProfileMatrix completes the phase-3 behavioral
+// matrix on the reservation adapter: concurrent first-winner reservations,
+// atomic snapshot visibility across a second connection (via the
+// snapshotFault seam), a driver-injected profile-write failure that must
+// leave NO row anywhere, the zero-SQL no-stamp fast path (statement counted
+// through the batchSQLLog driver), and the host-derived typed refusal.
+func TestBatchStoreLocalQuestionProfileMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("simultaneous_same_stamp_one_fresh_rest_attach", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc1", "call-qc1", "hash-qc1"
+		p.Checkpoint = nil
+		p.Stamp = batchStoreTestStamp()
+		const racers = 2
+		type res struct {
+			r   BatchReservationResult
+			err error
+		}
+		ch := make(chan res, racers)
+		var start sync.WaitGroup
+		start.Add(1)
+		for i := 0; i < racers; i++ {
+			go func() {
+				start.Wait()
+				r, err := s.ReserveIdentity(ctx, p)
+				ch <- res{r: r, err: err}
+			}()
+		}
+		start.Done()
+		fresh := 0
+		attached := 0
+		for i := 0; i < racers; i++ {
+			out := <-ch
+			require.NoError(t, out.err)
+			if out.r.Attached {
+				attached++
+			} else {
+				fresh++
+			}
+		}
+		require.Equal(t, 1, fresh, "exactly one reservation inserts the fresh tree")
+		require.EqualValues(t, racers-1, attached, "every other identical reservation attaches")
+		require.EqualValues(t, 3, commitHookCount(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id='rqc1'`),
+			"one tree only: attaching racers insert nothing")
+		require.EqualValues(t, 1, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc1'`),
+			"one profile row total: insert-or-ignore never duplicates")
+		require.EqualValues(t, 1, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rqc1'`))
+	})
+
+	t.Run("simultaneous_different_stamp_loser_conflicts", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc2", "call-qc2", "hash-qc2"
+		p.Checkpoint = nil
+		p.Stamp = batchStoreTestStamp()
+		other := p
+		other.Stamp = batchStoreTestStamp()
+		other.Stamp.PrincipalID = "human-2"
+		ch := make(chan error, 2)
+		var start sync.WaitGroup
+		start.Add(1)
+		for _, cand := range []BatchReservation{p, other} {
+			go func(c BatchReservation) {
+				start.Wait()
+				_, err := s.ReserveIdentity(ctx, c)
+				ch <- err
+			}(cand)
+		}
+		start.Done()
+		var conflicts int
+		for i := 0; i < 2; i++ {
+			if err := <-ch; err != nil {
+				require.ErrorIs(t, err, resume.ErrConflict, "the losing stamp must fail typed, never attach")
+				conflicts++
+			}
+		}
+		require.Equal(t, 1, conflicts, "exactly one winner, exactly one typed loser")
+		// No partial rows from the loser: one profile row, the winner's.
+		require.EqualValues(t, 1, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc2'`))
+		var principal string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			`SELECT principal_id FROM batch_local_question_profiles WHERE root_id='rqc2'`).Scan(&principal))
+		require.Contains(t, []string{"human-1", "human-2"}, principal,
+			"exactly one committed winner stands, whichever raced in first")
+	})
+
+	t.Run("snapshot_visibility_all_or_nothing", func(t *testing.T) {
+		t.Parallel()
+		ctx2, w, r := batchReaderTestDBs(t)
+		s := NewBatchStore(w)
+		// SUCCESS branch: after the reservation commits, a second connection
+		// observes the WHOLE tree + mode + profile together (never a tree
+		// without its mode/profile).
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc3", "call-qc3", "hash-qc3"
+		p.Checkpoint = nil
+		p.Stamp = batchStoreTestStamp()
+		_, err := s.ReserveIdentity(ctx2, p)
+		require.NoError(t, err)
+		require.EqualValues(t, 3, commitHookCount(t, r, `SELECT count(*) FROM batch_nodes WHERE root_id='rqc3'`))
+		require.EqualValues(t, 1, commitHookCount(t, r, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rqc3'`))
+		require.EqualValues(t, 1, commitHookCount(t, r, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc3'`))
+		// FAILURE branch (snapshotFault seam): the injected fault aborts the
+		// tx after every insert, before the read — the second connection sees
+		// NOTHING, not even the tree, because the mode+profile write shares
+		// the reservation tx.
+		faulted := NewBatchStore(w)
+		faulted.snapshotFault = func() error { return errors.New("read-back fault") }
+		pf := p
+		pf.RootID, pf.ToolCallID, pf.InputHash = "rqc4", "call-qc4", "hash-qc4"
+		_, err = faulted.ReserveIdentity(ctx2, pf)
+		require.ErrorContains(t, err, "read-back fault")
+		require.Zero(t, commitHookCount(t, r, `SELECT count(*) FROM batch_nodes WHERE root_id='rqc4'`),
+			"the fault rolls the whole reservation back")
+		require.Zero(t, commitHookCount(t, r, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rqc4'`))
+		require.Zero(t, commitHookCount(t, r, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc4'`))
+	})
+
+	t.Run("profile_write_failure_leaves_no_rows", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		dir := t.TempDir()
+		// Migrate through the production pool first; the sqllog-wrapped pool
+		// then serves the reservation under a driver-level insert failure.
+		conn, err := db.Connect(ctx, dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+		logConn, log := newBatchSQLLogDB(t, dbtest.DSN(storepath.StoreV1Path(dir))+
+			"&_pragma=busy_timeout(10000)&_txlock=immediate&_pragma=foreign_keys(ON)")
+		require.NoError(t, seedSession(ctx, db.New(conn), "owner"))
+		s := NewBatchStore(logConn)
+		log.FailExec = func(query string) bool {
+			return strings.Contains(query, "INSERT INTO batch_local_question_profiles")
+		}
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc5", "call-qc5", "hash-qc5"
+		p.Stamp = batchStoreTestStamp()
+		// A checkpoint IS attempted in the same tx (the failure must precede
+		// and abort it too: no node, no mode, no profile, no checkpoint).
+		p.Checkpoint = &db.UpdateBatchRunnerCheckpointParams{
+			HostID: "host", RunnerID: "runner", Sequence: 1,
+			EventType: "submit", Final: 0, UpdatedAt: 1,
+		}
+		_, err = s.ReserveIdentity(ctx, p)
+		require.Error(t, err, "the injected profile-insert failure aborts the reservation")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id='rqc5'`), "no node row")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rqc5'`), "no mode row")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc5'`), "no profile row")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_runner_checkpoints`), "no checkpoint row")
+		require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_nodes WHERE state NOT IN ('pending')`), "no started marker")
+	})
+
+	t.Run("profile_recorded_in_reservation_tx", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		dir := t.TempDir()
+		conn, err := db.Connect(ctx, dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+		logConn, log := newBatchSQLLogDB(t, dbtest.DSN(storepath.StoreV1Path(dir))+
+			"&_pragma=busy_timeout(10000)&_txlock=immediate&_pragma=foreign_keys(ON)")
+		require.NoError(t, seedSession(ctx, db.New(conn), "owner"))
+		s := NewBatchStore(logConn)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc8", "call-qc8", "hash-qc8"
+		p.Checkpoint = nil
+		p.Stamp = batchStoreTestStamp()
+		res, err := s.ReserveIdentity(ctx, p)
+		require.NoError(t, err)
+		require.Equal(t, "rqc8", res.Snapshot.Root.RootID)
+		// The mode AND profile rows are recorded inside the SAME transaction
+		// as the tree: the whole stamped fresh reservation is exactly ONE
+		// writer tx. A mutant that moves the profile write onto its own
+		// connection/commit needs a second BEGIN/COMMIT and fails here. (The
+		// profile :exec insert is driver-logged; tree inserts run through
+		// prepared statements and are not, hence the row check below.)
+		require.Equal(t, []string{"begin", "commit"}, log.txEventsSnapshot(),
+			"the stamped reservation is a single transaction")
+		require.Equal(t, 1, batchSQLLogCountContaining(log, "INSERT INTO batch_local_question_profiles"))
+		require.EqualValues(t, 1, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc8'`))
+		require.EqualValues(t, 1, commitHookCount(t, conn, `SELECT count(*) FROM batch_resume_roots WHERE root_id='rqc8'`))
+	})
+
+	t.Run("no_stamp_zero_sql", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		dir := t.TempDir()
+		conn, err := db.Connect(ctx, dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+		logConn, log := newBatchSQLLogDB(t, dbtest.DSN(storepath.StoreV1Path(dir))+
+			"&_pragma=busy_timeout(10000)&_txlock=immediate&_pragma=foreign_keys(ON)")
+		require.NoError(t, seedSession(ctx, db.New(conn), "owner"))
+		s := NewBatchStore(logConn)
+		// Drop every migration-era statement so the count below is exact.
+		log.mu.Lock()
+		log.entries = nil
+		log.mu.Unlock()
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc6", "call-qc6", "hash-qc6"
+		p.RunnerID = "runner"
+		p.Stamp = nil
+		p.Checkpoint = &db.UpdateBatchRunnerCheckpointParams{
+			HostID: "host", RunnerID: "runner", Sequence: 1,
+			EventType: "submit", Final: 0, UpdatedAt: 1,
+		}
+		_, err = s.ReserveIdentity(ctx, p)
+		require.NoError(t, err)
+		require.Zero(t, batchSQLLogCountContaining(log, "batch_resume_roots"),
+			"the nil-stamp reservation touches the mode table ZERO times")
+		require.Zero(t, batchSQLLogCountContaining(log, "batch_local_question_profiles"),
+			"the nil-stamp reservation touches the profile table ZERO times")
+	})
+
+	t.Run("typed_refusal_from_host", func(t *testing.T) {
+		t.Parallel()
+		s, conn, ctx := batchStoreTestDB(t)
+		p := batchStoreTestReservation()
+		p.RootID, p.ToolCallID, p.InputHash = "rqc7", "call-qc7", "hash-qc7"
+		p.Checkpoint = nil
+		p.Stamp = batchStoreTestStamp()
+		_, err := s.ReserveIdentity(ctx, p)
+		require.NoError(t, err)
+		other := p
+		other.Stamp.ScopeKey = "scope-foreign"
+		// A PLAIN context (no values, no stamps): the refusal is derived from
+		// the HOST's stored rows, never from submitting-command context.
+		_, err = s.ReserveIdentity(context.Background(), other)
+		require.ErrorIs(t, err, resume.ErrConflict, "the typed refusal surfaces from the host store")
+		require.ErrorContains(t, err, "does not match the admission stamp",
+			"the wording is the host's attach comparator, not the command's")
+		require.EqualValues(t, 1, commitHookCount(t, conn, `SELECT count(*) FROM batch_local_question_profiles WHERE root_id='rqc7'`))
+		// The detached stamp is never serialized: every AdmissionStamp field
+		// is json:"-".
+		raw, err := json.Marshal(jobbatch.AdmissionStamp{})
+		require.NoError(t, err)
+		require.Equal(t, "{}", string(raw), "the stamp stays out of the wire format")
+	})
 }

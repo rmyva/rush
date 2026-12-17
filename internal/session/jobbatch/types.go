@@ -293,6 +293,40 @@ type Spec struct {
 	Batch *BatchSpec `json:"batch,omitempty"`
 }
 
+// Admission-stamp vocabulary, pinned to the LOCAL-Q migration CHECKs.
+const (
+	StampEndpointInvokingProcess = "invoking_process"
+	StampPrincipalHuman          = "human"
+	StampProfileVersionV1        = "v1"
+)
+
+// AdmissionStamp is the detached, value-only local-question admission stamp
+// of one durable batch submission (LOCAL-Q phase 2, dormant). It is NEVER a
+// field of Spec or BatchSpec and is never serialized (JSON/Ktav) or derived
+// from context: it is carried separately onto the frozen submission by the
+// ingress, and the store records it once per fresh root. No production code
+// constructs one; only tests do.
+type AdmissionStamp struct {
+	EndpointKind   string `json:"-"`
+	PrincipalKind  string `json:"-"`
+	PrincipalID    string `json:"-"`
+	ScopeKey       string `json:"-"`
+	ProfileVersion string `json:"-"`
+	CreatedAt      int64  `json:"-"` // writer-supplied commit timestamp
+}
+
+// Valid enforces the closed stamp vocabulary before the value is carried
+// anywhere durable.
+func (s AdmissionStamp) Valid() error {
+	if s.EndpointKind != StampEndpointInvokingProcess ||
+		s.PrincipalKind != StampPrincipalHuman ||
+		s.ProfileVersion != StampProfileVersionV1 ||
+		s.PrincipalID == "" || s.ScopeKey == "" || s.CreatedAt <= 0 {
+		return ErrInvalidSpec
+	}
+	return nil
+}
+
 // Limits are the shared scheduling budgets of one engine.
 type Limits struct {
 	MaxConcurrent int            `json:"max_concurrent"`

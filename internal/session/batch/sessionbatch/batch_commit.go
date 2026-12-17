@@ -2,14 +2,13 @@ package sessionbatch
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -140,13 +139,11 @@ func batchCommitSubmit(ctx context.Context, store *BatchStore, id session.BatchC
 	return nil
 }
 
+// batchCommitSpecHash is the local name of the ONE shared canonical hash
+// rule (resume.StampedSpecHash): reserve and probe/replay sides both derive
+// through it; nil stamp is the historical unstamped rule, unchanged.
 func batchCommitSpecHash(s jobbatch.Spec) string {
-	raw, err := json.Marshal(s)
-	if err != nil {
-		raw = []byte("unmarshalable")
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return resume.StampedSpecHash(s, nil)
 }
 
 // batchSpecNode maps one immutable accepted Spec onto reservation values.

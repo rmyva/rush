@@ -292,6 +292,13 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 		omitted[name] = true
 	}
 	omitted["batch_resume_roots"] = true
+	// The LOCAL-Q migration is an additive dormant install (no production
+	// writer, no reader); omit its whole subtree from the embedded side
+	// exactly like the MODE-4 subtree above.
+	for _, name := range queryNames(t, embedded, `SELECT name FROM sqlite_master WHERE tbl_name='batch_local_question_profiles'`) {
+		omitted[name] = true
+	}
+	omitted["batch_local_question_profiles"] = true
 	// The ROUTE migration is an additive extension to question and decision records.
 	for _, table := range []string{
 		"batch_effect_operations", "batch_effect_decisions", "batch_effect_steps", "batch_delegation_joins",

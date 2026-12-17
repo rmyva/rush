@@ -10,6 +10,63 @@ import (
 	"database/sql"
 )
 
+const batchLocalQuestionProfileByRootID = `-- name: BatchLocalQuestionProfileByRootID :one
+SELECT root_id, profile_version, endpoint_kind, principal_kind, principal_id, scope_key, created_at FROM batch_local_question_profiles WHERE root_id = ?1
+`
+
+func (q *Queries) BatchLocalQuestionProfileByRootID(ctx context.Context, rootID string) (BatchLocalQuestionProfile, error) {
+	row := q.queryRow(ctx, q.batchLocalQuestionProfileByRootIDStmt, batchLocalQuestionProfileByRootID, rootID)
+	var i BatchLocalQuestionProfile
+	err := row.Scan(
+		&i.RootID,
+		&i.ProfileVersion,
+		&i.EndpointKind,
+		&i.PrincipalKind,
+		&i.PrincipalID,
+		&i.ScopeKey,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const batchLocalQuestionProfileDelete = `-- name: BatchLocalQuestionProfileDelete :exec
+DELETE FROM batch_local_question_profiles WHERE root_id = ?1
+`
+
+func (q *Queries) BatchLocalQuestionProfileDelete(ctx context.Context, rootID string) error {
+	_, err := q.exec(ctx, q.batchLocalQuestionProfileDeleteStmt, batchLocalQuestionProfileDelete, rootID)
+	return err
+}
+
+const batchLocalQuestionProfileInsert = `-- name: BatchLocalQuestionProfileInsert :exec
+INSERT INTO batch_local_question_profiles (root_id, profile_version, endpoint_kind, principal_kind, principal_id, scope_key, created_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+ON CONFLICT (root_id) DO NOTHING
+`
+
+type BatchLocalQuestionProfileInsertParams struct {
+	RootID         string `json:"root_id"`
+	ProfileVersion string `json:"profile_version"`
+	EndpointKind   string `json:"endpoint_kind"`
+	PrincipalKind  string `json:"principal_kind"`
+	PrincipalID    string `json:"principal_id"`
+	ScopeKey       string `json:"scope_key"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
+func (q *Queries) BatchLocalQuestionProfileInsert(ctx context.Context, arg BatchLocalQuestionProfileInsertParams) error {
+	_, err := q.exec(ctx, q.batchLocalQuestionProfileInsertStmt, batchLocalQuestionProfileInsert,
+		arg.RootID,
+		arg.ProfileVersion,
+		arg.EndpointKind,
+		arg.PrincipalKind,
+		arg.PrincipalID,
+		arg.ScopeKey,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const batchResumeRootByRootID = `-- name: BatchResumeRootByRootID :one
 SELECT root_id, mode, spec_hash, created_at FROM batch_resume_roots WHERE root_id = ?1
 `

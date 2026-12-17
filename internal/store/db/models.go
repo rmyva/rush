@@ -144,6 +144,16 @@ type BatchEffectStep struct {
 	UpdatedAt      int64  `json:"updated_at"`
 }
 
+type BatchLocalQuestionProfile struct {
+	RootID         string `json:"root_id"`
+	ProfileVersion string `json:"profile_version"`
+	EndpointKind   string `json:"endpoint_kind"`
+	PrincipalKind  string `json:"principal_kind"`
+	PrincipalID    string `json:"principal_id"`
+	ScopeKey       string `json:"scope_key"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
 type BatchLogicAddDeltum struct {
 	RootID         string `json:"root_id"`
 	OwnerSessionID string `json:"owner_session_id"`

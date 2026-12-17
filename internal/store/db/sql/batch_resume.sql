@@ -217,3 +217,14 @@ ON CONFLICT (root_id) DO NOTHING;
 
 -- name: BatchResumeRootByRootID :one
 SELECT * FROM batch_resume_roots WHERE root_id = @root_id;
+
+-- name: BatchLocalQuestionProfileInsert :exec
+INSERT INTO batch_local_question_profiles (root_id, profile_version, endpoint_kind, principal_kind, principal_id, scope_key, created_at)
+VALUES (@root_id, @profile_version, @endpoint_kind, @principal_kind, @principal_id, @scope_key, @created_at)
+ON CONFLICT (root_id) DO NOTHING;
+
+-- name: BatchLocalQuestionProfileByRootID :one
+SELECT * FROM batch_local_question_profiles WHERE root_id = @root_id;
+
+-- name: BatchLocalQuestionProfileDelete :exec
+DELETE FROM batch_local_question_profiles WHERE root_id = @root_id;

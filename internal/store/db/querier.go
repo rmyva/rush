@@ -49,6 +49,9 @@ type Querier interface {
 	BatchListBoundNoticesByToolCallID(ctx context.Context, arg BatchListBoundNoticesByToolCallIDParams) ([]SessionNotice, error)
 	// Return all nodes of nonterminal roots, including settled delegation links.
 	BatchLiveNodesForOwners(ctx context.Context, owners []string) ([]BatchNode, error)
+	BatchLocalQuestionProfileByRootID(ctx context.Context, rootID string) (BatchLocalQuestionProfile, error)
+	BatchLocalQuestionProfileDelete(ctx context.Context, rootID string) error
+	BatchLocalQuestionProfileInsert(ctx context.Context, arg BatchLocalQuestionProfileInsertParams) error
 	// Shared snapshot guard for attempt increments and failure closure.
 	BatchOutboxAccountNode(ctx context.Context, arg BatchOutboxAccountNodeParams) (int64, error)
 	BatchOutboxAccountNotice(ctx context.Context, arg BatchOutboxAccountNoticeParams) (int64, error)
