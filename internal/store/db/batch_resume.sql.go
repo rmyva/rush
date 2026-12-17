@@ -10,6 +10,45 @@ import (
 	"database/sql"
 )
 
+const batchResumeRootByRootID = `-- name: BatchResumeRootByRootID :one
+SELECT root_id, mode, spec_hash, created_at FROM batch_resume_roots WHERE root_id = ?1
+`
+
+func (q *Queries) BatchResumeRootByRootID(ctx context.Context, rootID string) (BatchResumeRoot, error) {
+	row := q.queryRow(ctx, q.batchResumeRootByRootIDStmt, batchResumeRootByRootID, rootID)
+	var i BatchResumeRoot
+	err := row.Scan(
+		&i.RootID,
+		&i.Mode,
+		&i.SpecHash,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const batchResumeRootInsert = `-- name: BatchResumeRootInsert :exec
+INSERT INTO batch_resume_roots (root_id, mode, spec_hash, created_at)
+VALUES (?1, ?2, ?3, ?4)
+ON CONFLICT (root_id) DO NOTHING
+`
+
+type BatchResumeRootInsertParams struct {
+	RootID    string `json:"root_id"`
+	Mode      string `json:"mode"`
+	SpecHash  string `json:"spec_hash"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+func (q *Queries) BatchResumeRootInsert(ctx context.Context, arg BatchResumeRootInsertParams) error {
+	_, err := q.exec(ctx, q.batchResumeRootInsertStmt, batchResumeRootInsert,
+		arg.RootID,
+		arg.Mode,
+		arg.SpecHash,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const bumpBatchResumeAttemptQuestionSeq = `-- name: BumpBatchResumeAttemptQuestionSeq :exec
 UPDATE batch_resume_attempts SET last_question_seq = ?1
 WHERE root_id = ?2 AND node_id = ?3 AND logical_token = ?4

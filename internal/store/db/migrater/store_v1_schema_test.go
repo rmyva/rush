@@ -285,6 +285,13 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 	// unique index on batch_nodes purely as the composite FK target; it is
 	// not part of the frozen fixture, so omit it like the ADOPT subtree.
 	omitted["idx_batch_nodes_root_node"] = true
+	// The MODE-4 migration is an additive dormant install (no production
+	// writer, no reader); omit its whole subtree from the embedded side
+	// exactly like PARK and ADOPT above.
+	for _, name := range queryNames(t, embedded, `SELECT name FROM sqlite_master WHERE tbl_name='batch_resume_roots'`) {
+		omitted[name] = true
+	}
+	omitted["batch_resume_roots"] = true
 	// The ROUTE migration is an additive extension to question and decision records.
 	for _, table := range []string{
 		"batch_effect_operations", "batch_effect_decisions", "batch_effect_steps", "batch_delegation_joins",

@@ -315,6 +315,13 @@ type BatchResumeEvent struct {
 	CreatedAt      int64  `json:"created_at"`
 }
 
+type BatchResumeRoot struct {
+	RootID    string `json:"root_id"`
+	Mode      string `json:"mode"`
+	SpecHash  string `json:"spec_hash"`
+	CreatedAt int64  `json:"created_at"`
+}
+
 type BatchRunnerCheckpoint struct {
 	HostID    string `json:"host_id"`
 	RunnerID  string `json:"runner_id"`

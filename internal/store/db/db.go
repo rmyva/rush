@@ -147,6 +147,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchResetDeleteOwnerNodesStmt, err = db.PrepareContext(ctx, batchResetDeleteOwnerNodes); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchResetDeleteOwnerNodes: %w", err)
 	}
+	if q.batchResumeRootByRootIDStmt, err = db.PrepareContext(ctx, batchResumeRootByRootID); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchResumeRootByRootID: %w", err)
+	}
+	if q.batchResumeRootInsertStmt, err = db.PrepareContext(ctx, batchResumeRootInsert); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchResumeRootInsert: %w", err)
+	}
 	if q.batchRetentionRootsStmt, err = db.PrepareContext(ctx, batchRetentionRoots); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRetentionRoots: %w", err)
 	}
@@ -988,6 +994,16 @@ func (q *Queries) Close() error {
 	if q.batchResetDeleteOwnerNodesStmt != nil {
 		if cerr := q.batchResetDeleteOwnerNodesStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchResetDeleteOwnerNodesStmt: %w", cerr)
+		}
+	}
+	if q.batchResumeRootByRootIDStmt != nil {
+		if cerr := q.batchResumeRootByRootIDStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchResumeRootByRootIDStmt: %w", cerr)
+		}
+	}
+	if q.batchResumeRootInsertStmt != nil {
+		if cerr := q.batchResumeRootInsertStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchResumeRootInsertStmt: %w", cerr)
 		}
 	}
 	if q.batchRetentionRootsStmt != nil {
@@ -2125,6 +2141,8 @@ type Queries struct {
 	batchRerunVoidRootsByAnnounceMessageIDsStmt          *sql.Stmt
 	batchRerunVoidRootsByToolCallIDsStmt                 *sql.Stmt
 	batchResetDeleteOwnerNodesStmt                       *sql.Stmt
+	batchResumeRootByRootIDStmt                          *sql.Stmt
+	batchResumeRootInsertStmt                            *sql.Stmt
 	batchRetentionRootsStmt                              *sql.Stmt
 	batchRetentionWriterStmt                             *sql.Stmt
 	bumpBatchResumeAttemptQuestionSeqStmt                *sql.Stmt
@@ -2383,6 +2401,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchRerunVoidRootsByAnnounceMessageIDsStmt:          q.batchRerunVoidRootsByAnnounceMessageIDsStmt,
 		batchRerunVoidRootsByToolCallIDsStmt:                 q.batchRerunVoidRootsByToolCallIDsStmt,
 		batchResetDeleteOwnerNodesStmt:                       q.batchResetDeleteOwnerNodesStmt,
+		batchResumeRootByRootIDStmt:                          q.batchResumeRootByRootIDStmt,
+		batchResumeRootInsertStmt:                            q.batchResumeRootInsertStmt,
 		batchRetentionRootsStmt:                              q.batchRetentionRootsStmt,
 		batchRetentionWriterStmt:                             q.batchRetentionWriterStmt,
 		bumpBatchResumeAttemptQuestionSeqStmt:                q.bumpBatchResumeAttemptQuestionSeqStmt,

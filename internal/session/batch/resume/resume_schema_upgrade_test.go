@@ -312,7 +312,7 @@ func TestRouteMigrationUpgradeAndRepeatOpen(t *testing.T) {
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
 	// ADOPT-A (#293) extends the enumeration: the newest applied migration
 	// is the additive adoption side-table install.
-	require.EqualValues(t, 20261215000002, version)
+	require.EqualValues(t, 20261217000001, version)
 	for _, table := range []string{"batch_questions", "batch_answers", "batch_question_routes", "batch_effect_decisions"} {
 		var count int64
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
@@ -336,7 +336,7 @@ func TestResumeSchemaUpgradeFreshAndRepeatedOpens(t *testing.T) {
 	dir := t.TempDir()
 	conn, err := db.Connect(ctx, dir)
 	require.NoError(t, err)
-	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events"} {
+	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events", "batch_resume_roots"} {
 		_, err := conn.ExecContext(ctx, "SELECT count(*) FROM "+table)
 		require.NoError(t, err, table)
 	}
@@ -375,7 +375,7 @@ func TestResumeSchemaUpgradePreservesOldAndPlanTxRows(t *testing.T) {
 	require.Equal(t, before, after, "old, role and PLAN-TX rows must be byte-identical across the receipts upgrade")
 
 	// The additive tables exist and are empty; no FK violations anywhere.
-	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events"} {
+	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events", "batch_resume_roots"} {
 		var rows int
 		require.NoError(t, pooled.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&rows))
 		require.Zero(t, rows, table)
@@ -409,7 +409,7 @@ func TestResumeSchemaUpgradeRepeatedOpenOnUpgradedStore(t *testing.T) {
 	again, err := db.Connect(ctx, dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(again)) }()
-	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events"} {
+	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events", "batch_resume_roots"} {
 		var rows int
 		require.NoError(t, again.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&rows))
 		require.Zero(t, rows, table)
@@ -628,7 +628,7 @@ func seedReceiptsStore(t *testing.T, ctx context.Context, dir string) string {
 	tables := []string{
 		"sessions", "messages", "batch_nodes", "session_role_contracts",
 		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
-		"batch_resume_attempts", "batch_resume_events",
+		"batch_resume_attempts", "batch_resume_events", "batch_resume_roots",
 	}
 	before := dumpRows(t, conn, tables)
 	require.NoError(t, conn.Close())
@@ -648,7 +648,7 @@ func TestParkSchemaUpgradeReceiptsRowsPreserved(t *testing.T) {
 	tables := []string{
 		"sessions", "messages", "batch_nodes", "session_role_contracts",
 		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
-		"batch_resume_attempts", "batch_resume_events",
+		"batch_resume_attempts", "batch_resume_events", "batch_resume_roots",
 	}
 	pooled, err := db.Connect(ctx, dir)
 	require.NoError(t, err, "the pool open must migrate the RECEIPTS store forward to PARK")
@@ -745,7 +745,7 @@ func TestAdoptSchemaUpgradePreservesAndFks(t *testing.T) {
 	require.NoError(t, err, "the pool open must migrate the ROUTE store forward to ADOPT")
 	var version int64
 	require.NoError(t, pooled.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-	require.EqualValues(t, 20261215000002, version, "the ADOPT migration must be the newest applied")
+	require.EqualValues(t, 20261217000001, version, "the newest applied migration is the additive MODE-4 install")
 	require.Equal(t, before, dumpRows(t, pooled, []string{"sessions", "messages", "batch_nodes"}),
 		"preexisting rows must be byte-identical across the ADOPT upgrade")
 	foreignKeysEnabled(t, pooled)
@@ -842,7 +842,7 @@ func TestAdoptSchemaFreshEmpty(t *testing.T) {
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
 	var version int64
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-	require.EqualValues(t, 20261215000002, version, "fresh stores must be at the ADOPT version")
+	require.EqualValues(t, 20261217000001, version, "fresh stores must be at the newest (MODE-4) version")
 	for _, table := range []string{"batch_adoptions", "batch_adopt_park_cursors"} {
 		var count int64
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))

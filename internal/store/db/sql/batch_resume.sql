@@ -209,3 +209,11 @@ DELETE FROM batch_resume_attempts WHERE root_id = @root_id;
 
 -- name: DeleteBatchResumeEvents :exec
 DELETE FROM batch_resume_events WHERE root_id = @root_id;
+
+-- name: BatchResumeRootInsert :exec
+INSERT INTO batch_resume_roots (root_id, mode, spec_hash, created_at)
+VALUES (@root_id, @mode, @spec_hash, @created_at)
+ON CONFLICT (root_id) DO NOTHING;
+
+-- name: BatchResumeRootByRootID :one
+SELECT * FROM batch_resume_roots WHERE root_id = @root_id;
