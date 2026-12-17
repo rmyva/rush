@@ -387,7 +387,16 @@ func (g *EffectGate) BeginOn(ctx context.Context, callCtx context.Context, op re
 // single durable effect_unknown decision and blocks; a lookup or retry error
 // fails closed.
 func (g *EffectGate) resumeUnknown(ctx context.Context, callCtx context.Context, rec resume.EffectRecord, op resume.Operation) (EffectDecision, error) {
+	cancelled := func() (EffectDecision, error) {
+		return EffectDecision{}, fmt.Errorf("batchexec: effect recovery cancelled: %w", callCtx.Err())
+	}
 	blocked := func() (EffectDecision, error) {
+		// A caller cancelled while its receiver callback ran must leave no
+		// ledger trace either: the unknown decision stays uncommitted so a
+		// later LIVE attempt re-decides with its full budget.
+		if callCtx.Err() != nil {
+			return cancelled()
+		}
 		decision, err := g.ledger.RecordEffectUnknown(ctx, op)
 		if err != nil {
 			return EffectDecision{}, err
@@ -402,6 +411,9 @@ func (g *EffectGate) resumeUnknown(ctx context.Context, callCtx context.Context,
 		if proven, _ := callCtx.Value(receiverValidatedKey{}).(bool); !proven {
 			return blocked()
 		}
+	}
+	if callCtx.Err() != nil {
+		return cancelled()
 	}
 	if registered.lookup != nil {
 		result, found, err := registered.lookup(callCtx, op.IdempotencyKey, op.InputDigest)
@@ -420,7 +432,11 @@ func (g *EffectGate) resumeUnknown(ctx context.Context, callCtx context.Context,
 			return EffectDecision{Disposition: EffectApplied, Operation: op, Saved: &applied}, nil
 		}
 	}
-	// The retry intent is durable BEFORE any receiver operation runs.
+	// The retry intent is durable BEFORE any receiver operation runs -- but
+	// never on a cancelled caller, which must leave no ledger trace.
+	if callCtx.Err() != nil {
+		return cancelled()
+	}
 	if err := g.ledger.RetryEffect(ctx, op); err != nil {
 		if errors.Is(err, resume.ErrEffectRetryExhausted) {
 			return blocked()
@@ -431,6 +447,9 @@ func (g *EffectGate) resumeUnknown(ctx context.Context, callCtx context.Context,
 		// Read-only replay is side-effect free, so the ordinary family start
 		// may run the operation again under the durable retry intent.
 		return EffectDecision{Disposition: EffectRetry, Operation: op}, nil
+	}
+	if callCtx.Err() != nil {
+		return cancelled()
 	}
 	result, err := registered.retry(callCtx, op.IdempotencyKey, op.InputDigest)
 	if err != nil {

@@ -743,37 +743,117 @@ func runnerQueryColumn(ctx context.Context, runner txRunner, query string, args 
 	return out, r.Err()
 }
 
+// receiptWalkPageSize bounds each backward page of the receipt ownership
+// walk, so the delivery transaction never loads the whole session history.
+const receiptWalkPageSize = 64
+
 // receiptOwnedByGeneration proves the receipt tool result is owned by the
-// generation: walking the owner session oldest-first, the nearest preceding
-// assistant message that carries the generation's tool call at the
-// generation's position must be exactly the generation's assistant message.
-// A receipt that follows a DIFFERENT assistant message with the same shared
-// provider call id belongs to that sibling generation and is refused.
+// generation: walking the owner session NEWEST-FIRST in bounded pages from
+// the receipt backwards, the nearest preceding assistant message that carries
+// the generation's tool call at the generation's position must be exactly the
+// generation's assistant message. A receipt that follows a DIFFERENT
+// assistant message with the same shared provider call id belongs to that
+// sibling generation and is refused. The keyset pair
+// ListMessagesBySessionAtCreatedAt (the receipt's boundary second, with the
+// rowid tiebreaker) and ListMessagesBySessionOlderThanCreatedAt (older
+// seconds, (created_at DESC, rowid DESC)) reproduces the same deterministic
+// order as a full ListMessagesBySession scan without the unbounded read: the
+// receipt's own row anchors the boundary so no receipt/assistant pair at a
+// page edge is skipped or double-counted.
 func receiptOwnedByGeneration(ctx context.Context, q *db.Queries, owner, receipt string, gen JoinKey) error {
-	msgs, err := q.ListMessagesBySession(ctx, owner)
+	recMsg, err := q.GetMessage(ctx, receipt)
+	if err != nil || recMsg.SessionID != owner {
+		return fmt.Errorf("resume: receipt %s is not in owner %s history: %w", receipt, owner, ErrValidation)
+	}
+	mismatch := false
+	// examine reports whether the walk must stop; it stops at the nearest
+	// preceding assistant carrying the call, recording a sibling-generation
+	// refusal when that assistant is not the generation's.
+	examine := func(m db.Message) bool {
+		if m.Role != "assistant" || !assistantCarriesCall(m.Parts, gen.CallPosition, gen.ToolCallID) {
+			return false
+		}
+		if m.ID != gen.AssistantMessageID {
+			mismatch = true
+		}
+		return true
+	}
+	verdict := func() error {
+		if mismatch {
+			return fmt.Errorf("resume: receipt %s answers the call of a sibling assistant, not generation %s: %w",
+				receipt, gen.AssistantMessageID, ErrJoinBindingMismatch)
+		}
+		return nil
+	}
+	// Boundary second: keep only rows strictly older than the receipt in the
+	// (created_at DESC, rowid DESC) order -- atRows (and boundary) are already
+	// newest-first, scanned nearest-first like the receiptAt-1 walk it
+	// replaces.
+	atRows, err := q.ListMessagesBySessionAtCreatedAt(ctx, db.ListMessagesBySessionAtCreatedAtParams{
+		SessionID: owner, CreatedAt: recMsg.CreatedAt,
+	})
 	if err != nil {
 		return err
 	}
-	receiptAt := -1
-	for i := range msgs {
-		if msgs[i].ID == receipt {
-			receiptAt = i
-			break
-		}
-	}
-	if receiptAt < 0 {
-		return fmt.Errorf("resume: receipt %s is not in owner %s history: %w", receipt, owner, ErrValidation)
-	}
-	for i := receiptAt - 1; i >= 0; i-- {
-		m := msgs[i]
-		if m.Role != "assistant" || !assistantCarriesCall(m.Parts, gen.CallPosition, gen.ToolCallID) {
+	boundary := make([]db.Message, 0, len(atRows))
+	sawReceipt := false
+	for _, r := range atRows {
+		if r.Message.ID == receipt {
+			sawReceipt = true
 			continue
 		}
-		if m.ID != gen.AssistantMessageID {
-			return fmt.Errorf("resume: receipt %s answers the call of assistant %s, not generation %s: %w",
-				receipt, m.ID, gen.AssistantMessageID, ErrJoinBindingMismatch)
+		if sawReceipt {
+			boundary = append(boundary, r.Message)
 		}
-		return nil
+	}
+	if !sawReceipt {
+		return fmt.Errorf("resume: receipt %s is not in owner %s history: %w", receipt, owner, ErrValidation)
+	}
+	for i := range boundary {
+		if examine(boundary[i]) {
+			return verdict()
+		}
+	}
+	cursor := recMsg.CreatedAt
+	for {
+		page, err := q.ListMessagesBySessionOlderThanCreatedAt(ctx, db.ListMessagesBySessionOlderThanCreatedAtParams{
+			SessionID: owner, CreatedAt: cursor, Limit: receiptWalkPageSize,
+		})
+		if err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+		last := page[len(page)-1].CreatedAt
+		rows := page
+		if len(page) == receiptWalkPageSize {
+			// created_at is in seconds: a full page may end inside a second,
+			// and the next page starts strictly older, so read that second
+			// whole instead of dropping the rest of it.
+			same, err := q.ListMessagesBySessionAtCreatedAt(ctx, db.ListMessagesBySessionAtCreatedAtParams{
+				SessionID: owner, CreatedAt: last,
+			})
+			if err != nil {
+				return err
+			}
+			rows = make([]db.Message, 0, len(page)+len(same))
+			for _, m := range page {
+				if m.CreatedAt > last {
+					rows = append(rows, m)
+				}
+			}
+			for _, r := range same {
+				rows = append(rows, r.Message)
+			}
+		}
+		// Newest-first: the NEAREST preceding assistant wins.
+		for i := range rows {
+			if examine(rows[i]) {
+				return verdict()
+			}
+		}
+		cursor = last
 	}
 	return fmt.Errorf("resume: receipt %s has no preceding assistant call %s@%d: %w",
 		receipt, gen.ToolCallID, gen.CallPosition, ErrJoinBindingMismatch)

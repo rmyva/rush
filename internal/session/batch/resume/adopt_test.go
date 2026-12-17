@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -441,4 +442,128 @@ func TestDelegationReceiptOwnedByItsGeneration(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, replayed, "the same receipt replays")
 	}
+}
+
+// insertAdoptMessage seeds one owner-session message with an explicit
+// created_at second, controlling the (created_at DESC, rowid DESC) order the
+// receipt ownership walk pages through.
+func insertAdoptMessage(t *testing.T, conn *sql.DB, session, id, role, parts string, at int64) {
+	t.Helper()
+	_, err := conn.ExecContext(context.Background(),
+		`INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`, id, session, role, parts, at, at)
+	require.NoError(t, err)
+}
+
+const (
+	adoptCallParts    = `[{"type":"tool_call","data":{"id":"call-child","name":"agent","input":"{}","provider_executed":false,"finished":true}}]`
+	adoptReceiptParts = `[{"type":"tool_result","data":{"tool_call_id":"call-child","name":"agent","content":"done"}}]`
+)
+
+func adoptGenKey(assistant string) JoinKey {
+	return JoinKey{OwnerSessionID: "owner", AssistantMessageID: assistant, ToolCallID: "call-child", CallPosition: 0}
+}
+
+// TestDelegationReceiptOwnedBoundedWalkMultiPage: the owning assistant lies
+// more than receiptWalkPageSize rows below the receipt, so the walk must
+// continue past the first page to find it.
+func TestDelegationReceiptOwnedBoundedWalkMultiPage(t *testing.T) {
+	t.Parallel()
+	conn := seedAdoptStore(t)
+	ctx := context.Background()
+	q := db.New(conn)
+	insertAdoptMessage(t, conn, "owner", "gen-assistant", "assistant", adoptCallParts, 1)
+	for i := 0; i < receiptWalkPageSize+6; i++ {
+		insertAdoptMessage(t, conn, "owner", fmt.Sprintf("filler-%d", i), "user", "[]", int64(10+i))
+	}
+	insertAdoptMessage(t, conn, "owner", "receipt-far", "tool", adoptReceiptParts, 1000)
+	require.NoError(t, receiptOwnedByGeneration(ctx, q, "owner", "receipt-far", adoptGenKey("gen-assistant")))
+}
+
+// TestDelegationReceiptOwnedBoundedWalkBoundary: the receipt shares its
+// created_at second with both a sibling assistant carrying the SAME provider
+// call id but inserted AFTER the receipt (never a preceding message), and the
+// owning assistant inserted BEFORE the receipt in that same second (found
+// without paging to older seconds).
+func TestDelegationReceiptOwnedBoundedWalkBoundary(t *testing.T) {
+	t.Parallel()
+	conn := seedAdoptStore(t)
+	ctx := context.Background()
+	q := db.New(conn)
+	insertAdoptMessage(t, conn, "owner", "gen-assistant-boundary", "assistant", adoptCallParts, 1000)
+	insertAdoptMessage(t, conn, "owner", "pre-filler", "user", "[]", 1000)
+	insertAdoptMessage(t, conn, "owner", "receipt-boundary", "tool", adoptReceiptParts, 1000)
+	insertAdoptMessage(t, conn, "owner", "sibling-assistant", "assistant", adoptCallParts, 1000)
+	require.NoError(t, receiptOwnedByGeneration(ctx, q, "owner", "receipt-boundary", adoptGenKey("gen-assistant-boundary")))
+
+	// A LATER receipt in a newer second legitimately sees the same-second
+	// sibling as its nearest preceding assistant: refused as a mismatch.
+	insertAdoptMessage(t, conn, "owner", "gen-assistant-old", "assistant", adoptCallParts, 1)
+	insertAdoptMessage(t, conn, "owner", "receipt-boundary-2", "tool", adoptReceiptParts, 1001)
+	require.ErrorIs(t, receiptOwnedByGeneration(ctx, q, "owner", "receipt-boundary-2", adoptGenKey("gen-assistant-old")), ErrJoinBindingMismatch)
+}
+
+// TestDelegationReceiptOwnedBoundedWalkSiblingGeneration: the nearest
+// preceding assistant carrying the shared call id is a DIFFERENT assistant
+// message, so the receipt belongs to the sibling generation and is refused.
+func TestDelegationReceiptOwnedBoundedWalkSiblingGeneration(t *testing.T) {
+	t.Parallel()
+	conn := seedAdoptStore(t)
+	ctx := context.Background()
+	q := db.New(conn)
+	insertAdoptMessage(t, conn, "owner", "gen-assistant-sibling", "assistant", adoptCallParts, 1)
+	for i := 0; i < receiptWalkPageSize+6; i++ {
+		insertAdoptMessage(t, conn, "owner", fmt.Sprintf("filler-sib-%d", i), "user", "[]", int64(10+i))
+	}
+	insertAdoptMessage(t, conn, "owner", "other-assistant", "assistant", adoptCallParts, 900)
+	insertAdoptMessage(t, conn, "owner", "receipt-sibling", "tool", adoptReceiptParts, 1000)
+	err := receiptOwnedByGeneration(ctx, q, "owner", "receipt-sibling", adoptGenKey("gen-assistant-sibling"))
+	require.ErrorIs(t, err, ErrJoinBindingMismatch)
+}
+
+// TestDelegationReceiptOwnedBoundedWalkRefusals: a receipt outside the owner
+// history is ErrValidation, and a receipt with no preceding assistant call is
+// refused as a binding mismatch.
+func TestDelegationReceiptOwnedBoundedWalkRefusals(t *testing.T) {
+	t.Parallel()
+	conn := seedAdoptStore(t)
+	ctx := context.Background()
+	q := db.New(conn)
+	insertAdoptMessage(t, conn, "owner", "gen-assistant-refusal", "assistant", adoptCallParts, 1)
+	insertAdoptMessage(t, conn, "owner", "receipt-nocall", "tool", adoptReceiptParts, 100)
+	nocall := adoptGenKey("gen-assistant-refusal")
+	nocall.ToolCallID = "call-none"
+	err := receiptOwnedByGeneration(ctx, q, "owner", "receipt-nocall", nocall)
+	require.ErrorIs(t, err, ErrJoinBindingMismatch)
+	require.ErrorIs(t, receiptOwnedByGeneration(ctx, q, "owner", "receipt-missing", adoptGenKey("gen-assistant-refusal")), ErrValidation)
+	require.ErrorIs(t, receiptOwnedByGeneration(ctx, q, "child", "receipt-nocall", nocall), ErrValidation,
+		"a receipt read under a different owner session is refused")
+}
+
+// TestDelegationReceiptOwnedBoundedWalkPageEdgeInsideSecond: created_at is in
+// seconds, so a full page can end inside a second. The owning assistant is the
+// OLDEST row of a dense second whose newer rows fill the page, and must still
+// be found (the next page starts strictly older and would skip it).
+func TestDelegationReceiptOwnedBoundedWalkPageEdgeInsideSecond(t *testing.T) {
+	t.Parallel()
+	conn := seedAdoptStore(t)
+	ctx := context.Background()
+	q := db.New(conn)
+	insertAdoptMessage(t, conn, "owner", "gen-assistant-edge", "assistant", adoptCallParts, 500)
+	for i := 0; i < 39; i++ {
+		insertAdoptMessage(t, conn, "owner", fmt.Sprintf("dense-500-%d", i), "user", "[]", 500)
+	}
+	for i := 0; i < 40; i++ {
+		insertAdoptMessage(t, conn, "owner", fmt.Sprintf("dense-600-%d", i), "user", "[]", 600)
+	}
+	insertAdoptMessage(t, conn, "owner", "receipt-edge", "tool", adoptReceiptParts, 1000)
+	require.NoError(t, receiptOwnedByGeneration(ctx, q, "owner", "receipt-edge", adoptGenKey("gen-assistant-edge")))
+
+	// One dense second wider than a whole page: the assistant is its oldest row.
+	insertAdoptMessage(t, conn, "owner", "gen-assistant-wide", "assistant", adoptCallParts, 300)
+	for i := 0; i < receiptWalkPageSize+10; i++ {
+		insertAdoptMessage(t, conn, "owner", fmt.Sprintf("dense-300-%d", i), "user", "[]", 300)
+	}
+	insertAdoptMessage(t, conn, "owner", "receipt-wide", "tool", adoptReceiptParts, 400)
+	require.NoError(t, receiptOwnedByGeneration(ctx, q, "owner", "receipt-wide", adoptGenKey("gen-assistant-wide")))
 }

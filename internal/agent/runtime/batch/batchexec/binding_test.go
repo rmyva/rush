@@ -671,16 +671,17 @@ func TestResumeUnknownRefusesRetryForUnresolvedLeaf(t *testing.T) {
 // pushes receiver work that can never be cancelled back.
 func TestResumeUnknownLookupHonorsCallerCancellation(t *testing.T) {
 	adapters := NewAdapterRegistry()
-	var sawLookupErr error
+	var lookupCalls, retryCalls atomic.Int32
 	require.NoError(t, adapters.Register(AdapterRegistration{
 		Family: batchdispatch.KindGeneric, Tool: "mcp__search", Version: BuiltinAdapterVersion, Replay: EffectReceiverDedup,
-		Lookup: func(ctx context.Context, _, _ string) (jobbatch.Result, bool, error) {
-			sawLookupErr = ctx.Err()
+		Lookup: func(_ context.Context, _, _ string) (jobbatch.Result, bool, error) {
+			lookupCalls.Add(1)
 			return jobbatch.Result{}, false, nil
 		},
 		Execute: receiverExecuteMustNotRun,
 		Retry: func(_ context.Context, _, _ string) (jobbatch.Result, error) {
-			return jobbatch.Result{}, errors.New("no retry after cancelled lookup")
+			retryCalls.Add(1)
+			return jobbatch.Result{State: jobbatch.StateCompleted, Code: "ok"}, nil
 		},
 	}))
 	w := newEffectWorld(t, batchdispatch.KindGeneric, adapters)
@@ -689,12 +690,81 @@ func TestResumeUnknownLookupHonorsCallerCancellation(t *testing.T) {
 	_, err := w.ledger.PrepareEffect(context.Background(), op)
 	require.NoError(t, err)
 	require.NoError(t, w.ledger.DispatchEffect(context.Background(), op))
+
+	// Cancelled attempt: no receiver callback runs, no retry intent, no
+	// unknown decision -- the ledger must stay untouched and the error must
+	// not be a retry exhaustion.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancel()
 	_, err = w.exec.Start(ctx, launch, w.report)
 	var startErr *batchdispatch.StartError
 	require.ErrorAs(t, err, &startErr)
-	require.ErrorIs(t, sawLookupErr, context.Canceled,
-		"the receiver lookup honors the caller's cancellation, not the uncancellable write context")
+	require.NotErrorIs(t, err, resume.ErrEffectRetryExhausted)
+	require.Equal(t, int32(0), lookupCalls.Load(), "a cancelled caller runs no receiver callback")
+	rec, err := w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), rec.RetryCount, "the cancelled attempt consumes no retry budget")
+	require.Equal(t, resume.EffectDispatched, rec.State, "the cancelled attempt records no decision")
+	require.Equal(t, 0, w.ledger.decisionCount())
+
+	// Live attempt on the same operation: the single retry is still
+	// available and applies.
+	_, err = w.exec.Start(context.Background(), launch, w.report)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), lookupCalls.Load())
+	require.Equal(t, int32(1), retryCalls.Load(), "the live attempt gets its one retry")
+	rec, err = w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), rec.RetryCount)
+	require.Equal(t, resume.EffectRecorded, rec.State)
+	require.NotNil(t, rec.Result)
+	require.Equal(t, jobbatch.StateCompleted, rec.Result.State)
+}
+
+// A caller cancelled while the receiver lookup ran must not commit the retry
+// intent: the budget stays whole for the next live attempt.
+func TestResumeUnknownCancelledDuringLookupKeepsRetryBudget(t *testing.T) {
+	adapters := NewAdapterRegistry()
+	var cancelCall context.CancelFunc
+	var lookupCalls, retryCalls atomic.Int32
+	require.NoError(t, adapters.Register(AdapterRegistration{
+		Family: batchdispatch.KindGeneric, Tool: "mcp__search", Version: BuiltinAdapterVersion, Replay: EffectReceiverDedup,
+		Lookup: func(_ context.Context, _, _ string) (jobbatch.Result, bool, error) {
+			if lookupCalls.Add(1) == 1 {
+				cancelCall()
+			}
+			return jobbatch.Result{}, false, nil
+		},
+		Execute: receiverExecuteMustNotRun,
+		Retry: func(_ context.Context, _, _ string) (jobbatch.Result, error) {
+			retryCalls.Add(1)
+			return jobbatch.Result{State: jobbatch.StateCompleted, Code: "ok"}, nil
+		},
+	}))
+	w := newEffectWorld(t, batchdispatch.KindGeneric, adapters)
+	launch := effectLaunch(batchdispatch.KindGeneric, "mcp__search", "call-1", `{}`)
+	op := operationOf(t, w.gate, launch)
+	_, err := w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.NoError(t, w.ledger.DispatchEffect(context.Background(), op))
+	rec := resume.EffectRecord{Operation: op, State: w.ledger.snapshot(op).state}
+
+	callCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelCall = cancel
+	_, err = w.gate.resumeUnknown(context.Background(), callCtx, rec, op)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, retryCalls.Load(), "no receiver retry runs for a cancelled caller")
+	got, err := w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), got.RetryCount, "the cancelled attempt consumes no retry budget")
+	require.Equal(t, 0, w.ledger.decisionCount())
+
+	_, err = w.gate.resumeUnknown(context.Background(), context.Background(), rec, op)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), retryCalls.Load(), "the live attempt gets its one retry")
+	got, err = w.ledger.PrepareEffect(context.Background(), op)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), got.RetryCount)
 }
