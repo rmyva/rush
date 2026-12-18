@@ -351,15 +351,8 @@ func (r *batchRuntime) Invoke(ctx context.Context, inv BatchInvocation, leaf fan
 	if spec.Task == nil {
 		return resp, err
 	}
-	// Stamp gate (LOCAL-Q phase 2): typed refusal BEFORE any probe, row or
-	// engine call; the runner is never faulted.
-	if inv.Stamp != nil {
-		if err := inv.Stamp.Valid(); err != nil {
-			return fantasy.ToolResponse{}, fmt.Errorf("%w: %w", errBatchInvalidStamp, err)
-		}
-	}
-	// The probe hash MUST equal the reservation hash (nil stamp: historical rule).
-	hash := resume.StampedEventSpecHash(spec, inv.Stamp)
+	// The probe hash MUST equal the reservation hash (historical unstamped rule).
+	hash := resume.StampedEventSpecHash(spec, nil)
 
 	r.mu.Lock()
 	delivery, runner := r.cfg.Delivery, r.cfg.Runner
@@ -397,26 +390,6 @@ func (r *batchRuntime) Invoke(ctx context.Context, inv BatchInvocation, leaf fan
 
 // submit adapts the root invocation and runtime wiring to batchcore.
 func (r *batchRuntime) submit(ctx context.Context, runner batchcore.RunnerHandle, inv BatchInvocation, spec jobbatch.Spec, callID string) (jobbatch.ID, error) {
-	// Stamped field path (LOCAL-Q phase 2, dormant): forward the stamp ON the
-	// SubmitRequest via SubmitBound, so the request reaching the adapter — and
-	// through it the engine event and the commit hook — carries req.Stamp.
-	// No state of any kind; inv.Stamp == nil keeps today's calls exactly.
-	if inv.Stamp != nil {
-		if err := inv.Stamp.Valid(); err != nil {
-			return "", fmt.Errorf("%w: %w", errBatchInvalidStamp, err)
-		}
-		root := batchcore.RootID()
-		waiter := batchinst.RankContext{Rank: inv.WaiterRank, Root: root}
-		if err := ValidateSubmit(r.cfg.Profile, waiter, nil, spec, r.cfg.MaxDepth, r.cfg.MaxNodes, r.cfg.Resolver); err != nil {
-			return "", fmt.Errorf("%w: %w", errBatchSubmitBeforeInvalid, err)
-		}
-		bound, ok := runner.(batchBoundRunnerHandle)
-		if !ok {
-			return "", ErrDiskProviderUnavailable
-		}
-		rootID, _, err := bound.SubmitBound(ctx, jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: callID, Stamp: inv.Stamp})
-		return rootID, err
-	}
 	params := batchcore.SubmitParams{
 		Owner: inv.SessionID, RegistryID: inv.RegistryID, DiskBindingID: inv.Policy.DiskBindingID,
 		CallID: callID, Spec: spec, Runner: runner,
@@ -519,7 +492,6 @@ var (
 	errBatchLeavesNotWired      = errors.New("batch pinned-leaf resolver is not wired")
 	errBatchProfileNotWired     = errors.New("batch runtime profile is not wired")
 	errBatchSubmitBeforeInvalid = errors.New("batch runtime: admission failed before the runner was called")
-	errBatchInvalidStamp        = errors.New("batch runtime: invalid admission stamp")
 )
 
 // batchLeafPolicyContext moved physically to
@@ -576,38 +548,12 @@ type BatchInvocation struct {
 	QuestionRoute bool `json:"-"`
 	// roleConfig carries the admission config snapshot for model controls.
 	roleConfig *config.Config
-
-	// Stamp is the OPTIONAL admitted local-question admission stamp of the
-	// submitting surface (LOCAL-Q phase 2, dormant): a detached value carried
-	// onto the frozen submission separately from the Spec — not request
-	// context, not a global, not a serialized field. It is nil in production;
-	// only tests construct one. An attach refused on the stamp is a typed
-	// error derived from the HOST (the batch store's ErrConflict join), never
-	// reconstructed here from context values.
-	Stamp *jobbatch.AdmissionStamp `json:"-"`
 }
 
 // batchCallIdentity returns the live-attach key of an invocation: the owner
 // session and the tool call id (call.ID), exactly the pair R11B reserves.
 func batchCallIdentity(inv BatchInvocation, call fantasy.ToolCall) (string, string) {
 	return inv.SessionID, call.ID
-}
-
-// admissionProfile converts the invocation's admitted stamp into the store's
-// typed RootProfile value carried onto the reservation; nil stays nil.
-// Dormant plumbing: no production caller constructs a stamp.
-func (inv *BatchInvocation) admissionProfile() *resume.RootProfile {
-	if inv.Stamp == nil {
-		return nil
-	}
-	return &resume.RootProfile{
-		ProfileVersion: inv.Stamp.ProfileVersion,
-		EndpointKind:   inv.Stamp.EndpointKind,
-		PrincipalKind:  inv.Stamp.PrincipalKind,
-		PrincipalID:    inv.Stamp.PrincipalID,
-		ScopeKey:       inv.Stamp.ScopeKey,
-		CreatedAt:      inv.Stamp.CreatedAt,
-	}
 }
 
 // batchCanonicalInput compacts the model's raw tool input once. Two retries
@@ -849,4 +795,12 @@ func newFinalizationScopeFactsAdapter(deps FinalizationWiringDeps) (*finalizatio
 // same strict external parser with P1 `id`/`needs`/`if` members enabled.
 func ParseBatchExternalSpecJSONWithLogic(raw []byte) (jobbatch.Spec, error) {
 	return batchinst.ParseBatchExternalSpecJSONWithLogic(raw)
+}
+
+// SubmitCLIStamped submits through the installed CLI component carrying an
+// admitted admission stamp onto the frozen submission (LOCAL-Q durable lane).
+// Validation is single-sourced in batchcli.Service.SubmitCLIStamped; a nil
+// stamp keeps the unstamped path byte-identical.
+func (i *BatchInstall) SubmitCLIStamped(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string, stamp *jobbatch.AdmissionStamp) (*jobbatch.Batch, error) {
+	return i.cliService().SubmitCLIStamped(ctx, owner, spec, ref, stamp)
 }

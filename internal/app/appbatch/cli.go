@@ -2,14 +2,20 @@ package appbatch
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -528,4 +534,184 @@ func rejectAddedRootPolicy(items []jobbatch.Spec) error {
 		}
 	}
 	return nil
+}
+
+// Durable-submit capability refusal reasons. THE single vocabulary: every
+// typed refusal of the capability port carries exactly one of these stable
+// strings.
+const (
+	CapsReasonIdentityUnavailable = "identity_unavailable"
+	CapsReasonScopeUnavailable    = "scope_unavailable"
+	CapsReasonStoreNotPersistent  = "store_not_persistent"
+	CapsReasonWritersIncompatible = "writers_incompatible"
+	CapsReasonParkUnavailable     = "park_unavailable"
+	CapsReasonRestoreUnavailable  = "restore_unavailable"
+	CapsReasonBindingsUnavailable = "bindings_unavailable"
+)
+
+// CapabilityRefusal is the typed refusal of one capability gate: a stable
+// reason from the closed vocabulary above plus the underlying cause.
+type CapabilityRefusal struct {
+	Reason string
+	Cause  error
+}
+
+func (r *CapabilityRefusal) Error() string {
+	if r == nil {
+		return ""
+	}
+	if r.Cause != nil {
+		return "capability " + r.Reason + ": " + r.Cause.Error()
+	}
+	return "capability " + r.Reason
+}
+
+func (r *CapabilityRefusal) Unwrap() error {
+	if r == nil {
+		return nil
+	}
+	return r.Cause
+}
+
+func newCapabilityRefusal(reason string, cause error) *CapabilityRefusal {
+	return &CapabilityRefusal{Reason: reason, Cause: cause}
+}
+
+// DurableParkRestore carries the installed park port and the same-tree
+// restore/consume port; both halves must be non-nil for a capable port.
+type DurableParkRestore struct {
+	Park    childagent.ParkPort
+	Consume func(context.Context, *sql.DB, resume.QuestionRef, string, int64) (resume.ConsumeResult, error)
+}
+
+// DurableBatchCapabilities is the fail-closed capability port of the durable
+// submit: every method either resolves its capability now or returns a typed
+// refusal with a stable reason. No method takes a boolean; no method reads
+// the environment; production never calls the durable path with a capable
+// implementation.
+type DurableBatchCapabilities interface {
+	// DurableStore returns the persistent, reopenable store of the same data
+	// directory the profile rows live in.
+	DurableStore(ctx context.Context) (*sql.DB, *CapabilityRefusal)
+	// CompatibleWriters returns the writer versions allowed to open that
+	// store: no older writer, no auto-restart can open it.
+	CompatibleWriters(ctx context.Context) ([]string, *CapabilityRefusal)
+	// ParkRestore resolves the installed park port AND the same-tree
+	// restore/consume port.
+	ParkRestore(ctx context.Context) (DurableParkRestore, *CapabilityRefusal)
+	// LeafBindings resolves the current role/tool/storage bindings for every
+	// leaf of the spec NOW, through the existing admission functions.
+	LeafBindings(ctx context.Context, spec jobbatch.Spec) *CapabilityRefusal
+}
+
+// refusingDurableCaps is the production-default port value: every capability
+// is refused with park_unavailable. No production path reaches
+// BatchSubmitDurable with anything else.
+type refusingDurableCaps struct{}
+
+func (refusingDurableCaps) DurableStore(context.Context) (*sql.DB, *CapabilityRefusal) {
+	return nil, newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+}
+
+func (refusingDurableCaps) CompatibleWriters(context.Context) ([]string, *CapabilityRefusal) {
+	return nil, newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+}
+
+func (refusingDurableCaps) ParkRestore(context.Context) (DurableParkRestore, *CapabilityRefusal) {
+	return DurableParkRestore{}, newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+}
+
+func (refusingDurableCaps) LeafBindings(context.Context, jobbatch.Spec) *CapabilityRefusal {
+	return newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+}
+
+// ProductionDurableCapabilities is THE production-default port value.
+var ProductionDurableCapabilities DurableBatchCapabilities = refusingDurableCaps{}
+
+// durableScopeKey derives the durable scope key from the authenticated local
+// data directory: canonical absolute path, hashed, never stored raw.
+func durableScopeKey(dataDir string) (string, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", errors.New("no authenticated local data directory")
+	}
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory: %w", err)
+	}
+	canonical := filepath.Clean(abs)
+	if resolved, linkErr := filepath.EvalSymlinks(canonical); linkErr == nil {
+		canonical = filepath.Clean(resolved)
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:16]), nil
+}
+
+// BatchSubmitDurable is the stamped durable submit behind the fail-closed
+// capability port (LOCAL-Q durable lane). caps are a PARAMETER: production
+// never calls this with a capable implementation, and the production-default
+// port value refuses everything with park_unavailable. Gate order: owner
+// runtime and batch-root checks, identity, scope key, every capability
+// method, translation with the question route enabled, stamp composition,
+// stamped submit. A refusal at any gate happens BEFORE translation and
+// before any reservation, provider call or effect marker.
+func BatchSubmitDurable(p BatchCLIParams, ctx context.Context, owner string, spec jobbatch.Spec, caps DurableBatchCapabilities) (string, error) {
+	if !BatchOwnerRuntime(p) {
+		return "", errors.New("batch submit requires owning runtime")
+	}
+	if spec.Batch == nil || spec.Task != nil {
+		return "", errors.New("batch submit requires batch root")
+	}
+	principal, err := LocalOperatorPrincipalChecked()
+	if err != nil || principal.Kind != "human" {
+		return "", newCapabilityRefusal(CapsReasonIdentityUnavailable, err)
+	}
+	scopeKey, err := durableScopeKey(DataDirectory(p))
+	if err != nil {
+		return "", newCapabilityRefusal(CapsReasonScopeUnavailable, err)
+	}
+	if caps == nil {
+		caps = ProductionDurableCapabilities
+	}
+	if _, ref := caps.DurableStore(ctx); ref != nil {
+		return "", ref
+	}
+	if _, ref := caps.CompatibleWriters(ctx); ref != nil {
+		return "", ref
+	}
+	ports, ref := caps.ParkRestore(ctx)
+	if ref != nil {
+		return "", ref
+	}
+	if ports.Park == nil {
+		return "", newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+	}
+	if ports.Consume == nil {
+		return "", newCapabilityRefusal(CapsReasonRestoreUnavailable, nil)
+	}
+	if ref := caps.LeafBindings(ctx, spec); ref != nil {
+		return "", ref
+	}
+	createdAt := time.Now().Unix()
+	stamp := jobbatch.AdmissionStamp{
+		EndpointKind:   jobbatch.StampEndpointInvokingProcess,
+		PrincipalKind:  principal.Kind,
+		PrincipalID:    principal.ID,
+		ScopeKey:       scopeKey,
+		ProfileVersion: jobbatch.StampProfileVersionV1,
+		CreatedAt:      createdAt,
+	}
+	translated, release, err := BatchCLISpecWithQuestionRoute(p, ctx, owner, uuid.NewString(), spec, true)
+	if err != nil {
+		return "", err
+	}
+	batch, err := p.BatchInstall().SubmitCLIStamped(ctx, owner, translated, nil, &stamp)
+	if err != nil {
+		release()
+		return "", err
+	}
+	if err := p.BatchInstall().RetainCLIConstruction(batch.ID(), release); err != nil {
+		release()
+		return "", err
+	}
+	return string(batch.ID()), nil
 }

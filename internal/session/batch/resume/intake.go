@@ -320,18 +320,28 @@ func ReserveRootProfileTx(ctx context.Context, q *db.Queries, rootID, owner, spe
 
 // StampedSpecHash is THE canonical hash rule of a durable request: the
 // SHA-256 of the canonical spec JSON when unstamped (byte-identical to the
-// historical rule), and of a spec-plus-stamp envelope when a stamp is
-// carried. Both the reserve and the probe/replay sides MUST derive their
-// input hash through this one function.
+// historical rule), and of a spec-plus-identity envelope when a stamp is
+// carried. Only the IDENTITY fields take part: two stamps differing only in
+// the writer-supplied CreatedAt hash identically, so a retry carrying a
+// fresh commit timestamp still attaches to the same root. Both the reserve
+// and the probe/replay sides MUST derive their input hash through this one
+// function.
 func StampedSpecHash(s jobbatch.Spec, stamp *RootProfile) string {
 	var raw []byte
 	if stamp == nil {
 		raw, _ = json.Marshal(s)
 	} else {
 		raw, _ = json.Marshal(struct {
-			Spec  jobbatch.Spec `json:"spec"`
-			Stamp RootProfile   `json:"stamp"`
-		}{s, *stamp})
+			Spec           jobbatch.Spec `json:"spec"`
+			ProfileVersion string        `json:"profile_version"`
+			EndpointKind   string        `json:"endpoint_kind"`
+			PrincipalKind  string        `json:"principal_kind"`
+			PrincipalID    string        `json:"principal_id"`
+			ScopeKey       string        `json:"scope_key"`
+		}{
+			s, stamp.ProfileVersion, stamp.EndpointKind, stamp.PrincipalKind,
+			stamp.PrincipalID, stamp.ScopeKey,
+		})
 	}
 	if raw == nil {
 		raw = []byte("unmarshalable")

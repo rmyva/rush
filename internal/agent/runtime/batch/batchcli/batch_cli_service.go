@@ -73,6 +73,23 @@ func (s *Service) SubmitCLI(ctx context.Context, owner string, spec jobbatch.Spe
 // prefix (such roots do not wake the owner) and is unique per root; nil keeps
 // the default "batch-cli:<root>".
 func (s *Service) SubmitCLIRef(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string) (*jobbatch.Batch, error) {
+	return s.submitCLI(ctx, owner, spec, ref, nil)
+}
+
+// SubmitCLIStamped is SubmitCLIRef carrying an admitted admission stamp onto
+// the frozen submission (LOCAL-Q durable lane). The stamp is validated here —
+// the single-sourced rule is jobbatch.AdmissionStamp.Valid — BEFORE any
+// admission side effect; a nil stamp keeps the unstamped path byte-identical.
+func (s *Service) SubmitCLIStamped(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string, stamp *jobbatch.AdmissionStamp) (*jobbatch.Batch, error) {
+	return s.submitCLI(ctx, owner, spec, ref, stamp)
+}
+
+func (s *Service) submitCLI(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string, stamp *jobbatch.AdmissionStamp) (*jobbatch.Batch, error) {
+	if stamp != nil {
+		if err := stamp.Valid(); err != nil {
+			return nil, fmt.Errorf("batch CLI: invalid admission stamp: %w", err)
+		}
+	}
 	if s == nil || s.Env == nil || s.Env.Runner() == nil || s.Handle == nil || !s.Env.Ready() || owner == "" {
 		return nil, errors.New("batch CLI: installed runner, owner and batch root are required")
 	}
@@ -103,7 +120,7 @@ func (s *Service) SubmitCLIRef(ctx context.Context, owner string, spec jobbatch.
 	if err := s.Admission.Admit(batchinst.RankContext{Root: root}, nil, []jobbatch.Spec{spec}, 0, 0); err != nil {
 		return nil, fmt.Errorf("batch CLI admission: %w", err)
 	}
-	_, batch, err := s.Handle.SubmitBound(ctx, jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: submitRef})
+	_, batch, err := s.Handle.SubmitBound(ctx, jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: submitRef, Stamp: stamp})
 	if err != nil {
 		return nil, err
 	}

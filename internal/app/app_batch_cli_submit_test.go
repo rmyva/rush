@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,8 +17,10 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -480,4 +485,314 @@ func TestAppBatchCLILogicDuplicateNameRejectedOnline(t *testing.T) {
 	var d *logic.Diagnostic
 	require.True(t, errors.As(err, &d), "expected typed diagnostic, got %v", err)
 	require.Equal(t, "items[1].id", d.Path)
+}
+
+// ---- LOCAL-Q C3b: the stamped durable submit behind the fail-closed
+// capability port. Real App, real Runner, real SQLite, real translation.
+
+// c3bDurableCaps is a configurable implementation of the capability port:
+// each flag removes exactly one capability; calls counts capability method
+// invocations.
+type c3bDurableCaps struct {
+	app                                           *App
+	failStore, failWriters, failPark, failRestore bool
+	failBindings, nilRestorePort, nilParkPort     bool
+	calls                                         int
+}
+
+func (c *c3bDurableCaps) DurableStore(ctx context.Context) (*sql.DB, *appbatch.CapabilityRefusal) {
+	c.calls++
+	if c.failStore {
+		return nil, &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonStoreNotPersistent}
+	}
+	return c.app.DB(), nil
+}
+
+func (c *c3bDurableCaps) CompatibleWriters(ctx context.Context) ([]string, *appbatch.CapabilityRefusal) {
+	c.calls++
+	if c.failWriters {
+		return nil, &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonWritersIncompatible}
+	}
+	return []string{"current"}, nil
+}
+
+func (c *c3bDurableCaps) ParkRestore(ctx context.Context) (appbatch.DurableParkRestore, *appbatch.CapabilityRefusal) {
+	c.calls++
+	if c.failPark {
+		return appbatch.DurableParkRestore{}, &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonParkUnavailable}
+	}
+	// The refusal must be the ONLY failure signal: with a removed refusal, the
+	// ports themselves stay valid, so only the gate can refuse.
+	park := childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil })
+	ports := appbatch.DurableParkRestore{Park: park, Consume: resume.Consume}
+	if c.failRestore {
+		return ports, &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonRestoreUnavailable}
+	}
+	if c.failPark {
+		return ports, &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonParkUnavailable}
+	}
+	if c.nilRestorePort {
+		// No refusal, but the restore half is missing: only the restore
+		// gate can refuse.
+		return appbatch.DurableParkRestore{Park: park}, nil
+	}
+	if c.nilParkPort {
+		// No refusal, but the park half is missing: only the park gate can refuse.
+		return appbatch.DurableParkRestore{Consume: resume.Consume}, nil
+	}
+	return ports, nil
+}
+
+func (c *c3bDurableCaps) LeafBindings(ctx context.Context, spec jobbatch.Spec) *appbatch.CapabilityRefusal {
+	c.calls++
+	if c.failBindings {
+		return &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonBindingsUnavailable}
+	}
+	// Reuse the existing role-admission function: every leaf's role/tool
+	// binding must resolve NOW, including leaves a branch would never take.
+	if _, err := agent.AdmitBatchRoleContracts(ctx, c.app.AgentCoordinator, spec); err != nil {
+		return &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonBindingsUnavailable, Cause: err}
+	}
+	return nil
+}
+
+// c3bScopeKey derives the expected durable scope key independently of the
+// implementation: canonical absolute data directory, hashed, never raw.
+func c3bScopeKey(t *testing.T, dataDir string) string {
+	t.Helper()
+	abs, err := filepath.Abs(dataDir)
+	require.NoError(t, err)
+	canonical := filepath.Clean(abs)
+	if resolved, linkErr := filepath.EvalSymlinks(canonical); linkErr == nil {
+		canonical = filepath.Clean(resolved)
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:16])
+}
+
+// c3bCountRows counts the durable rows a refused submit must never write.
+func c3bCountRows(t *testing.T, a *App, owner string) (nodes, profiles, modes, depth int) {
+	t.Helper()
+	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM batch_nodes`).Scan(&nodes))
+	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM batch_local_question_profiles`).Scan(&profiles))
+	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM batch_resume_roots`).Scan(&modes))
+	require.NoError(t, a.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM session_agent_depth WHERE session_id = ?`, owner).Scan(&depth))
+	return nodes, profiles, modes, depth
+}
+
+// c3bEchoSpec is a one-leaf parallel batch whose shell leaf echoes a unique
+// label: a physical start (a provider call) always produces the label.
+func c3bEchoSpec(t *testing.T, label string) jobbatch.Spec {
+	t.Helper()
+	program, args := "sh", []string{"-c", fmt.Sprintf("printf '%%s' %q", label)}
+	if runtime.GOOS == "windows" {
+		program, args = "cmd", []string{"/c", "echo", label}
+	}
+	return jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{{
+		Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+			"tool": "run_command", "input": map[string]any{"program": program, "args": args},
+		})},
+	}}}}
+}
+
+func TestAppBatchSubmitDurableCapable(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	label := "c3b-durable-echo-1"
+	caps := &c3bDurableCaps{app: a}
+	root, err := a.BatchSubmitDurable(ctx, sess.ID, c3bEchoSpec(t, label), caps)
+	require.NoError(t, err)
+	snapshot, err := a.BatchWait(ctx, sess.ID, root)
+	require.NoError(t, err)
+	require.Equal(t, string(jobbatch.StateCompleted), snapshot.State)
+	// Exactly one physical start of the counting leaf: the label appears once.
+	_, outputs, statuses, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	require.Len(t, outputs, 1)
+	require.Len(t, statuses, 1)
+	require.Contains(t, outputs[root+".1"], label)
+	// Profile row: principal kind human + expected id, scope key, version v1.
+	q := db.New(a.DB())
+	profile, found, err := resume.ReadRootProfileTx(ctx, q, root)
+	require.NoError(t, err)
+	require.True(t, found, "the stamped durable submit records the root profile")
+	require.Equal(t, "human", profile.PrincipalKind)
+	expectedPrincipal, err := appbatch.LocalOperatorPrincipalChecked()
+	require.NoError(t, err)
+	require.Equal(t, expectedPrincipal.ID, profile.PrincipalID)
+	require.Equal(t, c3bScopeKey(t, a.dataDir), profile.ScopeKey, "scope key is the hashed canonical data dir, never raw")
+	require.Equal(t, jobbatch.StampProfileVersionV1, profile.ProfileVersion)
+	require.Equal(t, jobbatch.StampEndpointInvokingProcess, profile.EndpointKind)
+	// Root input hash equals the stamped reservation rule over the TRANSLATED
+	// spec under the recorded profile.
+	modeRow, err := q.BatchResumeRootByRootID(ctx, root)
+	require.NoError(t, err)
+	require.Equal(t, resume.ModeResumable, resume.RootMode(modeRow.Mode))
+	// Rebuild the translated spec the reservation hashed, from the durable
+	// rows themselves: the root's mode/notify plus the translated leaf payload
+	// (translation mints fresh ids per call, so a second translation can never
+	// be byte-identical — the stored rows are the submitted truth).
+	rootNode, err := q.GetBatchRoot(ctx, db.GetBatchRootParams{RootID: root, OwnerSessionID: sess.ID})
+	require.NoError(t, err)
+	children, err := q.ListBatchChildren(ctx, db.ListBatchChildrenParams{RootID: root, ParentID: sql.NullString{String: root, Valid: true}, OwnerSessionID: sess.ID})
+	require.NoError(t, err)
+	require.Len(t, children, 1)
+	child := children[0]
+	// A durable local run enables the answer route: the stored leaf payload
+	// carries question_route=true (the unattended surface omits the key).
+	var leafPayload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(child.TaskPayload.String), &leafPayload))
+	route, ok := leafPayload["question_route"].(bool)
+	require.True(t, ok && route, "the durable submit translates with the question route enabled")
+	rebuilt := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.Mode(rootNode.Mode.String),
+		Items: []jobbatch.Spec{{Task: &jobbatch.TaskSpec{
+			Kind: child.TaskKind.String, Group: child.TaskGroup,
+			Payload: json.RawMessage(child.TaskPayload.String),
+		}}},
+	}}
+	require.Equal(t, resume.StampedSpecHash(rebuilt, &profile), modeRow.SpecHash,
+		"root input hash equals StampedSpecHash(translatedSpec, profile)")
+	// A second db.Connect on the SAME isolated data directory reads back the
+	// same profile and mode: the store is reopenable.
+	reopened, err := db.Connect(ctx, a.dataDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(reopened)) }()
+	profile2, found2, err := resume.ReadRootProfileTx(ctx, db.New(reopened), root)
+	require.NoError(t, err)
+	require.True(t, found2)
+	require.Equal(t, profile, profile2)
+	mode2, err := resume.ReadRootMode(ctx, reopened, root)
+	require.NoError(t, err)
+	require.Equal(t, resume.ModeResumable, mode2)
+}
+
+func TestAppBatchSubmitDurableRefusalsLeaveZeroRows(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	beforeNodes, beforeProfiles, beforeModes, beforeDepth := c3bCountRows(t, a, sess.ID)
+	spec := c3bEchoSpec(t, "c3b-refused-echo")
+	// Unauthorized UNTAKEN leaf of a branch: a sequential second item with an
+	// unknown custom role never runs, but its binding must resolve NOW.
+	unauthorized := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.ModeSequential, OnFail: jobbatch.OnFailStop,
+		Items: []jobbatch.Spec{
+			{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+				"tool":  "run_command",
+				"input": map[string]any{"program": "sh", "args": []string{"-c", "echo never-checked"}},
+			})}},
+			{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+				"tool":  "agent",
+				"input": map[string]any{"prompt": "x", "role": "c3b-no-such-role"},
+			})}},
+		},
+	}}
+	rows := []struct {
+		name   string
+		spec   jobbatch.Spec
+		mutate func(c *c3bDurableCaps)
+		reason string
+	}{
+		{"store_not_persistent", spec, func(c *c3bDurableCaps) { c.failStore = true }, appbatch.CapsReasonStoreNotPersistent},
+		{"writers_incompatible", spec, func(c *c3bDurableCaps) { c.failWriters = true }, appbatch.CapsReasonWritersIncompatible},
+		{"park_unavailable", spec, func(c *c3bDurableCaps) { c.failPark = true }, appbatch.CapsReasonParkUnavailable},
+		{"restore_unavailable", spec, func(c *c3bDurableCaps) { c.failRestore = true }, appbatch.CapsReasonRestoreUnavailable},
+		{"restore_port_missing_silently", spec, func(c *c3bDurableCaps) { c.nilRestorePort = true }, appbatch.CapsReasonRestoreUnavailable},
+		{"park_port_missing_silently", spec, func(c *c3bDurableCaps) { c.nilParkPort = true }, appbatch.CapsReasonParkUnavailable},
+		{"bindings_unavailable", spec, func(c *c3bDurableCaps) { c.failBindings = true }, appbatch.CapsReasonBindingsUnavailable},
+		{"unauthorized_untaken_leaf", unauthorized, func(c *c3bDurableCaps) {}, appbatch.CapsReasonBindingsUnavailable},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := &c3bDurableCaps{app: a}
+			tc.mutate(caps)
+			root, err := a.BatchSubmitDurable(ctx, sess.ID, tc.spec, caps)
+			require.Empty(t, root, "a refused durable submit returns no root")
+			var refusal *appbatch.CapabilityRefusal
+			require.ErrorAs(t, err, &refusal)
+			require.Equal(t, tc.reason, refusal.Reason, "exact refusal reason")
+			afterNodes, afterProfiles, afterModes, afterDepth := c3bCountRows(t, a, sess.ID)
+			require.Equal(t, beforeNodes, afterNodes, "zero batch_nodes rows written")
+			require.Equal(t, beforeProfiles, afterProfiles, "zero profile rows written")
+			require.Equal(t, beforeModes, afterModes, "zero mode rows written")
+			require.Equal(t, beforeDepth, afterDepth, "no session state touched: the gates run BEFORE translation")
+		})
+	}
+	// Scope unavailable: the data directory is gone from the params.
+	params := a.batchCLIParams()
+	params.DataDir = func() string { return "" }
+	root, err := appbatch.BatchSubmitDurable(params, ctx, sess.ID, spec, &c3bDurableCaps{app: a})
+	require.Empty(t, root)
+	var refusal *appbatch.CapabilityRefusal
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, appbatch.CapsReasonScopeUnavailable, refusal.Reason)
+	afterNodes, afterProfiles, afterModes, afterDepth := c3bCountRows(t, a, sess.ID)
+	require.Equal(t, beforeNodes, afterNodes)
+	require.Equal(t, beforeProfiles, afterProfiles)
+	require.Equal(t, beforeModes, afterModes)
+	require.Equal(t, beforeDepth, afterDepth)
+}
+
+// TestAppBatchSubmitDurableProductionDefaultRefuses: the production-default
+// port value refuses everything with park_unavailable.
+func TestAppBatchSubmitDurableProductionDefaultRefuses(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	beforeNodes, beforeProfiles, beforeModes, beforeDepth := c3bCountRows(t, a, sess.ID)
+	root, err := a.BatchSubmitDurable(ctx, sess.ID, c3bEchoSpec(t, "c3b-default-echo"), appbatch.ProductionDurableCapabilities)
+	require.Empty(t, root)
+	var refusal *appbatch.CapabilityRefusal
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, appbatch.CapsReasonParkUnavailable, refusal.Reason)
+	afterNodes, afterProfiles, afterModes, afterDepth := c3bCountRows(t, a, sess.ID)
+	require.Equal(t, beforeNodes, afterNodes)
+	require.Equal(t, beforeProfiles, afterProfiles)
+	require.Equal(t, beforeModes, afterModes)
+	require.Equal(t, beforeDepth, afterDepth)
+}
+
+// TestAppBatchSubmitRefUnattendedControls: the unattended submit output
+// bytes and rows are unchanged by the durable lane (control).
+func TestAppBatchSubmitRefUnattendedControls(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	spec := c3bEchoSpec(t, "c3b-unattended-echo")
+	root, err := a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
+	require.NoError(t, err)
+	require.NotEmpty(t, root)
+	snapshot, err := a.BatchWait(ctx, sess.ID, root)
+	require.NoError(t, err)
+	require.Equal(t, string(jobbatch.StateCompleted), snapshot.State)
+	q := db.New(a.DB())
+	var modeRows int
+	require.NoError(t, a.DB().QueryRowContext(ctx,
+		`SELECT count(*) FROM batch_resume_roots WHERE root_id = ?`, root).Scan(&modeRows))
+	require.Zero(t, modeRows, "the unattended path records no resumable mode row")
+	_, found, err := resume.ReadRootProfileTx(ctx, q, root)
+	require.NoError(t, err)
+	require.False(t, found, "the unattended path stays unstamped: no profile row")
+	_, outputs, _, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	require.Contains(t, outputs[root+".1"], "c3b-unattended-echo")
+	require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
 }

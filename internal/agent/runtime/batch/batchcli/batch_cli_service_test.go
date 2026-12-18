@@ -147,3 +147,64 @@ func TestServiceCommitControlStale(t *testing.T) {
 	_, err := svc.CommitControl(context.Background(), db.BatchControlRequest{HostID: "host", RunnerID: "runner", OwnerSessionID: "other"})
 	require.True(t, errors.Is(err, session.ErrBatchControlStale))
 }
+
+// c3bRecordingHandle records the SubmitRequest the service hands the runner.
+type c3bRecordingHandle struct {
+	fakeHandle
+	mu   sync.Mutex
+	last jobbatch.SubmitRequest
+}
+
+func (h *c3bRecordingHandle) SubmitBound(ctx context.Context, req jobbatch.SubmitRequest) (jobbatch.ID, *jobbatch.Batch, error) {
+	h.mu.Lock()
+	h.last = req
+	h.mu.Unlock()
+	// The stamp carrier is the assertion; the service stops here fail-closed.
+	return "", nil, errors.New("c3b: stop after recording")
+}
+
+// c3bCountingAdmission counts admission side effects.
+type c3bCountingAdmission struct {
+	fakeAdmission
+	calls int
+}
+
+func (a *c3bCountingAdmission) OwnerPayloads(owner string, spec jobbatch.Spec) error {
+	a.calls++
+	return a.fakeAdmission.OwnerPayloads(owner, spec)
+}
+
+// TestServiceSubmitCLIStamped pins the stamped CLI carrier: the stamp is
+// validated at the carrier (single-sourced rule) BEFORE any admission side
+// effect, a valid stamp rides the SubmitRequest, and the unstamped
+// SubmitCLIRef request carries no stamp.
+func TestServiceSubmitCLIStamped(t *testing.T) {
+	handle := &c3bRecordingHandle{fakeHandle: fakeHandle{owners: map[jobbatch.ID]string{}}}
+	admission := &c3bCountingAdmission{}
+	svc := &Service{Handle: handle, Admission: admission, Env: fakeEnv{runner: batchTestRunner(t)}}
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Items: []jobbatch.Spec{
+		{Task: &jobbatch.TaskSpec{Kind: "generic"}},
+	}}}
+	// Invalid stamp: typed refusal before ANY admission side effect.
+	bad := &jobbatch.AdmissionStamp{
+		EndpointKind: "other", PrincipalKind: "human",
+		PrincipalID: "p", ScopeKey: "s", ProfileVersion: "v1", CreatedAt: 1,
+	}
+	_, err := svc.SubmitCLIStamped(context.Background(), "owner", spec, nil, bad)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid admission stamp")
+	require.Zero(t, admission.calls, "the stamp is validated before any admission side effect")
+	// Valid stamp: carried onto the SubmitRequest.
+	valid := &jobbatch.AdmissionStamp{
+		EndpointKind:  jobbatch.StampEndpointInvokingProcess,
+		PrincipalKind: jobbatch.StampPrincipalHuman, PrincipalID: "p", ScopeKey: "s",
+		ProfileVersion: jobbatch.StampProfileVersionV1, CreatedAt: 1,
+	}
+	_, err = svc.SubmitCLIStamped(context.Background(), "owner", spec, nil, valid)
+	require.EqualError(t, err, "c3b: stop after recording", "the probe stops after the submit request is built")
+	require.Same(t, valid, handle.last.Stamp, "the valid stamp rides the SubmitRequest")
+	// The unstamped path stays unstamped.
+	_, err = svc.SubmitCLIRef(context.Background(), "owner", spec, nil)
+	require.EqualError(t, err, "c3b: stop after recording")
+	require.Nil(t, handle.last.Stamp, "SubmitCLIRef keeps the unstamped path byte-identical")
+}

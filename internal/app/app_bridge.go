@@ -738,3 +738,13 @@ func (h *loopHost) BatchFinishedWork(ctx context.Context, sessionID string) ([]a
 func (app *App) finalizationAuthorityRegistry() *agent.FinalizationAuthorityRegistry {
 	return appbatch.FinalizationAuthorityRegistry(app.finalizationHost())
 }
+
+// BatchSubmitDurable is the stamped durable submit behind the fail-closed
+// capability port (LOCAL-Q durable lane). caps are a caller-supplied
+// PARAMETER: production never calls it, and the production-default port
+// value (appbatch.ProductionDurableCapabilities) refuses everything with
+// park_unavailable. BatchSubmitRefUnattended and every other submit entry
+// stay byte for byte.
+func (app *App) BatchSubmitDurable(ctx context.Context, owner string, spec jobbatch.Spec, caps appbatch.DurableBatchCapabilities) (string, error) {
+	return appbatch.BatchSubmitDurable(app.batchCLIParams(), ctx, owner, spec, caps)
+}

@@ -544,6 +544,26 @@ func TestResumeIntakeProfileSchemaLifecycle(t *testing.T) {
 		require.NotEqual(t, stamped, StampedSpecHash(spec, &other))
 		require.Equal(t, stamped, StampedSpecHash(spec, &stamp))
 	})
+
+	t.Run("stamped_hash_ignores_created_at", func(t *testing.T) {
+		t.Parallel()
+		spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+			Mode:  jobbatch.ModeParallel,
+			Items: []jobbatch.Spec{{Task: &jobbatch.TaskSpec{Kind: "shell"}}},
+		}}
+		stamp := intakeProfile()
+		first := StampedSpecHash(spec, &stamp)
+		// CreatedAt is writer-supplied: a retry stamped with a fresh commit
+		// timestamp MUST hash identically and attach to the same root.
+		later := stamp
+		later.CreatedAt = stamp.CreatedAt + 999999
+		require.Equal(t, first, StampedSpecHash(spec, &later),
+			"two stamps differing only in CreatedAt hash identically")
+		other := stamp
+		other.PrincipalID = "principal-2"
+		require.NotEqual(t, first, StampedSpecHash(spec, &other),
+			"a different identity still hashes differently")
+	})
 }
 
 // TestC3AResumeStampConversion pins the LOCAL-Q carrier conversion helpers:

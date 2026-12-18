@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	modelcontrol "github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 )
 
 // installFakeExecutor completes every launch with a full envelope.
@@ -802,68 +805,6 @@ func TestC3AStampedSubmitRecordsProfileAndHash(t *testing.T) {
 	require.True(t, ok)
 }
 
-// TestC3AStampedInvocationEndToEnd: an invocation carrying a stamp reaches
-// the reservation through the REAL submit path (Invoke → r.submit carrier →
-// Runner → commit hook); a retry attaches; unstamped and invalid stamps are
-// refused.
-func TestC3AStampedInvocationEndToEnd(t *testing.T) {
-	t.Parallel()
-	leaf := newGatingLeaf("view")
-	env := newBatchP1Env(t, leaf)
-	t.Cleanup(leaf.letGo)
-	invokeCtx, cancel := context.WithTimeout(env.ctx, 10*time.Second)
-	t.Cleanup(cancel)
-	env.install.Runtime.cfg.Delivery = attachStartedDelivery{}
-	inv := BatchInvocation{
-		SessionID: env.sessionID, MessageID: "msg-1", RegistryID: env.registryID,
-		Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
-		Policy: batchLeafPolicyContext{RegistryID: env.registryID, MessageID: "msg-1", RestrictedToolset: env.registryID},
-		Stamp:  c3aTestStamp("c3a-e2e-principal"),
-	}
-	call := fantasy.ToolCall{ID: "c3a-e2e-call", Name: "view", Input: `{"p":1}`}
-	first, err := env.install.Runtime.Invoke(invokeCtx, inv, leaf, call)
-	require.NoError(t, err)
-	require.Contains(t, first.Content, " started")
-	root := env.liveRootID()
-	profile, found, err := resume.ReadRootProfileTx(invokeCtx, env.q, root)
-	require.NoError(t, err)
-	require.True(t, found, "the stamped invocation reaches the reservation profile")
-	require.Equal(t, "c3a-e2e-principal", profile.PrincipalID)
-	// The physical start is asynchronous: wait for it before counting runs.
-	select {
-	case <-leaf.started:
-	case <-invokeCtx.Done():
-		t.Fatal("the first physical leaf never started")
-	}
-
-	// Identical stamped retry attaches to the SAME root, no new leaf work.
-	second, err := env.install.Runtime.Invoke(invokeCtx, inv, leaf, call)
-	require.NoError(t, err)
-	require.Contains(t, second.Content, " started")
-	require.Equal(t, root, env.liveRootID(), "the stamped retry attaches to the same live root")
-	require.Equal(t, 1, leaf.runCount(), "the stamped retry launches no second physical leaf")
-
-	// Unstamped invocation of a stamped root: refused.
-	unstamped := inv
-	unstamped.Stamp = nil
-	_, err = env.install.Runtime.Invoke(invokeCtx, unstamped, leaf, call)
-	require.ErrorIs(t, err, session.ErrBatchInputMismatch)
-
-	// Invalid stamp at the chokepoint: typed refusal before any probe or row.
-	bad := inv
-	bad.Stamp = c3aTestStamp("c3a-e2e-principal")
-	bad.Stamp.EndpointKind = "other_endpoint"
-	_, err = env.install.Runtime.Invoke(invokeCtx, bad, leaf, call)
-	require.ErrorIs(t, err, errBatchInvalidStamp)
-	require.Equal(t, 1, leaf.runCount(), "refusals launch no physical work")
-
-	leaf.letGo()
-	_, ok, err := env.install.Done.AwaitDone(invokeCtx, env.sessionID, jobbatch.ID(root))
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, 1, leaf.runCount(), "no second physical leaf ran before completion")
-}
-
 // c3aOneItemReservation builds the reservation node tree of a one-item batch
 // root (the shape the commit hook reserves for a wrapped direct call).
 func c3aOneItemReservation(t *testing.T, spec jobbatch.Spec) session.BatchReservationNode {
@@ -882,4 +823,56 @@ func c3aOneItemReservation(t *testing.T, spec jobbatch.Spec) session.BatchReserv
 			},
 		}},
 	}
+}
+
+// TestC3BStampedRetryDifferentCreatedAtAttaches pins the identity-only hash
+// rule: a stamped retry whose CreatedAt differs (a fresh writer-supplied
+// commit timestamp) hashes identically and attaches to the SAME live root —
+// no second physical leaf, no second reservation.
+func TestC3BStampedRetryDifferentCreatedAtAttaches(t *testing.T) {
+	t.Parallel()
+	store, conn, ctx := newTestBatchStore(t)
+	deps := installTestDeps(t, store, conn, "ok")
+	gate := newGatingInstallExecutor("ok")
+	deps.Executor = gate
+	install := installRunnerForTest(t, ctx, deps)
+	t.Cleanup(gate.letGo)
+	stamp := c3aTestStamp("c3b-principal-1")
+	spec := installOneItemSpec(t, "c3b")
+	wrapped := jobbatch.OneItem(*spec.Task)
+	root := jobbatch.ID(uuid.NewString())
+	_, err := install.RunnerHandle.Submit(ctx, jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: "c3b-call", Stamp: stamp})
+	require.NoError(t, err)
+	// The retry carries the SAME identity but a DIFFERENT CreatedAt.
+	later := *stamp
+	later.CreatedAt = stamp.CreatedAt + 424242
+	gotRoot, attached, err := install.Attach.ProbeLive(ctx, batchcore.AttachProbe{
+		Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID,
+		ToolCallID: "c3b-call", InputHash: resume.StampedEventSpecHash(wrapped, &later),
+	})
+	require.NoError(t, err)
+	require.True(t, attached, "a retry with a different CreatedAt attaches (CreatedAt is not part of the hash)")
+	require.Equal(t, root, gotRoot)
+	// A different principal still refuses.
+	_, attached, err = install.Attach.ProbeLive(ctx, batchcore.AttachProbe{
+		Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID,
+		ToolCallID: "c3b-call", InputHash: resume.StampedEventSpecHash(wrapped, c3aTestStamp("c3b-principal-2")),
+	})
+	require.ErrorIs(t, err, session.ErrBatchInputMismatch, "a different principal never attaches")
+	require.False(t, attached)
+	gate.letGo()
+	_, ok, err := install.Done.AwaitDone(ctx, "owner", root)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+// TestC3BModelToolPathCarriesNoStamp pins the C3b removal: the model tool
+// path has NO stamp carrier — BatchInvocation has no Stamp field and
+// modelcontrol.Mutations has no Stamp resolver.
+func TestC3BModelToolPathCarriesNoStamp(t *testing.T) {
+	t.Parallel()
+	_, present := reflect.TypeOf(BatchInvocation{}).FieldByName("Stamp")
+	require.False(t, present, "the model tool path carries no stamp: BatchInvocation.Stamp is removed")
+	_, present = reflect.TypeOf(modelcontrol.Mutations[struct{}]{}).FieldByName("Stamp")
+	require.False(t, present, "the model tool path carries no stamp: modelcontrol.Mutations.Stamp is removed")
 }

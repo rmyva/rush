@@ -8,12 +8,16 @@ package appbatch
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os/user"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
@@ -392,4 +396,87 @@ func osUserRawID(t *testing.T) string {
 		return u.Uid
 	}
 	return u.Username
+}
+
+// c3bNoopExecutor never starts; the Runner only needs a non-nil executor to
+// construct (the durable gates refuse before any runner call).
+type c3bNoopExecutor struct{}
+
+func (c3bNoopExecutor) Start(context.Context, jobbatch.Launch, func(jobbatch.Result)) (jobbatch.Execution, error) {
+	return nil, errors.New("not used")
+}
+
+// c3bDurableParams is the minimal BatchCLIParams whose owner-runtime check
+// passes: the identity, scope and production-default refusals all happen
+// BEFORE translation, so no coordinator, store or capability is consulted.
+func c3bDurableParams(t *testing.T, dataDir string) BatchCLIParams {
+	t.Helper()
+	runner, err := jobbatch.NewRunner(context.Background(), jobbatch.RunnerConfig{
+		Executor: c3bNoopExecutor{}, Limits: jobbatch.Limits{MaxConcurrent: 1, MaxDepth: 2, MaxNodes: 4},
+		ControlTimeout: time.Second, RecordRetention: 8,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.Close(context.Background()) })
+	return BatchCLIParams{
+		BatchRuntime: func() *BatchRuntime { return &BatchRuntime{} },
+		BatchInstall: func() *agent.BatchInstall { return &agent.BatchInstall{Runner: runner} },
+		DataDir:      func() string { return dataDir },
+	}
+}
+
+// TestBatchSubmitDurableGatesBeforeCapabilities pins the gate order and the
+// closed refusal vocabulary at the free-function boundary: a failed identity
+// lookup is identity_unavailable, an absent data directory is
+// scope_unavailable, and the production-default port (and a nil port) refuse
+// everything with park_unavailable — with ZERO capability calls.
+type c3bCountingCaps struct{ calls int }
+
+func (c *c3bCountingCaps) DurableStore(context.Context) (*sql.DB, *CapabilityRefusal) {
+	c.calls++
+	return nil, &CapabilityRefusal{Reason: CapsReasonStoreNotPersistent}
+}
+
+func (c *c3bCountingCaps) CompatibleWriters(context.Context) ([]string, *CapabilityRefusal) {
+	c.calls++
+	return []string{"current"}, nil
+}
+
+func (c *c3bCountingCaps) ParkRestore(context.Context) (DurableParkRestore, *CapabilityRefusal) {
+	c.calls++
+	return DurableParkRestore{}, nil
+}
+
+func (c *c3bCountingCaps) LeafBindings(context.Context, jobbatch.Spec) *CapabilityRefusal { return nil }
+
+func TestBatchSubmitDurableGatesBeforeCapabilities(t *testing.T) {
+	ctx := context.Background()
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Items: []jobbatch.Spec{
+		{Task: &jobbatch.TaskSpec{Kind: "shell"}},
+	}}}
+	refuse := func(t *testing.T, err error, want string) *CapabilityRefusal {
+		t.Helper()
+		var refusal *CapabilityRefusal
+		require.ErrorAs(t, err, &refusal)
+		require.Equal(t, want, refusal.Reason)
+		return refusal
+	}
+	// Identity unavailable: the OS user lookup fails.
+	orig := localOSUserID
+	t.Cleanup(func() { localOSUserID = orig })
+	localOSUserID = func() (string, bool) { return "", false }
+	caps := &c3bCountingCaps{}
+	_, err := BatchSubmitDurable(c3bDurableParams(t, t.TempDir()), ctx, "owner", spec, caps)
+	refuse(t, err, CapsReasonIdentityUnavailable)
+	require.Zero(t, caps.calls, "the identity gate refuses before ANY capability call")
+	localOSUserID = orig
+	// Scope unavailable: no authenticated local data directory.
+	_, err = BatchSubmitDurable(c3bDurableParams(t, ""), ctx, "owner", spec, caps)
+	refuse(t, err, CapsReasonScopeUnavailable)
+	require.Zero(t, caps.calls, "the scope gate refuses before ANY capability call")
+	// Production-default port value refuses everything with park_unavailable.
+	_, err = BatchSubmitDurable(c3bDurableParams(t, t.TempDir()), ctx, "owner", spec, ProductionDurableCapabilities)
+	refuse(t, err, CapsReasonParkUnavailable)
+	// A nil port is the production-default port.
+	_, err = BatchSubmitDurable(c3bDurableParams(t, t.TempDir()), ctx, "owner", spec, nil)
+	refuse(t, err, CapsReasonParkUnavailable)
 }
