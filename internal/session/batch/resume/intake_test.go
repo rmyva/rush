@@ -592,3 +592,185 @@ func TestC3AResumeStampConversion(t *testing.T) {
 	otherProf.PrincipalID = "c3a-other"
 	require.NotEqual(t, StampedSpecHash(spec, prof), StampedSpecHash(spec, &otherProf))
 }
+
+func inheritSeedResumable(t *testing.T, ctx context.Context, conn *sql.DB, withProfile bool) {
+	t.Helper()
+	q := db.New(conn)
+	require.NoError(t, RecordRootModeTx(ctx, q, "root1", ModeResumable, "spec-1"))
+	if withProfile {
+		require.NoError(t, RecordRootProfileTx(ctx, q, "root1", "owner", intakeProfile()))
+	}
+}
+
+// TestInheritAddRoute pins the owner-process add-route decision over the
+// REAL store: private/absent reads exactly today's route=false; a matching
+// resumable v1 profile inherits true; every other state is a typed refusal
+// with an exact reason. Nothing is ever written.
+func TestInheritAddRoute(t *testing.T) {
+	t.Parallel()
+	current := CurrentProfile{PrincipalKind: ProfilePrincipalHuman, PrincipalID: "human-1", ScopeKey: "scope-1"}
+	currentFn := func() (CurrentProfile, *AddRouteRefusal) { return current, nil }
+	t.Run("no_rows_reads_private_default", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.Nil(t, ref)
+	})
+	t.Run("legacy_and_private_roots_never_resolve_identity", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		never := func() (CurrentProfile, *AddRouteRefusal) {
+			t.Error("the identity was resolved for a root with no resumable row")
+			return CurrentProfile{}, &AddRouteRefusal{Reason: AddRouteIdentityUnavailable}
+		}
+		route, ref := InheritAddRoute(ctx, conn, "root1", never)
+		require.False(t, route)
+		require.Nil(t, ref, "a legacy root adds even when the OS identity is unreadable")
+		require.NoError(t, RecordRootMode(ctx, conn, "root1", ModePrivate, "spec-1"))
+		route, ref = InheritAddRoute(ctx, conn, "root1", never)
+		require.False(t, route)
+		require.Nil(t, ref)
+	})
+	t.Run("identity_failure_refuses_a_durable_root", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		failing := func() (CurrentProfile, *AddRouteRefusal) {
+			return CurrentProfile{}, &AddRouteRefusal{Reason: AddRouteIdentityUnavailable}
+		}
+		route, ref := InheritAddRoute(ctx, conn, "root1", failing)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteIdentityUnavailable, ref.Reason)
+	})
+	t.Run("private_mode_reads_false", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		require.NoError(t, RecordRootMode(ctx, conn, "root1", ModePrivate, "spec-1"))
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.Nil(t, ref)
+	})
+	t.Run("matching_profile_inherits_true", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.True(t, route)
+		require.Nil(t, ref)
+	})
+	t.Run("missing_profile_refuses", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, false)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteProfileMissing, ref.Reason)
+	})
+	t.Run("patched_profile_fields_refuse_unsupported", func(t *testing.T) {
+		t.Parallel()
+		for _, field := range []string{"profile_version", "endpoint_kind", "principal_kind"} {
+			t.Run(field, func(t *testing.T) {
+				t.Parallel()
+				conn, ctx := intakeFixture(t)
+				inheritSeedResumable(t, ctx, conn, true)
+				// The columns are CHECK-pinned; bypass only for the patch.
+				_, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=ON`)
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx,
+					`UPDATE batch_local_question_profiles SET `+field+`='weird' WHERE root_id='root1'`)
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`)
+				require.NoError(t, err)
+				route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+				require.False(t, route)
+				require.NotNil(t, ref)
+				require.Equal(t, AddRouteProfileUnsupported, ref.Reason)
+			})
+		}
+	})
+	t.Run("principal_mismatch", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		_, err := conn.ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET principal_id='deadbeef' WHERE root_id='root1'`)
+		require.NoError(t, err)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRoutePrincipalMismatch, ref.Reason)
+	})
+	t.Run("scope_mismatch", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		_, err := conn.ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET scope_key='deadbeef' WHERE root_id='root1'`)
+		require.NoError(t, err)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteScopeMismatch, ref.Reason)
+	})
+	t.Run("unknown_mode_refuses_unsupported", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		_, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=ON`)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, `UPDATE batch_resume_roots SET mode='weird' WHERE root_id='root1'`)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`)
+		require.NoError(t, err)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteProfileUnsupported, ref.Reason)
+	})
+	t.Run("closed_conn_refuses_store_unavailable", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		require.NoError(t, db.ReleaseConn(conn))
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteStoreUnavailable, ref.Reason)
+	})
+	t.Run("profile_read_error_refuses_store_unavailable", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		// The mode row reads fine; the PROFILE read itself fails, which must
+		// stay a typed store_unavailable refusal and never a silent private.
+		_, err := conn.ExecContext(ctx, `DROP TABLE batch_local_question_profiles`)
+		require.NoError(t, err)
+		route, ref := InheritAddRoute(ctx, conn, "root1", currentFn)
+		require.False(t, route)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteStoreUnavailable, ref.Reason)
+	})
+	t.Run("nil_conn_and_empty_root", func(t *testing.T) {
+		t.Parallel()
+		_, ref := InheritAddRoute(context.Background(), nil, "root1", currentFn)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteStoreUnavailable, ref.Reason)
+		_, ref = InheritAddRoute(context.Background(), nil, "", currentFn)
+		require.NotNil(t, ref)
+		require.Equal(t, AddRouteStoreUnavailable, ref.Reason)
+	})
+	t.Run("decision_writes_nothing", func(t *testing.T) {
+		t.Parallel()
+		conn, ctx := intakeFixture(t)
+		inheritSeedResumable(t, ctx, conn, true)
+		_, _ = InheritAddRoute(ctx, conn, "root1", currentFn)
+		var modes, profiles int
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_resume_roots`).Scan(&modes))
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_local_question_profiles`).Scan(&profiles))
+		require.Equal(t, 1, modes)
+		require.Equal(t, 1, profiles)
+	})
+}

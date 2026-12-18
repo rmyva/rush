@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"os/user"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -479,4 +480,155 @@ func TestBatchSubmitDurableGatesBeforeCapabilities(t *testing.T) {
 	// A nil port is the production-default port.
 	_, err = BatchSubmitDurable(c3bDurableParams(t, t.TempDir()), ctx, "owner", spec, nil)
 	refuse(t, err, CapsReasonParkUnavailable)
+}
+
+// TestAddInheritRefusalsDormantWithoutCoordinator drives the LOCAL-Q C4
+// add-route inheritance gates over a REAL installed runtime and store: a
+// resumable root whose stored profile mismatches the live local operator is
+// refused with the exact reason BEFORE the builder is constructed (a nil
+// coordinator would fail later), and nothing is ever written. The matching
+// success path needs an installed coordinator, so it is covered at the App
+// composition (internal/app TestAddCannotUpgradeRootPolicy).
+func TestAddInheritRefusalsDormantWithoutCoordinator(t *testing.T) {
+	cli, _, install := installedEffectRuntime(t, false, nil)
+	ctx := context.Background()
+	require.NoError(t, func() error { _, err := BatchHostEnsure(cli, ctx); return err }())
+	// A legacy unattended root: no durable rows, the add decision is dormant.
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{installedEffectSpec(t)}}}
+	var root string
+	_, err := install.SubmitCLIRef(ctx, "owner", spec, func(r string) string { root = r; return "batch-cli:" + r })
+	require.NoError(t, err)
+	require.NotEmpty(t, root)
+	items := []jobbatch.Spec{installedEffectSpec(t)}
+	// Explicit route is untouched for the served intake: the core proceeds
+	// past the decision point and fails at the nil coordinator instead.
+	err = batchAddRoute(cli, ctx, root, root, items, true, false)
+	require.ErrorContains(t, err, "installed coordinator")
+	// A legacy root never needs the local identity: with the OS lookup failing
+	// the add still passes the route gate (and stops at the nil coordinator).
+	origUser := localOSUserID
+	localOSUserID = func() (string, bool) { return "", false }
+	err = batchAddRoute(cli, ctx, root, root, items, false, true)
+	localOSUserID = origUser
+	require.ErrorContains(t, err, "installed coordinator", "a legacy root is never refused for an unreadable identity")
+	// Seed the durable admission state (mode row, then profile row).
+	principal, err := LocalOperatorPrincipalChecked()
+	require.NoError(t, err)
+	scopeKey, err := durableScopeKey(DataDirectory(cli))
+	require.NoError(t, err)
+	q := db.New(cli.DB())
+	require.NoError(t, resume.RecordRootModeTx(ctx, q, root, resume.ModeResumable, "spec-1"))
+	seedProfile := resume.RootProfile{
+		ProfileVersion: resume.ProfileVersionV1, EndpointKind: resume.ProfileEndpointInvokingProcess,
+		PrincipalKind: "human", PrincipalID: principal.ID, ScopeKey: scopeKey, CreatedAt: 42,
+	}
+	require.NoError(t, resume.RecordRootProfileTx(ctx, q, root, "owner", seedProfile))
+	countNodes := func(t *testing.T) int {
+		t.Helper()
+		var n int
+		require.NoError(t, cli.DB().QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes`).Scan(&n))
+		return n
+	}
+	refuse := func(t *testing.T, err error, reason string) {
+		t.Helper()
+		var refusal *resume.AddRouteRefusal
+		require.ErrorAs(t, err, &refusal)
+		require.Equal(t, reason, refusal.Reason)
+	}
+	// The owner/host fences precede the route resolution: a caller whose data
+	// directory (hence host id) differs gets the owner-process refusal even
+	// though the stored profile would refuse the route resolution too.
+	t.Run("host_fence_precedes_route_resolution", func(t *testing.T) {
+		_, err := cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET principal_id='deadbeef' WHERE root_id=?`, root)
+		require.NoError(t, err)
+		fence := cli
+		fence.DataDir = func() string { return filepath.Join(t.TempDir(), "other-host") }
+		fence.Owner = func() *Owner { return &Owner{} }
+		err = batchAddRoute(fence, ctx, root, root, items, false, true)
+		require.ErrorContains(t, err, "batch add is owner-process-only")
+		_, err = cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET principal_id=? WHERE root_id=?`, principal.ID, root)
+		require.NoError(t, err)
+	})
+	t.Run("profile_unsupported", func(t *testing.T) {
+		// The column is CHECK-pinned; bypass only for the patch.
+		_, err := cli.DB().ExecContext(ctx, `PRAGMA ignore_check_constraints=ON`)
+		require.NoError(t, err)
+		_, err = cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET profile_version='v9' WHERE root_id=?`, root)
+		require.NoError(t, err)
+		_, err = cli.DB().ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`)
+		require.NoError(t, err)
+		refuse(t, batchAddRoute(cli, ctx, root, root, items, false, true), resume.AddRouteProfileUnsupported)
+		_, err = cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET profile_version=? WHERE root_id=?`, resume.ProfileVersionV1, root)
+		require.NoError(t, err)
+	})
+	t.Run("principal_mismatch", func(t *testing.T) {
+		_, err := cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET principal_id='deadbeef' WHERE root_id=?`, root)
+		require.NoError(t, err)
+		refuse(t, batchAddRoute(cli, ctx, root, root, items, false, true), resume.AddRoutePrincipalMismatch)
+		_, err = cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET principal_id=? WHERE root_id=?`, principal.ID, root)
+		require.NoError(t, err)
+	})
+	t.Run("scope_mismatch", func(t *testing.T) {
+		_, err := cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET scope_key='deadbeef' WHERE root_id=?`, root)
+		require.NoError(t, err)
+		refuse(t, batchAddRoute(cli, ctx, root, root, items, false, true), resume.AddRouteScopeMismatch)
+		_, err = cli.DB().ExecContext(ctx,
+			`UPDATE batch_local_question_profiles SET scope_key=? WHERE root_id=?`, scopeKey, root)
+		require.NoError(t, err)
+	})
+	t.Run("profile_missing", func(t *testing.T) {
+		_, err := cli.DB().ExecContext(ctx, `DELETE FROM batch_local_question_profiles WHERE root_id=?`, root)
+		require.NoError(t, err)
+		refuse(t, batchAddRoute(cli, ctx, root, root, items, false, true), resume.AddRouteProfileMissing)
+	})
+	t.Run("identity_unavailable_writes_nothing", func(t *testing.T) {
+		// The seam swap mutates package state: this subtest stays serial. The
+		// identity is resolved only for a root with a valid profile (the
+		// profile_missing subtest deleted it), so restore the matching row.
+		require.NoError(t, resume.RecordRootProfileTx(ctx, q, root, "owner", seedProfile))
+		forceLocalOSUserID(t, func() (string, bool) { return "", false })
+		before := countNodes(t)
+		refuse(t, batchAddRoute(cli, ctx, root, root, items, false, true), resume.AddRouteIdentityUnavailable)
+		require.Equal(t, before, countNodes(t), "a refused add writes zero nodes")
+	})
+	t.Run("store_unavailable", func(t *testing.T) {
+		// A params whose writer is a closed handle fails the read.
+		closed, err := db.Connect(ctx, t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, db.ReleaseConn(closed))
+		p := cli
+		p.DB = func() *sql.DB { return closed }
+		p.DBConns = func() []*sql.DB { return []*sql.DB{closed} }
+		p.ReadDB = func() *sql.DB { return closed }
+		// NewBatchCLIStore succeeds on the closed handle; the root lookup
+		// itself now fails on the closed writer, so assert the typed refusal
+		// only via the decision function on the same handle.
+		route, refusal := resume.InheritAddRoute(ctx, closed, root, func() (resume.CurrentProfile, *resume.AddRouteRefusal) {
+			return resume.CurrentProfile{PrincipalKind: principal.Kind, PrincipalID: principal.ID, ScopeKey: scopeKey}, nil
+		})
+		require.False(t, route)
+		require.NotNil(t, refusal)
+		require.Equal(t, resume.AddRouteStoreUnavailable, refusal.Reason)
+		_ = p
+	})
+	t.Run("matching_profile_writes_nothing_on_decision", func(t *testing.T) {
+		// The profile row was removed by the profile_missing subtest; the
+		// matching profile is restored here. The decision inherits true but the
+		// nil coordinator still stops the add before translation.
+		require.NoError(t, resume.RecordRootProfileTx(ctx, q, root, "owner", seedProfile))
+		err := batchAddRoute(cli, ctx, root, root, items, false, true)
+		require.ErrorContains(t, err, "installed coordinator")
+		var modes, profiles int
+		require.NoError(t, cli.DB().QueryRowContext(ctx, `SELECT count(*) FROM batch_resume_roots`).Scan(&modes))
+		require.NoError(t, cli.DB().QueryRowContext(ctx, `SELECT count(*) FROM batch_local_question_profiles`).Scan(&profiles))
+		require.Equal(t, 1, modes)
+		require.Equal(t, 1, profiles)
+	})
 }

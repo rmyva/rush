@@ -338,13 +338,21 @@ completed:
 }
 
 func BatchAdd(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec) error {
-	return BatchAddWithQuestionRoute(p, ctx, root, node, items, false)
+	return batchAddRoute(p, ctx, root, node, items, false, true)
 }
 
 // BatchAddWithQuestionRoute appends through the owning runtime after the same
 // exact root/parent/host checks as BatchAdd, choosing the trusted intake's
 // question routing behavior for every translated child.
 func BatchAddWithQuestionRoute(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec, questionRoute bool) error {
+	return batchAddRoute(p, ctx, root, node, items, questionRoute, false)
+}
+
+// batchAddRoute is the shared add core. questionRoute is the caller-selected
+// explicit route (passed through unchanged when resolveRoute is false, the
+// served intake); resolveRoute makes the LOCAL-Q durable lane inherit the
+// root's stored admission profile instead, after all existing checks.
+func batchAddRoute(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec, questionRoute bool, resolveRoute bool) error {
 	if !BatchOwnerRuntime(p) {
 		return errors.New("batch add is owner-process-only; use rush batch stop for cross-process control")
 	}
@@ -375,8 +383,36 @@ func BatchAddWithQuestionRoute(p BatchCLIParams, ctx context.Context, root, node
 	if p.BatchInstall().CLIOwner(jobbatch.ID(rootID)) != rootIdentity.Owner {
 		return errors.New("batch add is owner-process-only; use rush batch stop for cross-process control")
 	}
+	// LOCAL-Q C4: a durable resumable root inherits its stored admission
+	// profile's question route for this owner-process add. Read-only decision;
+	// a refusal returns before the builder is constructed, so nothing is
+	// translated, written or noticed on the refusal path.
+	route := questionRoute
+	if resolveRoute {
+		writer := p.DB()
+		if conns := p.DBConns(); len(conns) > 0 {
+			writer = conns[0]
+		}
+		// The identity and scope resolve lazily: a legacy root (no durable
+		// row) must keep adding on a host whose OS identity cannot be read.
+		inherited, ref := resume.InheritAddRoute(ctx, writer, rootID, func() (resume.CurrentProfile, *resume.AddRouteRefusal) {
+			principal, perr := LocalOperatorPrincipalChecked()
+			if perr != nil {
+				return resume.CurrentProfile{}, &resume.AddRouteRefusal{Reason: resume.AddRouteIdentityUnavailable, Cause: perr}
+			}
+			scopeKey, serr := durableScopeKey(DataDirectory(p))
+			if serr != nil {
+				return resume.CurrentProfile{}, &resume.AddRouteRefusal{Reason: resume.AddRouteScopeMismatch, Cause: serr}
+			}
+			return resume.CurrentProfile{PrincipalKind: principal.Kind, PrincipalID: principal.ID, ScopeKey: scopeKey}, nil
+		})
+		if ref != nil {
+			return ref
+		}
+		route = inherited
+	}
 	// Keep the caller-selected question route while retaining owner-process Add checks.
-	b, err := agent.NewBatchCLIBuilderWithQuestionRoute(p.Coord(), p.BatchWorkIngress(), questionRoute)
+	b, err := agent.NewBatchCLIBuilderWithQuestionRoute(p.Coord(), p.BatchWorkIngress(), route)
 	if err != nil {
 		return err
 	}

@@ -516,3 +516,48 @@ func TestBatchRunDefaultTreeResumableStaysUnattended(t *testing.T) {
 	// The zero code of the generalized typed error keeps the exit-2 default.
 	require.Equal(t, 2, (&batchQuestionsError{reason: "invalid_spec: x"}).ExitCode())
 }
+
+// TestBatchAddRouteRefusalMapping pins the owner-process `batch add` typed
+// refusal mapping: principal/scope denials become exit-3 "denied: <reason>",
+// every unavailable state becomes exit-8 "unavailable: <reason>", and any
+// non-refusal error passes through byte-identical (including nil).
+func TestBatchAddRouteRefusalMapping(t *testing.T) {
+	cases := []struct {
+		reason string
+		code   int
+		text   string
+	}{
+		{resume.AddRoutePrincipalMismatch, 3, "denied: principal_mismatch"},
+		{resume.AddRouteScopeMismatch, 3, "denied: scope_mismatch"},
+		{resume.AddRouteProfileMissing, 8, "unavailable: profile_missing"},
+		{resume.AddRouteProfileUnsupported, 8, "unavailable: profile_unsupported"},
+		{resume.AddRouteIdentityUnavailable, 8, "unavailable: identity_unavailable"},
+		{resume.AddRouteStoreUnavailable, 8, "unavailable: store_unavailable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			mapped := mapBatchAddRouteRefusal(&resume.AddRouteRefusal{Reason: tc.reason})
+			var qe *batchQuestionsError
+			require.ErrorAs(t, mapped, &qe)
+			require.Equal(t, tc.code, qe.ExitCode())
+			require.Equal(t, tc.text, qe.Error())
+		})
+	}
+	t.Run("unknown reason is unavailable", func(t *testing.T) {
+		mapped := mapBatchAddRouteRefusal(&resume.AddRouteRefusal{Reason: "something_new"})
+		var qe *batchQuestionsError
+		require.ErrorAs(t, mapped, &qe)
+		require.Equal(t, 8, qe.ExitCode())
+		require.Equal(t, "unavailable: something_new", qe.Error())
+	})
+	t.Run("non-refusal passthrough", func(t *testing.T) {
+		plain := fmt.Errorf("boom")
+		require.Equal(t, plain, mapBatchAddRouteRefusal(plain), "non-refusal errors are returned unchanged")
+		require.NoError(t, mapBatchAddRouteRefusal(nil))
+		// A wrapped refusal (BatchAdd may wrap with %w) is still mapped.
+		mapped := mapBatchAddRouteRefusal(fmt.Errorf("add failed: %w", &resume.AddRouteRefusal{Reason: resume.AddRoutePrincipalMismatch}))
+		var qe *batchQuestionsError
+		require.ErrorAs(t, mapped, &qe)
+		require.Equal(t, 3, qe.ExitCode())
+	})
+}

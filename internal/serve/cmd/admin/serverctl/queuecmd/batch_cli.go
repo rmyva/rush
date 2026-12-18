@@ -448,7 +448,7 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		return owner.BatchAdd(cmd.Context(), identity.Root, nodeID, spec.Batch.Items)
+		return mapBatchAddRouteRefusal(owner.BatchAdd(cmd.Context(), identity.Root, nodeID, spec.Batch.Items))
 	}
 	// A CLI invocation is a separate process and cannot possess the owner's runtime.
 	store, _, _, closeStore, err := batchReadStore(cmd)
@@ -460,6 +460,22 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 		}
 	}
 	return errors.New("batch add is owner-process-only; use 'rush batch stop' for cross-process control")
+}
+
+// mapBatchAddRouteRefusal translates the owner-process add's typed add-route
+// inheritance refusal into the command-scoped typed error: identity and scope
+// denials exit 3, unavailable states exit 8. Any other error passes through.
+func mapBatchAddRouteRefusal(err error) error {
+	var refusal *resume.AddRouteRefusal
+	if !errors.As(err, &refusal) {
+		return err
+	}
+	switch refusal.Reason {
+	case resume.AddRoutePrincipalMismatch, resume.AddRouteScopeMismatch:
+		return &batchQuestionsError{reason: "denied: " + refusal.Reason, code: 3}
+	default:
+		return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
+	}
 }
 
 // batchQuestionsFixtureKey carries the fixture's result struct into the

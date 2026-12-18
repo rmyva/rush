@@ -350,6 +350,105 @@ func StampedSpecHash(s jobbatch.Spec, stamp *RootProfile) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// LOCAL-Q C4 owner-process add-route inheritance (read-only): a local
+// `batch add` under a durable local root inherits the root's stored
+// admission profile instead of always translating with the route disabled.
+// The decision reads the stored rows through this package's own primitives
+// and NEVER writes, negotiates or repairs anything.
+
+// AddRoute refusal reasons. THE single vocabulary of the add-route
+// inheritance gate: every typed refusal carries exactly one of these
+// stable strings.
+const (
+	AddRouteProfileMissing      = "profile_missing"
+	AddRouteProfileUnsupported  = "profile_unsupported"
+	AddRoutePrincipalMismatch   = "principal_mismatch"
+	AddRouteScopeMismatch       = "scope_mismatch"
+	AddRouteIdentityUnavailable = "identity_unavailable"
+	AddRouteStoreUnavailable    = "store_unavailable"
+)
+
+// AddRouteRefusal is the typed refusal of the add-route inheritance gate: a
+// stable reason from the vocabulary above plus the underlying cause.
+type AddRouteRefusal struct {
+	Reason string
+	Cause  error
+}
+
+func (r *AddRouteRefusal) Error() string {
+	if r == nil {
+		return ""
+	}
+	if r.Cause != nil {
+		return "add route " + r.Reason + ": " + r.Cause.Error()
+	}
+	return "add route " + r.Reason
+}
+
+func (r *AddRouteRefusal) Unwrap() error {
+	if r == nil {
+		return nil
+	}
+	return r.Cause
+}
+
+// CurrentProfile is the caller's live local-operator identity the stored
+// profile must match before the route may be inherited.
+type CurrentProfile struct {
+	PrincipalKind string
+	PrincipalID   string
+	ScopeKey      string
+}
+
+// CurrentProfileFunc resolves the caller's live identity lazily: it runs only
+// for a resumable root with a valid stored profile, so a legacy root never
+// needs (or fails on) the local identity.
+type CurrentProfileFunc func() (CurrentProfile, *AddRouteRefusal)
+
+// InheritAddRoute decides whether an owner-process add under rootID may use
+// the question route. A root with no durable row reads exactly like today:
+// (false, nil) without ever resolving the identity. A resumable root inherits
+// the route only when its stored profile is present, in the pinned v1
+// vocabulary, and matches the current principal and scope; every other state
+// is a typed refusal. The function issues reads only and never writes.
+func InheritAddRoute(ctx context.Context, conn *sql.DB, rootID string, current CurrentProfileFunc) (bool, *AddRouteRefusal) {
+	if conn == nil || rootID == "" {
+		return false, &AddRouteRefusal{Reason: AddRouteStoreUnavailable}
+	}
+	mode, err := ReadRootMode(ctx, conn, rootID)
+	if err != nil {
+		if errors.Is(err, ErrUnknownRootMode) {
+			return false, &AddRouteRefusal{Reason: AddRouteProfileUnsupported, Cause: err}
+		}
+		return false, &AddRouteRefusal{Reason: AddRouteStoreUnavailable, Cause: err}
+	}
+	if mode == ModePrivate {
+		return false, nil
+	}
+	prof, found, err := ReadRootProfileTx(ctx, db.New(conn), rootID)
+	if err != nil {
+		return false, &AddRouteRefusal{Reason: AddRouteStoreUnavailable, Cause: err}
+	}
+	if !found {
+		return false, &AddRouteRefusal{Reason: AddRouteProfileMissing}
+	}
+	if ValidateRootProfile(prof) != nil || prof.ProfileVersion != ProfileVersionV1 ||
+		prof.EndpointKind != ProfileEndpointInvokingProcess || prof.PrincipalKind != ProfilePrincipalHuman {
+		return false, &AddRouteRefusal{Reason: AddRouteProfileUnsupported}
+	}
+	cur, ref := current()
+	if ref != nil {
+		return false, ref
+	}
+	if prof.PrincipalID != cur.PrincipalID {
+		return false, &AddRouteRefusal{Reason: AddRoutePrincipalMismatch}
+	}
+	if prof.ScopeKey != cur.ScopeKey {
+		return false, &AddRouteRefusal{Reason: AddRouteScopeMismatch}
+	}
+	return true, nil
+}
+
 // ProbeTaskFallbackMatch is THE stamp-aware task-fallback probe match of the
 // reservation hash rule (LOCAL-Q phase 2, dormant): it reconstructs the
 // one-item TASK child of a live root exactly like the store's historical
