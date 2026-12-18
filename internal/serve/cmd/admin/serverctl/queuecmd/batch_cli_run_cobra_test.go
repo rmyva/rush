@@ -2,16 +2,27 @@ package queuecmd
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,4 +127,392 @@ func TestBatchRunCommandExecutesLogicSpecThroughCobra(t *testing.T) {
 func ktavArgs(input map[string]any) string {
 	args, _ := input["args"].([]string)
 	return strings.Join(args, ", ")
+}
+
+// ---- LOCAL-Q C3c fixture-only durable `batch run` (Q lane). Everything
+// below drives NewBatchRunCmdWithQuestions or the untouched default tree; the
+// default `rush batch` bytes stay golden-verified unchanged.
+
+// c3cSetupBatchProject isolates config/env, writes the stub openai-compat
+// provider and returns the project data directory for one batch run test.
+func c3cSetupBatchProject(t *testing.T) string {
+	t.Helper()
+	tmp := isolateConfigEnvForTests(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	project := filepath.Join(tmp, "project")
+	require.NoError(t, os.MkdirAll(project, 0o755))
+	cfg := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"probe","name":"Probe","context_window":200000,"default_max_tokens":1000}]}},"models":{"smart":{"provider":"local","model":"probe"},"fast":{"provider":"local","model":"probe"}}}`, srv.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(project, "rush.json"), []byte(cfg), 0o600))
+	t.Chdir(project)
+	dataDir := filepath.Join(tmp, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	return dataDir
+}
+
+// runBatchRunFixture executes the fixture command with its --questions flag.
+func runBatchRunFixture(t *testing.T, dataDir string, fixture *batchQuestionsFixtureResult, args []string, stdin string) (string, error) {
+	t.Helper()
+	cmd := NewBatchRunCmdWithQuestions(fixture)
+	ensureRootFlagStandIns(cmd, dataDir)
+	cmd.SetArgs(args)
+	if stdin != "" {
+		cmd.SetIn(strings.NewReader(stdin))
+	}
+	var out, errBuf bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+// runBatchRunBare executes batchRun through a bare command that carries the
+// --questions flag but no fixture context (the durable-without-fixture
+// control).
+func runBatchRunBare(t *testing.T, dataDir string, args []string, stdin string) (string, error) {
+	t.Helper()
+	cmd := &cobra.Command{Use: "run", Args: cobra.NoArgs, RunE: batchRun}
+	cmd.Flags().StringP("spec", "f", "-", "")
+	cmd.Flags().String("questions", "", "")
+	cmd.Flags().Bool("json", false, "")
+	ensureRootFlagStandIns(cmd, dataDir)
+	cmd.SetArgs(args)
+	if stdin != "" {
+		cmd.SetIn(strings.NewReader(stdin))
+	}
+	var out, errBuf bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+// runBatchRunDefaultTree captures the default-tree run output bytes.
+func runBatchRunDefaultTree(t *testing.T, dataDir string, args []string, stdin string) (string, error) {
+	t.Helper()
+	cmd := NewBatchCmd()
+	runCmd, _, findErr := cmd.Find([]string{"run"})
+	require.NoError(t, findErr)
+	ensureRootFlagStandIns(runCmd, dataDir)
+	full := append([]string{"run"}, args...)
+	cmd.SetArgs(full)
+	if stdin != "" {
+		cmd.SetIn(strings.NewReader(stdin))
+	}
+	var out, errBuf bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+// c3cCaps is the capable DurableBatchCapabilities implementation of the
+// fixture tests: the real data-dir store, a non-refusing writer list, a no-op
+// park port and a no-op consume port. Each field turns exactly one gate
+// refusing.
+type c3cCaps struct {
+	dataDir   string
+	conn      *sql.DB
+	storeRef  *appbatch.CapabilityRefusal
+	writerRef *appbatch.CapabilityRefusal
+	parkRef   *appbatch.CapabilityRefusal
+	bindRef   *appbatch.CapabilityRefusal
+	noPark    bool
+	noConsume bool
+}
+
+// Close releases the cached durable-store handle so temp dirs clean up.
+func (c *c3cCaps) Close() {
+	if c.conn != nil {
+		_ = db.ReleaseConn(c.conn)
+		c.conn = nil
+	}
+}
+
+func (c *c3cCaps) DurableStore(ctx context.Context) (*sql.DB, *appbatch.CapabilityRefusal) {
+	if c.storeRef != nil {
+		return nil, c.storeRef
+	}
+	if c.conn != nil {
+		return c.conn, nil
+	}
+	conn, err := db.Connect(ctx, c.dataDir)
+	if err != nil {
+		return nil, &appbatch.CapabilityRefusal{Reason: appbatch.CapsReasonStoreNotPersistent, Cause: err}
+	}
+	c.conn = conn
+	return conn, nil
+}
+
+func (c *c3cCaps) CompatibleWriters(context.Context) ([]string, *appbatch.CapabilityRefusal) {
+	if c.writerRef != nil {
+		return nil, c.writerRef
+	}
+	return []string{"c3c-test-writer"}, nil
+}
+
+func (c *c3cCaps) ParkRestore(context.Context) (appbatch.DurableParkRestore, *appbatch.CapabilityRefusal) {
+	if c.parkRef != nil {
+		return appbatch.DurableParkRestore{}, c.parkRef
+	}
+	rest := appbatch.DurableParkRestore{
+		Park: childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+		Consume: func(context.Context, *sql.DB, resume.QuestionRef, string, int64) (resume.ConsumeResult, error) {
+			return resume.ConsumeResult{}, nil
+		},
+	}
+	if c.noPark {
+		rest.Park = nil
+	}
+	if c.noConsume {
+		rest.Consume = nil
+	}
+	return rest, nil
+}
+
+func (c *c3cCaps) LeafBindings(context.Context, jobbatch.Spec) *appbatch.CapabilityRefusal {
+	return c.bindRef
+}
+
+func c3cEchoItems() []map[string]any {
+	return []map[string]any{{"id": "echo", "tool": "run_command", "input": batchRunOKLeafInput()}}
+}
+
+func c3cEchoSpecJSON() string {
+	raw, err := json.Marshal(map[string]any{"mode": "parallel", "items": c3cEchoItems()})
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+func c3cEchoSpecResumable(resumable bool) string {
+	raw, err := json.Marshal(map[string]any{"mode": "parallel", "resumable": resumable, "items": c3cEchoItems()})
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+func c3cEchoSpecKtav() string {
+	input := batchRunOKLeafInput()
+	program, _ := input["program"].(string)
+	return "mode: parallel\nitems: [\n  { id: echo, tool: run_command, input: { program: " + program + ", args: [" + ktavArgs(input) + "] } }\n]\n"
+}
+
+// c3cScopeKey recomputes the durable scope key with the same rules the
+// appbatch scope derivation applies to the data directory.
+func c3cScopeKey(t *testing.T, dataDir string) string {
+	t.Helper()
+	abs, err := filepath.Abs(dataDir)
+	require.NoError(t, err)
+	canonical := filepath.Clean(abs)
+	if resolved, linkErr := filepath.EvalSymlinks(canonical); linkErr == nil {
+		canonical = filepath.Clean(resolved)
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:16])
+}
+
+// c3cCountRows counts rows of one table over a second db.Connect.
+func c3cCountRows(t *testing.T, dataDir, table string) int {
+	t.Helper()
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	defer func() { _ = db.ReleaseConn(conn) }()
+	var n int
+	require.NoError(t, conn.QueryRowContext(context.Background(), "SELECT count(*) FROM "+table).Scan(&n))
+	return n
+}
+
+// c3cRefusal asserts one typed durable refusal end to end.
+func c3cRefusal(t *testing.T, dataDir string, fixture *batchQuestionsFixtureResult, out string, err error, reason string) {
+	t.Helper()
+	var qe *batchQuestionsError
+	require.ErrorAs(t, err, &qe, "out: %q", out)
+	require.Equal(t, 8, qe.ExitCode())
+	require.Equal(t, "unavailable: "+reason, qe.Error())
+	require.Equal(t, reason, fixture.RefusalReason)
+	require.Empty(t, fixture.RootID)
+	require.Empty(t, out, "no root id printed on refusal")
+	require.Zero(t, c3cCountRows(t, dataDir, "batch_nodes"), "refusal writes nothing")
+	require.Zero(t, c3cCountRows(t, dataDir, "batch_local_question_profiles"), "refusal writes nothing")
+}
+
+// TestBatchRunFixtureDurableSubmitsStampedRoot: a durable request through the
+// fixture command submits a stamped root; the profile row (OS-identity
+// principal, data-dir scope key, v1), the resumable root mode and exactly one
+// echo-leaf start are all real on a second db.Connect.
+func TestBatchRunFixtureDurableSubmitsStampedRoot(t *testing.T) {
+	dataDir := c3cSetupBatchProject(t)
+	ctx := context.Background()
+	caps := &c3cCaps{dataDir: dataDir}
+	t.Cleanup(caps.Close)
+	fixture := &batchQuestionsFixtureResult{Capabilities: caps}
+	out, err := runBatchRunFixture(t, dataDir, fixture, []string{"--questions", "durable", "--spec", "-"}, c3cEchoSpecJSON())
+	require.NoError(t, err, out)
+	require.NotEmpty(t, fixture.RootID)
+	require.Empty(t, fixture.RefusalReason)
+	require.True(t, fixture.DurableRequested)
+	require.Contains(t, out, fixture.RootID)
+	require.Contains(t, out, "completed")
+
+	ktavFixture := &batchQuestionsFixtureResult{Capabilities: caps}
+	out, err = runBatchRunFixture(t, dataDir, ktavFixture, []string{"--questions", "durable", "--spec", "-"}, c3cEchoSpecKtav())
+	require.NoError(t, err, out)
+	require.NotEmpty(t, ktavFixture.RootID)
+	require.NotEqual(t, fixture.RootID, ktavFixture.RootID)
+
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	defer func() { _ = db.ReleaseConn(conn) }()
+	queries := db.New(conn)
+	principal, err := appbatch.LocalOperatorPrincipalChecked()
+	require.NoError(t, err)
+	require.Equal(t, "human", principal.Kind)
+	scopeKey := c3cScopeKey(t, dataDir)
+	for _, rootID := range []string{fixture.RootID, ktavFixture.RootID} {
+		prof, err := queries.BatchLocalQuestionProfileByRootID(ctx, rootID)
+		require.NoError(t, err)
+		require.Equal(t, "human", prof.PrincipalKind, "principal is the OS identity, not a session")
+		require.Equal(t, principal.ID, prof.PrincipalID)
+		require.Equal(t, jobbatch.StampProfileVersionV1, prof.ProfileVersion)
+		require.Equal(t, jobbatch.StampEndpointInvokingProcess, prof.EndpointKind)
+		require.Equal(t, scopeKey, prof.ScopeKey, "scope key is the hash of the same data dir")
+		mode, err := queries.BatchResumeRootByRootID(ctx, rootID)
+		require.NoError(t, err)
+		require.Equal(t, "resumable", mode.Mode)
+		var tasks, started int
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=? AND kind='task'`, rootID).Scan(&tasks))
+		require.Equal(t, 1, tasks, "exactly one echo leaf row")
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id=? AND kind='task' AND state='completed' AND attempts>=1`, rootID).Scan(&started))
+		require.Equal(t, 1, started, "the echo leaf physically started exactly once")
+	}
+}
+
+// TestBatchRunFixtureDurableRefusals: each independently refused capability
+// yields the typed exit-8 "unavailable: <reason>" command error, records the
+// reason in the fixture and writes nothing.
+func TestBatchRunFixtureDurableRefusals(t *testing.T) {
+	dataDirBase := c3cSetupBatchProject(t)
+	spec := c3cEchoSpecJSON()
+	refusal := func(reason string) *appbatch.CapabilityRefusal {
+		return &appbatch.CapabilityRefusal{Reason: reason}
+	}
+	cases := []struct {
+		name   string
+		reason string
+		caps   func(dataDir string) *c3cCaps
+	}{
+		{"store refuses", appbatch.CapsReasonStoreNotPersistent, func(dir string) *c3cCaps {
+			return &c3cCaps{dataDir: dir, storeRef: refusal(appbatch.CapsReasonStoreNotPersistent)}
+		}},
+		{"writers refuse", appbatch.CapsReasonWritersIncompatible, func(dir string) *c3cCaps {
+			return &c3cCaps{dataDir: dir, writerRef: refusal(appbatch.CapsReasonWritersIncompatible)}
+		}},
+		{"park refuses", appbatch.CapsReasonParkUnavailable, func(dir string) *c3cCaps {
+			return &c3cCaps{dataDir: dir, parkRef: refusal(appbatch.CapsReasonParkUnavailable)}
+		}},
+		{"park nil", appbatch.CapsReasonParkUnavailable, func(dir string) *c3cCaps {
+			return &c3cCaps{dataDir: dir, noPark: true}
+		}},
+		{"consume nil", appbatch.CapsReasonRestoreUnavailable, func(dir string) *c3cCaps {
+			return &c3cCaps{dataDir: dir, noConsume: true}
+		}},
+		{"bindings refuse", appbatch.CapsReasonBindingsUnavailable, func(dir string) *c3cCaps {
+			return &c3cCaps{dataDir: dir, bindRef: refusal(appbatch.CapsReasonBindingsUnavailable)}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := filepath.Join(dataDirBase, "refusal-"+strings.ReplaceAll(tc.name, " ", "-"))
+			caps := tc.caps(dataDir)
+			t.Cleanup(caps.Close)
+			fixture := &batchQuestionsFixtureResult{Capabilities: caps}
+			out, err := runBatchRunFixture(t, dataDir, fixture, []string{"--questions", "durable", "--spec", "-"}, spec)
+			c3cRefusal(t, dataDir, fixture, out, err, tc.reason)
+		})
+	}
+}
+
+// TestBatchRunFixtureDurableNilCapsIsProductionRefusal: a durable request
+// with nil Capabilities hits the production-default refusing port.
+func TestBatchRunFixtureDurableNilCapsIsProductionRefusal(t *testing.T) {
+	dataDir := c3cSetupBatchProject(t)
+	fixture := &batchQuestionsFixtureResult{}
+	out, err := runBatchRunFixture(t, dataDir, fixture, []string{"--questions", "durable", "--spec", "-"}, c3cEchoSpecJSON())
+	c3cRefusal(t, dataDir, fixture, out, err, appbatch.CapsReasonParkUnavailable)
+}
+
+// TestBatchRunFixtureDurableRequestsAndContradiction: a true resumable
+// declaration alone requests durable; a false declaration with
+// --questions=durable keeps the existing exit-2 refusal; a durable request
+// WITHOUT fixture context routes to the unattended submit.
+func TestBatchRunFixtureDurableRequestsAndContradiction(t *testing.T) {
+	dataDirBase := c3cSetupBatchProject(t)
+
+	declDir := filepath.Join(dataDirBase, "decl")
+	declCaps := &c3cCaps{dataDir: declDir}
+	t.Cleanup(declCaps.Close)
+	declFixture := &batchQuestionsFixtureResult{Capabilities: declCaps}
+	out, err := runBatchRunFixture(t, declDir, declFixture, []string{"--spec", "-"}, c3cEchoSpecResumable(true))
+	require.NoError(t, err, out)
+	require.True(t, declFixture.DurableRequested)
+	require.NotEmpty(t, declFixture.RootID)
+
+	contraDir := filepath.Join(dataDirBase, "contra")
+	_, err = runBatchRunFixture(t, contraDir, &batchQuestionsFixtureResult{Capabilities: &c3cCaps{dataDir: contraDir}}, []string{"--questions", "durable", "--spec", "-"}, c3cEchoSpecResumable(false))
+	var qe *batchQuestionsError
+	require.ErrorAs(t, err, &qe)
+	require.Equal(t, 2, qe.ExitCode())
+	require.Equal(t, "invalid_spec: resumable conflicts with --questions=durable", qe.Error())
+	require.Zero(t, c3cCountRows(t, contraDir, "batch_local_question_profiles"))
+
+	// Control: durable request, no fixture context, capable store — the
+	// default unattended submit runs the spec to completion anyway.
+	nilCtxDir := filepath.Join(dataDirBase, "nilctx")
+	out, err = runBatchRunBare(t, nilCtxDir, []string{"--questions", "durable", "--spec", "-"}, c3cEchoSpecResumable(true))
+	require.NoError(t, err, out)
+	require.Contains(t, out, "completed")
+	require.Zero(t, c3cCountRows(t, nilCtxDir, "batch_local_question_profiles"), "unattended submit writes no profile")
+	require.Zero(t, c3cCountRows(t, nilCtxDir, "batch_resume_roots"))
+}
+
+// c3cNormalizeUUIDs replaces every uuid-like token so two unattended runs of
+// different specs compare byte-for-byte after id normalization.
+var c3cUUIDPattern = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+
+func c3cNormalizeUUIDs(s string) string { return c3cUUIDPattern.ReplaceAllString(s, "UUID") }
+
+// TestBatchRunDefaultTreeResumableStaysUnattended: the DEFAULT tree (no
+// --questions flag anywhere) submits a resumable:true spec unattended, with
+// output bytes identical to a non-resumable run and no durable rows.
+func TestBatchRunDefaultTreeResumableStaysUnattended(t *testing.T) {
+	dataDirBase := c3cSetupBatchProject(t)
+	resumableDir := filepath.Join(dataDirBase, "resumable")
+	outResumable, err := runBatchRunDefaultTree(t, resumableDir, []string{"--spec", "-"}, c3cEchoSpecResumable(true))
+	require.NoError(t, err, outResumable)
+	privateDir := filepath.Join(dataDirBase, "private")
+	outPrivate, err := runBatchRunDefaultTree(t, privateDir, []string{"--spec", "-"}, c3cEchoSpecJSON())
+	require.NoError(t, err, outPrivate)
+	require.Equal(t, c3cNormalizeUUIDs(outPrivate), c3cNormalizeUUIDs(outResumable), "today's unattended output bytes are unchanged")
+	require.Zero(t, c3cCountRows(t, resumableDir, "batch_local_question_profiles"))
+	require.Zero(t, c3cCountRows(t, resumableDir, "batch_resume_roots"))
+	require.Zero(t, c3cCountRows(t, privateDir, "batch_local_question_profiles"))
+
+	// The fixture command without a durable request keeps the unattended
+	// path too (no durable request, no refusal, no fixture records).
+	plainFixture := &batchQuestionsFixtureResult{Capabilities: &c3cCaps{dataDir: dataDirBase}}
+	out, err := runBatchRunFixture(t, filepath.Join(dataDirBase, "fixture-plain"), plainFixture, []string{"--spec", "-"}, c3cEchoSpecJSON())
+	require.NoError(t, err, out)
+	require.False(t, plainFixture.DurableRequested)
+	require.Empty(t, plainFixture.RootID)
+	require.Empty(t, plainFixture.RefusalReason)
+	require.Zero(t, c3cCountRows(t, filepath.Join(dataDirBase, "fixture-plain"), "batch_local_question_profiles"))
+
+	// The zero code of the generalized typed error keeps the exit-2 default.
+	require.Equal(t, 2, (&batchQuestionsError{reason: "invalid_spec: x"}).ExitCode())
 }

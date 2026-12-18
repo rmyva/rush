@@ -94,16 +94,28 @@ const (
 )
 
 // batchQuestionsError is the command-scoped typed refusal of the
-// questions-profile intake checks. Exit code 2 (malformed input); stable
-// reason strings, pattern batchAnswerError in batch_questions.go.
+// questions-profile intake checks. Exit code 2 (malformed input) by default;
+// batchQuestionsExitUnavailable carries the durable-request refusal (exit 8).
+// Stable reason strings, pattern batchAnswerError in batch_questions.go.
 type batchQuestionsError struct {
 	reason string
+	code   int
 }
+
+// batchQuestionsExitUnavailable is the exit code of the durable-request
+// capability refusal (unavailable); malformed input stays exit 2.
+const batchQuestionsExitUnavailable = 8
 
 func (e *batchQuestionsError) Error() string { return e.reason }
 
 // ExitCode is honored by the production exit classifier (out.TokensExitCode).
-func (e *batchQuestionsError) ExitCode() int { return 2 }
+// The zero code means the exit-2 malformed-input default.
+func (e *batchQuestionsError) ExitCode() int {
+	if e.code == 0 {
+		return 2
+	}
+	return e.code
+}
 
 // resolveQuestionsProfile is the pure resolver: only the literal value
 // "durable" is accepted when the flag is present (empty or unknown is a

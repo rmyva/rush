@@ -717,3 +717,52 @@ func TestBatchCLIShowExactShapeTextAndJSON(t *testing.T) {
 	require.Empty(t, showText.Error, showText.Output)
 	assertBatchGolden(t, "show.txt", normalizeBatchShowGoldenTextBytes(t, []byte(showText.Output), root, tree.OwnerSessionID, tree.HostID, tree.Incarnation))
 }
+
+// batchCLINormalizeUUIDs replaces every uuid-like token so two unattended
+// subprocess runs compare byte-for-byte after id normalization.
+var batchCLIUUIDPattern = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+
+// TestBatchCLIRunDefaultTreeResumableSpecStaysUnattended: the DEFAULT tree
+// (no --questions flag) submits a resumable:true spec unattended — output
+// bytes identical to a non-resumable run, and zero durable profile or
+// resume-root rows in the data directory.
+func TestBatchCLIRunDefaultTreeResumableSpecStaysUnattended(t *testing.T) {
+	dir := t.TempDir()
+	writeBatchCLISpec(t, dir, batchRunCommandForOutput("UNATTENDED-BASELINE"))
+	resumable, err := json.Marshal(map[string]any{
+		"mode": "parallel", "resumable": true,
+		"items": []any{map[string]any{"tool": "run_command", "input": batchRunOKLeafInputE2E()}},
+	})
+	require.NoError(t, err)
+	specPath := dir + string(os.PathSeparator) + "resumable.json"
+	require.NoError(t, os.WriteFile(specPath, resumable, 0o600))
+	run := runBatchCLIRunSubprocessArgs(t, dir, []string{"batch", "run", "-f", specPath})
+	require.Empty(t, run.Error, run.Output)
+	require.Contains(t, run.Output, "UNATTENDED-BASELINE")
+	require.Contains(t, run.Output, "completed")
+
+	plainDir := t.TempDir()
+	writeBatchCLISpec(t, plainDir, batchRunCommandForOutput("UNATTENDED-BASELINE"))
+	plain := runBatchCLIRunSubprocessArgs(t, plainDir, []string{"batch", "run", "-f", plainDir + string(os.PathSeparator) + "spec.json"})
+	require.Empty(t, plain.Error, plain.Output)
+	require.Equal(t, batchCLIUUIDPattern.ReplaceAllString(plain.Output, "UUID"),
+		batchCLIUUIDPattern.ReplaceAllString(run.Output, "UUID"), "today's unattended output bytes are unchanged")
+
+	for _, dataDir := range []string{dir, plainDir} {
+		conn, err := db.Connect(context.Background(), dataDir)
+		require.NoError(t, err)
+		var n int
+		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_local_question_profiles`).Scan(&n))
+		require.Zero(t, n, "unattended submit writes no durable profile")
+		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_resume_roots`).Scan(&n))
+		require.Zero(t, n)
+		require.NoError(t, db.ReleaseConn(conn))
+	}
+}
+
+func batchRunOKLeafInputE2E() map[string]any {
+	if runtime.GOOS == "windows" {
+		return map[string]any{"program": "cmd", "args": []string{"/c", "echo", "UNATTENDED-BASELINE"}}
+	}
+	return map[string]any{"program": "sh", "args": []string{"-c", "printf UNATTENDED-BASELINE"}}
+}

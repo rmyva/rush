@@ -180,9 +180,31 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 	if _, err := agent.PersistSessionAgentDepth(ctx, a.Sessions, sess.ID, depth); err != nil {
 		return err
 	}
-	root, err := a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
-	if err != nil {
-		return err
+	var root string
+	if durable {
+		// Fixture-only durable request: the OS-identity principal and the
+		// data-dir scope key are derived inside BatchSubmitDurable (never
+		// --session); a refusal happens there before any reservation or
+		// provider call, so no root id is printed.
+		if fixture := batchQuestionsFixtureFrom(cmd); fixture != nil {
+			durableRoot, err := a.BatchSubmitDurable(ctx, sess.ID, spec, fixture.Capabilities)
+			if err != nil {
+				var refusal *appbatch.CapabilityRefusal
+				if errors.As(err, &refusal) {
+					fixture.RefusalReason = refusal.Reason
+					return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
+				}
+				return err
+			}
+			root = durableRoot
+			fixture.RootID = durableRoot
+		}
+	}
+	if root == "" {
+		root, err = a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
+		if err != nil {
+			return err
+		}
 	}
 	stored, waitErr := a.BatchWait(cmd.Context(), sess.ID, root)
 	if waitErr != nil {
@@ -449,6 +471,19 @@ type batchQuestionsFixtureKey struct{}
 // for tests. Nothing in production writes or reads it.
 type batchQuestionsFixtureResult struct {
 	DurableRequested bool
+	Capabilities     appbatch.DurableBatchCapabilities
+	RootID           string
+	RefusalReason    string
+}
+
+// batchQuestionsFixtureFrom resolves the fixture's result struct from the
+// command context; nil means no fixture context (the default tree).
+func batchQuestionsFixtureFrom(cmd *cobra.Command) *batchQuestionsFixtureResult {
+	fixture, ok := cmd.Context().Value(batchQuestionsFixtureKey{}).(*batchQuestionsFixtureResult)
+	if !ok || fixture == nil {
+		return nil
+	}
+	return fixture
 }
 
 // NewBatchRunCmdWithQuestions composes the fixture `run` command used ONLY
