@@ -2,10 +2,16 @@ package jobbatch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // R1/E8/P2-e: executor owns partial-resource cleanup; Runtime must normalize
@@ -426,4 +432,113 @@ func TestRuntimeRequestCancellationWinner(t *testing.T) {
 			})
 		}
 	}
+}
+
+// c3aHookRunner builds a Runner whose commit hook forwards every transition's
+// submit event to got (buffered, capacity 1) so a test can inspect exactly
+// what the carrier placed onto the frozen event.
+func c3aHookRunner(t *testing.T) (*Runner, *runtimeTestExecutor, context.Context, chan Event) {
+	t.Helper()
+	ctx := runtimeTestContext(t)
+	e := &runtimeTestExecutor{starts: make(chan *runtimeTestAttempt, 8)}
+	c := &runtimeTestClock{armed: make(chan *runtimeTestTimer, 16)}
+	got := make(chan Event, 1)
+	r, err := newRunnerWithClockAndHooks(context.Background(), RunnerConfig{
+		Limits: Limits{MaxConcurrent: 1, MaxDepth: 8, MaxNodes: 32}, Executor: e,
+		ControlTimeout: time.Second, RecordRetention: 32,
+		CommitHook: func(_ context.Context, tr Transition) error {
+			if tr.Event.Type == EventSubmit {
+				got <- tr.Event
+			}
+			return nil
+		}, CommitTimeout: time.Second,
+	}, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { runtimeTestClose(t, ctx, r) })
+	return r, e, ctx, got
+}
+
+func c3aValidStamp() *AdmissionStamp {
+	return &AdmissionStamp{
+		EndpointKind: StampEndpointInvokingProcess, PrincipalKind: StampPrincipalHuman,
+		PrincipalID: "principal-1", ScopeKey: "scope-1",
+		ProfileVersion: StampProfileVersionV1, CreatedAt: 1700000000,
+	}
+}
+
+func TestC3AAdmissionStampCarrier(t *testing.T) {
+	t.Parallel()
+	t.Run("stamp rides the committed event to the hook", func(t *testing.T) {
+		t.Parallel()
+		r, e, ctx, got := c3aHookRunner(t)
+		stamp := c3aValidStamp()
+		spec := runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask())
+		b, err := r.Submit(ctx, SubmitRequest{Root: "r-stamp", Spec: spec, Ref: "r-stamp", Stamp: stamp})
+		require.NoError(t, err)
+		require.NotNil(t, b)
+		a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		runtimeTestFinish(t, ctx, r, a, StateCompleted)
+		ev := <-got
+		require.NotNil(t, ev.Stamp, "the committed event carries the stamp to the hook")
+		require.Equal(t, *stamp, *ev.Stamp)
+	})
+	t.Run("invalid stamp refused without fault and before any row", func(t *testing.T) {
+		t.Parallel()
+		r, e, ctx, got := c3aHookRunner(t)
+		bad := c3aValidStamp()
+		bad.PrincipalKind = "robot"
+		spec := runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask())
+		_, err := r.Submit(ctx, SubmitRequest{Root: "r-bad", Spec: spec, Ref: "r-bad", Stamp: bad})
+		require.ErrorIs(t, err, ErrInvalidStamp, "invalid stamp is a typed refusal")
+		require.ErrorIs(t, err, ErrInvalidSpec)
+		require.NoError(t, r.FaultErr(), "the runner is never faulted by a stamp refusal")
+		select {
+		case <-got:
+			t.Fatal("commit hook must not see a refused submission")
+		default:
+		}
+		// A subsequent VALID submit must work on the same runner.
+		b, err := r.Submit(ctx, SubmitRequest{Root: "r-valid", Spec: spec, Ref: "r-valid", Stamp: c3aValidStamp()})
+		require.NoError(t, err)
+		require.NotNil(t, b)
+		a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		runtimeTestFinish(t, ctx, r, a, StateCompleted)
+	})
+	t.Run("unstamped event bytes are literal-digest identical", func(t *testing.T) {
+		t.Parallel()
+		r, e, ctx, got := c3aHookRunner(t)
+		spec := runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask())
+		b, err := r.Submit(ctx, SubmitRequest{Root: "c3a-digest", Spec: spec, Ref: "c3a-digest"})
+		require.NoError(t, err)
+		require.NotNil(t, b)
+		a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		runtimeTestFinish(t, ctx, r, a, StateCompleted)
+		ev := <-got
+		require.Nil(t, ev.Stamp, "unstamped submit carries no stamp")
+		raw, err := json.Marshal(ev)
+		require.NoError(t, err)
+		sum := sha256.Sum256(raw)
+		require.Equal(t, "36cd7203e131f2d42d7aa96585e10b75366c51484dc81f00d52bc96d21c3a751", hex.EncodeToString(sum[:]),
+			"unstamped runner event serialization is byte-for-byte historical")
+	})
+	t.Run("stamp is absent from every serialization", func(t *testing.T) {
+		t.Parallel()
+		stamp := c3aValidStamp()
+		spec := runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask())
+		stamped := Event{Type: EventSubmit, Root: "r", Spec: spec, Ref: "r", Stamp: stamp}
+		unstamped := Event{Type: EventSubmit, Root: "r", Spec: spec, Ref: "r"}
+		sraw, err := json.Marshal(stamped)
+		require.NoError(t, err)
+		uraw, err := json.Marshal(unstamped)
+		require.NoError(t, err)
+		require.Equal(t, string(uraw), string(sraw), "stamped and unstamped events marshal byte-for-byte identically")
+		require.NotContains(t, string(sraw), "Stamp")
+		require.NotContains(t, string(sraw), "principal-1")
+		reqRaw, err := json.Marshal(SubmitRequest{Root: "r", Spec: spec, Ref: "r", Stamp: stamp})
+		require.NoError(t, err)
+		require.NotContains(t, string(reqRaw), "Stamp")
+		require.NotContains(t, string(reqRaw), "principal-1")
+	})
 }

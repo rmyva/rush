@@ -652,6 +652,9 @@ func (s *BatchStore) BatchProbeLive(ctx context.Context, p BatchLiveProbe) (stri
 		return "", false, err
 	}
 	detail := batchProbeHashDetail(live, children, p.InputHash)
+	if !detail.direct && resume.ProbeTaskFallbackMatch(ctx, db.New(tx), live.RootID, children, p.InputHash) { // LOCAL-Q stamped fallback (dormant)
+		detail.fallback = true
+	}
 	if !detail.direct && !detail.fallback {
 		slog.Warn("batch probe live input mismatch",
 			"root", live.RootID,
@@ -748,7 +751,7 @@ func batchProbeHashDetail(live db.BatchNode, children []db.BatchNode, hash strin
 		Timeout: time.Duration(task.TimeoutNs),
 	}}
 	detail.taskHash = batchCommitSpecHash(spec)
-	detail.fallback = detail.taskHash == hash
+	detail.fallback = false // LOCAL-Q: stamp-aware match decided below (dormant)
 	return detail
 }
 

@@ -4,11 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
+
+// ErrInvalidStamp refuses a Submit carrying an admission stamp outside the
+// closed vocabulary (LOCAL-Q phase 2). It is command-scoped: the Runner is
+// never faulted and no durable state is touched.
+var ErrInvalidStamp = errors.New("jobbatch: invalid admission stamp")
 
 // OneItem produces an ordinary batch and detaches the task's mutable payload.
 func OneItem(task TaskSpec) Spec {
@@ -17,6 +23,14 @@ func OneItem(task TaskSpec) Spec {
 }
 
 func (r *Runner) Submit(ctx context.Context, req SubmitRequest) (*Batch, error) {
+	// Stamp gate (LOCAL-Q phase 2): an invalid stamp is a typed, command-scoped
+	// refusal returned to the caller BEFORE the runner loop sees the request —
+	// no row, no fault; a subsequent valid submit must work.
+	if req.Stamp != nil {
+		if err := req.Stamp.Valid(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidStamp, err)
+		}
+	}
 	if err := r.FaultErr(); err != nil {
 		return nil, err
 	}
@@ -36,7 +50,7 @@ func (r *Runner) Submit(ctx context.Context, req SubmitRequest) (*Batch, error) 
 		}
 		return nil, err
 	}
-	a := r.request(ctx, &runnerRequest{event: Event{Type: EventSubmit, Root: req.Root, Spec: items[0], Ref: req.Ref}})
+	a := r.request(ctx, &runnerRequest{event: Event{Type: EventSubmit, Root: req.Root, Spec: items[0], Ref: req.Ref, Stamp: req.Stamp}})
 	return a.batch, a.err
 }
 

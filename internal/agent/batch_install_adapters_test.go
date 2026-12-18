@@ -694,3 +694,192 @@ func TestContinuationAuthorityRealStoreRolelessAccepted(t *testing.T) {
 	require.True(t, r.consumed())
 	require.Equal(t, 3, r.history())
 }
+
+func c3aTestStamp(principal string) *jobbatch.AdmissionStamp {
+	return &jobbatch.AdmissionStamp{
+		EndpointKind: jobbatch.StampEndpointInvokingProcess, PrincipalKind: jobbatch.StampPrincipalHuman,
+		PrincipalID: principal, ScopeKey: "c3a-scope",
+		ProfileVersion: jobbatch.StampProfileVersionV1, CreatedAt: 1700000000,
+	}
+}
+
+// TestC3AStampedSubmitRecordsProfileAndHash drives the REAL runner + commit
+// hook + store: a stamped submit records mode+profile (C2 readers) and the
+// root input_hash equal to the stamped reservation rule; unstamped and
+// different-principal probes are refused; an invalid stamp is a typed
+// refusal that leaves no row and never faults the runner.
+func TestC3AStampedSubmitRecordsProfileAndHash(t *testing.T) {
+	t.Parallel()
+	store, conn, ctx := newTestBatchStore(t)
+	deps := installTestDeps(t, store, conn, "ok")
+	gate := newGatingInstallExecutor("ok")
+	deps.Executor = gate
+	install := installRunnerForTest(t, ctx, deps)
+	t.Cleanup(gate.letGo)
+	q := db.New(conn)
+	stamp := c3aTestStamp("c3a-principal-1")
+	spec := installOneItemSpec(t, "c3a")
+	// Submit through the real adapter: the adapter's rebuild forwards the
+	// stamp onto the engine event, the hook consumes it into the reservation.
+	root := jobbatch.ID(uuid.NewString())
+	got, err := install.RunnerHandle.Submit(ctx, jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: "c3a-call", Stamp: stamp})
+	require.NoError(t, err)
+	require.Equal(t, root, got)
+
+	profile, found, err := resume.ReadRootProfileTx(ctx, q, string(root))
+	require.NoError(t, err)
+	require.True(t, found, "the stamped submit records the root profile")
+	require.Equal(t, *resume.RootProfileFromStamp(stamp), profile)
+	modeRow, err := q.BatchResumeRootByRootID(ctx, string(root))
+	require.NoError(t, err)
+	require.Equal(t, resume.ModeResumable, resume.RootMode(modeRow.Mode))
+	// The reservation hash covers the adapter-wrapped one-item batch, stamped.
+	wrapped := jobbatch.OneItem(*spec.Task)
+	inputHash := resume.StampedEventSpecHash(wrapped, stamp)
+	require.Equal(t, inputHash, modeRow.SpecHash)
+	require.NotEqual(t, resume.StampedEventSpecHash(spec, nil), inputHash)
+	// Root row input hash; public rows never carry the stamp values.
+	storeView, err := store.Read(ctx, "owner", string(root))
+	require.NoError(t, err)
+	require.Equal(t, inputHash, storeView.Root.InputHash.String)
+	publicJSON, err := json.Marshal(storeView.Nodes)
+	require.NoError(t, err)
+	require.NotContains(t, string(publicJSON), "c3a-principal")
+	require.NotContains(t, string(publicJSON), "Stamp")
+
+	// Unstamped and different-principal probes of a stamped root: refused.
+	// (The stamped retry attach is pinned end-to-end by
+	// TestC3AStampedInvocationEndToEnd: same root, no second physical leaf.)
+	_, _, err = install.Attach.ProbeLive(ctx, batchcore.AttachProbe{Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID, ToolCallID: "c3a-call", InputHash: resume.StampedEventSpecHash(wrapped, nil)})
+	require.ErrorIs(t, err, session.ErrBatchInputMismatch)
+	_, _, err = install.Attach.ProbeLive(ctx, batchcore.AttachProbe{Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID, ToolCallID: "c3a-call", InputHash: resume.StampedEventSpecHash(wrapped, c3aTestStamp("c3a-principal-2"))})
+	require.ErrorIs(t, err, session.ErrBatchInputMismatch)
+
+	// Attach fence (CheckRootProfileAttachTx): a stamp disagreeing with the
+	// stored profile is refused inside the reservation tx.
+	stored := modeRow.SpecHash
+	tampered := profile
+	tampered.PrincipalID = "c3a-principal-evil"
+	_, err = conn.ExecContext(ctx, `UPDATE batch_local_question_profiles SET principal_id = 'c3a-principal-evil' WHERE root_id = ?`, string(root))
+	require.NoError(t, err)
+	_, err = store.ReserveIdentity(ctx, session.BatchReservation{
+		Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID, RootID: string(root),
+		ToolCallID: "c3a-call", InputHash: stored, Sequence: 2,
+		Stamp: resume.RootProfileFromStamp(stamp),
+		Root:  c3aOneItemReservation(t, spec),
+		Checkpoint: &db.UpdateBatchRunnerCheckpointParams{
+			HostID: deps.Host, RunnerID: deps.RunnerID, Sequence: 2,
+			EventType: "submit", UpdatedAt: time.Now().Unix(),
+		},
+	})
+	require.Error(t, err, "a stamp disagreeing with the stored profile is refused on attach")
+	require.ErrorIs(t, err, resume.ErrConflict)
+	_ = tampered
+
+	// Invalid stamp: typed refusal BEFORE any row; a following valid submit works.
+	bad := c3aTestStamp("c3a-principal-1")
+	bad.PrincipalKind = "robot"
+	_, err = install.RunnerHandle.Submit(ctx, jobbatch.SubmitRequest{Root: jobbatch.ID(uuid.NewString()), Spec: spec, Ref: "c3a-bad-ref", Stamp: bad})
+	require.ErrorIs(t, err, jobbatch.ErrInvalidStamp, "the carrier refuses an invalid stamp before any row")
+	require.NoError(t, install.Runner.FaultErr(), "the runner is never faulted by a stamp refusal")
+	okRoot, err := install.RunnerHandle.Submit(ctx, jobbatch.SubmitRequest{Root: jobbatch.ID(uuid.NewString()), Spec: installOneItemSpec(t, "c3a-later"), Ref: "c3a-later", Stamp: c3aTestStamp("c3a-principal-3")})
+	require.NoError(t, err, "a different stamp on a NEW root works after a refusal (no staged state exists)")
+	require.NotEmpty(t, okRoot)
+
+	// Attach-site probe (batchadapter.StoreAttach.ProbeLive): stamped attaches,
+	// unstamped does not.
+	gotRoot, attached, err := install.Attach.ProbeLive(ctx, batchcore.AttachProbe{Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID, ToolCallID: "c3a-call", InputHash: inputHash})
+	require.NoError(t, err)
+	require.True(t, attached, "the stamped probe hash attaches to the stamped root")
+	require.Equal(t, root, gotRoot)
+	_, attached, err = install.Attach.ProbeLive(ctx, batchcore.AttachProbe{Owner: "owner", Host: deps.Host, RunnerID: deps.RunnerID, ToolCallID: "c3a-call", InputHash: resume.StampedEventSpecHash(spec, nil)})
+	require.ErrorIs(t, err, session.ErrBatchInputMismatch, "the unstamped probe of a stamped root is refused")
+	require.False(t, attached)
+
+	gate.letGo()
+	_, ok, err := install.Done.AwaitDone(ctx, "owner", root)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+// TestC3AStampedInvocationEndToEnd: an invocation carrying a stamp reaches
+// the reservation through the REAL submit path (Invoke → r.submit carrier →
+// Runner → commit hook); a retry attaches; unstamped and invalid stamps are
+// refused.
+func TestC3AStampedInvocationEndToEnd(t *testing.T) {
+	t.Parallel()
+	leaf := newGatingLeaf("view")
+	env := newBatchP1Env(t, leaf)
+	t.Cleanup(leaf.letGo)
+	invokeCtx, cancel := context.WithTimeout(env.ctx, 10*time.Second)
+	t.Cleanup(cancel)
+	env.install.Runtime.cfg.Delivery = attachStartedDelivery{}
+	inv := BatchInvocation{
+		SessionID: env.sessionID, MessageID: "msg-1", RegistryID: env.registryID,
+		Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
+		Policy: batchLeafPolicyContext{RegistryID: env.registryID, MessageID: "msg-1", RestrictedToolset: env.registryID},
+		Stamp:  c3aTestStamp("c3a-e2e-principal"),
+	}
+	call := fantasy.ToolCall{ID: "c3a-e2e-call", Name: "view", Input: `{"p":1}`}
+	first, err := env.install.Runtime.Invoke(invokeCtx, inv, leaf, call)
+	require.NoError(t, err)
+	require.Contains(t, first.Content, " started")
+	root := env.liveRootID()
+	profile, found, err := resume.ReadRootProfileTx(invokeCtx, env.q, root)
+	require.NoError(t, err)
+	require.True(t, found, "the stamped invocation reaches the reservation profile")
+	require.Equal(t, "c3a-e2e-principal", profile.PrincipalID)
+	// The physical start is asynchronous: wait for it before counting runs.
+	select {
+	case <-leaf.started:
+	case <-invokeCtx.Done():
+		t.Fatal("the first physical leaf never started")
+	}
+
+	// Identical stamped retry attaches to the SAME root, no new leaf work.
+	second, err := env.install.Runtime.Invoke(invokeCtx, inv, leaf, call)
+	require.NoError(t, err)
+	require.Contains(t, second.Content, " started")
+	require.Equal(t, root, env.liveRootID(), "the stamped retry attaches to the same live root")
+	require.Equal(t, 1, leaf.runCount(), "the stamped retry launches no second physical leaf")
+
+	// Unstamped invocation of a stamped root: refused.
+	unstamped := inv
+	unstamped.Stamp = nil
+	_, err = env.install.Runtime.Invoke(invokeCtx, unstamped, leaf, call)
+	require.ErrorIs(t, err, session.ErrBatchInputMismatch)
+
+	// Invalid stamp at the chokepoint: typed refusal before any probe or row.
+	bad := inv
+	bad.Stamp = c3aTestStamp("c3a-e2e-principal")
+	bad.Stamp.EndpointKind = "other_endpoint"
+	_, err = env.install.Runtime.Invoke(invokeCtx, bad, leaf, call)
+	require.ErrorIs(t, err, errBatchInvalidStamp)
+	require.Equal(t, 1, leaf.runCount(), "refusals launch no physical work")
+
+	leaf.letGo()
+	_, ok, err := env.install.Done.AwaitDone(invokeCtx, env.sessionID, jobbatch.ID(root))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 1, leaf.runCount(), "no second physical leaf ran before completion")
+}
+
+// c3aOneItemReservation builds the reservation node tree of a one-item batch
+// root (the shape the commit hook reserves for a wrapped direct call).
+func c3aOneItemReservation(t *testing.T, spec jobbatch.Spec) session.BatchReservationNode {
+	t.Helper()
+	payload := spec.Task.Payload
+	return session.BatchReservationNode{
+		Values: db.ReserveBatchNodeParams{
+			Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true},
+			State: "pending", ControlState: "none",
+		},
+		Children: []session.BatchReservationNode{{
+			Values: db.ReserveBatchNodeParams{
+				Kind: "task", TaskKind: sql.NullString{String: spec.Task.Kind, Valid: true},
+				TaskPayload: sql.NullString{String: string(payload), Valid: true},
+				State:       "pending", ControlState: "none",
+			},
+		}},
+	}
+}

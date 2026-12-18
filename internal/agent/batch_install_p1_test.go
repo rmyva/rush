@@ -40,16 +40,19 @@ import (
 // root identity.
 type gatingLeaf struct {
 	countingTool
-	release chan struct{}
-	once    sync.Once
+	release   chan struct{}
+	once      sync.Once
+	started   chan struct{} // closed by the first Run
+	startOnce sync.Once
 }
 
 func newGatingLeaf(name string) *gatingLeaf {
-	return &gatingLeaf{countingTool: countingTool{name: name}, release: make(chan struct{})}
+	return &gatingLeaf{countingTool: countingTool{name: name}, release: make(chan struct{}), started: make(chan struct{})}
 }
 
 func (l *gatingLeaf) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	l.countingTool.Run(ctx, call)
+	l.startOnce.Do(func() { close(l.started) })
 	select {
 	case <-l.release:
 	case <-ctx.Done():

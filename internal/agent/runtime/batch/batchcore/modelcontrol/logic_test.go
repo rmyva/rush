@@ -24,6 +24,7 @@ import (
 	"charm.land/fantasy"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
@@ -704,4 +705,90 @@ func TestBuildSpecStampsResumableRootOnly(t *testing.T) {
 		strings.Replace(string(falseBytes), `"notify":"all",`, `"notify":"all","resumable":true,`, 1),
 		string(trueBytes),
 		"true must differ from the omitted baseline by exactly the inserted declaration")
+}
+
+// TestC3AModelRunStampSeamHashAndSubmit pins the LOCAL-Q stamp seam of
+// Mutations.Run: with a stamped invocation the probe hash MUST equal the
+// reservation rule resume.StampedEventSpecHash (never the unstamped generic
+// rule) and the SubmitRequest MUST carry the stamp; with no stamp (nil
+// resolver) everything is byte-identical to the historical path.
+func TestC3AModelRunStampSeamHashAndSubmit(t *testing.T) {
+	t.Parallel()
+	build := func(raw Spec, _ struct{}, _ *toolwrap.PolicyLeafRegistry, _ int) (jobbatch.Spec, error) {
+		items := make([]jobbatch.Spec, 0, len(raw.Items))
+		for _, it := range raw.Items {
+			items = append(items, jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: it.Tool, Payload: append(json.RawMessage(nil), it.Input...)}})
+		}
+		return jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Notify: jobbatch.NotifyAll, Items: items}}, nil
+	}
+	reg := toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{
+		fantasy.NewAgentTool("agent", "generic agent leaf", func(context.Context, Params, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			return fantasy.NewTextResponse(""), nil
+		}),
+	}).Leaves
+	raw := Spec{Mode: "parallel", Items: []Item{{Tool: "agent", Input: json.RawMessage(`{"prompt":"hi"}`)}}}
+	c3aStamp := &jobbatch.AdmissionStamp{
+		EndpointKind: jobbatch.StampEndpointInvokingProcess, PrincipalKind: jobbatch.StampPrincipalHuman,
+		PrincipalID: "c3a-principal", ScopeKey: "c3a-scope",
+		ProfileVersion: jobbatch.StampProfileVersionV1, CreatedAt: 1700000000,
+	}
+	newMutations := func(resolver func(struct{}) *jobbatch.AdmissionStamp, probeHash *string, runner *stampProbeRunner) Mutations[struct{}] {
+		return Mutations[struct{}]{
+			Access: NewAccess(modelOutputStore{}, nil, modelOutputSessions{}, &modelOutputRunner{}, nil, "probe-host", "probe-runner"),
+			Runner: runner,
+			Probe: func(_ context.Context, p sessionbatch.BatchLiveProbe) (string, bool, error) {
+				*probeHash = p.InputHash
+				return "", false, nil
+			},
+			Deliver: func(context.Context, jobbatch.ID, struct{}) (fantasy.ToolResponse, error) {
+				return fantasy.NewTextResponse("ok"), nil
+			},
+			Invocation: func(struct{}) MutationInvocation {
+				return MutationInvocation{
+					SessionID: "caller-session", CallID: "c3a-call",
+					// Empty RegistryID: no root lease is acquired and the
+					// plain Submit path is exercised (the lease/SubmitBound
+					// path belongs to the disk-binding lane, not the stamp).
+					RegistryID: "", PolicyRegistryID: "", RestrictedToolset: "agent",
+					AgentDepthSet: true,
+				}
+			},
+			Configure:        func(*struct{}, int, *config.Config) {},
+			Validate:         func(*struct{}) error { return nil },
+			ParentRoleConfig: func(context.Context) (*config.Config, bool) { return nil, false },
+			Build:            build,
+			AdmitRoles: func(_ *config.Config, _ *coresession.RoleContract, spec jobbatch.Spec) (jobbatch.Spec, error) {
+				return spec, nil
+			},
+			RewriteLeaf:      func(*jobbatch.TaskSpec, string, *int) error { return nil },
+			ValidateSubmit:   func(int, jobbatch.Spec) error { return nil },
+			StampCredentials: func(_ context.Context, spec jobbatch.Spec) (jobbatch.Spec, error) { return spec, nil },
+			Hash:             marshalSpecHash,
+			Stamp:            resolver,
+		}
+	}
+	t.Run("stamped invocation hashes and submits with the stamp", func(t *testing.T) {
+		t.Parallel()
+		var probeHash string
+		runner := &stampProbeRunner{}
+		_, err := newMutations(func(struct{}) *jobbatch.AdmissionStamp { return c3aStamp }, &probeHash, runner).
+			Run(context.Background(), struct{}{}, reg, raw)
+		require.NoError(t, err)
+		require.Len(t, runner.submitted, 1)
+		submitted := runner.submitted[0]
+		require.Same(t, c3aStamp, submitted.Stamp, "the SubmitRequest carries the invocation stamp")
+		require.Equal(t, resume.StampedEventSpecHash(submitted.Spec, c3aStamp), probeHash,
+			"the probe hash equals the stamped reservation rule")
+		require.NotEqual(t, marshalSpecHash(submitted.Spec), probeHash, "the probe hash is NOT the unstamped rule")
+	})
+	t.Run("nil stamp keeps the historical path", func(t *testing.T) {
+		t.Parallel()
+		var probeHash string
+		runner := &stampProbeRunner{}
+		_, err := newMutations(nil, &probeHash, runner).Run(context.Background(), struct{}{}, reg, raw)
+		require.NoError(t, err)
+		require.Len(t, runner.submitted, 1)
+		require.Nil(t, runner.submitted[0].Stamp)
+		require.Equal(t, marshalSpecHash(runner.submitted[0].Spec), probeHash, "nil stamp keeps the historical hash rule")
+	})
 }

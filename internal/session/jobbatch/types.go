@@ -434,6 +434,10 @@ type SubmitRequest struct {
 	Root ID
 	Spec Spec
 	Ref  string // Optional caller reference; journaled, never payload.
+	// Stamp is the OPTIONAL detached admission stamp (LOCAL-Q phase 2,
+	// dormant); nil keeps the historical unstamped path byte-for-byte. It is
+	// never serialized.
+	Stamp *AdmissionStamp `json:"-"`
 }
 
 // AddRequest appends items to a nonterminal batch.
@@ -741,6 +745,11 @@ type Event struct {
 	Group  string       `json:"group,omitempty"`
 	// Seq is the park question sequence; zero (else rejected) for other events.
 	Seq uint64 `json:"seq,omitempty"`
+	// Stamp is the detached admission stamp carried from SubmitRequest; it is
+	// never serialized (json:"-"). The hook receives the stamp through
+	// Event.Stamp — cleared for EventSubmit in engine validate, rejected on
+	// every other event type. Nil keeps every record byte-identical.
+	Stamp *AdmissionStamp `json:"-"`
 }
 
 // CommandType names an execution command emitted by the engine.

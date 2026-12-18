@@ -267,6 +267,7 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		rest.Root = ""
 		rest.Spec = Spec{}
 		rest.Ref = ""
+		rest.Stamp = nil // detached carrier, consumed by the commit hook; never engine state
 	case EventAdd:
 		rest.Parent = ""
 		rest.Items = nil

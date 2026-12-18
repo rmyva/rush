@@ -545,3 +545,30 @@ func TestResumeIntakeProfileSchemaLifecycle(t *testing.T) {
 		require.Equal(t, stamped, StampedSpecHash(spec, &stamp))
 	})
 }
+
+// TestC3AResumeStampConversion pins the LOCAL-Q carrier conversion helpers:
+// the event-stamp hash equals the typed-profile hash, a nil stamp is
+// byte-identical to the historical rule, and the validation vocabulary is
+// single-sourced in jobbatch.AdmissionStamp.Valid.
+func TestC3AResumeStampConversion(t *testing.T) {
+	t.Parallel()
+	stamp := &jobbatch.AdmissionStamp{
+		EndpointKind: jobbatch.StampEndpointInvokingProcess, PrincipalKind: jobbatch.StampPrincipalHuman,
+		PrincipalID: "c3a-principal", ScopeKey: "c3a-scope",
+		ProfileVersion: jobbatch.StampProfileVersionV1, CreatedAt: 1700000000,
+	}
+	spec := jobbatch.OneItem(jobbatch.TaskSpec{Kind: "generic", Payload: json.RawMessage(`{"p":1}`)})
+	prof := RootProfileFromStamp(stamp)
+	require.NotNil(t, prof)
+	require.Nil(t, RootProfileFromStamp(nil), "a nil stamp converts to nil")
+	require.Equal(t, StampedSpecHash(spec, prof), StampedEventSpecHash(spec, stamp))
+	require.Equal(t, StampedSpecHash(spec, nil), StampedEventSpecHash(spec, nil),
+		"a nil stamp keeps the historical unstamped hash rule byte-for-byte")
+	require.NotEqual(t, StampedSpecHash(spec, nil), StampedEventSpecHash(spec, stamp))
+	require.NoError(t, ValidateRootProfile(*prof))
+	require.Error(t, ValidateRootProfile(RootProfile{ProfileVersion: "v9", EndpointKind: "invoking_process", PrincipalKind: "human", PrincipalID: "p", ScopeKey: "s", CreatedAt: 1}),
+		"the vocabulary rule delegates to jobbatch.AdmissionStamp.Valid")
+	otherProf := *prof
+	otherProf.PrincipalID = "c3a-other"
+	require.NotEqual(t, StampedSpecHash(spec, prof), StampedSpecHash(spec, &otherProf))
+}

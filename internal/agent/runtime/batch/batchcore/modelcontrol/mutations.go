@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -54,25 +55,37 @@ type Mutations[I any] struct {
 	Leases  RootLeases
 	RunMu   *sync.Mutex
 
-	Invocation           func(I) MutationInvocation
-	Configure            func(*I, int, *config.Config)
-	Validate             func(*I) error
-	ParentRoleConfig     func(context.Context) (*config.Config, bool)
-	DefaultDepth         int
-	Build                func(Spec, I, *toolwrap.PolicyLeafRegistry, int) (jobbatch.Spec, error)
-	AdmitRoles           func(*config.Config, *coresession.RoleContract, jobbatch.Spec) (jobbatch.Spec, error)
-	RewriteLeaf          RewriteLeaf
-	ValidateSubmit       func(int, jobbatch.Spec) error
-	ValidateAdd          func(int, jobbatch.ID, jobbatch.Spec, int, int) error
-	Measure              func([]jobbatch.Spec) (int, int, error)
-	StampCredentials     func(context.Context, jobbatch.Spec) (jobbatch.Spec, error)
-	Hash                 func(jobbatch.Spec) string
+	Invocation       func(I) MutationInvocation
+	Configure        func(*I, int, *config.Config)
+	Validate         func(*I) error
+	ParentRoleConfig func(context.Context) (*config.Config, bool)
+	DefaultDepth     int
+	Build            func(Spec, I, *toolwrap.PolicyLeafRegistry, int) (jobbatch.Spec, error)
+	AdmitRoles       func(*config.Config, *coresession.RoleContract, jobbatch.Spec) (jobbatch.Spec, error)
+	RewriteLeaf      RewriteLeaf
+	ValidateSubmit   func(int, jobbatch.Spec) error
+	ValidateAdd      func(int, jobbatch.ID, jobbatch.Spec, int, int) error
+	Measure          func([]jobbatch.Spec) (int, int, error)
+	StampCredentials func(context.Context, jobbatch.Spec) (jobbatch.Spec, error)
+	Hash             func(jobbatch.Spec) string
+	// Stamp resolves the invocation's OPTIONAL detached admission stamp
+	// (LOCAL-Q phase 2, dormant). Nil resolver, or nil result, keeps every
+	// hash and submission byte-identical to the historical unstamped path.
+	Stamp                func(I) *jobbatch.AdmissionStamp
 	ValidateResumeTarget func(context.Context, string) error
 
 	RoleUnconfigured, DiskUnavailable, MissingCallID error
 }
 
 var batchModelRunFallbackMu sync.Mutex
+
+// stampOf resolves the optional admission stamp; a nil resolver yields nil.
+func (c Mutations[I]) stampOf(invocation I) *jobbatch.AdmissionStamp {
+	if c.Stamp == nil {
+		return nil
+	}
+	return c.Stamp(invocation)
+}
 
 func validateResumeTargets(ctx context.Context, spec jobbatch.Spec, validate func(context.Context, string) error) error {
 	if spec.Task != nil {
@@ -170,7 +183,18 @@ func (c Mutations[I]) Run(ctx context.Context, invocation I, reg *toolwrap.Polic
 	if err != nil {
 		return "", err
 	}
+	// Stamped probe hash (LOCAL-Q phase 2): MUST equal the reservation hash
+	// (StampedEventSpecHash); nil stamp keeps the historical c.Hash rule.
+	stamp := c.stampOf(invocation)
+	if stamp != nil {
+		if err := stamp.Valid(); err != nil {
+			return "", fmt.Errorf("batch mutation: %w", err)
+		}
+	}
 	inputHash := c.Hash(spec)
+	if stamp != nil {
+		inputHash = resume.StampedEventSpecHash(spec, stamp)
+	}
 	var runMu *sync.Mutex
 	if c.RunMu != nil {
 		runMu = c.RunMu
@@ -218,7 +242,7 @@ func (c Mutations[I]) Run(ctx context.Context, invocation I, reg *toolwrap.Polic
 	root := batchcore.RootID()
 	// Reservation identity is the caller's tool-call ID, so matching retries
 	// attach to the live root before attempting another Runner submission.
-	request := jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: inv.CallID}
+	request := jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: inv.CallID, Stamp: stamp}
 	// Root owner: acquired BEFORE Submit with the already-minted root ID;
 	// it covers accepted-but-not-started children. Released on definite
 	// rejection below; a successful Submit keeps it and the Done watcher

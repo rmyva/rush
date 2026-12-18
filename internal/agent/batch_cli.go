@@ -351,7 +351,15 @@ func (r *batchRuntime) Invoke(ctx context.Context, inv BatchInvocation, leaf fan
 	if spec.Task == nil {
 		return resp, err
 	}
-	hash := batchInvocationHash(spec)
+	// Stamp gate (LOCAL-Q phase 2): typed refusal BEFORE any probe, row or
+	// engine call; the runner is never faulted.
+	if inv.Stamp != nil {
+		if err := inv.Stamp.Valid(); err != nil {
+			return fantasy.ToolResponse{}, fmt.Errorf("%w: %w", errBatchInvalidStamp, err)
+		}
+	}
+	// The probe hash MUST equal the reservation hash (nil stamp: historical rule).
+	hash := resume.StampedEventSpecHash(spec, inv.Stamp)
 
 	r.mu.Lock()
 	delivery, runner := r.cfg.Delivery, r.cfg.Runner
@@ -389,6 +397,26 @@ func (r *batchRuntime) Invoke(ctx context.Context, inv BatchInvocation, leaf fan
 
 // submit adapts the root invocation and runtime wiring to batchcore.
 func (r *batchRuntime) submit(ctx context.Context, runner batchcore.RunnerHandle, inv BatchInvocation, spec jobbatch.Spec, callID string) (jobbatch.ID, error) {
+	// Stamped field path (LOCAL-Q phase 2, dormant): forward the stamp ON the
+	// SubmitRequest via SubmitBound, so the request reaching the adapter — and
+	// through it the engine event and the commit hook — carries req.Stamp.
+	// No state of any kind; inv.Stamp == nil keeps today's calls exactly.
+	if inv.Stamp != nil {
+		if err := inv.Stamp.Valid(); err != nil {
+			return "", fmt.Errorf("%w: %w", errBatchInvalidStamp, err)
+		}
+		root := batchcore.RootID()
+		waiter := batchinst.RankContext{Rank: inv.WaiterRank, Root: root}
+		if err := ValidateSubmit(r.cfg.Profile, waiter, nil, spec, r.cfg.MaxDepth, r.cfg.MaxNodes, r.cfg.Resolver); err != nil {
+			return "", fmt.Errorf("%w: %w", errBatchSubmitBeforeInvalid, err)
+		}
+		bound, ok := runner.(batchBoundRunnerHandle)
+		if !ok {
+			return "", ErrDiskProviderUnavailable
+		}
+		rootID, _, err := bound.SubmitBound(ctx, jobbatch.SubmitRequest{Root: root, Spec: spec, Ref: callID, Stamp: inv.Stamp})
+		return rootID, err
+	}
 	params := batchcore.SubmitParams{
 		Owner: inv.SessionID, RegistryID: inv.RegistryID, DiskBindingID: inv.Policy.DiskBindingID,
 		CallID: callID, Spec: spec, Runner: runner,
@@ -491,6 +519,7 @@ var (
 	errBatchLeavesNotWired      = errors.New("batch pinned-leaf resolver is not wired")
 	errBatchProfileNotWired     = errors.New("batch runtime profile is not wired")
 	errBatchSubmitBeforeInvalid = errors.New("batch runtime: admission failed before the runner was called")
+	errBatchInvalidStamp        = errors.New("batch runtime: invalid admission stamp")
 )
 
 // batchLeafPolicyContext moved physically to

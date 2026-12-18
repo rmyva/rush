@@ -108,7 +108,10 @@ func (a *Runner) submitBatch(ctx context.Context, req jobbatch.SubmitRequest) (*
 	if err != nil {
 		return nil, err
 	}
-	batch, err := engine.Submit(ctx, jobbatch.SubmitRequest{Root: req.Root, Spec: req.Spec, Ref: req.Ref})
+	// Stamp (LOCAL-Q phase 2, dormant) is a detached carrier: the rebuild
+	// forwards it to the engine event, which consumes it into the commit
+	// hook's transition; it is never serialized.
+	batch, err := engine.Submit(ctx, jobbatch.SubmitRequest{Root: req.Root, Spec: req.Spec, Ref: req.Ref, Stamp: req.Stamp})
 	if err != nil {
 		release()
 		return nil, err

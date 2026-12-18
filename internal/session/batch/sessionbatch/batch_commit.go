@@ -117,13 +117,15 @@ func batchCommitSubmit(ctx context.Context, store *BatchStore, id session.BatchC
 	if logicRows != nil {
 		definitions, decisions = logicRows.Definitions, logicRows.Decisions
 	}
+	stamp := e.Stamp // detached carrier, consumed off the committed transition
 	res, err := store.ReserveIdentity(ctx, BatchReservation{
 		finalizationAdmission: admission,
 		Owner:                 owner, Host: id.Host, RunnerID: id.Runner, RootID: string(e.Root),
-		ToolCallID: e.Ref, InputHash: batchCommitSpecHash(e.Spec),
+		ToolCallID: e.Ref, InputHash: resume.StampedEventSpecHash(e.Spec, stamp),
 		OriginCLI: len(e.Ref) >= len("batch-cli:") && e.Ref[:len("batch-cli:")] == "batch-cli:",
 		Sequence:  int64(t.Sequence), Root: root, Notices: notices,
 		Definitions: definitions, Decisions: decisions,
+		Stamp: resume.RootProfileFromStamp(stamp),
 		Checkpoint: &db.UpdateBatchRunnerCheckpointParams{
 			HostID: id.Host, RunnerID: id.Runner, Sequence: int64(t.Sequence),
 			EventType: batchCommitCheckpointEvent(t), Final: batchCommitFlag(t.Final),

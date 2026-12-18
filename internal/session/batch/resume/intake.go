@@ -103,22 +103,17 @@ type RootProfile struct {
 }
 
 // ValidateRootProfile enforces the closed vocabulary and the non-empty
-// identity fields before any row is written or compared.
+// identity fields before any row is written or compared. The vocabulary rule
+// is single-sourced in jobbatch.AdmissionStamp.Valid (the carrier-side gate);
+// this wrapper adds only the store-local identity-length discipline.
 func ValidateRootProfile(p RootProfile) error {
-	switch p.ProfileVersion {
-	case ProfileVersionV1:
-	default:
-		return fmt.Errorf("resume: profile_version %q: %w", p.ProfileVersion, ErrValidation)
+	stamp := jobbatch.AdmissionStamp{
+		EndpointKind: p.EndpointKind, PrincipalKind: p.PrincipalKind,
+		PrincipalID: p.PrincipalID, ScopeKey: p.ScopeKey,
+		ProfileVersion: p.ProfileVersion, CreatedAt: p.CreatedAt,
 	}
-	switch p.EndpointKind {
-	case ProfileEndpointInvokingProcess:
-	default:
-		return fmt.Errorf("resume: endpoint_kind %q: %w", p.EndpointKind, ErrValidation)
-	}
-	switch p.PrincipalKind {
-	case ProfilePrincipalHuman:
-	default:
-		return fmt.Errorf("resume: principal_kind %q: %w", p.PrincipalKind, ErrValidation)
+	if err := stamp.Valid(); err != nil {
+		return fmt.Errorf("resume: profile: %w: %w", err, ErrValidation)
 	}
 	if err := validID("principal_id", p.PrincipalID, MaxIDBytes); err != nil {
 		return err
@@ -126,10 +121,28 @@ func ValidateRootProfile(p RootProfile) error {
 	if err := validID("scope_key", p.ScopeKey, MaxIDBytes); err != nil {
 		return err
 	}
-	if p.CreatedAt <= 0 {
-		return fmt.Errorf("resume: profile created_at: %w", ErrValidation)
-	}
 	return nil
+}
+
+// RootProfileFromStamp converts a carrier's admission stamp into the store's
+// typed root profile; a nil stamp stays nil (the historical unstamped path).
+// No cycle: resume imports jobbatch, never the reverse.
+func RootProfileFromStamp(stamp *jobbatch.AdmissionStamp) *RootProfile {
+	if stamp == nil {
+		return nil
+	}
+	return &RootProfile{
+		ProfileVersion: stamp.ProfileVersion, EndpointKind: stamp.EndpointKind,
+		PrincipalKind: stamp.PrincipalKind, PrincipalID: stamp.PrincipalID,
+		ScopeKey: stamp.ScopeKey, CreatedAt: stamp.CreatedAt,
+	}
+}
+
+// StampedEventSpecHash derives the input hash of one submitted event's spec
+// under the stamp it carries: nil stamp is byte-identical to the historical
+// unstamped rule. Reserve and probe sides MUST both derive through this.
+func StampedEventSpecHash(spec jobbatch.Spec, stamp *jobbatch.AdmissionStamp) string {
+	return StampedSpecHash(spec, RootProfileFromStamp(stamp))
 }
 
 // profileOf maps one stored row onto the typed value.
@@ -325,4 +338,45 @@ func StampedSpecHash(s jobbatch.Spec, stamp *RootProfile) string {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// ProbeTaskFallbackMatch is THE stamp-aware task-fallback probe match of the
+// reservation hash rule (LOCAL-Q phase 2, dormant): it reconstructs the
+// one-item TASK child of a live root exactly like the store's historical
+// fallback (single TASK child of the root, fail-closed otherwise) and matches
+// the probe hash against the reconstructed spec under the root's recorded
+// admission state — unstamped rule when no profile row exists, stamped rule
+// when one does. An unstamped probe of a stamped root therefore never
+// attaches, and a stamped probe of a stamped root attaches to the same root.
+func ProbeTaskFallbackMatch(ctx context.Context, q *db.Queries, rootID string, children []db.BatchNode, probeHash string) bool {
+	if q == nil || rootID == "" {
+		return false
+	}
+	var task *db.BatchNode
+	for i := range children {
+		n := children[i]
+		if n.ParentID.Valid && n.ParentID.String == rootID && n.NodeID != rootID {
+			if n.Kind != "task" || task != nil {
+				return false
+			}
+			task = &children[i]
+		}
+	}
+	if task == nil || !task.TaskKind.Valid || !task.TaskPayload.Valid {
+		return false
+	}
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{
+		Kind:    task.TaskKind.String,
+		Group:   task.TaskGroup,
+		Payload: json.RawMessage(task.TaskPayload.String),
+		Timeout: time.Duration(task.TimeoutNs),
+	}}
+	prof, found, err := ReadRootProfileTx(ctx, q, rootID)
+	if err != nil {
+		return false
+	}
+	if found {
+		return StampedSpecHash(spec, &prof) == probeHash
+	}
+	return StampedSpecHash(spec, nil) == probeHash
 }
