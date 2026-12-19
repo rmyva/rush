@@ -248,6 +248,10 @@ type App struct {
 	// batchMaintenanceLoops). Created lazily by batchOwnerHandle so bare
 	// &App{} literals keep working.
 	batchOwner atomic.Pointer[appbatch.Owner]
+
+	// batchExactQuestions is the dormant opt-in for the served exact-questions
+	// route (GET /batches/{root}/questions). Off by default; no config key.
+	batchExactQuestions bool
 }
 
 // Option configures New's behavior. See SkipAgentSetup.
@@ -260,6 +264,7 @@ type newOptions struct {
 	mcpOwner            *mcp.Owner
 	batchFaultOutput    io.Writer
 	batchFaultSessionID string
+	batchExactQuestions bool
 }
 
 // SkipAgentSetup builds the App without recoverInterruptedTurns,
@@ -320,6 +325,12 @@ func WithMCPOwner(owner *mcp.Owner) Option {
 	return func(o *newOptions) { o.mcpOwner = owner }
 }
 
+// WithBatchExactQuestions opts the App's served batch API into the dormant
+// exact-questions route. Off by default; there is no config key or env var.
+func WithBatchExactQuestions() Option {
+	return func(o *newOptions) { o.batchExactQuestions = true }
+}
+
 // MCPOwner returns the MCP lifecycle owner this App routes its MCP
 // operations through, or nil when the App was built with SkipMCP (library
 // mode) or SkipAgentSetup. Server handlers and agent plumbing use this to
@@ -328,6 +339,10 @@ func WithMCPOwner(owner *mcp.Owner) Option {
 func (a *App) MCPOwner() *mcp.Owner {
 	return a.mcpOwner
 }
+
+// BatchExactQuestions reports whether the App opted into the served
+// exact-questions route.
+func (a *App) BatchExactQuestions() bool { return a.batchExactQuestions }
 
 // New initializes a new application instance.
 func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...Option) (*App, error) {
@@ -431,6 +446,8 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		agentNotifications: pubsub.NewBroker[notify.Notification](),
 		events:             pubsub.NewBroker[any](),
 	}
+
+	app.batchExactQuestions = o.batchExactQuestions
 
 	if o.batchFaultOutput != nil {
 		app.batchFaultWriter = appbatch.NewFaultEnvelopeWriter(o.batchFaultOutput, batchFaultRunResult)

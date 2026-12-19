@@ -174,6 +174,22 @@ func ReadLocalRootQuestions(ctx context.Context, conn *sql.DB, scope LocalQuesti
 	return out, truncated, nil
 }
 
+// BatchQuestionListCap bounds the served exact-questions list per root; the
+// truncated flag reports an overflow beyond it.
+const BatchQuestionListCap = 64
+
+// ReadOwnerRootQuestions is the ONE owner-scoped reader behind the App and
+// the served exact-questions route: the principal is the owner session
+// itself, so a question is listed only when the persisted route reached
+// that session. It delegates to ReadLocalRootQuestions.
+func ReadOwnerRootQuestions(ctx context.Context, conn *sql.DB, ownerSessionID, rootID string, cap int) ([]LocalQuestion, bool, error) {
+	scope, err := NewLocalQuestionScope("session", ownerSessionID)
+	if err != nil {
+		return nil, false, err
+	}
+	return ReadLocalRootQuestions(ctx, conn, scope, rootID, cap)
+}
+
 // decodeLocalOptions parses the stored options JSON into plain strings.
 func decodeLocalOptions(optionsJSON string) ([]string, error) {
 	if optionsJSON == "" {

@@ -771,7 +771,13 @@ func (s *APIBatchService) questionAnswered(question session.BatchAPIHeldQuestion
 }
 
 // WiredRoutes is the exported entry point of the wired batch route table;
-// the composer's route builder calls it (design §3 S6).
+// the composer's route builder calls it (design §3 S6). The dormant
+// exact-questions route is appended only when the App opted into it via
+// app.WithBatchExactQuestions; otherwise the table is exactly today's eight.
 func WiredRoutes(a *appPkg.App) []APIRoute {
-	return retainAPIBatchService(a).apiBatchRoutes()
+	routes := retainAPIBatchService(a).apiBatchRoutes()
+	if a.BatchExactQuestions() {
+		routes = append(routes, listBatchQuestionsRoute(a))
+	}
+	return routes
 }

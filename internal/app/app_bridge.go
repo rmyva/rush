@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"time"
 
@@ -362,6 +363,21 @@ func (app *App) BatchAdd(ctx context.Context, root, node string, items []jobbatc
 // decision selected by the trusted intake, preserving BatchAdd's ownership checks.
 func (app *App) BatchAddWithQuestionRoute(ctx context.Context, root, node string, items []jobbatch.Spec, questionRoute bool) error {
 	return appbatch.BatchAddWithQuestionRoute(app.batchCLIParams(), ctx, root, node, items, questionRoute)
+}
+
+// BatchOwnerQuestions lists the exact questions of one owned root that the
+// owner session principal was reached by (appbatch.ReadOwnerRootQuestions).
+// It reads through the App's read pool: it opens no connection and runs no
+// migration. A store fault is an error, never an empty list.
+func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]appbatch.LocalQuestion, bool, error) {
+	conn := app.readDB
+	if conn == nil && app.DB != nil {
+		conn = app.DB()
+	}
+	if conn == nil {
+		return nil, false, errors.New("appbatch: exact questions: no database handle")
+	}
+	return appbatch.ReadOwnerRootQuestions(ctx, conn, owner, root, appbatch.BatchQuestionListCap)
 }
 
 func (app *App) findOrphanPartial(ctx context.Context, sessionID string) *RecoveredPartial {

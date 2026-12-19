@@ -518,3 +518,37 @@ func TestErrorsAndCapturedOutputRedactDistinctiveToken(t *testing.T) {
 		t.Fatalf("captured output leaked token: %s", captured.String())
 	}
 }
+
+func TestListBatchQuestionsMethodDecodeAndNotFound(t *testing.T) {
+	const golden = `{"root_id":"root-fixed","questions":[{"root_id":"root-fixed","node_id":"node-fixed","token":"7","sequence":"1","route_revision":"3","kind":"question","question_text":"Which port?","options":["8080"],"deadline":42,"phase":"waiting_for_answer","actionable":true,"read_only":false}],"truncated":false}`
+	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertAPIRequest(t, r, "GET", "/batches/root-fixed/questions", "", "")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, golden)
+	}))
+	questions, err := c.ListBatchQuestions(apiMethodsContext(t), "root-fixed")
+	if err != nil || questions.RootID != "root-fixed" || questions.Truncated || len(questions.Questions) != 1 {
+		t.Fatalf("ListBatchQuestions=%+v,%v", questions, err)
+	}
+	item := questions.Questions[0]
+	if item.NodeID != "node-fixed" || item.Token != "7" || item.Sequence != "1" || item.RouteRevision != "3" ||
+		item.Kind != "question" || item.QuestionText != "Which port?" || len(item.Options) != 1 || item.Options[0] != "8080" ||
+		item.Deadline != 42 || item.Phase != "waiting_for_answer" || !item.Actionable || item.ReadOnly {
+		t.Fatalf("question=%+v", item)
+	}
+	if raw, marshalErr := json.Marshal(item); marshalErr != nil || !reflect.DeepEqual(json.RawMessage(raw), json.RawMessage(goldenQuestionsItem)) {
+		t.Fatalf("wire item mismatch: %s", raw)
+	}
+
+	notFound, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"title":"Not Found","detail":"batch not found"}`)
+	}))
+	if _, err := notFound.ListBatchQuestions(apiMethodsContext(t), "other"); err == nil || !IsNotFound(err) || ExitCodeFor(err) != ExitCodeNotFound {
+		t.Fatalf("foreign root err=%v exit=%d", err, ExitCodeFor(err))
+	}
+}
+
+// goldenQuestionsItem is the exact wire JSON of one question item.
+const goldenQuestionsItem = `{"root_id":"root-fixed","node_id":"node-fixed","token":"7","sequence":"1","route_revision":"3","kind":"question","question_text":"Which port?","options":["8080"],"deadline":42,"phase":"waiting_for_answer","actionable":true,"read_only":false}`

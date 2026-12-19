@@ -632,3 +632,41 @@ func TestAddInheritRefusalsDormantWithoutCoordinator(t *testing.T) {
 		require.Equal(t, 1, profiles)
 	})
 }
+
+// TestReadOwnerRootQuestionsScopeAndFault pins the ONE owner-scoped reader
+// behind the served exact-questions route: the owner session sees its
+// assigned question actionable, a reached prior hop read-only, a foreign
+// principal nothing, and an unreadable row is an error, never a list.
+func TestReadOwnerRootQuestionsScopeAndFault(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedOwnerChain(t, ctx, conn)
+	ref := publishQuestion(t, ctx, conn, "root1", "call-ow1", "Which port?", []string{"8080"}, 0)
+
+	qs, truncated, err := ReadOwnerRootQuestions(ctx, conn, "owner", root, BatchQuestionListCap)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, ref.NodeID, qs[0].NodeID)
+	require.True(t, qs[0].Actionable, "the persisted route assigns the owner session")
+	require.False(t, qs[0].ReadOnly)
+
+	foreign, _, err := ReadOwnerRootQuestions(ctx, conn, "someone-else", root, BatchQuestionListCap)
+	require.NoError(t, err)
+	require.Empty(t, foreign, "a foreign principal sees nothing")
+
+	require.NoError(t, resume.ForwardQuestion(ctx, conn, resume.RouteAssignment{
+		Ref: ref, ExpectedRevision: 1, Assignee: resume.RoutePrincipal{Kind: "session", ID: "owner-parent"},
+		EndpointKind: resume.EndpointParentBatch, Reason: "escalate", At: 120,
+	}, resume.RoutePrincipal{Kind: "session", ID: "owner"}))
+	prior, _, err := ReadOwnerRootQuestions(ctx, conn, "owner", root, BatchQuestionListCap)
+	require.NoError(t, err)
+	require.Len(t, prior, 1)
+	require.False(t, prior[0].Actionable, "a reached prior hop is not actionable")
+	require.True(t, prior[0].ReadOnly)
+
+	_, err = conn.ExecContext(ctx, `UPDATE batch_questions SET options_json='{broken' WHERE root_id=?`, root)
+	require.NoError(t, err)
+	broken, _, err := ReadOwnerRootQuestions(ctx, conn, "owner-parent", root, BatchQuestionListCap)
+	require.Error(t, err, "an unreadable row is an error, not a list")
+	require.Nil(t, broken)
+}

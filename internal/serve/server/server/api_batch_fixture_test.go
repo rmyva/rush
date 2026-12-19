@@ -64,8 +64,9 @@ func newBatchFixture(t *testing.T, provider http.HandlerFunc) *batchFixture {
 }
 
 // newBatchFixtureWith lets a test adjust the listener policy (for example its
-// route) before the production constructors run.
-func newBatchFixtureWith(t *testing.T, provider http.HandlerFunc, adjust func(*ListenerPolicy)) *batchFixture {
+// route) before the production constructors run, and pass App options (for
+// example the dormant exact-questions opt-in).
+func newBatchFixtureWith(t *testing.T, provider http.HandlerFunc, adjust func(*ListenerPolicy), appOpts ...appPkg.Option) *batchFixture {
 	t.Helper()
 	isolationTmp := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolationTmp)
@@ -114,11 +115,20 @@ func newBatchFixtureWith(t *testing.T, provider http.HandlerFunc, adjust func(*L
 	cfg.SetupAgents()
 	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.ReleaseConn(conn) })
 	t.Cleanup(func() { _ = db.ReleaseAll(dataDir) })
 	t.Cleanup(func() { sessionhosts.ReleaseRetainedHostLocksForTest() })
-	application, err := appPkg.New(context.Background(), conn, cfg)
+	application, err := appPkg.New(context.Background(), conn, cfg, appOpts...)
 	require.NoError(t, err)
-	t.Cleanup(application.Shutdown)
+	// A fault-fenced forced drain retains the host identity without pinning
+	// the OS lock, so the live HostStore handle would keep hosts/<id>.lock
+	// open and break TempDir cleanup on Windows. Release it after Shutdown.
+	t.Cleanup(func() {
+		application.Shutdown()
+		if hs := application.BatchHostStore(); hs != nil {
+			_ = hs.SimulateCrashForTest()
+		}
+	})
 
 	store := config.GlobalAPITokenStore()
 	policy := ListenerPolicy{
