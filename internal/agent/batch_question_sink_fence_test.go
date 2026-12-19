@@ -585,6 +585,7 @@ type exactAnswerFixture struct {
 	createPendingStop func(t *testing.T, node string)
 	ref               resume.QuestionRef
 	ref2              resume.QuestionRef
+	routeRev          int64 // PORT-A: the attached profile's real route revision
 	addr              ExactQuestionAddress
 	addr2             ExactQuestionAddress
 	drive             func(addr ExactQuestionAddress) (childagent.ExactDriveProgress, error)
@@ -592,9 +593,10 @@ type exactAnswerFixture struct {
 
 // exactFixtureOpts tunes the shared fixture.
 type exactFixtureOpts struct {
-	secondNode   bool // reserve and publish a SECOND live node for the same child
-	foreignRoute bool // the ask's persisted route principal differs from the owner
-	noReplayRead bool // leave the read-only replay reread unwired
+	secondNode   bool  // reserve and publish a SECOND live node for the same child
+	foreignRoute bool  // the ask's persisted route principal differs from the owner
+	noReplayRead bool  // leave the read-only replay reread unwired
+	routeRev     int64 // PORT-A: attached profile route revision (0 = first-attempt 1)
 }
 
 func newExactAnswerFixture(t *testing.T, name string) *exactAnswerFixture {
@@ -644,6 +646,10 @@ func newExactAnswerFixtureOpts(t *testing.T, name string, opts exactFixtureOpts)
 	if opts.foreignRoute {
 		principalKind, principalID = "human", "someone-else"
 	}
+	rev := int64(1) // PORT-A: attached profile revision; 0 keeps the first-attempt 1.
+	if opts.routeRev > 0 {
+		rev = opts.routeRev
+	}
 	newAssistant := func(id, toolCallID string) {
 		_, err := db.New(env.conn).CreateMessage(t.Context(), db.CreateMessageParams{
 			ID: id, SessionID: child.ID, Role: "assistant",
@@ -655,7 +661,7 @@ func newExactAnswerFixtureOpts(t *testing.T, name string, opts exactFixtureOpts)
 		return resume.Ask{
 			RootID: rootID, NodeID: node, OwnerSessionID: owner.ID, Token: nodeToken, AttemptOrdinal: 1,
 			ChildSessionID: child.ID, AssistantMessageID: messageID, ToolCallID: toolCallID,
-			CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
+			CallPosition: 0, QuestionText: "Which port?", RouteRevision: rev,
 			RoutePrincipalKind: principalKind, RoutePrincipalID: principalID, RouteReason: "batch child parked ask",
 			CreatedAt: time.Now().Unix(),
 		}
@@ -692,13 +698,14 @@ func newExactAnswerFixtureOpts(t *testing.T, name string, opts exactFixtureOpts)
 	}
 	reg.Register(childagent.ResumeEntry{
 		Owner: owner.ID, Root: rootID, Node: nodeID, QuestionToken: nodeToken, Seq: ref.Sequence,
-		ChildSessionID: child.ID, RouteRevision: 1, ToolCallID: "call-1", Scope: holdScope(nodeID),
+		ChildSessionID: child.ID, RouteRevision: rev, ToolCallID: "call-1", Scope: holdScope(nodeID),
 	})
 	f := &exactAnswerFixture{
 		env: env, store: store, coord: nil, reg: reg, scopes: scopes,
 		ownerID: owner.ID, childID: child.ID, rootID: rootID, nodeID: nodeID, nodeToken: nodeToken,
-		ref:  ref,
-		addr: ExactQuestionAddress{Kind: ExactQuestionParked, Ref: ref, ChildSessionID: child.ID, Depth: 1, RouteRevision: 1},
+		routeRev: rev,
+		ref:      ref,
+		addr:     ExactQuestionAddress{Kind: ExactQuestionParked, Ref: ref, ChildSessionID: child.ID, Depth: 1, RouteRevision: rev},
 	}
 	if opts.secondNode {
 		f.node2ID = string(res.Snapshot.Nodes[2].NodeID)
@@ -711,9 +718,9 @@ func newExactAnswerFixtureOpts(t *testing.T, name string, opts exactFixtureOpts)
 		}}))
 		reg.Register(childagent.ResumeEntry{
 			Owner: owner.ID, Root: rootID, Node: f.node2ID, QuestionToken: nodeToken, Seq: f.ref2.Sequence,
-			ChildSessionID: child.ID, RouteRevision: 1, ToolCallID: "call-2", Scope: holdScope(f.node2ID),
+			ChildSessionID: child.ID, RouteRevision: rev, ToolCallID: "call-2", Scope: holdScope(f.node2ID),
 		})
-		f.addr2 = ExactQuestionAddress{Kind: ExactQuestionParked, Ref: f.ref2, ChildSessionID: child.ID, Depth: 1, RouteRevision: 1}
+		f.addr2 = ExactQuestionAddress{Kind: ExactQuestionParked, Ref: f.ref2, ChildSessionID: child.ID, Depth: 1, RouteRevision: rev}
 	}
 	park := &exactFakePark{
 		conn: env.conn, owner: owner.ID, root: rootID, node: nodeID, token: nodeToken, t: t,

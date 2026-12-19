@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -26,16 +27,20 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 )
 
 // inventoryCounters counts hook firings and permission-gate asks across one
@@ -506,4 +511,109 @@ func TestBatchWorkInventoryParkOldDriverYJoin(t *testing.T) {
 	// the dropped report shows the leaf is still live and parked (W,
 	// uncharged, quiesced) — the old completion was applied as a drop, never
 	// as an EventSettled.
+}
+
+// PORT-A (task #480): the attached park-resume composition over a REAL
+// InstallBatchRuntime. The attached install carries the full port pair (the
+// late Runner park port IS install.RunnerHandle), the SHARED registry and a
+// REAL consume callback that performs the exact C transaction (one tool
+// result row in the ORIGINAL child history) — each observable piece kills a
+// distinct wiring mutant.
+func TestBatchInstallParkResumeWiringStampsAgentDeps(t *testing.T) {
+	endpoint := childagent.ResumeEndpoint{Kind: "runner-process", Address: "127.0.0.1:48002", Authenticated: true}
+	env := newBatchInventoryEnv(t, "view", func(deps *BatchInstallDeps) {
+		deps.ParkResume = BatchParkResumeWiring{Enable: true, Endpoint: endpoint, RouteRevision: 7, Registry: childagent.NewResumeRegistry()}
+	})
+	require.NotNil(t, env.install.parkResumePort, "the P half is bound")
+	require.NotNil(t, env.install.parkResumeRegistry, "the registry half is bound")
+	require.NotNil(t, env.install.parkResumeConsume, "the C half is bound")
+	require.True(t, env.install.parkResumeRegistry.Len() == 0, "nothing registered yet")
+	require.Equal(t, int64(7), env.install.parkResumeRevision, "the install records the REAL wiring revision stamped into deps.AgentDeps, never 1")
+	off := newBatchInventoryEnv(t, "view")
+	require.Zero(t, off.install.parkResumeRevision, "the OFF profile records no revision")
+}
+
+func TestBatchInstallParkResumeAttachedComposition(t *testing.T) {
+	endpoint := childagent.ResumeEndpoint{Kind: "runner-process", Address: "127.0.0.1:48001", Authenticated: true}
+	var sharedReg *childagent.ResumeRegistry
+	env := newBatchInventoryEnv(t, "view", func(deps *BatchInstallDeps) {
+		sharedReg = childagent.NewResumeRegistry()
+		deps.ParkResume = BatchParkResumeWiring{
+			Enable: true, Endpoint: endpoint, RouteRevision: 7, Registry: sharedReg,
+		}
+	})
+	install := env.install
+	port, reg, consume := install.parkResumePort, install.parkResumeRegistry, install.parkResumeConsume
+	attached := install.parkResumePort != nil
+	require.True(t, attached, "the attached profile is recorded on the install")
+	require.Same(t, install.RunnerHandle, port, "the ONE late Runner park port is the runner adapter (full port pair)")
+	require.Same(t, sharedReg, reg, "the registry is the SHARED one from the wiring")
+	require.NotNil(t, consume, "the exact C consume callback is bound")
+	// The REAL consume: publish a parked question for a real child, accept
+	// the answer, then the consume callback writes exactly ONE tool result
+	// into the ORIGINAL child history BEFORE any next provider call.
+	ctx := env.ctx
+	ownerID := env.sessionID
+	childID := "child-" + uuid.NewString()
+	child, err := coresession.NewService(env.q, env.conn).CreateTaskSession(ctx, childID, ownerID, "porta-child")
+	require.NoError(t, err)
+	res, err := env.store.Reserve(ctx, sessionbatch.BatchReservation{
+		Owner: ownerID, Host: "host-porta", RunnerID: "runner-porta", ToolCallID: "call-porta",
+		InputHash: "hash-porta", Sequence: 1,
+		Root: sessionbatch.BatchReservationNode{
+			Values: db.ReserveBatchNodeParams{Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: "running", ControlState: "none"},
+			Children: []sessionbatch.BatchReservationNode{{
+				Values: db.ReserveBatchNodeParams{
+					Kind: "task", TaskKind: sql.NullString{String: "agent", Valid: true},
+					State: "running", ControlState: "none", Token: 1,
+					ChildSessionID: sql.NullString{String: childID, Valid: true},
+				},
+			}},
+		},
+	})
+	require.NoError(t, err)
+	rootID, node := string(res.Snapshot.Root.RootID), string(res.Snapshot.Nodes[1].NodeID)
+	var token int64
+	require.NoError(t, env.conn.QueryRowContext(ctx, "SELECT token FROM batch_nodes WHERE node_id=?", node).Scan(&token))
+	ask := resume.Ask{
+		RootID: rootID, NodeID: node, OwnerSessionID: ownerID, Token: token, AttemptOrdinal: 1,
+		ChildSessionID: child.ID, AssistantMessageID: "assistant-porta", ToolCallID: "call-porta",
+		CallPosition: 0, QuestionText: "Which port?", RouteRevision: 7,
+		RoutePrincipalKind: "session", RoutePrincipalID: ownerID, RouteReason: "batch child parked ask",
+		CreatedAt: time.Now().Unix(),
+	}
+	_, err = db.New(env.conn).CreateMessage(ctx, db.CreateMessageParams{
+		ID: "assistant-porta", SessionID: child.ID, Role: "assistant",
+		Parts: `[{"type":"tool_call","data":{"id":"call-porta","name":"question","input":"{}","provider_executed":false,"finished":true}}]`,
+	})
+	require.NoError(t, err)
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", node, token, 1, 1, child.ID)
+	require.NoError(t, env.store.BatchPublishQuestion(ctx, ownerID, node, token, marker, marker+"SUB-AGENT QUESTION: Which port?\n", ask))
+	var seq int64
+	require.NoError(t, env.conn.QueryRowContext(ctx,
+		"SELECT question_seq FROM batch_questions WHERE node_id=?", node).Scan(&seq))
+	// The committed park image the accept fence reads (engine P commit stand-in).
+	require.NoError(t, db.New(env.conn).InsertBatchParkImagesTx(ctx, ownerID, rootID, 1, []db.BatchParkImageRow{{
+		NodeID: node, Token: token, Seq: seq, Kind: "park_published",
+		State:              db.BatchParkImageState{Phase: resume.PhaseWaiting, QuestionToken: token, Charged: true},
+		ProjectionSequence: 1,
+	}}))
+	ref := resume.QuestionRef{RootID: rootID, NodeID: node, Token: token, Sequence: seq}
+	_, err = env.store.BatchAcceptChildAnswerExact(ctx, ownerID, sessionbatch.BatchAcceptAnswerInput{
+		Ref: ref, ChildSessionID: child.ID, ActorSessionID: ownerID, ActorKind: "session",
+		Text: "8080", RouteRevision: 7, Depth: 1, AcceptedAt: time.Now().Unix(), Host: "host-porta",
+	})
+	require.NoError(t, err)
+	msg, consumed, err := consume(ctx, ownerID, child.ID, ref, 7, message.CreateMessageParams{Role: message.Tool})
+	require.NoError(t, err)
+	_ = consumed // write-vs-replay is store-internal; BOTH leave a durable receipt.
+	require.NotEmpty(t, msg.ID)
+	var toolRows int
+	require.NoError(t, env.conn.QueryRowContext(ctx,
+		"SELECT count(*) FROM messages WHERE session_id=? AND role='tool'", childID).Scan(&toolRows))
+	require.Equal(t, 1, toolRows, "exactly ONE tool result in the original child history")
+	// OFF install: the composition is entirely absent.
+	off := newBatchInventoryEnv(t, "view")
+	offAttached := off.install.parkResumePort != nil
+	require.False(t, offAttached, "the OFF profile leaves the composition dormant")
 }

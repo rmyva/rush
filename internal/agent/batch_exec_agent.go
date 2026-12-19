@@ -318,6 +318,9 @@ func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, q
 	if !e.questionRoute {
 		return nil, batchinst.ErrBatchQuestionNoRoute
 	}
+	if e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
+		return nil, fmt.Errorf("%w (depth %d)", childagent.ErrParkAskNotPortable, depth)
+	}
 	if e.deps.Park != nil && depth == 1 { // CHILD RA2a: durable park ask.
 		return nil, e.parkAskImpl(ctx, depth, question)
 	}
@@ -364,10 +367,16 @@ func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childa
 		port = childagent.RegisteringParkPort(port, func() {
 			req := e.snapshotExecutionRequest()
 			if seq, held := e.scope.state.HeldParkSequence(); held {
+				// PORT-A: the attached profile carries the install's real route
+				// revision (never the constant 1); the dormant default keeps 1.
+				routeRev := int64(1)
+				if e.deps.ParkResumeAttached && e.deps.ParkRouteRevision > 0 {
+					routeRev = e.deps.ParkRouteRevision
+				}
 				e.deps.ParkRegistry.Register(childagent.ResumeEntry{
 					Owner: req.SessionID, Root: string(e.rootID), Node: string(e.nodeID),
 					QuestionToken: int64(req.Token), Seq: int64(seq),
-					ChildSessionID: req.ChildSessionID, RouteRevision: 1,
+					ChildSessionID: req.ChildSessionID, RouteRevision: routeRev,
 					ToolCallID: req.ToolCallID, Scope: e.scope.state,
 				})
 			}

@@ -24,6 +24,19 @@ type ParkPortFunc func(context.Context, jobbatch.Event) error
 
 func (f ParkPortFunc) DeliverParkEvent(ctx context.Context, e jobbatch.Event) error { return f(ctx, e) }
 
+// ErrParkAskNotPortable is the typed refusal (task #480 PORT-A) for an ask
+// the attached park-resume profile cannot carry (depth above 1): it is
+// rejected instead of being advertised as portable or held on a channel.
+var ErrParkAskNotPortable = errors.New("batch park: ask depth is not portable in the attached park-resume profile")
+
+// ResumeEndpoint is the pre-bound authenticated recipient one attached
+// park-resume install forwards answers through (task #480 PORT-A): the
+// binding is established at install time with credentials, never per call.
+type ResumeEndpoint struct {
+	Kind, Address string
+	Authenticated bool
+}
+
 // ParkAskDeps carries one durable ask's host seams (nil Quiet fails closed).
 type ParkAskDeps struct {
 	Quiet   func(context.Context) bool
@@ -55,6 +68,9 @@ type ParkPublication struct {
 	ToolCallID       string
 	CallPosition     int64
 	Options          []string
+	// PORT-A (task #480): the attached park-resume profile's real route
+	// revision stamped into the P frame; 0 keeps the first-attempt value 1.
+	RouteRevision int64
 }
 
 // AskWithParkPublication applies the ask guards, holds, publishes, discards on failure.
@@ -88,6 +104,9 @@ func PublishParkQuestion(ctx context.Context, scope *Scope, publisher QuestionPu
 	}
 	ask := ParkAskFrame(p.Request.RootID, p.Request.Owner, p.Request.NodeID, p.Request.ChildSessionID,
 		p.AssistantMessage, p.ToolCallID, p.Request.Token, p.CallPosition, p.Question, p.Options)
+	if p.RouteRevision > 0 { // PORT-A: real revision, never the constant 1.
+		ask.RouteRevision = p.RouteRevision
+	}
 	err := scope.PublishQuestionExact(func() (uint64, error) {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()

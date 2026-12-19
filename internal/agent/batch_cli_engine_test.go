@@ -53,7 +53,6 @@ func TestBatchCLIEngineAcceptsParallelTranslatedTree(t *testing.T) {
 		defer cancel()
 		require.NoError(t, runner.Close(closeCtx))
 	})
-
 	payload := func(id string) []byte {
 		raw, marshalErr := json.Marshal(batchLeafPayload{
 			Tool: "run_command", ToolCallID: id, SessionID: "owner", Input: json.RawMessage(`{"program":"cmd","args":["/c","echo","x"]}`),
@@ -87,7 +86,6 @@ func TestBatchCLIEngineAcceptsParallelTranslatedTree(t *testing.T) {
 // by runnerImageStandIn after the Runner accepts A1. The exact answer enters
 // through AnswerBatchQuestionExact on the coordinator; Y and the answer are
 // gated independently in both arrival orders.
-
 // exactRunnerFamily is a minimal batchLeafFamily standing in for the agent
 // leaf: the parked incarnation blocks until P was acknowledged and then
 // reports physical completion (dropped stale by the engine); the RESUMED
@@ -349,25 +347,26 @@ func startExactRunnerScenario(t *testing.T, f *exactAnswerFixture) *exactRunnerE
 			f.scopes[f.nodeID] = scope
 			f.reg.Register(childagent.ResumeEntry{
 				Owner: f.ownerID, Root: f.rootID, Node: f.nodeID, QuestionToken: token, Seq: 1,
-				ChildSessionID: f.childID, RouteRevision: 1, ToolCallID: "call-1", Scope: scope,
+				ChildSessionID: f.childID, RouteRevision: f.routeRev, ToolCallID: "call-1", Scope: scope,
 			})
 		},
 	)
+	// REAL second connection (PORT-A item D): a DIFFERENT *sql.DB on the same on-disk database.
+	conn2, err := db.Connect(ctx, f.env.dbDir)
+	require.NoError(t, err, "the second coordinator connection must open")
+	t.Cleanup(func() { _ = db.ReleaseConn(conn2) })
+	store2 := sessionbatch.NewBatchStore(conn2)
 	sink2, err := batchlife.NewExactAnswerSink(batchlife.ExactAnswerDeps{
 		Accept: func(ctx context.Context, o string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
-			return f.store.BatchAcceptChildAnswerExact(ctx, o, in)
+			return store2.BatchAcceptChildAnswerExact(ctx, o, in)
 		},
 		Park: wrapped, Registry: f.reg,
 		ReplayRead: func(ctx context.Context, o, c string, r resume.QuestionRef) (db.BatchAnswer, bool, error) {
-			q, qerr := db.New(f.env.conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
-				RootID: r.RootID, NodeID: r.NodeID, LogicalToken: r.Token, QuestionSeq: r.Sequence,
-			})
+			q, qerr := db.New(conn2).GetBatchQuestion(ctx, db.GetBatchQuestionParams{RootID: r.RootID, NodeID: r.NodeID, LogicalToken: r.Token, QuestionSeq: r.Sequence})
 			if qerr != nil || q.OwnerSessionID != o || q.ChildSessionID != c {
 				return db.BatchAnswer{}, false, nil
 			}
-			ans, aerr := db.New(f.env.conn).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
-				RootID: r.RootID, NodeID: r.NodeID, LogicalToken: r.Token, QuestionSeq: r.Sequence,
-			})
+			ans, aerr := db.New(conn2).GetBatchAnswer(ctx, db.GetBatchAnswerParams{RootID: r.RootID, NodeID: r.NodeID, LogicalToken: r.Token, QuestionSeq: r.Sequence})
 			if errors.Is(aerr, sql.ErrNoRows) {
 				return db.BatchAnswer{}, false, nil
 			}
@@ -404,7 +403,7 @@ func startExactRunnerScenario(t *testing.T, f *exactAnswerFixture) *exactRunnerE
 		})
 	}), "the engine must accept the publish for the started leaf")
 	insertPImage(t, f, node, token) // MANUAL STAND-IN image (hook not wired)
-	_, verdictP := f.reg.Probe(f.ownerID, f.rootID, f.nodeID, f.nodeToken, f.ref.Sequence, f.childID, 1, 1)
+	_, verdictP := f.reg.Probe(f.ownerID, f.rootID, f.nodeID, f.nodeToken, f.ref.Sequence, f.childID, f.routeRev, 1)
 	require.Equal(t, childagent.ProbeReady, verdictP, "the post-P registration must make the probe ready")
 	close(family.pDelivered) // P acknowledged: the watcher may report
 	require.Eventually(t, func() bool { return family.reported.Load() },
@@ -523,8 +522,7 @@ func TestBatchExactAnswerRealRunnerArrivalOrdersOneStart(t *testing.T) {
 		jobbatch.EventAnswerConsumed,   // Y-callback drive C (not a manual re-drive)
 	}, types, "callback trigger: exactly one A1 and one C, C after Y")
 	var parts string
-	require.NoError(t, f.env.conn.QueryRowContext(ctx,
-		"SELECT parts FROM messages WHERE session_id=? AND role='tool'", f.childID).Scan(&parts))
+	require.NoError(t, f.env.conn.QueryRowContext(ctx, "SELECT parts FROM messages WHERE session_id=? AND role='tool'", f.childID).Scan(&parts))
 	require.Contains(t, parts, `"tool_call_id":"call-1"`)
 	require.Contains(t, parts, "8080")
 	require.Equal(t, 0, f.noticeWake(t, f.nodeID), "the canonical marker is disarmed")
@@ -856,4 +854,47 @@ func TestBatchExactAnswerDriveReceiptFirstConsumedNoEngine(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, childagent.DriveConsumed, progress, "ConsumedMessageID alone decides consumed")
 	require.Equal(t, 0, reg.Len(), "the empty registry stays empty")
+}
+
+// PORT-A (task #480) acceptance: real Runner park (P), quiet barrier (Y), exact accept (A1)
+// and the real C into the ORIGINAL child history before the resumed child's next provider
+// call, for ONE attached child at depth 1, with the profile's REAL route revision (7, never
+// 1): OBSERVED through the registry probe, the stored question row and the receipt.
+func TestBatchParkResumeAttachedEndToEndRealRevision(t *testing.T) {
+	f := newExactAnswerFixtureOpts(t, "porta-e2e", exactFixtureOpts{routeRev: 7})
+	env := startExactRunnerScenario(t, f)
+	ctx := t.Context()
+	res, err := env.coord2.AnswerBatchQuestionExact(ctx, f.ownerID, f.addr, "8080")
+	require.NoError(t, err)
+	require.Equal(t, ExactAnswerPending, res.Progress)
+	require.False(t, res.Receipt.Replayed, "exactly ONE accepted receipt at A1")
+	// OBSERVED, not assumed: exact address (rev 7) probes READY, revision 1 MISMATCH.
+	_, verdict7 := f.reg.Probe(f.ownerID, f.rootID, f.nodeID, f.nodeToken, f.ref.Sequence, f.childID, 7, 1)
+	require.Equal(t, childagent.ProbeReady, verdict7, "the registry entry carries the real revision 7")
+	_, verdict1 := f.reg.Probe(f.ownerID, f.rootID, f.nodeID, f.nodeToken, f.ref.Sequence, f.childID, 1, 1)
+	require.Equal(t, childagent.ProbeMismatch, verdict1, "revision 1 no longer addresses the parked question")
+	// The STORED question row carries the same real revision.
+	var storedRev int64
+	require.NoError(t, f.env.conn.QueryRowContext(ctx, "SELECT route_revision FROM batch_questions WHERE node_id=?", f.nodeID).Scan(&storedRev))
+	require.Equal(t, int64(7), storedRev)
+	require.Equal(t, int32(1), env.family.starts.Load(), "no early second driver before Y")
+	require.Equal(t, 0, f.toolRows(t), "no child tool result before the resumed Start's C")
+	env.deliverY(t)
+	env.awaitConsumed(t)
+	// ONE stored tool result in the original child, consumed BEFORE its next provider call.
+	var toolCount, questionCount int
+	require.NoError(t, f.env.conn.QueryRowContext(ctx, "SELECT count(*) FROM messages WHERE session_id=? AND role='tool'", f.childID).Scan(&toolCount))
+	require.NoError(t, f.env.conn.QueryRowContext(ctx, "SELECT count(*) FROM messages WHERE session_id=? AND parts LIKE '%Which port?%'", f.childID).Scan(&questionCount))
+	require.Equal(t, 1, toolCount)
+	require.Equal(t, 0, questionCount, "the question prompt is not repeated into the child history")
+	var parts string
+	require.NoError(t, f.env.conn.QueryRowContext(ctx,
+		"SELECT parts FROM messages WHERE session_id=? AND role='tool'", f.childID).Scan(&parts))
+	require.Contains(t, parts, `"tool_call_id":"call-1"`)
+	require.Contains(t, parts, "8080")
+	require.True(t, f.reg.Consumed(childagent.ResumeRef{Owner: f.ownerID, Root: f.rootID, Node: f.nodeID}))
+	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err = env.batch.Wait(closeCtx)
+	require.NoError(t, err)
 }

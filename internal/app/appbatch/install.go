@@ -10,6 +10,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -36,12 +37,32 @@ type ExactModelAnswerInstall struct {
 	Enable bool
 }
 
+// ParkResumeInstall is the explicit typed opt-in for the attached park-resume
+// profile (task #480 PORT-A). When ON, the install binds together: ONE late
+// Runner park port (the runner adapter), ONE *childagent.ResumeRegistry shared
+// by the child executor and the exact answer sink, the exact store consume
+// callback, and the pre-bound authenticated endpoint + route revision the
+// answers forward through. Every piece is required together; an incomplete
+// composition or an exact-sink setup failure is a typed install error BEFORE
+// any launch — never a legacy-sink or channel-hold fallback. Zero (and the
+// default App literal) keeps everything OFF and byte-identical.
+type ParkResumeInstall struct {
+	Enable        bool
+	Endpoint      childagent.ResumeEndpoint
+	RouteRevision int64 // must be > 1: the constant 1 is the first-attempt value.
+}
+
+// ErrParkResumeIncomplete is the typed refusal for an incomplete attached
+// park-resume composition or a failed exact-sink setup under that profile.
+var ErrParkResumeIncomplete = errors.New("batch park resume: incomplete install composition")
+
 // InstallParams is the explicit input of the Sh5 install port:
 // InstallRuntime, ReleaseBatchRuntimeGate and their release seams.
 type InstallParams struct {
 	CLI                    BatchCLIParams
 	Effects                EffectInstall
 	ExactModelAnswer       ExactModelAnswerInstall
+	ParkResume             ParkResumeInstall
 	HostEnsure             func(context.Context) (string, error)
 	HostRelease            func(context.Context) error
 	HostReleaseKeepLock    func()
@@ -135,6 +156,9 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 	if err := applyEffectWiring(p, &deps); err != nil {
 		return err
 	}
+	if err := applyParkResumeWiring(p, &deps); err != nil { // PORT-A: refuse incomplete composition BEFORE any launch.
+		return err
+	}
 	factory, err := NewBatchRuntimeFactory(p, deps)
 	if err != nil {
 		return err
@@ -175,6 +199,55 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 			p.CLI.SetBatchTimeoutWake(nil)
 		}
 		return err
+	}
+	// Held-question inject bridge (D1): with a live Runner and writer,
+	// install the sink inject_agent uses to release a child's
+	// CURRENT-incarnation held question through Runner.Inject.
+	bindSink := func() error {
+		runner := install.Runner
+		sink, serr := agent.NewBatchHeldAnswerSink(CutoverWriter(p.CLI), runner)
+		if serr != nil {
+			if p.ParkResume.Enable { // PORT-A: never fall back under the attached profile.
+				return fmt.Errorf("%w: held-answer sink: %v", ErrParkResumeIncomplete, serr)
+			}
+			slog.Warn("app: batch held-answer sink unavailable; inject_agent keeps the legacy path", "err", serr)
+			return nil
+		}
+		bound, berr := exactOrLegacySink(p.ExactModelAnswer.Enable, p.ParkResume.Enable, sink, func() (agent.BatchHeldAnswerSink, error) {
+			wd := factory.Deps
+			if p.ParkResume.Enable { // PORT-A: the attached pieces live on the install's own deps copy.
+				wd.AgentDeps.Park = install.RunnerHandle
+				wd.AgentDeps.ParkRegistry = deps.ParkResume.Registry
+			}
+			return newExactCapableSink(CutoverWriter(p.CLI), runner, wd)
+		})
+		if berr != nil {
+			return berr
+		}
+		p.SetBatchHeldAnswerSink(bound)
+		return nil
+	}
+	stopWake := func() {
+		if wake := p.CLI.BatchTimeoutWake(); wake != nil {
+			wake.Stop()
+			p.CLI.SetBatchTimeoutWake(nil)
+		}
+	}
+	// PORT-A (task #480): obtain the runner BEFORE any Set* hook or
+	// rt.Start() — BuildRunner is idempotent (first-wins; Start reuses it) —
+	// and bind the sink BEFORE any launch. A build or sink failure under the
+	// attached profile is the typed refusal BEFORE any launch. The Runner
+	// host context is Background, as in the RunnerFactory below: the install
+	// ctx ending must not close a live Runner.
+	if p.ParkResume.Enable {
+		if _, berr := install.BuildRunner(context.Background()); berr != nil {
+			stopWake()
+			return fmt.Errorf("%w: runner build: %w", ErrParkResumeIncomplete, berr)
+		}
+		if serr := bindSink(); serr != nil {
+			stopWake()
+			return serr
+		}
 	}
 	// R11F (M3): the exported one-authority ingress seam over the installed
 	// runtime; InitCoderAgent binds it to the coordinator.
@@ -221,20 +294,16 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 	// Start arms the fault watcher (idempotent; SetRunner already ran inside
 	// build — Start and SetRunner are order-independent).
 	rt.Start()
-	// Held-question inject bridge (D1): with a live Runner and writer,
-	// install the sink inject_agent uses to release a child's
-	// CURRENT-incarnation held question through Runner.Inject. A
-	// runnerless install (Start logged the RunnerFactory failure) leaves
-	// the sink nil and inject_agent keeps its legacy behaviour
-	// byte-identically.
-	if runner := install.Runner; runner != nil {
-		sink, serr := agent.NewBatchHeldAnswerSink(CutoverWriter(p.CLI), runner)
-		if serr != nil {
-			slog.Warn("app: batch held-answer sink unavailable; inject_agent keeps the legacy path", "err", serr)
-		} else {
-			p.SetBatchHeldAnswerSink(exactOrLegacySink(p.ExactModelAnswer.Enable, sink, func() (agent.BatchHeldAnswerSink, error) {
-				return newExactCapableSink(CutoverWriter(p.CLI), runner, factory.Deps)
-			}))
+	// Legacy held-question bridge (unchanged order): after Start constructs
+	// the Runner through the RunnerFactory; a runnerless legacy install
+	// (Start logged the RunnerFactory failure) leaves the sink nil and
+	// inject_agent keeps its legacy behaviour byte-identically.
+	if !p.ParkResume.Enable {
+		if runner := install.Runner; runner != nil {
+			if serr := bindSink(); serr != nil { // legacy: exactOrLegacySink never errors when not attached.
+				stopWake()
+				return serr
+			}
 		}
 	}
 	// H4 W2: arm the App-owned dead-host maintenance (startup pass + 60s
@@ -442,20 +511,44 @@ func (f *BatchRuntimeFactory) Build(ctx context.Context) (rt *BatchRuntime, inst
 	return rt, install, nil
 }
 
-// exactOrLegacySink picks the held-answer sink to bind: with the opt-in OFF
-// the legacy sink and no exact build at all; ON, the exact-capable sink
-// (ONE binding value), or the legacy sink when the exact build fails closed
-// (the park half is unassigned in production).
-func exactOrLegacySink(enable bool, legacy agent.BatchHeldAnswerSink, build func() (agent.BatchHeldAnswerSink, error)) agent.BatchHeldAnswerSink {
-	if !enable {
-		return legacy
+// applyParkResumeWiring validates the attached park-resume composition
+// (PORT-A) BEFORE any launch and binds the shared registry into the install
+// deps. OFF (zero value) keeps the install byte-identical.
+func applyParkResumeWiring(p InstallParams, deps *agent.BatchInstallDeps) error {
+	if !p.ParkResume.Enable {
+		return nil
+	}
+	if p.ParkResume.Endpoint.Kind == "" || p.ParkResume.Endpoint.Address == "" || !p.ParkResume.Endpoint.Authenticated || p.ParkResume.RouteRevision <= 1 {
+		return fmt.Errorf("%w: authenticated endpoint and route revision above 1 are required", ErrParkResumeIncomplete)
+	}
+	if deps.ParkResume.Registry != nil {
+		return errors.New("batch install: park-resume registry already set")
+	}
+	deps.ParkResume = agent.BatchParkResumeWiring{
+		Enable: true, Endpoint: p.ParkResume.Endpoint,
+		RouteRevision: p.ParkResume.RouteRevision, Registry: childagent.NewResumeRegistry(),
+	}
+	return nil
+}
+
+// exactOrLegacySink picks the held-answer sink to bind: with both opt-ins OFF
+// the legacy sink and no exact build at all; the exact-model opt-in alone
+// builds the exact-capable sink, or falls back to the legacy sink when the
+// exact build fails closed. Under the attached park-resume profile (attached
+// ON) an exact build failure is a TYPED error, never a legacy fallback.
+func exactOrLegacySink(enable, attached bool, legacy agent.BatchHeldAnswerSink, build func() (agent.BatchHeldAnswerSink, error)) (agent.BatchHeldAnswerSink, error) {
+	if !enable && !attached {
+		return legacy, nil
 	}
 	exact, err := build()
 	if err != nil {
+		if attached {
+			return nil, fmt.Errorf("%w: exact answer sink: %v", ErrParkResumeIncomplete, err)
+		}
 		slog.Warn("app: batch exact answer sink unavailable; inject_agent keeps the legacy path", "err", err)
-		return legacy
+		return legacy, nil
 	}
-	return exact
+	return exact, nil
 }
 
 // newExactCapableSink wires the exact parked-question answerer (opt-in

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -229,20 +230,32 @@ func TestExactOrLegacySinkOptIn(t *testing.T) {
 	}
 	t.Run("off never builds the exact sink", func(t *testing.T) {
 		var built int
-		got := exactOrLegacySink(false, legacy, build(&built, nil))
+		got, err := exactOrLegacySink(false, false, legacy, build(&built, nil))
+		require.NoError(t, err)
 		require.Same(t, legacy, got)
 		require.Zero(t, built, "the opt-in OFF attempts no exact build")
 	})
 	t.Run("on installs the exact sink", func(t *testing.T) {
 		var built int
-		got := exactOrLegacySink(true, legacy, build(&built, nil))
+		got, err := exactOrLegacySink(true, false, legacy, build(&built, nil))
+		require.NoError(t, err)
 		require.Same(t, exact, got)
 		require.Equal(t, 1, built)
 	})
 	t.Run("on keeps the legacy sink when the build fails closed", func(t *testing.T) {
 		var built int
-		got := exactOrLegacySink(true, legacy, build(&built, errors.New("park half unavailable")))
+		got, err := exactOrLegacySink(true, false, legacy, build(&built, errors.New("park half unavailable")))
+		require.NoError(t, err)
 		require.Same(t, legacy, got)
+		require.Equal(t, 1, built)
+	})
+	// PORT-A (task #480): under the attached park-resume profile an exact
+	// setup failure is a TYPED install error, never a legacy-sink fallback.
+	t.Run("attached profile refuses on exact build failure", func(t *testing.T) {
+		var built int
+		_, err := exactOrLegacySink(false, true, legacy, build(&built, errors.New("exact half down")))
+		require.ErrorIs(t, err, ErrParkResumeIncomplete)
+		require.Contains(t, err.Error(), "exact half down")
 		require.Equal(t, 1, built)
 	})
 }
@@ -286,4 +299,291 @@ func waitInstalledTerminal(t *testing.T, conn *sql.DB, root jobbatch.ID) (string
 		return false
 	}, 10*time.Second, 20*time.Millisecond)
 	return state, code
+}
+
+// PORT-A (task #480): the attached park-resume install composition. The
+// composition is validated BEFORE any launch (a refusal never constructs the
+// runtime), the full composition installs with ONE shared registry, the late
+// Runner park port and the exact C consume callback wired into the agent
+// deps, and the OFF profile installs byte-identically.
+func TestParkResumeInstallComposition(t *testing.T) {
+	type out struct {
+		err    error
+		rt     *BatchRuntime
+		inst   *agent.BatchInstall
+		sinks  []agent.BatchHeldAnswerSink
+		wiring *agent.BatchInstallDeps
+	}
+	run := func(t *testing.T, pr ParkResumeInstall) out {
+		var cli BatchCLIParams
+		dir, err := os.MkdirTemp("", "porta-t480-install") // best-effort cleanup: a retained host lock may block RemoveAll.
+		require.NoError(t, err)
+		conn, err := db.Connect(t.Context(), dir)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = BatchHostRelease(cli, t.Context())
+			_ = db.ReleaseConn(conn)
+			_ = os.RemoveAll(dir)
+		})
+		_, err = db.New(conn).CreateSession(t.Context(), db.CreateSessionParams{ID: "owner", Title: "owner"})
+		require.NoError(t, err)
+		queries := db.New(conn)
+		var rt *BatchRuntime
+		var inst *agent.BatchInstall
+		var wake *TimeoutWakeDispatcher
+		res := out{}
+		cli = BatchCLIParams{
+			DB: func() *sql.DB { return conn }, DBConns: func() []*sql.DB { return []*sql.DB{conn} },
+			ReadDB: func() *sql.DB { return conn }, DataDir: func() string { return dir },
+			Owner:               func() *Owner { return &Owner{} },
+			Messages:            func() message.Service { return message.NewService(queries) },
+			Sessions:            func() coresession.Service { return coresession.NewService(queries, conn) },
+			Coord:               func() agent.Coordinator { return nil },
+			BatchRuntime:        func() *BatchRuntime { return rt },
+			BatchInstall:        func() *agent.BatchInstall { return inst },
+			BatchWorkIngress:    func() agent.BatchWorkIngress { return nil },
+			BatchTimeoutWake:    func() *TimeoutWakeDispatcher { return wake },
+			SetBatchTimeoutWake: func(w *TimeoutWakeDispatcher) { wake = w },
+		}
+		p := InstallParams{
+			CLI: cli, ParkResume: pr,
+			HostEnsure:             func(ctx context.Context) (string, error) { return BatchHostEnsure(cli, ctx) },
+			HostRelease:            func(ctx context.Context) error { return BatchHostRelease(cli, ctx) },
+			HostReleaseKeepLock:    func() {},
+			DrainResidual:          func() {},
+			HandleFaultOutput:      func(error) {},
+			ReleaseWriter:          func() error { return nil },
+			FinalizationAuth:       func() *agent.FinalizationAuthorityRegistry { return nil },
+			GetBatchHeldAnswerSink: func() agent.BatchHeldAnswerSink { return nil },
+			SetBatchHeldAnswerSink: func(s agent.BatchHeldAnswerSink) { res.sinks = append(res.sinks, s) },
+			SetBatchWorkIngress:    func(agent.BatchWorkIngress) {},
+			SetBatchModelControl:   func(agent.BatchModelControl) {},
+			SetBatchLiveReader:     func(*session.BatchLiveReader) {},
+			SetBatchRuntime:        func(r *BatchRuntime) { rt = r },
+			SetBatchInstall:        func(i *agent.BatchInstall) { inst = i },
+			InstallDepsHook: func(deps *agent.BatchInstallDeps) {
+				registries := agent.NewBatchLeafRegistryStore()
+				leaf := fantasy.NewAgentTool("view", "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					return fantasy.NewTextResponse("ok"), nil
+				})
+				require.NoError(t, registries.Register("owner", toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves))
+				deps.Registries = registries
+			},
+			InstallWiringHook: func(d agent.BatchInstallDeps) { res.wiring = &d },
+		}
+		res.err = InstallRuntime(p, t.Context())
+		if res.err != nil { // release the host identity so TempDir cleanup can remove the lock.
+			_ = BatchHostRelease(cli, t.Context())
+		}
+		res.rt, res.inst = rt, inst
+		return res
+	}
+	endpoint := childagent.ResumeEndpoint{Kind: "runner-process", Address: "127.0.0.1:48001", Authenticated: true}
+	// Incomplete composition: the endpoint and the revision (>1) are required
+	// together; the refusal happens BEFORE any launch.
+	for _, tc := range []struct {
+		name string
+		pr   ParkResumeInstall
+	}{
+		{"no endpoint", ParkResumeInstall{Enable: true, RouteRevision: 7}},
+		{"unauthenticated endpoint", ParkResumeInstall{Enable: true, Endpoint: childagent.ResumeEndpoint{Kind: "k", Address: "a"}, RouteRevision: 7}},
+		{"revision 0", ParkResumeInstall{Enable: true, Endpoint: endpoint}},
+		{"revision exactly 1", ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := run(t, tc.pr)
+			require.ErrorIs(t, res.err, ErrParkResumeIncomplete, "typed refusal before any launch")
+			require.Nil(t, res.rt, "no runtime constructed on refusal")
+			require.Nil(t, res.inst, "no install constructed on refusal")
+			require.Empty(t, res.sinks, "no sink bound on refusal")
+		})
+	}
+	// Full composition: the install succeeds and the wiring hook observes the
+	// shared registry, the real revision and the endpoint.
+	res := run(t, ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 7})
+	require.NoError(t, res.err)
+	require.NotNil(t, res.rt)
+	require.NotNil(t, res.inst)
+	port := res.inst.ParkResumePort()
+	require.NotNil(t, port, "the attached profile records the Runner park port")
+	require.True(t, port == childagent.ParkPort(res.inst.RunnerHandle), "the recorded port IS the runner adapter")
+	require.NotNil(t, res.wiring, "the wiring hook observed the composed deps")
+	require.NotNil(t, res.wiring.ParkResume.Registry, "ONE shared resume registry")
+	require.Equal(t, int64(7), res.wiring.ParkResume.RouteRevision)
+	require.True(t, res.wiring.ParkResume.Endpoint.Authenticated)
+	require.Len(t, res.sinks, 1, "the exact-capable sink is bound under the attached profile")
+	_, onExact := any(res.sinks[0]).(interface {
+		AnswerExact(context.Context, string, batchlife.ExactQuestionAddress, string) (batchlife.ExactAnswerResult, error)
+	})
+	require.True(t, onExact, "the attached profile binds the EXACT answerer capability")
+	// The OFF profile installs byte-identically: no wiring, legacy sink path.
+	off := run(t, ParkResumeInstall{})
+	require.NoError(t, off.err)
+	require.NotNil(t, off.rt)
+	require.NotNil(t, off.wiring)
+	require.False(t, off.wiring.ParkResume.Enable, "OFF profile: no park-resume wiring at all")
+	require.Nil(t, off.wiring.ParkResume.Registry)
+	require.Len(t, off.sinks, 1, "OFF profile: only the legacy held-answer sink is bound")
+	_, offExact := any(off.sinks[0]).(interface {
+		AnswerExact(context.Context, string, batchlife.ExactQuestionAddress, string) (batchlife.ExactAnswerResult, error)
+	})
+	require.False(t, offExact, "OFF profile: the bound sink is NOT the exact answerer")
+	require.Nil(t, off.inst.ParkResumePort(), "OFF profile: no park port recorded")
+}
+
+// PORT-A (task #480): refuse-before-launch — under the attached profile a
+// Runner build failure is the typed refusal BEFORE any Set* hook or
+// rt.Start(): no runtime is installed, no sink is bound, and the timeout-wake
+// dispatcher is stopped. The test fails if the refusal happens after launch
+// (a launched runtime would surface through SetBatchRuntime).
+func TestParkResumeInstallRefusesBeforeLaunchOnRunnerBuildFailure(t *testing.T) {
+	type out struct {
+		err      error
+		rt       *BatchRuntime
+		inst     *agent.BatchInstall
+		sinks    []agent.BatchHeldAnswerSink
+		liveRead *session.BatchLiveReader
+	}
+	run := func(t *testing.T) out {
+		var cli BatchCLIParams
+		dir, err := os.MkdirTemp("", "porta-t480-refuse")
+		require.NoError(t, err)
+		conn, err := db.Connect(t.Context(), dir)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = BatchHostRelease(cli, t.Context())
+			_ = db.ReleaseConn(conn)
+			_ = os.RemoveAll(dir)
+		})
+		_, err = db.New(conn).CreateSession(t.Context(), db.CreateSessionParams{ID: "owner", Title: "owner"})
+		require.NoError(t, err)
+		queries := db.New(conn)
+		res := out{}
+		var rt *BatchRuntime
+		var inst *agent.BatchInstall
+		var wake *TimeoutWakeDispatcher
+		cli = BatchCLIParams{
+			DB: func() *sql.DB { return conn }, DBConns: func() []*sql.DB { return []*sql.DB{conn} },
+			ReadDB: func() *sql.DB { return conn }, DataDir: func() string { return dir },
+			Owner:               func() *Owner { return &Owner{} },
+			Messages:            func() message.Service { return message.NewService(queries) },
+			Sessions:            func() coresession.Service { return coresession.NewService(queries, conn) },
+			Coord:               func() agent.Coordinator { return nil },
+			BatchRuntime:        func() *BatchRuntime { return rt },
+			BatchInstall:        func() *agent.BatchInstall { return inst },
+			BatchWorkIngress:    func() agent.BatchWorkIngress { return nil },
+			BatchTimeoutWake:    func() *TimeoutWakeDispatcher { return wake },
+			SetBatchTimeoutWake: func(w *TimeoutWakeDispatcher) { wake = w },
+		}
+		p := InstallParams{
+			CLI: cli,
+			ParkResume: ParkResumeInstall{
+				Enable:        true,
+				Endpoint:      childagent.ResumeEndpoint{Kind: "runner-process", Address: "127.0.0.1:48001", Authenticated: true},
+				RouteRevision: 7,
+			},
+			HostEnsure:             func(ctx context.Context) (string, error) { return BatchHostEnsure(cli, ctx) },
+			HostRelease:            func(ctx context.Context) error { return BatchHostRelease(cli, ctx) },
+			HostReleaseKeepLock:    func() {},
+			DrainResidual:          func() {},
+			HandleFaultOutput:      func(error) {},
+			ReleaseWriter:          func() error { return nil },
+			FinalizationAuth:       func() *agent.FinalizationAuthorityRegistry { return nil },
+			GetBatchHeldAnswerSink: func() agent.BatchHeldAnswerSink { return nil },
+			SetBatchHeldAnswerSink: func(s agent.BatchHeldAnswerSink) { res.sinks = append(res.sinks, s) },
+			SetBatchWorkIngress:    func(agent.BatchWorkIngress) {},
+			SetBatchModelControl:   func(agent.BatchModelControl) {},
+			SetBatchLiveReader:     func(*session.BatchLiveReader) { res.liveRead = nil },
+			SetBatchRuntime:        func(r *BatchRuntime) { rt = r },
+			SetBatchInstall:        func(i *agent.BatchInstall) { inst = i },
+			InstallDepsHook: func(deps *agent.BatchInstallDeps) {
+				registries := agent.NewBatchLeafRegistryStore()
+				leaf := fantasy.NewAgentTool("view", "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					return fantasy.NewTextResponse("ok"), nil
+				})
+				require.NoError(t, registries.Register("owner", toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves))
+				deps.Registries = registries
+				// Force the runner BUILD failure: a non-positive group cap makes
+				// jobbatch.NewEngine (inside NewRunner) fail with ErrInvalidSpec.
+				deps.Limits = jobbatch.Limits{MaxConcurrent: 4, MaxDepth: 2, MaxNodes: 8, ByGroup: map[string]int{"broken": 0}}
+			},
+		}
+		res.err = InstallRuntime(p, t.Context())
+		if res.err != nil {
+			_ = BatchHostRelease(cli, t.Context())
+		}
+		res.rt, res.inst = rt, inst
+		return res
+	}
+	res := run(t)
+	require.ErrorIs(t, res.err, ErrParkResumeIncomplete, "typed refusal, not a silent skip")
+	require.ErrorIs(t, res.err, jobbatch.ErrInvalidSpec, "the runner build failure is the cause")
+	require.Nil(t, res.rt, "refusal BEFORE launch: no runtime was set")
+	require.Nil(t, res.inst, "refusal BEFORE launch: no install was set")
+	require.Empty(t, res.sinks, "no sink bound on the pre-launch refusal")
+}
+
+// PORT-A (task #480): the runnerless LEGACY install control — the Runner
+// build failure does NOT refuse the legacy profile: the runtime still starts
+// (Start logs the RunnerFactory failure), the sink stays nil and the install
+// succeeds byte-identically.
+func TestLegacyRunnerlessInstallStillSucceedsWithNilSink(t *testing.T) {
+	var cli BatchCLIParams
+	dir, err := os.MkdirTemp("", "porta-t480-legacy")
+	require.NoError(t, err)
+	conn, err := db.Connect(t.Context(), dir)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = BatchHostRelease(cli, t.Context())
+		_ = db.ReleaseConn(conn)
+		_ = os.RemoveAll(dir)
+	})
+	_, err = db.New(conn).CreateSession(t.Context(), db.CreateSessionParams{ID: "owner", Title: "owner"})
+	require.NoError(t, err)
+	queries := db.New(conn)
+	var rt *BatchRuntime
+	var wake *TimeoutWakeDispatcher
+	cli = BatchCLIParams{
+		DB: func() *sql.DB { return conn }, DBConns: func() []*sql.DB { return []*sql.DB{conn} },
+		ReadDB: func() *sql.DB { return conn }, DataDir: func() string { return dir },
+		Owner:               func() *Owner { return &Owner{} },
+		Messages:            func() message.Service { return message.NewService(queries) },
+		Sessions:            func() coresession.Service { return coresession.NewService(queries, conn) },
+		Coord:               func() agent.Coordinator { return nil },
+		BatchRuntime:        func() *BatchRuntime { return rt },
+		BatchInstall:        func() *agent.BatchInstall { return nil },
+		BatchWorkIngress:    func() agent.BatchWorkIngress { return nil },
+		BatchTimeoutWake:    func() *TimeoutWakeDispatcher { return wake },
+		SetBatchTimeoutWake: func(w *TimeoutWakeDispatcher) { wake = w },
+	}
+	var sinks []agent.BatchHeldAnswerSink
+	p := InstallParams{
+		CLI:                    cli, // ParkResume zero = OFF
+		HostEnsure:             func(ctx context.Context) (string, error) { return BatchHostEnsure(cli, ctx) },
+		HostRelease:            func(ctx context.Context) error { return BatchHostRelease(cli, ctx) },
+		HostReleaseKeepLock:    func() {},
+		DrainResidual:          func() {},
+		HandleFaultOutput:      func(error) {},
+		ReleaseWriter:          func() error { return nil },
+		FinalizationAuth:       func() *agent.FinalizationAuthorityRegistry { return nil },
+		GetBatchHeldAnswerSink: func() agent.BatchHeldAnswerSink { return nil },
+		SetBatchHeldAnswerSink: func(s agent.BatchHeldAnswerSink) { sinks = append(sinks, s) },
+		SetBatchWorkIngress:    func(agent.BatchWorkIngress) {},
+		SetBatchModelControl:   func(agent.BatchModelControl) {},
+		SetBatchLiveReader:     func(*session.BatchLiveReader) {},
+		SetBatchRuntime:        func(r *BatchRuntime) { rt = r },
+		SetBatchInstall:        func(*agent.BatchInstall) {},
+		InstallDepsHook: func(deps *agent.BatchInstallDeps) {
+			registries := agent.NewBatchLeafRegistryStore()
+			leaf := fantasy.NewAgentTool("view", "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				return fantasy.NewTextResponse("ok"), nil
+			})
+			require.NoError(t, registries.Register("owner", toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves))
+			deps.Registries = registries
+			deps.Limits = jobbatch.Limits{MaxConcurrent: 4, MaxDepth: 2, MaxNodes: 8, ByGroup: map[string]int{"broken": 0}} // same build failure, legacy profile
+		},
+	}
+	require.NoError(t, InstallRuntime(p, t.Context()), "legacy runnerless install still succeeds")
+	require.NotNil(t, rt, "the legacy runtime still starts")
+	require.Empty(t, sinks, "the runnerless legacy install leaves the sink nil")
 }

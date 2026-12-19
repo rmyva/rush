@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -37,7 +38,6 @@ type batchRunnerAdapter struct {
 	runner      *jobbatch.Runner
 	credentials *batchCredentialEscrow
 	state       batchadapter.RunnerState
-
 	// Compatibility views for SubmitCLIRef's paired update. The state owns
 	// both maps and their lock; these are not separate storage.
 	mu      *sync.Mutex
@@ -63,9 +63,7 @@ func (a *batchRunnerAdapter) DeliverParkEvent(ctx context.Context, e jobbatch.Ev
 	}
 	return a.runner.DeliverParkEvent(ctx, e)
 }
-
 func (a *batchRunnerAdapter) OutputCache() *batchOutputCache { return a.outputCache }
-
 func (a *batchRunnerAdapter) engineAdapter() *batchadapter.Runner {
 	return &batchadapter.Runner{
 		Engine:             func() *jobbatch.Runner { return a.runner },
@@ -165,6 +163,13 @@ func newBatchExecutorFamilies(agentDeps batchAgentDeps) map[string]batchLeafFami
 	}
 }
 
+type BatchParkResumeWiring struct {
+	Enable        bool
+	Endpoint      childagent.ResumeEndpoint
+	RouteRevision int64
+	Registry      *childagent.ResumeRegistry
+}
+
 // BatchInstallDeps carries everything one flagged install needs. All fields
 // are required except Executor, Limits, CommitTimeout, ControlTimeout and
 // RecordRetention (zero selects the engine defaults). Construction makes no
@@ -225,6 +230,8 @@ type BatchInstallDeps struct {
 	FinalizationAuthorityFor func(string) *coresession.AgentFinalizationAuthority
 	Sessions                 coresession.Service
 	DiskBindings             *DiskProviderRegistry
+	// ParkResume, when Enable, attaches the PORT-A park-resume profile (validated before Build; zero = OFF).
+	ParkResume BatchParkResumeWiring
 }
 
 // pwCompletionWakeHook wraps a durable batch commit hook with the ordinary
@@ -262,9 +269,8 @@ func pwCompletionWakeHook(next func(context.Context, jobbatch.Transition) error,
 
 // BatchInstall is one fully adapted, still-dormant installation.
 type BatchInstall struct {
-	mu        sync.Mutex
-	runnerCfg jobbatch.RunnerConfig
-
+	mu           sync.Mutex
+	runnerCfg    jobbatch.RunnerConfig
 	Runner       *jobbatch.Runner
 	CommitHook   func(context.Context, jobbatch.Transition) error
 	Runtime      *batchRuntime
@@ -280,14 +286,25 @@ type BatchInstall struct {
 	// RootLeases is the per-root capability identity store the model control
 	// shares with the runtime; exported so app wiring can pass it through
 	// (NewBatchModelControl) without a runtime accessor.
-	RootLeases  *BatchRootLeaseStore
-	OutputCache *batchOutputCache
-	cliAccepted map[string]int64
-
+	RootLeases         *BatchRootLeaseStore
+	OutputCache        *batchOutputCache
+	parkResumePort     childagent.ParkPort
+	parkResumeConsume  func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error)
+	parkResumeRegistry *childagent.ResumeRegistry
+	parkResumeRevision int64
+	cliAccepted        map[string]int64
 	// cli is the CLI component (runtime/batch/batchcli) installed over this
-	// install's ports; the exported CLI methods below are thin wrappers that
-	// preserve the *BatchInstall surface.
+	// install's ports; the exported CLI methods below are thin wrappers
+	// preserving the *BatchInstall surface.
 	cli *batchcli.Service
+}
+
+// ParkResumePort exposes the attached composition's ONE late Runner park port for observability (nil when OFF).
+func (i *BatchInstall) ParkResumePort() childagent.ParkPort {
+	if i == nil {
+		return nil
+	}
+	return i.parkResumePort
 }
 
 // BindFinalizationResultGate installs the terminal gate that withholds batch
@@ -440,11 +457,22 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 			return batchValidateReceiver(ctx, env, l, p)
 		}
 	}
+	var parkResumePort childagent.ParkPort // PORT-A: the attached composition handles (test-observable).
+	var parkResumeConsume func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error)
+	if deps.ParkResume.Enable { // PORT-A: attach the shared composition, fail closed when incomplete
+		if deps.ParkResume.Registry == nil || !deps.ParkResume.Endpoint.Authenticated || deps.ParkResume.RouteRevision <= 1 {
+			return nil, errors.New("batch install: park-resume composition incomplete")
+		}
+		parkResumePort = runnerAdapter // ONE late Runner park port (the adapter's runner binds at BuildRunner).
+		parkResumeConsume = func(ctx context.Context, owner, child string, ref resume.QuestionRef, rev int64, params message.CreateMessageParams) (message.Message, bool, error) {
+			return deps.Store.BatchConsumeChildAnswer(ctx, deps.Messages, owner, child, ref, rev, params)
+		}
+		deps.AgentDeps.Park, deps.AgentDeps.ParkRegistry, deps.AgentDeps.ConsumeChildAnswer = parkResumePort, deps.ParkResume.Registry, parkResumeConsume // PORT-A: one tuple, mutant-visible.
+		deps.AgentDeps.ParkResumeAttached, deps.AgentDeps.ParkRouteRevision = true, deps.ParkResume.RouteRevision
+	}
 	if deps.AgentDeps.Runs != nil {
 		deps.AgentDeps.QuestionPublisher = batchCoordinatorQuestionPublisher{store: deps.Store, wake: deps.QuestionWake}
-		// The store is the durable half of the question lifecycle: accepted
-		// answers and cancelled asks close the notices they advertised.
-		deps.AgentDeps.QuestionResolver = batchStoreQuestionResolver{store: deps.Store}
+		deps.AgentDeps.QuestionResolver = batchStoreQuestionResolver{store: deps.Store} // the durable half
 		deps.AgentDeps.Host = deps.Host
 		deps.AgentDeps.RunnerID = deps.RunnerID
 		deps.AgentDeps.Bind = batchStoreChildBind(deps.Store, deps.Host, deps.RunnerID)
@@ -472,13 +500,10 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		}
 	}
 	commitHook := session.NewBatchCommitHook(deps.Store, commitIdentity)
-	// Ordinary-completion wake bridge: after a SUCCESSFUL durable commit
-	// that selected completion notices, notify the owning session so the
-	// coordinator can run the reaction through its existing gates. The
-	// wrapper only ENQUEUES the touched root (nonblocking, bounded on the
-	// receiver side); it never runs a provider turn on the Runner commit
-	// stack and never adds a second delivery authority. Nil (flag-OFF
-	// installs, dormant tests) keeps the hook byte-identical.
+	// Ordinary-completion wake bridge: after a SUCCESSFUL durable commit that
+	// selected completion notices, notify the owning session (the wrapper only
+	// ENQUEUES the touched root — never a provider turn on the Runner commit
+	// stack, never a second delivery authority). Nil keeps the hook byte-identical.
 	if deps.CompletionWake != nil {
 		commitHook = pwCompletionWakeHook(commitHook, deps.CompletionWake)
 	}
@@ -502,12 +527,16 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		// R11F P1-5(d): the notice-pull drain adapter has NO production
 		// consumer yet — it is consumed by the web drain surface in
 		// R12/R15b; wired inertly until then. Do not invent a consumer.
-		NoticePull:   batchadapter.NewStoreNoticePull(deps.Store, deps.Messages, owner),
-		Sessions:     deps.Sessions,
-		DiskBindings: deps.DiskBindings,
-		RootLeases:   rootLeases,
-		OutputCache:  cache,
-		runnerCfg:    runnerCfg,
+		NoticePull:         batchadapter.NewStoreNoticePull(deps.Store, deps.Messages, owner),
+		Sessions:           deps.Sessions,
+		DiskBindings:       deps.DiskBindings,
+		RootLeases:         rootLeases,
+		OutputCache:        cache,
+		parkResumePort:     deps.AgentDeps.Park,
+		parkResumeConsume:  deps.AgentDeps.ConsumeChildAnswer, // record reads back the STAMPED deps (mutant-visible).
+		parkResumeRegistry: deps.AgentDeps.ParkRegistry,
+		parkResumeRevision: deps.AgentDeps.ParkRouteRevision,
+		runnerCfg:          runnerCfg,
 	}
 	if withRunner {
 		install.Runner = runnerAdapter.runner
@@ -557,8 +586,7 @@ func (i *BatchInstall) BuildRunner(ctx context.Context) (*jobbatch.Runner, error
 }
 
 // batchStoreChildBind adapts the store's durable child-link write onto the
-// agent family's bind seam; the install's host and runner identity close
-// over the returned closure.
+// family's bind seam.
 func batchStoreChildBind(store *session.BatchStore, host, runner string) func(context.Context, string, string, string, uint64, string) error {
 	return func(ctx context.Context, owner, root, node string, token uint64, child string) error {
 		return store.BatchBindChildSession(ctx, owner, host, runner, root, node, token, child)
@@ -615,9 +643,7 @@ type pscChildReactionFacts struct {
 func projectChildScope(st CLIScopeState) state.ChildScope {
 	return state.ChildScope{WorkOpen: st.WorkOpen, DrainOwed: st.Drain == DrainOwed, DrainPaced: st.Drain == DrainPaced}
 }
-
 func pscChildScopeOpen(st CLIScopeState) bool { return projectChildScope(st).Open() }
-
 func (f pscChildReactionFacts) ChildReactionScopeOpen(ctx context.Context, childSessionID string) (bool, bool) {
 	var facts state.ReactionFacts
 	if scope := f.scope; scope != nil {
@@ -700,10 +726,10 @@ func (e *batchAgentExecution) parkAskImpl(ctx context.Context, depth int, questi
 	return childagent.AskWithParkPublication(ctx, depth, question, e.scope.state, e.deps.QuestionPublisher, e.parkQuietImpl,
 		childagent.ParkPublication{
 			Request: childagent.QuestionSequenceRequest{
-				Owner: req.SessionID, RootID: string(e.rootID), NodeID: string(e.nodeID), Token: req.Token,
-				AttemptOrdinal: 1, ChildSessionID: req.ChildSessionID,
+				Owner: req.SessionID, RootID: string(e.rootID), NodeID: string(e.nodeID), Token: req.Token, AttemptOrdinal: 1, ChildSessionID: req.ChildSessionID,
 			},
 			AssistantMessage: tools.GetMessageFromContext(ctx),
+			RouteRevision:    e.deps.ParkRouteRevision, // PORT-A: 0 keeps the first-attempt value 1.
 		}, batchQuestionPersistenceTimeout)
 }
 
@@ -717,23 +743,19 @@ func (batchQuestionContextPort) AskFrom(ctx context.Context) (func(context.Conte
 	binding, ok := batchAgentQuestionBindingFrom(ctx)
 	return binding.Ask, ok
 }
-
 func (batchQuestionContextPort) Depth(ctx context.Context) int { return state.QuestionDepth(ctx) }
-
-func (batchQuestionContextPort) NoRouteError() error { return batchinst.ErrBatchQuestionNoRoute }
+func (batchQuestionContextPort) NoRouteError() error           { return batchinst.ErrBatchQuestionNoRoute }
 
 // NOTE: the root admission helpers (batchAdmissionPolicy, batchAdmissionTool,
 // batchAdmissionProfile, ValidateSubmit, ValidateAdd, validateBatch,
 // validateBatchOwnerPayloads) were relocated verbatim to batch_exec_agent.go
 // (2026-12-01 line-count correction); they remain package-private with
 // identical bodies.
-
 // ---------------------------------------------------------------------------
 // CLI surface wrappers + ports (moved from batch_cli_runtime.go). The bodies
 // live in runtime/batch/batchcli; these adapters close over the root-private
 // runtime state and the exported *BatchInstall methods delegate verbatim.
 // ---------------------------------------------------------------------------
-
 // RecordOwner pairs a CLI-submitted root with its owning session in the
 // adapter's compatibility views (same lock as SubmitCLIRef historically).
 func (a *batchRunnerAdapter) RecordOwner(root jobbatch.ID, owner string, batch *jobbatch.Batch) {
@@ -781,17 +803,14 @@ func (batchCLIAdmission) RolePayloads(spec jobbatch.Spec) error {
 type batchCLIEnv struct{ install *BatchInstall }
 
 func (e batchCLIEnv) Ready() bool { return e.install != nil && e.install.Runtime != nil }
-
 func (e batchCLIEnv) Runner() *jobbatch.Runner {
 	if e.install == nil {
 		return nil
 	}
 	return e.install.Runner
 }
-
 func (e batchCLIEnv) Host() string     { return e.install.Runtime.cfg.Host }
 func (e batchCLIEnv) RunnerID() string { return e.install.Runtime.cfg.RunnerID }
-
 func (e batchCLIEnv) CachedOutput(node jobbatch.ID, cursor uint64) (jobbatch.OutputChunk, bool) {
 	cached, _, _, _, ok := e.install.OutputCache.ReadWithMetadata(node, cursor)
 	return cached, ok

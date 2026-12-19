@@ -121,6 +121,13 @@ type Deps[Request any] struct {
 	// current policy before C. Nil refuses durable continuation rather than
 	// falling back to invocation defaults.
 	ValidateResumeAuthority func(context.Context, Request, *childagent.ResumeEntry) error
+	// PORT-A (task #480): the attached park-resume profile flag and its real
+	// route revision. Dormant defaults (false / 0) keep every path
+	// byte-identical; when attached, depth-1 asks stamp ParkRouteRevision
+	// (never the constant 1). The endpoint is a composition gate only in
+	// this increment — checked at install time, not forwarded here.
+	ParkResumeAttached bool
+	ParkRouteRevision  int64
 }
 
 // ConsumeResumedAnswer performs the exact-frame C transaction for one
