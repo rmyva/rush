@@ -778,6 +778,7 @@ func WiredRoutes(a *appPkg.App) []APIRoute {
 	routes := retainAPIBatchService(a).apiBatchRoutes()
 	if a.BatchExactQuestions() {
 		routes = append(routes, listBatchQuestionsRoute(a))
+		routes = append(routes, answerBatchQuestionExactRoute(a))
 	}
 	return routes
 }

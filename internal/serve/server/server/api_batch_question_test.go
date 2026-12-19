@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/client/apiclient"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
@@ -165,6 +167,18 @@ func gatedIdleProvider(release <-chan struct{}) http.HandlerFunc {
 // in the child session carrying the ask tool call. It returns the leaf row.
 func (f *batchFixture) seedExactQuestion(t *testing.T, owner, root string) db.BatchNode {
 	t.Helper()
+	return f.seedExactQuestionRouted(t, owner, root, "session", owner, false)
+}
+
+// seedExactQuestionRouted is seedExactQuestion with an explicit initial
+// route principal and a keepMarker switch. The HTTP-Q-B read-only-hop case
+// seeds a question routed to a principal that is NOT the owner session, so
+// the owner is never the current assignee. keepMarker retains the disarmed
+// (wake=0) question marker so the served exact answer can derive its depth
+// from the persisted marker like the offline command, and writes the
+// park_published image the answer's live fence reads.
+func (f *batchFixture) seedExactQuestionRouted(t *testing.T, owner, root, principalKind, principalID string, keepMarker bool) db.BatchNode {
+	t.Helper()
 	ctx := t.Context()
 	fac, err := f.app.BatchCLIStore()
 	require.NoError(t, err)
@@ -216,8 +230,11 @@ func (f *batchFixture) seedExactQuestion(t *testing.T, owner, root string) db.Ba
 		RootID: root, NodeID: leaf.NodeID, OwnerSessionID: owner, Token: leaf.Token, AttemptOrdinal: 1,
 		ChildSessionID: child, AssistantMessageID: "assistant-" + callID, ToolCallID: callID,
 		CallPosition: 0, QuestionText: "Which port?", Options: []string{"8080", "9090"},
-		RouteRevision: 1, RoutePrincipalKind: "session", RoutePrincipalID: owner,
-		RouteReason: "httpqa exact questions", CreatedAt: 1,
+		RouteRevision: 1, RoutePrincipalKind: principalKind, RoutePrincipalID: principalID,
+		// A current CreatedAt keeps the default 24h question TTL live; a
+		// stale timestamp would expire the seeded question before any
+		// answer is accepted.
+		RouteReason: "httpqa exact questions", CreatedAt: time.Now().Unix(),
 	}
 	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\n", leaf.NodeID, leaf.Token, child)
 	require.NoError(t, fac.Store.BatchPublishQuestion(ctx, owner, leaf.NodeID, leaf.Token, marker,
@@ -227,6 +244,19 @@ func (f *batchFixture) seedExactQuestion(t *testing.T, owner, root string) db.Ba
 	// live wake would start an unowned agent turn for the parked child's
 	// owner; disarm and drop it, the engine-managed question flow never
 	// existed here.
+	if keepMarker {
+		// The marker stays ARMED (wake=1): the exact answer's fresh accept
+		// disarms exactly one armed header match. The engine's park lane
+		// writes the park_published delta at publish; the seeded question
+		// has no engine park record, so write the image the served answer's
+		// live fence reads.
+		_, err = conn.ExecContext(ctx,
+			`INSERT INTO batch_park_images (root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase, question_token, charged, quiesced, projection_sequence, created_at)
+VALUES (?, ?, ?, ?, 1, 'park_published', 'waiting_for_answer', ?, 1, 0, 1, 1)`,
+			root, leaf.NodeID, owner, leaf.Token, leaf.Token)
+		require.NoError(t, err)
+		return leaf
+	}
 	_, err = conn.ExecContext(ctx,
 		`UPDATE session_notices SET wake=0 WHERE owner=? AND kind='child_question'`, owner)
 	require.NoError(t, err)
@@ -263,6 +293,11 @@ func TestAPIBatchExactQuestionsDormantByDefault(t *testing.T) {
 	token := f.token(t, "q-off", []string{"read", "run"}, "ask", config.APITokenBinding{})
 	accepted := f.do(t, token, http.MethodPost, "/tasks", map[string]any{"prompt": "p"}).accepted(t)
 	require.Equal(t, http.StatusNotFound, f.do(t, token, http.MethodGet, "/batches/"+accepted.RootID+"/questions", nil).Status)
+	// The exact answer route is dormant too: with the option off it does not
+	// exist even for the owning token.
+	require.Equal(t, http.StatusNotFound, f.do(t, token, http.MethodPost,
+		"/batches/"+accepted.RootID+"/nodes/any/answer-exact",
+		map[string]any{"token": "1", "sequence": "1", "route_revision": "1", "text": "x"}).Status)
 
 	defaultDoc := f.openAPIDocument(t, "q-openapi-a")
 	// The MCP application owner is process-wide: release this App before the
@@ -277,9 +312,11 @@ func TestAPIBatchExactQuestionsDormantByDefault(t *testing.T) {
 	require.True(t, ok, "the OpenAPI document has a paths object")
 	require.NotEmpty(t, paths)
 	require.NotContains(t, paths, "/batches/{root}/questions")
+	require.NotContains(t, paths, "/batches/{root}/nodes/{node}/answer-exact")
 	encoded, err := json.Marshal(defaultDoc)
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "listBatchQuestions")
+	require.NotContains(t, string(encoded), "answerBatchQuestionExact")
 }
 
 // TestAPIBatchExactQuestionsRoute drives the opt-in exact-questions route on
@@ -397,4 +434,176 @@ func TestAPIBatchExactQuestionsRoute(t *testing.T) {
 	close(release)
 	f.waitBatchDone(t, owner, accepted.RootID)
 	f.waitBatchDone(t, readOnly, roRoot)
+}
+
+// exactAnswerReceipt is the wire receipt of the answer-exact route.
+type exactAnswerReceipt struct {
+	Accepted         bool  `json:"accepted"`
+	Delivered        bool  `json:"delivered"`
+	Replayed         bool  `json:"replayed"`
+	AcceptedAt       int64 `json:"accepted_at"`
+	AcceptedRevision int64 `json:"accepted_revision"`
+}
+
+func decodeExactReceipt(t *testing.T, resp batchResponse, status int) exactAnswerReceipt {
+	t.Helper()
+	require.Equal(t, status, resp.Status, string(resp.Body))
+	var receipt exactAnswerReceipt
+	require.NoError(t, json.Unmarshal(resp.Body, &receipt))
+	return receipt
+}
+
+// TestAPIBatchAnswerExactRoute drives the opt-in answer-exact route on the
+// production listener with a real served task parked behind the provider
+// gate and a real seeded question, plus the App-level typed refusals against
+// the same real store.
+func TestAPIBatchAnswerExactRoute(t *testing.T) {
+	// Not parallel for the same t.Setenv reason as the dormant-by-default test.
+	release := make(chan struct{})
+	f := newBatchFixtureWith(t, gatedIdleProvider(release), nil, appPkg.WithBatchExactQuestions())
+	owner := f.token(t, "a-owner", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	stranger := f.token(t, "a-stranger", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	batchOnly := f.token(t, "a-batchonly", []string{"read", "run"}, "ask",
+		config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{}})
+	accepted := f.do(t, owner, http.MethodPost, "/tasks", map[string]any{"prompt": "work behind the gate"}).accepted(t)
+	acceptedB := f.do(t, owner, http.MethodPost, "/tasks", map[string]any{"prompt": "second gate"}).accepted(t)
+	ownerSession := serviceSessionID(token2ID(t, f, owner))
+	leaf := f.seedExactQuestionRouted(t, ownerSession, accepted.RootID, "session", ownerSession, true)
+	// Root B's question is routed to a token principal, so the owner session
+	// is never the current assignee: the read-only-hop refusal.
+	leafB := f.seedExactQuestionRouted(t, ownerSession, acceptedB.RootID, "token", "tok-httpqb", true)
+	path := "/batches/" + accepted.RootID + "/nodes/" + leaf.NodeID + "/answer-exact"
+	identity := func(token int64, revision string, text string) map[string]any {
+		return map[string]any{"token": strconv.FormatInt(token, 10), "sequence": "1", "route_revision": revision, "text": text}
+	}
+
+	// The OpenAPI document is the static default declaration table: the
+	// dormant route never changes it, even with the option on.
+	onDoc := f.openAPIDocument(t, "a-openapi")
+	onEncoded, err := json.Marshal(onDoc)
+	require.NoError(t, err)
+	require.NotContains(t, string(onEncoded), "answerBatchQuestionExact")
+	require.NotContains(t, string(onEncoded), "answer-exact")
+
+	// Text without the exact identity is 428; wrong scope is 403 at the
+	// middleware; foreign/unknown is 404; a stale revision is 409; a body
+	// carrying a request-chosen owner field is a 400, never an answer.
+	require.Equal(t, http.StatusPreconditionRequired, f.do(t, owner, http.MethodPost, path, map[string]any{"text": "8080"}).Status)
+	require.Equal(t, http.StatusForbidden, f.do(t, batchOnly, http.MethodPost, path, identity(leaf.Token, "1", "8080")).Status)
+	require.Equal(t, http.StatusNotFound, f.do(t, owner, http.MethodPost, "/batches/"+accepted.RootID+"/nodes/missing/answer-exact", identity(leaf.Token, "1", "8080")).Status)
+	require.Equal(t, http.StatusNotFound, f.do(t, stranger, http.MethodPost, path, identity(leaf.Token, "1", "8080")).Status)
+	require.Equal(t, http.StatusConflict, f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "999", "8080")).Status, string(f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "999", "8080")).Body))
+	require.Equal(t, http.StatusBadRequest, f.do(t, owner, http.MethodPost, path, map[string]any{
+		"token": "1", "sequence": "1", "route_revision": "1", "text": "8080", "owner": ownerSession,
+	}).Status)
+	// A body over the existing cap is 413, never parsed.
+	require.Equal(t, http.StatusRequestEntityTooLarge,
+		f.do(t, owner, http.MethodPost, path, `{"token":"1","sequence":"1","route_revision":"1","text":"`+strings.Repeat("x", 604200)+`"}`).Status)
+
+	// First accept: 202, delivered is NEVER claimed, phase becomes answered.
+	first := decodeExactReceipt(t, f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "1", "8080")), http.StatusAccepted)
+	require.True(t, first.Accepted)
+	require.False(t, first.Delivered, "the route never claims delivery")
+	require.False(t, first.Replayed)
+	require.Greater(t, first.AcceptedAt, int64(0))
+	require.Greater(t, first.AcceptedRevision, int64(0))
+	questions, err := f.apiClient(t, owner).ListBatchQuestions(clientContext(t), accepted.RootID)
+	require.NoError(t, err)
+	require.Len(t, questions.Questions, 1)
+	require.Equal(t, "answered", questions.Questions[0].Phase, "the phase became answered")
+
+	// The App-level receipt replays identically.
+	receipt, err := f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, accepted.RootID, leaf.NodeID, leaf.Token, 1, 1, "8080")
+	require.NoError(t, err)
+	require.True(t, receipt.Replayed)
+	require.Equal(t, first.AcceptedAt, receipt.AcceptedAt)
+	require.Equal(t, first.AcceptedRevision, receipt.AcceptedRevision)
+	// Different bytes for the same reference are a typed conflict.
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, accepted.RootID, leaf.NodeID, leaf.Token, 1, 1, "9090")
+	require.ErrorIs(t, err, resume.ErrConflict, "different bytes must be a typed conflict")
+	// ... and over HTTP the same refusal is a 409, not a store fault.
+	require.Equal(t, http.StatusConflict, f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "1", "9090")).Status,
+		"different bytes for the same reference over HTTP are a 409")
+
+	// Identical retry over HTTP: 200 replayed.
+	replay := decodeExactReceipt(t, f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "1", "8080")), http.StatusOK)
+	require.True(t, replay.Replayed)
+	require.False(t, replay.Delivered)
+	// The production client simulating a dropped first response replays too.
+	clientReceipt, err := f.apiClient(t, owner).AnswerBatchQuestionExact(clientContext(t),
+		accepted.RootID, leaf.NodeID, apiclient.BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080")
+	require.NoError(t, err)
+	require.True(t, clientReceipt.Replayed)
+	require.False(t, clientReceipt.Delivered)
+	require.Equal(t, first.AcceptedRevision, clientReceipt.AcceptedRevision)
+
+	// The read-only hop: root B's question is routed away from the owner
+	// session, so the served answer is 403 and the App refuses typed.
+	pathB := "/batches/" + acceptedB.RootID + "/nodes/" + leafB.NodeID + "/answer-exact"
+	require.Equal(t, http.StatusForbidden, f.do(t, owner, http.MethodPost, pathB, identity(leafB.Token, "1", "8080")).Status)
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, acceptedB.RootID, leafB.NodeID, leafB.Token, 1, 1, "8080")
+	require.ErrorIs(t, err, resume.ErrNotOriginalActor, "a reached non-assignee principal is refused typed")
+
+	// A second sequence of the same node is a typed stale question.
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, accepted.RootID, leaf.NodeID, leaf.Token, 2, 1, "8080")
+	require.ErrorIs(t, err, sessionbatch.ErrBatchChildAnswerStaleQuestion)
+	// Malformed identity is a typed validation refusal.
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, accepted.RootID, leaf.NodeID, 0, 1, 1, "8080")
+	require.ErrorIs(t, err, resume.ErrValidation)
+	// Unknown and foreign roots are the same typed unknown, never a receipt.
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, "no-such-root", "no-such-root", 1, 1, 1, "8080")
+	require.ErrorIs(t, err, resume.ErrUnknownQuestion)
+	strangerSession := serviceSessionID(token2ID(t, f, stranger))
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), strangerSession, accepted.RootID, leaf.NodeID, leaf.Token, 1, 1, "8080")
+	require.ErrorIs(t, err, resume.ErrUnknownQuestion, "a foreign owner learns nothing")
+
+	// Not live: drop the accepted answer row on a second connection so the
+	// question is answered but no answer exists; a fresh accept is 409 and
+	// the App refusal is typed ErrNotWaiting.
+	ctx := t.Context()
+	conn, err := db.Connect(ctx, f.workspace)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	_, err = conn.ExecContext(ctx,
+		`DELETE FROM batch_answers WHERE root_id=? AND node_id=? AND logical_token=? AND question_seq=?`,
+		accepted.RootID, leaf.NodeID, leaf.Token, 1)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusConflict, f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "1", "8080")).Status)
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, accepted.RootID, leaf.NodeID, leaf.Token, 1, 1, "8080")
+	require.ErrorIs(t, err, resume.ErrNotWaiting, "an answered question is not live")
+
+	// Corrupt the persisted marker on the same second connection: the answer
+	// is a 503, never a 200 or 202.
+	_, err = conn.ExecContext(ctx,
+		`UPDATE session_notices SET text='{broken' WHERE owner=? AND kind='child_question' AND root_ref IS NULL`,
+		ownerSession)
+	if err != nil {
+		_, err = conn.ExecContext(ctx,
+			`UPDATE session_notices SET text='{broken' WHERE owner=? AND kind='child_question'`, ownerSession)
+	}
+	require.NoError(t, err)
+	resp := f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "1", "8080"))
+	require.Equal(t, http.StatusServiceUnavailable, resp.Status, "a store fault is a 503, never a receipt: %s", string(resp.Body))
+	_, err = f.app.BatchOwnerAnswerExact(t.Context(), ownerSession, accepted.RootID, leaf.NodeID, leaf.Token, 1, 1, "8080")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, resume.ErrConflict)
+
+	// Remove the seeded questions again while both children are still parked;
+	// the seeded rows have no engine park record, so the runner's completion
+	// commit must never observe them.
+	_, err = conn.ExecContext(ctx,
+		`DELETE FROM batch_questions WHERE root_id IN (?, ?)`, accepted.RootID, acceptedB.RootID)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx,
+		`DELETE FROM batch_question_routes WHERE root_id IN (?, ?)`, accepted.RootID, acceptedB.RootID)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx,
+		`DELETE FROM session_notices WHERE owner=? AND kind='child_question'`, ownerSession)
+	require.NoError(t, err)
+
+	// Open the release gate and let both children finish while the App is
+	// still fully alive.
+	close(release)
+	f.waitBatchDone(t, owner, accepted.RootID)
+	f.waitBatchDone(t, owner, acceptedB.RootID)
 }

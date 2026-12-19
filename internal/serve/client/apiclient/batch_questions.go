@@ -2,6 +2,7 @@ package apiclient
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 )
 
@@ -38,4 +39,42 @@ func (c *Client) ListBatchQuestions(ctx context.Context, root string) (*BatchQue
 		return nil, err
 	}
 	return &out, nil
+}
+
+// BatchAnswerExactRef is the exact question identity an answer names. All
+// three members are canonical decimal strings as the questions list reports
+// them.
+type BatchAnswerExactRef struct {
+	Token         string
+	Sequence      string
+	RouteRevision string
+}
+
+// BatchAnswerReceipt is the exact answer receipt. The route never claims
+// delivery: Delivered is always false, a first accept is served as a 202 and
+// an identical authorized retry as a 200 with Replayed true.
+type BatchAnswerReceipt struct {
+	Accepted         bool  `json:"accepted"`
+	Delivered        bool  `json:"delivered"`
+	Replayed         bool  `json:"replayed"`
+	AcceptedAt       int64 `json:"accepted_at"`
+	AcceptedRevision int64 `json:"accepted_revision"`
+}
+
+// AnswerBatchQuestionExact answers one exact question of a node of the
+// token's own root. The legacy held-answer client keeps its own name in
+// api.go. A foreign or unknown root (404) and a conflicting answer (409) are
+// ordinary APIErrors: IsNotFound / IsConflict work and no table changes.
+func (c *Client) AnswerBatchQuestionExact(ctx context.Context, root, node string, ref BatchAnswerExactRef, text string) (*BatchAnswerReceipt, error) {
+	var receipt BatchAnswerReceipt
+	body := struct {
+		Token         string `json:"token"`
+		Sequence      string `json:"sequence"`
+		RouteRevision string `json:"route_revision"`
+		Text          string `json:"text"`
+	}{ref.Token, ref.Sequence, ref.RouteRevision, text}
+	if err := c.mutateJSON(ctx, http.MethodPost, "/batches/"+url.PathEscape(root)+"/nodes/"+url.PathEscape(node)+"/answer-exact", body, "", &receipt); err != nil {
+		return nil, err
+	}
+	return &receipt, nil
 }

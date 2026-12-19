@@ -6,11 +6,16 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/user"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -212,4 +217,136 @@ func effectiveLocalDeadline(expiresAt, hardDeadline int64, hardValid bool) int64
 		deadline = hardDeadline
 	}
 	return deadline
+}
+
+// BatchOwnerAnswerReceipt is the exact-answer receipt as served: the store's
+// own accepted_at, accepted_revision and replay classification. It never
+// claims delivery.
+type BatchOwnerAnswerReceipt struct {
+	AcceptedAt       int64
+	AcceptedRevision int64
+	Replayed         bool
+}
+
+// BatchOwnerAnswerExact is the ONE owner-scoped exact answer behind the App:
+// the owner session, the question reference and the bytes all arrive as
+// parameters, never from request bodies. It resolves the child session and
+// the marker depth from the persisted state exactly like the offline answer
+// command, then runs the store's exact writer (BatchAcceptChildAnswerExact).
+// Typed refusals surface the resume and sessionbatch sentinels; any other
+// error is a store fault, never a receipt.
+func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
+	if conn == nil || owner == "" {
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: %w", resume.ErrValidation)
+	}
+	ref := resume.QuestionRef{RootID: rootID, NodeID: nodeID, Token: token, Sequence: sequence}
+	if err := resume.ValidateRef(ref); err != nil {
+		return BatchOwnerAnswerReceipt{}, err
+	}
+	if err := resume.ValidateAnswerText(text); err != nil {
+		return BatchOwnerAnswerReceipt{}, err
+	}
+	// The owner must own the root: unknown and foreign are the same refusal
+	// without disclosure.
+	var rootOwner string
+	err := conn.QueryRowContext(ctx,
+		`SELECT owner_session_id FROM batch_nodes WHERE node_id = ? AND root_id = ?`, rootID, rootID).Scan(&rootOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: unknown batch root: %w", resume.ErrUnknownQuestion)
+	}
+	if err != nil {
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: root lookup: %w", err)
+	}
+	if rootOwner != owner {
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: unknown batch root: %w", resume.ErrUnknownQuestion)
+	}
+	question, err := db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		// Same typed stale-vs-unknown split the store applies: another
+		// sequence or token of this node's question is stale, anything else
+		// is unknown.
+		var one int
+		serr := conn.QueryRowContext(ctx,
+			`SELECT 1 FROM batch_questions WHERE root_id=? AND node_id=? LIMIT 1`, ref.RootID, ref.NodeID).Scan(&one)
+		if serr == nil {
+			return BatchOwnerAnswerReceipt{}, sessionbatch.ErrBatchChildAnswerStaleQuestion
+		}
+		if !errors.Is(serr, sql.ErrNoRows) {
+			return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: stale question lookup: %w", serr)
+		}
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: no question for ref: %w", resume.ErrUnknownQuestion)
+	}
+	if err != nil {
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: question lookup: %w", err)
+	}
+	depth, err := batchOwnerMarkerDepth(ctx, conn, owner, ref, question.ChildSessionID)
+	if err != nil {
+		return BatchOwnerAnswerReceipt{}, err
+	}
+	receipt, err := sessionbatch.NewBatchStore(conn).BatchAcceptChildAnswerExact(ctx, owner, sessionbatch.BatchAcceptAnswerInput{
+		Ref: ref, ChildSessionID: question.ChildSessionID, ActorSessionID: owner, ActorKind: "session",
+		Text: text, RouteRevision: routeRevision, Depth: depth, AcceptedAt: time.Now().Unix(),
+	})
+	if err != nil {
+		return BatchOwnerAnswerReceipt{}, err
+	}
+	return BatchOwnerAnswerReceipt{
+		AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision, Replayed: receipt.Replayed,
+	}, nil
+}
+
+// batchOwnerMarkerDepth derives the marker depth from the PERSISTED canonical
+// question marker in session_notices (never a flag, never a guess). No
+// persisted marker, an unparseable depth, or inconsistent depths across rows
+// are a typed refusal.
+func batchOwnerMarkerDepth(ctx context.Context, conn *sql.DB, owner string, ref resume.QuestionRef, child string) (int64, error) {
+	unavailable := func(err error) (int64, error) {
+		return 0, fmt.Errorf("appbatch: exact answer: marker depth: %w", err)
+	}
+	prefix := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d ", ref.NodeID, ref.Token, ref.Sequence)
+	rows, err := conn.QueryContext(ctx,
+		`SELECT text FROM session_notices WHERE kind = ? AND owner = ? AND substr(text, 1, ?) = ?`,
+		sessionnotice.NoticeKindChildQuestion, owner, len(prefix), prefix)
+	if err != nil {
+		return unavailable(err)
+	}
+	defer rows.Close()
+	depth := int64(0)
+	matches := 0
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return unavailable(err)
+		}
+		header, _, _ := strings.Cut(text, "]\n")
+		var rowDepth int64
+		var rowChild string
+		sawDepth := false
+		for _, field := range strings.Fields(strings.TrimPrefix(header, "[batch-question ")) {
+			if value, ok := strings.CutPrefix(field, "depth="); ok {
+				sawDepth = true
+				rowDepth, _ = resume.ParsePositiveDecimal(value)
+			}
+			if value, ok := strings.CutPrefix(field, "child="); ok {
+				rowChild = value
+			}
+		}
+		if !sawDepth || rowDepth <= 0 || rowChild != child {
+			return unavailable(errors.New("question marker depth not derivable from persisted state"))
+		}
+		if matches > 0 && rowDepth != depth {
+			return unavailable(errors.New("question marker depth not derivable from persisted state"))
+		}
+		depth = rowDepth
+		matches++
+	}
+	if err := rows.Err(); err != nil {
+		return unavailable(err)
+	}
+	if matches == 0 {
+		return unavailable(errors.New("no persisted question marker"))
+	}
+	return depth, nil
 }

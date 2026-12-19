@@ -78,11 +78,11 @@ func TestWiredRoutesExactQuestionsFlag(t *testing.T) {
 		routes := WiredRoutes(wiredQuestionApp(t, false))
 		assertDefaultBatchRoutes(t, routes, api.BatchRouteDeclarations())
 	})
-	t.Run("on appends exactly listBatchQuestions", func(t *testing.T) {
+	t.Run("on appends exactly listBatchQuestions and answerBatchQuestionExact", func(t *testing.T) {
 		t.Parallel()
 		routes := WiredRoutes(wiredQuestionApp(t, true))
 		want := api.BatchRouteDeclarations()
-		require.Len(t, routes, len(want)+1)
+		require.Len(t, routes, len(want)+2)
 		assertDefaultBatchRoutes(t, routes[:len(want)], want)
 		extra := routes[len(want)]
 		require.Equal(t, "listBatchQuestions", extra.OperationID)
@@ -90,6 +90,12 @@ func TestWiredRoutesExactQuestionsFlag(t *testing.T) {
 		require.Equal(t, http.MethodGet, extra.Method)
 		require.Equal(t, "/batches/{root}/questions", extra.Pattern)
 		require.NotNil(t, extra.Handler)
+		answer := routes[len(want)+1]
+		require.Equal(t, "answerBatchQuestionExact", answer.OperationID)
+		require.Equal(t, "run", answer.Scope)
+		require.Equal(t, http.MethodPost, answer.Method)
+		require.Equal(t, "/batches/{root}/nodes/{node}/answer-exact", answer.Pattern)
+		require.NotNil(t, answer.Handler)
 	})
 }
 

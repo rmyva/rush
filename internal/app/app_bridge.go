@@ -380,6 +380,20 @@ func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]
 	return appbatch.ReadOwnerRootQuestions(ctx, conn, owner, root, appbatch.BatchQuestionListCap)
 }
 
+// BatchOwnerAnswerExact accepts one exact served answer for a root the owner
+// session owns (appbatch.BatchOwnerAnswerExact). The owner is a parameter,
+// never read from a request body, and the actor is the owner session itself;
+// the answer never claims delivery. Typed refusals surface the resume and
+// sessionbatch sentinels (unknown or foreign root, stale revision, different
+// bytes, not live, read-only hop); any other error is a store fault and is
+// never a receipt.
+func (app *App) BatchOwnerAnswerExact(ctx context.Context, owner, root, node string, token, sequence, routeRevision int64, text string) (appbatch.BatchOwnerAnswerReceipt, error) {
+	if app == nil || app.DB == nil {
+		return appbatch.BatchOwnerAnswerReceipt{}, errors.New("appbatch: exact answer: no database handle")
+	}
+	return appbatch.BatchOwnerAnswerExact(ctx, app.DB(), owner, root, node, token, sequence, routeRevision, text)
+}
+
 func (app *App) findOrphanPartial(ctx context.Context, sessionID string) *RecoveredPartial {
 	return findOrphanPartial(app.runEnv(), ctx, sessionID)
 }

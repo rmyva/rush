@@ -552,3 +552,58 @@ func TestListBatchQuestionsMethodDecodeAndNotFound(t *testing.T) {
 
 // goldenQuestionsItem is the exact wire JSON of one question item.
 const goldenQuestionsItem = `{"root_id":"root-fixed","node_id":"node-fixed","token":"7","sequence":"1","route_revision":"3","kind":"question","question_text":"Which port?","options":["8080"],"deadline":42,"phase":"waiting_for_answer","actionable":true,"read_only":false}`
+
+// TestAnswerBatchQuestionExactMethodDecodeAndErrors drives the production
+// client's exact-answer method against literal wire bytes: a first accept,
+// a replayed retry, a conflicting answer (409) and a foreign root (404) are
+// ordinary typed outcomes, never swallowed.
+func TestAnswerBatchQuestionExactMethodDecodeAndErrors(t *testing.T) {
+	accepted, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The request body is asserted byte-for-byte here.
+		assertAPIRequest(t, r, "POST", "/batches/root-fixed/nodes/node-fixed/answer-exact", "",
+			`{"token":"1","sequence":"1","route_revision":"1","text":"8080"}`)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"accepted":true,"delivered":false,"replayed":false,"accepted_at":42,"accepted_revision":7}`)
+	}))
+	receipt, err := accepted.AnswerBatchQuestionExact(apiMethodsContext(t), "root-fixed", "node-fixed",
+		BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080")
+	if err != nil {
+		t.Fatalf("AnswerBatchQuestionExact: %v", err)
+	}
+	if !receipt.Accepted || receipt.Delivered || receipt.Replayed || receipt.AcceptedAt != 42 || receipt.AcceptedRevision != 7 {
+		t.Fatalf("receipt=%+v", receipt)
+	}
+	// The request body was asserted byte-for-byte by assertAPIRequest above;
+	// nothing else is sent.
+
+	replayed, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"accepted":true,"delivered":false,"replayed":true,"accepted_at":42,"accepted_revision":7}`)
+	}))
+	receipt, err = replayed.AnswerBatchQuestionExact(apiMethodsContext(t), "root-fixed", "node-fixed",
+		BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080")
+	if err != nil || !receipt.Replayed || receipt.Delivered {
+		t.Fatalf("replay receipt=%+v err=%v", receipt, err)
+	}
+
+	conflict, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"title":"Conflict","detail":"conflicting bytes"}`)
+	}))
+	if _, err := conflict.AnswerBatchQuestionExact(apiMethodsContext(t), "root-fixed", "node-fixed",
+		BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "other"); err == nil || !IsConflict(err) || ExitCodeFor(err) != ExitCodeFailure {
+		t.Fatalf("conflict err=%v exit=%d", err, ExitCodeFor(err))
+	}
+
+	notFound, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"title":"Not Found","detail":"batch not found"}`)
+	}))
+	if _, err := notFound.AnswerBatchQuestionExact(apiMethodsContext(t), "other", "node-fixed",
+		BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080"); err == nil || !IsNotFound(err) || ExitCodeFor(err) != ExitCodeNotFound {
+		t.Fatalf("not-found err=%v exit=%d", err, ExitCodeFor(err))
+	}
+}
