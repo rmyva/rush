@@ -704,6 +704,11 @@ func (s *BatchStore) batchRecoverRoot(ctx context.Context, listed db.BatchNode) 
 	if err != nil {
 		return out, err
 	}
+	if portable, perr := resume.RecoverPortableRootTx(ctx, q, r.RootID, r.OwnerSessionID, r.HostID, time.Now().Unix()); perr != nil {
+		return out, perr
+	} else if portable { // stamped+parked: handoff claim written INSTEAD of interrupting; commit, no node write
+		return out, tx.Commit()
+	}
 	// ADOPT-D: elect's NOT EXISTS (active adoption, claim_host_id <> @host)
 	// already fenced a foreign claim as sql.ErrNoRows above; a same-host
 	// active claim passes and is RELEASED below, in this same transaction.
