@@ -189,27 +189,42 @@ func BuildImage(ctx context.Context, conn *sql.DB, owner, root string) (Image, e
 		return Image{}, &UnreadableError{Part: "begin", Err: err}
 	}
 	defer tx.Rollback()
+	img, _, err := buildImageTx(ctx, tx, owner, root)
+	if err != nil {
+		return Image{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Image{}, &UnreadableError{Part: "commit", Err: err}
+	}
+	return img, nil
+}
+
+// buildImageTx reads every image part on the caller's transaction and also
+// returns the root's park ledger rows (ascending projection sequence), the
+// park-image facts the Image alone does not expose. Any failed read is an
+// UnreadableError and never a partial image.
+func buildImageTx(ctx context.Context, tx *sql.Tx, owner, root string) (Image, []db.BatchParkImageRow, error) {
 	q := db.New(tx)
 	img := Image{Version: ImageVersion, Owner: owner, Root: root}
 	rootRow, err := q.GetBatchRoot(ctx, db.GetBatchRootParams{RootID: root, OwnerSessionID: owner})
 	if errors.Is(err, sql.ErrNoRows) {
-		return Image{}, &AbsentError{Owner: owner, Root: root}
+		return Image{}, nil, &AbsentError{Owner: owner, Root: root}
 	}
 	if err != nil {
-		return Image{}, &UnreadableError{Part: "root", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "root", Err: err}
 	}
 	img.Mode = rootRow.Mode.String
 	img.RootSequenceFloor = rootRow.RootSequence
 	if img.Profile, img.ProfileFound, err = resume.ReadRootProfileTx(ctx, q, root); err != nil {
-		return Image{}, &UnreadableError{Part: "profile", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "profile", Err: err}
 	}
 	nodes, err := q.ListBatchNodes(ctx, db.ListBatchNodesParams{RootID: root, OwnerSessionID: owner})
 	if err != nil {
-		return Image{}, &UnreadableError{Part: "nodes", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "nodes", Err: err}
 	}
 	logic, err := q.ReadBatchLogicImage(ctx, owner, root)
 	if err != nil {
-		return Image{}, &UnreadableError{Part: "logic", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "logic", Err: err}
 	}
 	for _, d := range logic.Definitions {
 		img.Requirements = append(img.Requirements, Requirement{
@@ -221,30 +236,31 @@ func BuildImage(ctx context.Context, conn *sql.DB, owner, root string) (Image, e
 		return img.Requirements[i].NodeID < img.Requirements[j].NodeID
 	})
 	if img.Grants, err = readGrants(ctx, tx, owner); err != nil {
-		return Image{}, &UnreadableError{Part: "grants", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "grants", Err: err}
 	}
 	if img.Nodes, err = assembleNodes(ctx, tx, owner, root, nodes); err != nil {
-		return Image{}, err
+		return Image{}, nil, err
 	}
 	if img.Joins, err = readJoins(ctx, tx, owner, root); err != nil {
-		return Image{}, &UnreadableError{Part: "joins", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "joins", Err: err}
 	}
 	if img.Controls, err = readControls(ctx, tx, owner, root); err != nil {
-		return Image{}, &UnreadableError{Part: "controls", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "controls", Err: err}
 	}
 	if img.Questions, err = readQuestions(ctx, tx, owner, root); err != nil {
-		return Image{}, &UnreadableError{Part: "questions", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "questions", Err: err}
 	}
 	if img.Attempts, err = readAttempts(ctx, tx, owner, root); err != nil {
-		return Image{}, &UnreadableError{Part: "attempts", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "attempts", Err: err}
 	}
 	if img.ParkCursors, err = readParkCursors(ctx, tx, root); err != nil {
-		return Image{}, &UnreadableError{Part: "park_cursors", Err: err}
+		return Image{}, nil, &UnreadableError{Part: "park_cursors", Err: err}
 	}
-	if err = tx.Commit(); err != nil {
-		return Image{}, &UnreadableError{Part: "commit", Err: err}
+	ledger, err := q.ReadBatchParkImages(ctx, owner, root)
+	if err != nil {
+		return Image{}, nil, &UnreadableError{Part: "park_ledger", Err: err}
 	}
-	return img, nil
+	return img, ledger, nil
 }
 
 func readGrants(ctx context.Context, tx *sql.Tx, owner string) ([]Grant, error) {

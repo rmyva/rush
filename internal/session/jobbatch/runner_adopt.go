@@ -47,6 +47,12 @@ var (
 	ErrAdoptState      = errors.New("jobbatch: adopt: invalid imported state")
 	ErrAdoptNonEmpty   = errors.New("jobbatch: adopt: runner not empty")
 	ErrAdoptInFlight   = errors.New("jobbatch: adopt: live task attempt in flight")
+	// PORT-C3 import refusals, distinct from the ones above.
+	ErrAdoptPresent = errors.New("jobbatch: adopt: root already present in this runner")
+	// ErrAdoptHandedOff refuses importing a root THIS Runner handed off
+	// itself: the detached tombstone stays, and a process never resumes a
+	// root it handed off (host identity is process-wide).
+	ErrAdoptHandedOff = errors.New("jobbatch: adopt: a process never resumes a root it handed off")
 )
 
 // AdoptedNode is one saved node of an adopted root, as a plain value.
@@ -100,39 +106,107 @@ type AdoptedRoot struct {
 	Nodes        []AdoptedNode
 }
 
-// importAdopted is the single dormant entry point: it validates the whole
-// image, then rebuilds the Engine on the owner loop. It never dispatches,
-// never starts work, and appends no feed record; on any refusal the Runner
-// is byte-for-byte what it was.
+// importAdopted is the dormant entry used by the existing import tests: it
+// validates the whole image, then rebuilds the Engine on the owner loop. It
+// never dispatches, never starts work, and appends no feed record; on any
+// refusal the Runner is byte-for-byte what it was.
 func (r *Runner) importAdopted(ctx context.Context, image AdoptedRoot) error {
 	return r.request(ctx, &runnerRequest{op: runnerRequestAdopt, adopt: &image}).err
 }
 
-// importAdoptedOnLoop runs the import on the owner loop (handleRequest).
-func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) error {
+// ImportAdopted is the exported PORT-C3 entry over the dormant import path.
+// It returns the Runner's OWN Batch handle of the imported root
+// (r.batches[root]), never a fresh one. Every refusal leaves the Runner and
+// its store untouched: a root already present in this Runner, a closing or
+// faulted Runner, and a root this Runner handed off itself (the detached
+// tombstone stays: a process never resumes a root it handed off). The
+// import dispatches nothing, appends no feed record, calls no commit hook
+// and writes no store row.
+func (r *Runner) ImportAdopted(ctx context.Context, image *AdoptedRoot) (*Batch, error) {
+	if image == nil {
+		return nil, fmt.Errorf("%w: nil image", ErrAdoptState)
+	}
 	if err := r.FaultErr(); err != nil {
-		return err
+		return nil, err
+	}
+	if r.isClosed() {
+		return nil, r.resultAfterFault(ErrClosed)
+	}
+	r.mu.Lock()
+	handedOff := r.detached[image.RootID]
+	r.mu.Unlock()
+	if handedOff {
+		return nil, fmt.Errorf("%w: %s", ErrAdoptHandedOff, image.RootID)
+	}
+	a := r.request(ctx, &runnerRequest{op: runnerRequestAdopt, adopt: image})
+	return a.batch, a.err
+}
+
+// importAdoptedOnLoop runs the import on the owner loop (handleRequest) and
+// returns the published Batch handle of the imported root.
+func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) (*Batch, error) {
+	if err := r.FaultErr(); err != nil {
+		return nil, err
 	}
 	if r.closing {
-		return ErrClosing
+		return nil, ErrClosing
+	}
+	// PORT-C3: the presence refusal is per ROOT, not Runner-wide; other
+	// roots (or a detached handoff tombstone) never refuse a different root.
+	if _, present := r.batches[image.RootID]; present || r.engine.known[image.RootID] {
+		return nil, fmt.Errorf("%w: %s", ErrAdoptPresent, image.RootID)
 	}
 	if err := r.validateAdopted(image); err != nil {
-		return err
+		return nil, err
 	}
 	undo := r.engine.checkpoint()
 	priorSeq, hadSeq := r.rootSequences[image.RootID]
+	priorEpoch, hadEpoch := r.adoptEpochs[image.RootID]
+	priorFloor, hadFloor := r.adoptDispatchFloors[image.RootID]
+	priorDispatch := r.nextDispatchID
+	priorParks, addedParks := make(map[ID]park.SavedImage), make(map[ID]bool)
+	for i := range image.Nodes {
+		n := &image.Nodes[i]
+		if n.Park == nil || n.State.Terminal() {
+			continue
+		}
+		addedParks[n.ID] = true
+		if p, ok := r.adoptParks[n.ID]; ok {
+			priorParks[n.ID] = p
+		}
+	}
 	if err := r.seedAdopted(image); err != nil {
-		undo.restore(r.engine) // Atomicity: no partially imported state survives.
+		// Atomicity: no partially imported state survives, including the
+		// per-root adoption maps.
+		undo.restore(r.engine)
 		// The revision write precedes the seed fault probe; roll it back too.
 		if hadSeq {
 			r.rootSequences[image.RootID] = priorSeq
 		} else {
 			delete(r.rootSequences, image.RootID)
 		}
-		return err
+		if hadEpoch {
+			r.adoptEpochs[image.RootID] = priorEpoch
+		} else {
+			delete(r.adoptEpochs, image.RootID)
+		}
+		if hadFloor {
+			r.adoptDispatchFloors[image.RootID] = priorFloor
+		} else {
+			delete(r.adoptDispatchFloors, image.RootID)
+		}
+		r.nextDispatchID = priorDispatch
+		for id := range addedParks {
+			if p, ok := priorParks[id]; ok {
+				r.adoptParks[id] = p
+			} else {
+				delete(r.adoptParks, id)
+			}
+		}
+		return nil, err
 	}
 	r.publishAdopted(image)
-	return nil
+	return r.batches[image.RootID], nil
 }
 
 // validateAdopted checks the complete image WITHOUT mutating anything.
@@ -516,15 +590,18 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 			return err
 		}
 	}
-	// Epoch-tag physical attempts locally; saved dispatch identities are not
-	// imported or reused. The receiver allocates every physical identity.
-	r.adoptEpoch = image.Epoch
+	// PORT-C3: per-root floors. Importing a second root never moves the
+	// first root's epoch or dispatch floors.
+	r.adoptEpochs[image.RootID] = image.Epoch
+	r.adoptDispatchFloors[image.RootID] = image.DispatchFloor
 	// Keep newly allocated host-local ids above the saved numeric watermark;
 	// no saved dispatch identity is reused.
 	if image.DispatchFloor > r.nextDispatchID {
 		r.nextDispatchID = image.DispatchFloor
 	}
-	r.adoptParks = make(map[ID]park.SavedImage, len(image.Nodes))
+	if r.adoptParks == nil {
+		r.adoptParks = make(map[ID]park.SavedImage)
+	}
 	for i := range image.Nodes {
 		n := &image.Nodes[i]
 		if n.Park != nil && !n.State.Terminal() {

@@ -158,8 +158,10 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 	}
 	if q.op == runnerRequestAdopt {
 		// ADOPT-C dormant import: validate-then-seed on the owner loop; no
-		// dispatch, no feed record, no commit hook call.
-		return runnerAnswer{err: r.importAdoptedOnLoop(q.adopt)}
+		// dispatch, no feed record, no commit hook call. PORT-C3: the answer
+		// carries the Runner's own Batch handle of the imported root.
+		batch, err := r.importAdoptedOnLoop(q.adopt)
+		return runnerAnswer{batch: batch, err: err}
 	}
 	if q.op == runnerRequestHandoff {
 		r.beginHandoff(q)

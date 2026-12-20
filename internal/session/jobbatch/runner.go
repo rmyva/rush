@@ -64,12 +64,16 @@ type Runner struct {
 	rootSequences  map[ID]uint64
 	closingPending bool // closing intent deferred behind an in-flight commit
 
-	// Epoch is retained for host-local callback fencing across adoption.
-	adoptEpoch     uint64
-	nextDispatchID uint64
-	adoptParks     map[ID]park.SavedImage
-	adoptAnnounced map[ID]bool
-	adoptSeedFault func() error
+	// PORT-C3: adoption state is PER ROOT. adoptEpochs keeps every imported
+	// root's epoch floor (host-local callback fencing); adoptDispatchFloors
+	// keeps its dispatch-id floor. nextDispatchID stays the Runner-wide
+	// monotone numeric watermark above every saved id.
+	adoptEpochs         map[ID]uint64
+	adoptDispatchFloors map[ID]uint64
+	nextDispatchID      uint64
+	adoptParks          map[ID]park.SavedImage
+	adoptAnnounced      map[ID]bool
+	adoptSeedFault      func() error
 
 	// Published state and lifetime cleanup survive the engine loop.
 	mu             sync.Mutex
@@ -165,6 +169,7 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
 		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
+		adoptEpochs: make(map[ID]uint64), adoptDispatchFloors: make(map[ID]uint64),
 		adoptAnnounced: make(map[ID]bool),
 		views:          make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
 		feed: runnerFeed{known: make(map[ID]bool)},

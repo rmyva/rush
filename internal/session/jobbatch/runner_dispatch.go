@@ -129,7 +129,7 @@ func (r *Runner) dispatchStart(l Launch) {
 	if a.dispatchID == 0 {
 		r.nextDispatchID++
 		a.dispatchID = r.nextDispatchID
-		a.epoch = r.adoptEpoch
+		a.epoch = r.adoptEpochs[a.root] // PORT-C3: per-root epoch floor.
 	}
 	if r.dispatchProbe != nil {
 		r.dispatchProbe(l)

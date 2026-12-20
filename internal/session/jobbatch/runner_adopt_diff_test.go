@@ -2,6 +2,7 @@ package jobbatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -511,4 +512,220 @@ func TestAdoptEachFloorSeedsTheSequence(t *testing.T) {
 			runtimeTestClose(t, s.ctx, s.r)
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// PORT-C3 white-box tests: the EXPORTED ImportAdopted path. Black-box
+// counterparts live in internal/session/batch/portable/adopt_test.go.
+// ---------------------------------------------------------------------------
+
+// observeAdopt reads the Runner fingerprint ON the owner loop, so no field
+// races the loop (adoptTestObserve itself is lock-free).
+func observeAdopt(t *testing.T, r *Runner) adoptTestFingerprint {
+	t.Helper()
+	var f adoptTestFingerprint
+	r.onLoop(t, runtimeTestContext(t), func() { f = adoptTestObserve(r) })
+	return f
+}
+
+// adoptFloorsSnapshot copies the per-root PORT-C3 adoption maps on the loop.
+func adoptFloorsSnapshot(t *testing.T, r *Runner) (epochs, floors map[ID]uint64, nextDispatch uint64, seqs map[ID]uint64) {
+	t.Helper()
+	r.onLoop(t, runtimeTestContext(t), func() {
+		epochs = make(map[ID]uint64, len(r.adoptEpochs))
+		for id, e := range r.adoptEpochs {
+			epochs[id] = e
+		}
+		floors = make(map[ID]uint64, len(r.adoptDispatchFloors))
+		for id, f := range r.adoptDispatchFloors {
+			floors[id] = f
+		}
+		seqs = make(map[ID]uint64, len(r.rootSequences))
+		for id, s := range r.rootSequences {
+			seqs[id] = s
+		}
+		nextDispatch = r.nextDispatchID
+	})
+	return epochs, floors, nextDispatch, seqs
+}
+
+// TestImportAdoptedRefusalsLeaveRunnerUnchanged: every PORT-C3 refusal of the
+// exported entry leaves the Runner byte-for-byte what it was and appends no
+// commit-hook call.
+func TestImportAdoptedRefusalsLeaveRunnerUnchanged(t *testing.T) {
+	t.Parallel()
+
+	t.Run("root_present", func(t *testing.T) {
+		t.Parallel()
+		s := adoptSideNew(t)
+		img := adoptTestImage()
+		_, err := s.r.ImportAdopted(s.ctx, &img)
+		require.NoError(t, err)
+		before := observeAdopt(t, s.r)
+		_, err = s.r.ImportAdopted(s.ctx, &img)
+		require.ErrorIs(t, err, ErrAdoptPresent)
+		require.Equal(t, before, observeAdopt(t, s.r), "present-refusal changed the Runner")
+		require.Empty(t, s.log.take(), "present-refusal reached the commit hook")
+		require.Zero(t, s.head(), "present-refusal appended a feed record")
+		runtimeTestClose(t, s.ctx, s.r)
+	})
+
+	t.Run("handed_off_tombstone", func(t *testing.T) {
+		t.Parallel()
+		s := adoptSideNew(t)
+		img := adoptTestImage()
+		img.RootSequence = 5
+		_, err := s.r.ImportAdopted(s.ctx, &img)
+		require.NoError(t, err)
+		revisions := []uint64{}
+		// Quiesce the admittable leaf so the handoff detaches: ar.4 runs and
+		// completes; the answered-unconsumed ar.3 stays dormant, not admittable.
+		require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+		a4 := s.start(t)
+		require.Equal(t, ID("ar.4"), a4.launch.ID)
+		s.accept(t, a4)
+		s.settle(t, a4, StateCompleted)
+		// The handoff commits at the root's LAST COMMITTED revision, which the
+		// settled leaf advanced past the imported RootSequence.
+		var wantRev uint64
+		s.r.onLoop(t, s.ctx, func() { wantRev = s.r.rootSequences["ar"] })
+		require.Greater(t, wantRev, uint64(5), "settling advanced the committed revision")
+		require.NoError(t, s.r.Handoff(s.ctx, "ar", func(rev uint64) error { revisions = append(revisions, rev); return nil }))
+		require.Equal(t, []uint64{wantRev}, revisions, "handoff commits at the last committed revision")
+		before := observeAdopt(t, s.r)
+		_, err = s.r.ImportAdopted(s.ctx, &img)
+		require.ErrorIs(t, err, ErrAdoptHandedOff, "a process never resumes a root it handed off")
+		require.Equal(t, before, observeAdopt(t, s.r), "handed-off refusal changed the Runner (tombstone must stay)")
+		runtimeTestClose(t, s.ctx, s.r)
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		t.Parallel()
+		s := adoptSideNew(t)
+		img := adoptTestImage()
+		_, err := s.r.ImportAdopted(s.ctx, &img)
+		require.NoError(t, err)
+		runtimeTestClose(t, s.ctx, s.r)
+		hooksAtClose := len(s.log.take()) // Close's own host_closing commit
+		_, err = s.r.ImportAdopted(s.ctx, &img)
+		require.ErrorIs(t, err, ErrClosed)
+		require.Len(t, s.log.take(), hooksAtClose, "closed-refusal reached the commit hook")
+	})
+
+	t.Run("faulted", func(t *testing.T) {
+		t.Parallel()
+		r, _, _, actx := runtimeTestCommitNew(t, func(context.Context, Transition) error { return errors.New("hook boom") })
+		// The failing hook faults the Runner ON the submit's commit; Submit
+		// surfaces the same failure, so its error is expected here.
+		_, _ = r.Submit(actx, SubmitRequest{Root: "live", Spec: OneItem(TaskSpec{Kind: "controlled"})})
+		select {
+		case <-r.Faulted():
+		case <-time.After(5 * time.Second):
+			t.Fatal("runner never faulted")
+		}
+		img := adoptTestImage()
+		_, err := r.ImportAdopted(actx, &img)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrAdoptPresent, "the fault refusal is not a presence refusal")
+	})
+}
+
+// TestImportAdoptedReturnsTheServedBatch: the exported entry returns the
+// Runner's OWN Batch handle (r.batches[root]), the import dispatches nothing,
+// appends no feed record and reaches no commit hook.
+func TestImportAdoptedReturnsTheServedBatch(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage()
+	b, err := s.r.ImportAdopted(s.ctx, &img)
+	require.NoError(t, err)
+	require.NotNil(t, b)
+	var served *Batch
+	s.r.onLoop(t, s.ctx, func() { served = s.r.batches["ar"] })
+	require.Same(t, served, b, "ImportAdopted must return the Runner's own handle, never a fresh one")
+	require.Empty(t, s.log.take(), "import reached the commit hook")
+	require.Zero(t, s.head(), "import appended a feed record")
+	// The handle is live: the imported root dispatches through it and the
+	// presence refusal of a second import names the same root.
+	_, err = s.r.ImportAdopted(s.ctx, &img)
+	require.ErrorIs(t, err, ErrAdoptPresent)
+	require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+	a := s.start(t)
+	require.Equal(t, ID("ar.4"), a.launch.ID)
+	s.accept(t, a)
+	s.settle(t, a, StateCompleted)
+	runtimeTestClose(t, s.ctx, s.r)
+}
+
+// TestImportAdoptedPerRootFloorsStayPut: importing (or refusing) a second
+// root never moves the first root's per-root epoch/dispatch floors, and a
+// refused import leaves the per-root maps exactly as the first import wrote
+// them.
+func TestImportAdoptedPerRootFloorsStayPut(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage() // root "ar": epoch 3, dispatch floor 9
+	img.RootSequence = 11
+	_, err := s.r.ImportAdopted(s.ctx, &img)
+	require.NoError(t, err)
+	epochs, floors, nextDispatch, seqs := adoptFloorsSnapshot(t, s.r)
+	require.Equal(t, map[ID]uint64{"ar": 3}, epochs)
+	require.Equal(t, map[ID]uint64{"ar": 9}, floors)
+	require.Equal(t, uint64(9), nextDispatch)
+	require.Equal(t, map[ID]uint64{"ar": 11}, seqs, "RootSequence seeds the per-root revision map")
+
+	second := adoptTestImage()
+	second.RootID = "br"
+	second.Epoch, second.DispatchFloor = 7, 77
+	_, err = s.r.ImportAdopted(s.ctx, &second)
+	require.ErrorIs(t, err, ErrAdoptNonEmpty, "a fresh Runner takes one root at a time")
+	e2, f2, nd2, sq2 := adoptFloorsSnapshot(t, s.r)
+	require.Equal(t, epochs, e2, "the refused second root moved the epoch map")
+	require.Equal(t, floors, f2, "the refused second root moved the dispatch-floor map")
+	require.Equal(t, nextDispatch, nd2, "the refused second root moved nextDispatchID")
+	require.Equal(t, seqs, sq2, "the refused second root moved the revision map")
+
+	// The first root still dispatches under ITS floor and epoch.
+	require.NoError(t, s.r.CapacityAvailable(s.ctx, ""))
+	a := s.start(t)
+	require.Equal(t, ID("ar.4"), a.launch.ID)
+	s.accept(t, a)
+	id := s.r.identityOf(t, s.ctx, a.launch.Token)
+	require.Equal(t, uint64(3), id.epoch, "the attempt carries the FIRST root's epoch")
+	require.Greater(t, id.dispatchID, uint64(9), "dispatch ids stay above the first root's floor")
+	s.settle(t, a, StateCompleted)
+	runtimeTestClose(t, s.ctx, s.r)
+}
+
+// TestImportAdoptedAtomicUnderSeedFault: the exported path with the seed
+// fault hook fired leaves no partial state, INCLUDING the per-root maps, and
+// the same image imports cleanly afterwards.
+func TestImportAdoptedAtomicUnderSeedFault(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage()
+	img.RootSequence = 11
+	before := observeAdopt(t, s.r)
+	s.r.adoptSeedFault = func() error { return errors.New("injected seed failure") }
+	_, err := s.r.ImportAdopted(s.ctx, &img)
+	s.r.adoptSeedFault = nil
+	require.Error(t, err)
+	require.Equal(t, before, observeAdopt(t, s.r), "the fault left partially imported state")
+	epochs, floors, nextDispatch, seqs := adoptFloorsSnapshot(t, s.r)
+	require.Empty(t, epochs, "adoptEpochs survived the fault")
+	require.Empty(t, floors, "adoptDispatchFloors survived the fault")
+	require.Empty(t, seqs, "rootSequences survived the fault")
+	require.Zero(t, nextDispatch)
+	require.Empty(t, s.log.take())
+	require.Zero(t, s.head())
+	// The retry without the fault succeeds and returns the served handle.
+	b, err := s.r.ImportAdopted(s.ctx, &img)
+	require.NoError(t, err)
+	var served *Batch
+	s.r.onLoop(t, s.ctx, func() { served = s.r.batches["ar"] })
+	require.Same(t, served, b)
+	epochs, _, _, seqs = adoptFloorsSnapshot(t, s.r)
+	require.Equal(t, map[ID]uint64{"ar": 3}, epochs)
+	require.Equal(t, map[ID]uint64{"ar": 11}, seqs)
+	runtimeTestClose(t, s.ctx, s.r)
 }
