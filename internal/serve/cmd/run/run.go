@@ -19,6 +19,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	clijournal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
@@ -45,18 +46,23 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		var (
-			quiet, _            = cmd.Flags().GetBool("quiet")
-			verbose, _          = cmd.Flags().GetBool("verbose")
-			stream, _           = cmd.Flags().GetBool("stream")
-			asJSON, _           = cmd.Flags().GetBool("json")
-			timeout, _          = cmd.Flags().GetString("timeout")
-			idleTimeout, _      = cmd.Flags().GetString("idle-timeout")
-			stallTimeout, _     = cmd.Flags().GetDuration("stall-timeout")
-			role, _             = cmd.Flags().GetString("role")
-			effort, _           = cmd.Flags().GetString("effort")
-			smartModel, _       = cmd.Flags().GetString("model")
-			fastModel, _        = cmd.Flags().GetString("fast-model")
-			sessionID, _        = cmd.Flags().GetString("session")
+			quiet, _        = cmd.Flags().GetBool("quiet")
+			verbose, _      = cmd.Flags().GetBool("verbose")
+			stream, _       = cmd.Flags().GetBool("stream")
+			asJSON, _       = cmd.Flags().GetBool("json")
+			timeout, _      = cmd.Flags().GetString("timeout")
+			idleTimeout, _  = cmd.Flags().GetString("idle-timeout")
+			stallTimeout, _ = cmd.Flags().GetDuration("stall-timeout")
+			role, _         = cmd.Flags().GetString("role")
+			effort, _       = cmd.Flags().GetString("effort")
+			smartModel, _   = cmd.Flags().GetString("model")
+			fastModel, _    = cmd.Flags().GetString("fast-model")
+			sessionID, _    = cmd.Flags().GetString("session")
+			// Fork patch (quota resume B): capture the raw --session flag
+			// value before --worktree overwrites sessionID later; the
+			// empty-prompt continuation only applies to an explicit flag
+			// value that resolved to an existing session.
+			requestedSession    = sessionID
 			findingsFrom, _     = cmd.Flags().GetString("findings-from")
 			failOnReview, _     = cmd.Flags().GetBool("fail-on-review")
 			useLast, _          = cmd.Flags().GetBool("continue")
@@ -89,6 +95,10 @@ var runCmd = &cobra.Command{
 			// without an explicit human instruction is violating the
 			// operator's intent.
 			allowPeakHours, _ = cmd.Flags().GetBool("allow-peak-hours")
+			// Fork patch (quota wait): --wait-quota-reset waits out a hard
+			// provider quota whose reset instant is known and inside the run's
+			// remaining cap, then continues the same session.
+			waitQuotaReset, _ = cmd.Flags().GetBool("wait-quota-reset")
 			// Fork patch (supervision): opt out of, or retune, the periodic
 			// root-session check-in for this invocation.
 			noSupervision, _           = cmd.Flags().GetBool("no-supervision")
@@ -296,13 +306,21 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		defer a.Shutdown()
+		// Fork patch (quota resume B): true only when the explicit --session
+		// id resolved to an existing session below.
+		sessionResolved := false
 		// resolveSessionID handles the lookup path (exact id / hash prefix).
 		// If it fails to find anything we fall through with the raw value:
 		// resolveSession's get-or-create branch will create a session
 		// whose ID is exactly the user-supplied string.
 		if sessionID != "" {
+			// Fork patch (quota resume B): sessionResolved records that the
+			// explicit --session id matched an EXISTING session (exact id or
+			// hash prefix); on failure sessionID stays the raw string and a
+			// new session would be created later.
 			if sess, err := cmdkit.ResolveSessionID(ctx, a.Sessions, sessionID); err == nil {
 				sessionID = sess.ID
+				sessionResolved = true
 			}
 		}
 		if !a.Config().IsConfigured() {
@@ -332,7 +350,16 @@ var runCmd = &cobra.Command{
 		}
 
 		if prompt == "" {
-			return fmt.Errorf("no prompt provided")
+			// Fork patch (quota resume B): `rush run --session <existing id>`
+			// with no prompt text continues the unfinished turn with the
+			// built-in continuation prompt; an unknown or absent session id
+			// keeps today's error.
+			if requestedSession != "" && sessionResolved {
+				prompt = apprun.ContinueUnfinishedPrompt
+				fmt.Fprintf(os.Stderr, "rush run: no prompt given; continuing session %s with the built-in continuation\n", sessionID)
+			} else {
+				return fmt.Errorf("no prompt provided")
+			}
 		}
 
 		// Fork patch (orchestrator UX): append the format/agents/
@@ -382,6 +409,7 @@ var runCmd = &cobra.Command{
 			Timeout:                     timeoutDur,               // Fork patch: operator UX (budget display)
 			IdleTimeout:                 idleTimeoutDur,           // Fork patch: inactivity backstop
 			AllowPeakHours:              allowPeakHours,           // Fork patch: peak-hours bypass
+			WaitQuotaReset:              waitQuotaReset,           // Fork patch: quota wait
 			NoSupervision:               noSupervision,            // Fork patch: supervision opt-out
 			SupervisionInterval:         supervisionIntervalDur,   // Fork patch: supervision interval override
 			BackgroundJobDefaultTimeout: jobTimeoutDur,            // Fork patch: default background-job deadline
@@ -497,6 +525,7 @@ func NewRunCmd() *cobra.Command {
 		// agent that adds this flag without an explicit human instruction is
 		// violating the operator's intent.
 		runCmd.Flags().Bool("allow-peak-hours", false, `Bypass the per-provider peak_hours refusal for this single invocation only. WARNING: this flag must NEVER be added by an orchestrating agent on its own initiative — only pass it when a human operator has explicitly asked, in this specific request, to override peak hours. An agent that adds this flag without an explicit human instruction is violating the operator's intent. There is no persistent config-level equivalent; the override is conscious and one-off by design.`)
+		runCmd.Flags().Bool("wait-quota-reset", false, "When a hard provider quota hits and its reset instant is known and inside the run's remaining total cap, wait it out with no provider calls and continue the same session with a fixed continuation prompt, instead of exiting provider_limit.")
 		runCmd.Flags().Bool("no-supervision", false, "Disable the periodic root-session supervision check-in for this run (default on, fires after 5m of chat silence while background jobs/delegations are still open; never fires with no open work or mid-turn).")
 		runCmd.Flags().String("supervision-interval", "", "Override the supervision check-in's initial/reset silence interval (e.g. 10m, 600 — plain number = seconds). Empty = config's supervision_interval_minutes or the built-in 5m default.")
 		runCmd.Flags().String("job-timeout", "", "Default terminate_and_wake deadline for background bash/run_command jobs that pass no explicit timeout (e.g. 2m, 90s — plain number = seconds). Empty = off (config's background_job_default_timeout_seconds can also set it; a per-call timeout always wins).")

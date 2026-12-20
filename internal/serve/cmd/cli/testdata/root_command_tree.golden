@@ -400,6 +400,7 @@ run|--timeout-extends-on-progress||bool|false
 run|--timeout-hard-cap||string|0
 run|--timeout||string|0
 run|--verbose|v|bool|false
+run|--wait-quota-reset||bool|false
 run|--worktree||string|
 run|run [prompt...]
 schema|schema

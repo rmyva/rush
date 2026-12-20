@@ -107,6 +107,15 @@ Sessions: --session takes either an existing session id (or hash prefix)
 to continue, OR an arbitrary new id to start a fresh session with that
 exact id — handy for CI where the build matrix maps to a stable key.
 
+--session <existing id> with no prompt text (no args, no stdin) continues
+the unfinished turn with the fixed continuation prompt
+"Continue from where you stopped. Do not redo finished work." — an unknown
+id with no prompt still fails. --wait-quota-reset waits out a hard
+provider quota whose reset instant is known and inside the run's remaining
+total cap with no provider calls, then continues the same session with
+that same continuation prompt; a quota without a known reset instant, a
+reset past the cap, or no flag exits as before.
+
 System prompt: --system-prompt / --system-prompt-file persists the prompt
 on the session so subsequent runs with the same --session pick it up.
 If neither is passed and .rush/system-prompts/default.md exists, it is

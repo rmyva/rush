@@ -129,6 +129,12 @@ type RunOverrides struct {
 	// whole point is a conscious one-off override. Fork patch (peak-hours
 	// bypass).
 	AllowPeakHours bool
+	// WaitQuotaReset, when true (`rush run --wait-quota-reset`), makes the CLI
+	// loop wait out a hard provider quota whose reset instant is known and
+	// inside the run's remaining total cap (the run context's deadline), then
+	// continue the same session with ContinueUnfinishedPrompt, instead of
+	// exiting provider_limit. Never reroutes to another model or provider.
+	WaitQuotaReset bool
 	// Timeout is the original --timeout duration, carried for budget
 	// persistence so `sessions show` / `sessions locks` can display it.
 	// The context-level deadline is applied separately by the caller.

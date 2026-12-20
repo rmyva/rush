@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -382,4 +383,192 @@ func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
 	require.Equal(t, "provider_limit", l2.final.ExitReason)
 	require.Empty(t, l2.final.FinishedWork, "no finished work for the quiet session")
 	require.Equal(t, 2, counter2.calls)
+}
+
+// quotaResponseAfter answers a hard quota with the given Retry-After
+// delta-seconds; QuotaLimitResetTime turns it into seam-now+delta.
+func quotaResponseAfter(w http.ResponseWriter, retryAfter string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", retryAfter)
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write([]byte(`{"error":{"message":"hard usage limit quota exhausted","type":"quota","code":"quota"}}`))
+}
+
+// installQuotaWaitSeams pins the quota wait's clock and pacing to fake
+// closures so no test below ever really sleeps. The returned resync re-arms
+// the no-provider-call assertion for the next wait (used when a second wait
+// legitimately follows a resumed provider request).
+func installQuotaWaitSeams(t *testing.T, h *loopHarness) (func() time.Time, *int, func()) {
+	t.Helper()
+	t0 := time.Now()
+	clock := t0
+	cliLoopNow = func() time.Time { return clock }
+	ticks := 0
+	var prevRequests int32 = -1
+	cliQuotaWaitTick = func(_ context.Context, d time.Duration) bool {
+		cur := h.requests.Load()
+		if prevRequests >= 0 {
+			require.Equal(t, prevRequests, cur, "no provider request during the quota wait")
+		}
+		prevRequests = cur
+		clock = clock.Add(d)
+		ticks++
+		return true
+	}
+	resync := func() { prevRequests = -1 }
+	t.Cleanup(func() { cliLoopNow = nil; cliQuotaWaitTick = nil })
+	return func() time.Time { return clock }, &ticks, resync
+}
+
+// waitRunCtx is a context WITHOUT a deadline: a deadline ctx would make
+// QuotaWaitPlan refuse the wait (the reset sits past the cap) and the
+// wait tests would silently exercise the exit path instead.
+func waitRunCtx(t *testing.T) context.Context {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// Revert-check m1: skipping the wait exits provider_limit instead of resuming.
+func TestCLIQuotaWaitFlagWaitsAndResumesSameSession(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, body []byte, _ bool, n int) {
+		switch n {
+		case 1:
+			quotaResponseAfter(w, "90")
+		case 2:
+			require.Contains(t, string(body), apprun.ContinueUnfinishedPrompt,
+				"the resumed continuation turn must carry the fixed continuation prompt")
+			loopText(w, "r2", "resumed ok", 1, 1)
+		default:
+			t.Error("unexpected provider request after the resume")
+		}
+	})
+	_, tickCount, _ := installQuotaWaitSeams(t, h)
+	var stderrOut syncBuffer
+	prevStderr := cliLoopStderr
+	cliLoopStderr = &stderrOut
+	t.Cleanup(func() { cliLoopStderr = prevStderr })
+	res, _, runErr := h.run(waitRunCtx(t), RunOverrides{WaitQuotaReset: true})
+	require.NoError(t, runErr)
+	require.Equal(t, "end_turn", res.ExitReason)
+	require.Equal(t, h.sessionID, res.SessionID, "the continuation runs on the SAME session")
+	require.Equal(t, "resumed ok", res.FinalText)
+	require.EqualValues(t, 2, h.requests.Load(), "exactly one resumed continuation request")
+	require.GreaterOrEqual(t, *tickCount, 2, "the wait loop actually ticked")
+	require.Contains(t, stderrOut.String(), "quota until")
+	require.Regexp(t, `quota until \d{2}:\d{2}`, stderrOut.String())
+}
+
+// Revert-check m2: waiting past the run's remaining cap turns the
+// provider_limit exit into a deadline-canceled wait.
+func TestCLIQuotaWaitResetBeyondCapExitsAsToday(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
+		if n == 1 {
+			quotaResponseAfter(w, "90")
+			return
+		}
+		t.Error("no request may follow the quota when the reset is past the cap")
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	res, wire, runErr := h.run(ctx, RunOverrides{WaitQuotaReset: true})
+	require.Error(t, runErr)
+	// provider_limit proves no wait: waiting would hit the 2s deadline and
+	// exit canceled.
+	require.Equal(t, "provider_limit", res.ExitReason)
+	reset, err := time.Parse(time.RFC3339, res.QuotaResetAt)
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now().Add(90*time.Second), reset, 15*time.Second)
+	require.Contains(t, res.ResumeCommand, "--role smart --session "+h.sessionID)
+	require.EqualValues(t, 1, h.requests.Load())
+	require.Contains(t, wire, "quota_reset_at")
+	require.Contains(t, wire, "resume_command")
+}
+
+// Revert-check m7: treating an unknown reset as known must not wait.
+func TestCLIQuotaWaitUnknownResetExitsAsToday(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"hard usage limit quota exhausted","type":"quota","code":"quota"}}`))
+	})
+	_, _, _ = installQuotaWaitSeams(t, h)
+	res, _, runErr := h.run(waitRunCtx(t), RunOverrides{WaitQuotaReset: true})
+	require.Error(t, runErr)
+	require.Equal(t, "provider_limit", res.ExitReason)
+	require.EqualValues(t, 1, h.requests.Load())
+}
+
+// Revert-check m3: honouring the wait without the flag hangs today's runs.
+func TestCLIQuotaWaitFlagAbsentExitsAsToday(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
+		if n == 1 {
+			quotaResponseAfter(w, "90")
+			return
+		}
+		t.Error("no request may follow the quota when the flag is absent")
+	})
+	_, _, _ = installQuotaWaitSeams(t, h)
+	res, _, runErr := h.run(waitRunCtx(t), RunOverrides{})
+	require.Error(t, runErr)
+	require.Equal(t, "provider_limit", res.ExitReason)
+	require.EqualValues(t, 1, h.requests.Load())
+}
+
+// Revert-check m4: ignoring the stop during the wait would resume the session
+// after an operator cancel.
+func TestCLIQuotaWaitCancelDuringWaitEndsCanceled(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, body []byte, _ bool, n int) {
+		if n == 1 {
+			quotaResponseAfter(w, "90")
+			return
+		}
+		t.Errorf("no provider call may follow the cancel; got body %q", string(body))
+	})
+	_, tickCount, _ := installQuotaWaitSeams(t, h)
+	ctx := waitRunCtx(t)
+	cliQuotaWaitTick = func(tickCtx context.Context, d time.Duration) bool {
+		ticks := *tickCount
+		*tickCount++
+		if ticks == 1 {
+			require.NoError(t, h.app.Sessions.RequestCancel(ctx, h.sessionID))
+		}
+		return true
+	}
+	res, _, runErr := h.run(ctx, RunOverrides{WaitQuotaReset: true})
+	require.Error(t, runErr)
+	require.Equal(t, "canceled", res.ExitReason)
+	require.EqualValues(t, 1, h.requests.Load(), "zero provider calls after the cancel")
+}
+
+// Revert-check: a second hard quota after the resume must wait again, still
+// under the same cap, and then finish end_turn on the same session.
+func TestCLIQuotaWaitSecondQuotaWaitsAgain(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	var resync func()
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
+		switch n {
+		case 1, 2:
+			quotaResponseAfter(w, "90")
+			resync()
+		case 3:
+			loopText(w, "r3", "second resume ok", 1, 1)
+		default:
+			t.Error("unexpected provider request")
+		}
+	})
+	_, tickCount, syncFn := installQuotaWaitSeams(t, h)
+	resync = syncFn
+	res, _, runErr := h.run(waitRunCtx(t), RunOverrides{WaitQuotaReset: true})
+	require.NoError(t, runErr)
+	require.Equal(t, "end_turn", res.ExitReason)
+	require.Equal(t, "second resume ok", res.FinalText)
+	require.EqualValues(t, 3, h.requests.Load())
+	require.GreaterOrEqual(t, *tickCount, 4, "two waits happened")
+	require.Equal(t, h.sessionID, res.SessionID)
 }

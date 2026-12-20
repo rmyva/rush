@@ -614,7 +614,7 @@ func (l *cliLoop) latchQuota(err error) {
 	if l.quota != nil || !clibridge.IsHardQuotaLimit(err) {
 		return
 	}
-	reset, _ := usage.QuotaLimitResetTime(err, time.Now())
+	reset, _ := usage.QuotaLimitResetTime(err, l.now())
 	l.quota = &cliQuotaStop{cause: err, reset: reset, terminal: map[string]bool{}}
 	l.snapshotQuotaTerminal()
 	fmt.Fprintf(l.errOut(), "rush run: session %q: hard provider quota exhausted; no further own turns; waiting only for active work\n", l.sessionID)
@@ -671,6 +671,9 @@ func (l *cliLoop) quotaPhase() cliStepResult {
 			fmt.Fprintf(l.errOut(), "rush run: session %q still has active work after provider quota exhaustion; waiting on %s\n", l.sessionID, l.describeOpenWork())
 		}
 		l.source.WaitForHint(l.ctx, l.sessionID, time.Now().Add(time.Second))
+	}
+	if step, handled := l.quotaWaitPhase(); handled {
+		return step
 	}
 	l.cancelLoopSchedulesAtClose()
 	if l.final == nil {

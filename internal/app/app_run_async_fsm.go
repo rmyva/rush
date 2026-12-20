@@ -262,6 +262,7 @@ const (
 	evScopeStuck   // a notice the loop stopped reacting to
 	evScopeStop    // `sessions cancel` or a crossed cap while waiting
 	evScopeWaitErr // the DB stayed unreadable past the limit, or the ctx died while waiting
+	evQuotaResumed // the quota wait ended at the reset instant: phaseFirst runs the continuation turn
 	// phaseDrain outcomes.
 	evDrainContinues // the outcome does not end the run
 	evDrainGaveUp    // the refusal/setup streak exceeded its budget
@@ -296,6 +297,8 @@ func transition(phase cliPhase, ev cliEvent) cliPhase {
 			return phaseNudge
 		case evScopeStuck, evScopeStop, evScopeWaitErr:
 			return phaseExit
+		case evQuotaResumed:
+			return phaseFirst
 		}
 	case phaseNudge:
 		switch ev {
@@ -734,6 +737,60 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 		return l.final, errors.Join(err, flushErr)
 	}
 	return l.final, err
+}
+
+// cliLoopNow is a test-only clock seam for the quota wait; nil means time.Now.
+var cliLoopNow func() time.Time
+
+// cliQuotaWaitTick is a test-only pacing seam for the quota wait; nil means sleepOrCtxDone.
+var cliQuotaWaitTick func(ctx context.Context, d time.Duration) bool
+
+func (l *cliLoop) now() time.Time {
+	if cliLoopNow != nil {
+		return cliLoopNow()
+	}
+	return time.Now()
+}
+
+// quotaWaitPhase implements --wait-quota-reset: handled=false leaves the
+// quota exit path byte-identical (flag absent, unknown reset instant, or
+// reset at/after the run's remaining total cap). On a completed wait it
+// clears the latch and returns evQuotaResumed so phaseFirst runs the
+// continuation turn on the SAME session. A stop during the wait (operator
+// cancel, crossed cap) exits through exitPrecheck as today's cancel does;
+// a dead context exits through exitWait, which keeps exit_reason canceled.
+func (l *cliLoop) quotaWaitPhase() (cliStepResult, bool) {
+	if l.quota == nil || !l.overrides.WaitQuotaReset {
+		return cliStepResult{}, false
+	}
+	deadline, hasDeadline := l.ctx.Deadline()
+	if !apprun.QuotaWaitPlan(l.now(), l.quota.reset, deadline, hasDeadline) {
+		return cliStepResult{}, false
+	}
+	tick := cliQuotaWaitTick
+	if tick == nil {
+		tick = sleepOrCtxDone
+	}
+	err := apprun.QuotaWait(l.ctx, l.quota.reset, apprun.QuotaWaitDeps{
+		Now:  l.now,
+		Tick: tick,
+		Stop: l.stopError,
+		Heartbeat: func(reset time.Time) {
+			fmt.Fprintf(l.errOut(), "rush run: session %q: quota until %s (waiting out the provider quota, no provider calls)\n", l.sessionID, reset.Local().Format("15:04"))
+		},
+	})
+	if err != nil {
+		if l.ctx.Err() != nil {
+			final, exitErr := l.exitWait(l.ctx.Err())
+			return cliStepResult{ev: evScopeWaitErr, final: final, err: exitErr}, true
+		}
+		final, exitErr := l.exitPrecheck(err)
+		return cliStepResult{ev: evScopeStop, final: final, err: exitErr}, true
+	}
+	l.quota = nil
+	l.prompt, l.continueSessionID, l.useLast = apprun.ContinueUnfinishedPrompt, l.sessionID, false
+	fmt.Fprintf(l.errOut(), "rush run: session %q: quota window reopened; continuing the same session\n", l.sessionID)
+	return cliStepResult{ev: evQuotaResumed}, true
 }
 
 func (l *cliLoop) exitCanceled() (*RunResult, error) {
