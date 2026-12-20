@@ -45,8 +45,39 @@ message reaches its next turn. If no process is running the session, the message
 time the session runs.
 
 The <session-id> may be a full session id or a hash prefix as printed by
-"sessions list".`,
-	Args: cobra.ExactArgs(1),
+"sessions list".
+
+Delivery status:
+
+  rush sessions inject --status <message-id> [--session <id>] [--json]
+
+reports the delivery status of a previously injected message. It is derived
+purely from existing message rows (creation order in the session, ordered by
+(created_at, rowid)) — no new table or migration is involved. The statuses:
+
+  pending    the message is a persisted user message of the session, but no
+             provider step has started since it was persisted: there is no
+             assistant-role row after it in the session's message order.
+  delivered  a provider step started after the message was persisted: the
+             first assistant-role row after it in session order exists, so
+             the injected message was in that step's input. The JSON result
+             reports assistant_message_id (the first such row's id) and turn
+             (the 1-based ordinal of the user message that opened that step).
+             delivered proves a provider step started after the message was
+             persisted and therefore that the message was in that step's
+             input; it does NOT prove the model read or acted on it: the step
+             may have failed or been cancelled, or the model may have ignored
+             the message. A message persisted in the few milliseconds between a
+             step assembling its input and creating its assistant row can read
+             as delivered although it reaches the model only on the next step.
+  unknown    the id is not a user message of that session (missing id, a
+             message of another session, a deleted row, or a non-user row).
+
+The exit code is 0 for all three statuses: callers must read the reported
+status, not the exit code. --status cannot be combined with -m/--message,
+-f/--file or --interrupt; pass the session as the positional <session-id> or
+with --session.`,
+	Args: sessionsInjectArgs,
 	Example: `
 # Inline message
 rush sessions inject pr-42 -m "also update the changelog"
@@ -59,8 +90,23 @@ rush sessions inject pr-42 -m "stop, wrong approach" --interrupt
 
 # Match by hash prefix, machine-readable result
 rush sessions inject 8a3f0c -m "continue" --json
+
+# Delivery status of a previously injected message (exit code 0 for every status)
+rush sessions inject --status 3f2b1a9e-... --session pr-42 --json
+
+# Same, positional session, text output
+rush sessions inject --status 3f2b1a9e-... pr-42
   `,
 	RunE: sessionsInjectCmdRun,
+}
+
+// sessionsInjectArgs allows --status runs with zero positionals (the session
+// comes from --session then); the inject path still needs exactly one.
+func sessionsInjectArgs(cmd *cobra.Command, args []string) error {
+	if statusFlag, _ := cmd.Flags().GetString("status"); statusFlag != "" {
+		return cobra.MaximumNArgs(1)(cmd, args)
+	}
+	return cobra.ExactArgs(1)(cmd, args)
 }
 
 func NewSessionsInjectCmd() *cobra.Command {
@@ -69,6 +115,8 @@ func NewSessionsInjectCmd() *cobra.Command {
 	cmd.Flags().StringP("file", "f", "", "Read message text from this file (mutually exclusive with --message)")
 	cmd.Flags().Bool("interrupt", false, "Cancel the current turn and restart it with this message")
 	cmd.Flags().Bool("json", false, "Emit a structured JSON result")
+	cmd.Flags().String("status", "", "Report the delivery status of an injected message id instead of injecting")
+	cmd.Flags().String("session", "", "Session id or hash prefix for --status (alternative to the positional <session-id>)")
 	return cmd
 }
 
@@ -92,6 +140,12 @@ func sessionsInjectCmdRun(cmd *cobra.Command, args []string) error {
 	file, _ := cmd.Flags().GetString("file")
 	interrupt, _ := cmd.Flags().GetBool("interrupt")
 	asJSON, _ := cmd.Flags().GetBool("json")
+	statusID, _ := cmd.Flags().GetString("status")
+	sessionFlag, _ := cmd.Flags().GetString("session")
+
+	if statusID != "" {
+		return runSessionsInjectStatus(cmd, args, statusID, sessionFlag, asJSON)
+	}
 
 	text, err := resolveInjectText(inline, file)
 	if err != nil {
@@ -176,6 +230,115 @@ func sessionsInjectCmdRun(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(os.Stderr, "injected into session %s (%s)%s\n", sess.ID, cliout.Short(coresession.HashID(sess.ID)), waitingOn)
 	}
 	return nil
+}
+
+// injectStatusResult is the wire shape of `rush sessions inject --status ... --json`.
+type injectStatusResult struct {
+	SessionID        string `json:"session_id"`
+	Hash             string `json:"hash"`
+	MessageID        string `json:"message_id"`
+	Status           string `json:"status"` // pending | delivered | unknown
+	AssistantMessage string `json:"assistant_message_id,omitempty"`
+	Turn             int    `json:"turn,omitempty"`
+}
+
+// runSessionsInjectStatus reports the delivery status of a previously
+// injected message id. It exits 0 (returns nil) for all three statuses —
+// pending, delivered and unknown — so callers must read the reported status,
+// not the exit code.
+func runSessionsInjectStatus(cmd *cobra.Command, args []string, statusMessageID, sessionFlag string, asJSON bool) error {
+	inline, _ := cmd.Flags().GetString("message")
+	file, _ := cmd.Flags().GetString("file")
+	interrupt, _ := cmd.Flags().GetBool("interrupt")
+	if inline != "" || file != "" || interrupt {
+		return fmt.Errorf("--status cannot be combined with -m/--message, -f/--file or --interrupt")
+	}
+
+	positional := ""
+	if len(args) > 0 {
+		positional = args[0]
+	}
+	if positional != "" && sessionFlag != "" && positional != sessionFlag {
+		return fmt.Errorf("session given both positionally and with --session")
+	}
+	target := positional
+	if target == "" {
+		target = sessionFlag
+	}
+	if target == "" {
+		return fmt.Errorf("--status needs the session: pass <session-id> positionally or --session <id>")
+	}
+
+	a, err := cmdkit.SetupApp(cmd)
+	if err != nil {
+		return err
+	}
+	defer a.Shutdown()
+
+	sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, target)
+	if err != nil {
+		return err
+	}
+	msgs, err := a.Messages.List(cmd.Context(), sess.ID)
+	if err != nil {
+		return err
+	}
+
+	status, assistantID, turn := injectDeliveryStatus(msgs, statusMessageID)
+
+	if asJSON {
+		enc := json.NewEncoder(cmd.OutOrStdout())
+		return enc.Encode(injectStatusResult{
+			SessionID:        sess.ID,
+			Hash:             coresession.HashID(sess.ID),
+			MessageID:        statusMessageID,
+			Status:           status,
+			AssistantMessage: assistantID,
+			Turn:             turn,
+		})
+	}
+
+	switch status {
+	case "delivered":
+		fmt.Fprintf(cmd.OutOrStdout(), "delivered: message %s is in the input of provider step %d in session %s; first assistant message after it: %s\n", statusMessageID, turn, sess.ID, assistantID)
+	case "pending":
+		fmt.Fprintf(cmd.OutOrStdout(), "pending: message %s was persisted in session %s; no provider step has started since\n", statusMessageID, sess.ID)
+	default:
+		fmt.Fprintf(cmd.OutOrStdout(), "unknown: message %s is not a user message of session %s\n", statusMessageID, sess.ID)
+	}
+	return nil
+}
+
+// injectDeliveryStatus derives the delivery status of messageID from the
+// session's message rows. List returns the rows oldest-first in a
+// deterministic (created_at, rowid) order; ids are random UUIDs, so they are
+// never compared — only slice order matters. The injected row must be a user
+// row; an assistant-role row after it means a provider step started after it
+// was persisted (the message was in that step's input). The returned turn is
+// the 1-based ordinal of the user message that opened that step.
+func injectDeliveryStatus(msgs []message.Message, messageID string) (status, assistantID string, turn int) {
+	i := -1
+	for idx, m := range msgs {
+		if m.ID == messageID && m.Role == message.User {
+			i = idx
+			break
+		}
+	}
+	if i == -1 {
+		return "unknown", "", 0
+	}
+	for j := i + 1; j < len(msgs); j++ {
+		if msgs[j].Role == message.Assistant {
+			users := 0
+			for _, m := range msgs[:j+1] {
+				if m.Role == message.User {
+					users++
+				}
+			}
+			return "delivered", msgs[j].ID, users
+		}
+	}
+	return "pending", "", 0
 }
 
 func loopPID(d *sessionhosts.SessionDriver) int {

@@ -464,6 +464,8 @@ sessions inject|--file|f|string|
 sessions inject|--interrupt||bool|false
 sessions inject|--json||bool|false
 sessions inject|--message|m|string|
+sessions inject|--session||string|
+sessions inject|--status||string|
 sessions inject|inject <session-id>
 sessions jobs|--json||bool|false
 sessions jobs|jobs <session-id>
@@ -557,6 +559,7 @@ web|--host|H|string|localhost
 web|--no-open||bool|false
 web|--port|p|int|0
 web|web
+worktree exec|exec <slug> -- <command> [args...]
 worktree list|list
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false

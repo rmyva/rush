@@ -28,6 +28,7 @@ import (
 	out "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	proc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
 
@@ -85,6 +86,12 @@ func commandErrorHandler(w io.Writer, styles fang.Styles, err error) {
 		if !stopped.JSON {
 			fmt.Fprintln(w, stopped.Error())
 		}
+		return
+	}
+	// The child of `rush worktree exec` already streamed its own
+	// stdout/stderr; stay silent but let the exit code through.
+	var execExit *wtree.WorktreeExecExitError
+	if errors.As(err, &execExit) {
 		return
 	}
 	fang.DefaultErrorHandler(w, styles, err)

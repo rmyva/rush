@@ -25,7 +25,9 @@ var worktreeCmd = &cobra.Command{
 		"under the main checkout's `worktrees/` directory.\n\n" +
 		"Subcommands:\n" +
 		"  remove <slug>  Remove one rush-managed worktree (and by default its branch).\n" +
-		"  list           List every rush-managed worktree with its live session.",
+		"  list           List every rush-managed worktree with its live session.\n" +
+		"  exec <slug> -- <cmd> [args...]\n" +
+		"                 Run a read-only allow-listed command in the worktree (no shell).",
 }
 
 var worktreeRemoveCmd = &cobra.Command{
@@ -487,7 +489,7 @@ func NewWorktreeCmd() *cobra.Command {
 			"Remove a worktree with uncommitted or untracked changes and "+
 				"delete the branch even when unmerged (a live session lock "+
 				"still refuses removal)")
-		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd)
+		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd)
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }

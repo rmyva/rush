@@ -1,11 +1,14 @@
 package sesslive
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -288,4 +292,338 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 	require.ErrorIs(t, err, batchlife.ErrDurableQuestionStateUnavailable, "unreadable ledger fails closed")
 	require.False(t, errors.Is(err, batchlife.ErrDurableQuestionOutstanding))
 	require.Equal(t, beforeMessages, messageCount(), "unreadable: no message created")
+}
+
+// ---- --status delivery status (RUSH-MINOR feature B) ----
+
+func TestSessionsInjectStatusPendingThenDelivered(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	conn, q := cmdtest.NewTestDB(t)
+	s := coresession.NewService(q, conn)
+	m := message.NewService(q)
+
+	sess, err := s.Create(ctx, "status target")
+	require.NoError(t, err)
+
+	_, inj, err := doInject(ctx, s, m, sess.ID, "first", false)
+	require.NoError(t, err)
+
+	msgs, err := m.List(ctx, sess.ID)
+	require.NoError(t, err)
+	status, assistantID, turn := injectDeliveryStatus(msgs, inj.ID)
+	require.Equal(t, "pending", status)
+	require.Empty(t, assistantID)
+	require.Zero(t, turn)
+
+	asst, err := m.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "ok"}},
+	})
+	require.NoError(t, err)
+
+	msgs, err = m.List(ctx, sess.ID)
+	require.NoError(t, err)
+	status, assistantID, turn = injectDeliveryStatus(msgs, inj.ID)
+	require.Equal(t, "delivered", status)
+	require.Equal(t, asst.ID, assistantID)
+	require.Equal(t, 1, turn)
+}
+
+func TestSessionsInjectStatusSecondInjectStaysPending(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	conn, q := cmdtest.NewTestDB(t)
+	s := coresession.NewService(q, conn)
+	m := message.NewService(q)
+
+	sess, err := s.Create(ctx, "status two injects")
+	require.NoError(t, err)
+
+	_, inj1, err := doInject(ctx, s, m, sess.ID, "one", false)
+	require.NoError(t, err)
+	asst1, err := m.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "a1"}},
+	})
+	require.NoError(t, err)
+	_, inj2, err := doInject(ctx, s, m, sess.ID, "two", false)
+	require.NoError(t, err)
+
+	msgs, err := m.List(ctx, sess.ID)
+	require.NoError(t, err)
+	status, assistantID, turn := injectDeliveryStatus(msgs, inj1.ID)
+	require.Equal(t, "delivered", status)
+	require.Equal(t, asst1.ID, assistantID)
+	require.Equal(t, 1, turn)
+	status, assistantID, turn = injectDeliveryStatus(msgs, inj2.ID)
+	require.Equal(t, "pending", status)
+	require.Empty(t, assistantID)
+	require.Zero(t, turn)
+
+	asst2, err := m.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "a2"}},
+	})
+	require.NoError(t, err)
+
+	msgs, err = m.List(ctx, sess.ID)
+	require.NoError(t, err)
+	status, assistantID, turn = injectDeliveryStatus(msgs, inj2.ID)
+	require.Equal(t, "delivered", status)
+	require.Equal(t, asst2.ID, assistantID)
+	require.Equal(t, 2, turn)
+	// #1 still reports the FIRST assistant after it, not the newest.
+	status, assistantID, turn = injectDeliveryStatus(msgs, inj1.ID)
+	require.Equal(t, "delivered", status)
+	require.Equal(t, asst1.ID, assistantID)
+	require.Equal(t, 1, turn)
+}
+
+func TestSessionsInjectStatusUnknown(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	conn, q := cmdtest.NewTestDB(t)
+	s := coresession.NewService(q, conn)
+	m := message.NewService(q)
+
+	here, err := s.Create(ctx, "status unknown here")
+	require.NoError(t, err)
+	other, err := s.Create(ctx, "status unknown other")
+	require.NoError(t, err)
+
+	_, foreign, err := doInject(ctx, s, m, other.ID, "elsewhere", false)
+	require.NoError(t, err)
+	asstHere, err := m.Create(ctx, here.ID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "hi"}},
+	})
+	require.NoError(t, err)
+
+	msgs, err := m.List(ctx, here.ID)
+	require.NoError(t, err)
+
+	status, _, _ := injectDeliveryStatus(msgs, foreign.ID)
+	require.Equal(t, "unknown", status, "a message of another session is unknown here")
+
+	status, _, _ = injectDeliveryStatus(msgs, "9b2f0e11-2233-4455-8667-8899aabbccdd")
+	require.Equal(t, "unknown", status, "a random uuid that does not exist is unknown")
+
+	status, _, _ = injectDeliveryStatus(msgs, asstHere.ID)
+	require.Equal(t, "unknown", status, "an assistant row's own id is unknown")
+}
+
+// TestSessionsInjectStatusOrderNotIDs pins that status follows List's
+// (created_at, rowid) slice order, never lexicographic id order. This
+// deterministically kills an implementation that compares ids instead of
+// slice order: the assistant row gets the lexicographically tiny id and the
+// injected user row the huge one, so id ordering would flip the verdict.
+func TestSessionsInjectStatusOrderNotIDs(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	conn, q := cmdtest.NewTestDB(t)
+	s := coresession.NewService(q, conn)
+	m := message.NewService(q)
+
+	sess, err := s.Create(ctx, "status order not ids")
+	require.NoError(t, err)
+
+	_, inj, err := doInject(ctx, s, m, sess.ID, "injected", false)
+	require.NoError(t, err)
+	asst, err := m.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "ok"}},
+	})
+	require.NoError(t, err)
+
+	_, err = conn.ExecContext(ctx,
+		`UPDATE messages SET id = '00000000-0000-0000-0000-000000000001' WHERE id = ?`, asst.ID)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx,
+		`UPDATE messages SET id = 'ffffffff-ffff-ffff-ffff-ffffffffffff' WHERE id = ?`, inj.ID)
+	require.NoError(t, err)
+
+	msgs, err := m.List(ctx, sess.ID)
+	require.NoError(t, err)
+	status, assistantID, turn := injectDeliveryStatus(msgs, "ffffffff-ffff-ffff-ffff-ffffffffffff")
+	require.Equal(t, "delivered", status)
+	require.Equal(t, "00000000-0000-0000-0000-000000000001", assistantID)
+	require.Equal(t, 1, turn)
+}
+
+func TestSessionsInjectStatusCLI(t *testing.T) {
+	ctx := context.Background()
+	a, dataDir := newLiveTestEnv(t)
+
+	sess, err := a.Sessions.Create(ctx, "status cli target")
+	require.NoError(t, err)
+	_, inj, err := doInject(ctx, a.Sessions, a.Messages, sess.ID, "hi", false)
+	require.NoError(t, err)
+
+	// Free the app (and its MCP owner) so RunE's own SetupApp can run, as the
+	// durable-question guard test does; later DB access goes through a fresh
+	// test connection.
+	a.Shutdown()
+	conn, err := cmdtest.DBConnectForTest(t, dataDir)
+	require.NoError(t, err)
+	messages := message.NewService(db.New(conn))
+
+	runStatus := func(args []string, setFlags func(t *testing.T, cmd *cobra.Command)) (string, error) {
+		cmd := NewSessionsInjectCmd()
+		ensureSessionsLiveRootFlags(cmd, dataDir)
+		if f := cmd.Flags().Lookup("cwd"); f == nil {
+			cmd.Flags().StringP("cwd", "c", "", "")
+		}
+		require.NoError(t, cmd.Flags().Set("cwd", ""))
+		var buf bytes.Buffer
+		cmd.SetContext(ctx)
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		setFlags(t, cmd)
+		err := cmd.RunE(cmd, args)
+		return buf.String(), err
+	}
+
+	// JSON, --session flag form, pending.
+	out, err := runStatus(nil, func(t *testing.T, cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("status", inj.ID))
+		require.NoError(t, cmd.Flags().Set("session", sess.ID))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	require.NoError(t, err)
+	var res injectStatusResult
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(out)), &res))
+	require.Equal(t, "pending", res.Status)
+	require.Equal(t, sess.ID, res.SessionID)
+	require.Equal(t, inj.ID, res.MessageID)
+	require.Empty(t, res.AssistantMessage)
+	require.Zero(t, res.Turn)
+
+	// A provider step starts: delivered with the assistant id and turn.
+	asst, err := messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "done"}},
+	})
+	require.NoError(t, err)
+
+	out, err = runStatus(nil, func(t *testing.T, cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("status", inj.ID))
+		require.NoError(t, cmd.Flags().Set("session", sess.ID))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(out)), &res))
+	require.Equal(t, "delivered", res.Status)
+	require.Equal(t, asst.ID, res.AssistantMessage)
+	require.Equal(t, 1, res.Turn)
+
+	// Positional session form, text output.
+	out, err = runStatus([]string{sess.ID}, func(t *testing.T, cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("status", inj.ID))
+		require.NoError(t, cmd.Flags().Set("session", ""))
+		require.NoError(t, cmd.Flags().Set("json", "false"))
+	})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(strings.TrimSpace(out), "delivered:"), "text line: %q", out)
+	require.Contains(t, out, asst.ID)
+
+	// --status combined with -m errors.
+	_, err = runStatus(nil, func(t *testing.T, cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("status", inj.ID))
+		require.NoError(t, cmd.Flags().Set("session", sess.ID))
+		require.NoError(t, cmd.Flags().Set("message", "x"))
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--status cannot be combined")
+
+	// ...and so are --interrupt and --file, each on its own.
+	for name, set := range map[string]func(t *testing.T, cmd *cobra.Command){
+		"interrupt": func(t *testing.T, cmd *cobra.Command) {
+			require.NoError(t, cmd.Flags().Set("interrupt", "true"))
+		},
+		"file": func(t *testing.T, cmd *cobra.Command) {
+			require.NoError(t, cmd.Flags().Set("file", "note.txt"))
+		},
+	} {
+		_, err = runStatus(nil, func(t *testing.T, cmd *cobra.Command) {
+			require.NoError(t, cmd.Flags().Set("status", inj.ID))
+			require.NoError(t, cmd.Flags().Set("session", sess.ID))
+			set(t, cmd)
+		})
+		require.ErrorContains(t, err, "--status cannot be combined", name)
+	}
+
+	// --status with no session at all errors.
+	_, err = runStatus(nil, func(t *testing.T, cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("status", inj.ID))
+		require.NoError(t, cmd.Flags().Set("session", ""))
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--status")
+
+	// Positional session plus a different --session errors.
+	_, err = runStatus([]string{sess.ID}, func(t *testing.T, cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("status", inj.ID))
+		require.NoError(t, cmd.Flags().Set("session", "other-session"))
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "both positionally")
+}
+
+func TestSessionsInjectStatusHelp(t *testing.T) {
+	cmd := NewSessionsInjectCmd()
+	require.NotNil(t, cmd.Long)
+	for _, want := range []string{"--status", "pending", "delivered", "unknown", "--session"} {
+		require.Contains(t, cmd.Long, want)
+	}
+	require.True(t,
+		strings.Contains(cmd.Long, "NOT prove") || strings.Contains(cmd.Long, "does not prove"),
+		"help must say delivered does not prove the model acted on it")
+}
+
+// TestSessionsInjectStatusOnlyAssistantRowDelivers pins that a later USER row
+// is not a provider step: two injects with no assistant row between them both
+// stay pending. Revert-check: counting any later row as delivery makes the
+// first of two back-to-back injects report delivered.
+func TestSessionsInjectStatusOnlyAssistantRowDelivers(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	conn, q := cmdtest.NewTestDB(t)
+	s := coresession.NewService(q, conn)
+	m := message.NewService(q)
+
+	sess, err := s.Create(ctx, "status back to back")
+	require.NoError(t, err)
+	_, inj1, err := doInject(ctx, s, m, sess.ID, "one", false)
+	require.NoError(t, err)
+	_, inj2, err := doInject(ctx, s, m, sess.ID, "two", false)
+	require.NoError(t, err)
+
+	msgs, err := m.List(ctx, sess.ID)
+	require.NoError(t, err)
+	for _, id := range []string{inj1.ID, inj2.ID} {
+		status, assistantID, turn := injectDeliveryStatus(msgs, id)
+		require.Equal(t, "pending", status, id)
+		require.Empty(t, assistantID)
+		require.Zero(t, turn)
+	}
+}
+
+// TestSessionsInjectStatusArgsRule pins the positional-argument rule: the
+// inject path needs exactly one session, --status accepts zero or one (the
+// session may come from --session). Revert-check: keeping ExactArgs(1) for
+// --status makes the zero-positional form fail argument validation.
+func TestSessionsInjectStatusArgsRule(t *testing.T) {
+	cmd := NewSessionsInjectCmd()
+	require.Error(t, cmd.Args(cmd, nil), "inject needs the session")
+	require.NoError(t, cmd.Args(cmd, []string{"s1"}))
+	require.NoError(t, cmd.Flags().Set("status", "m1"))
+	require.NoError(t, cmd.Args(cmd, nil), "--status may take the session from --session")
+	require.NoError(t, cmd.Args(cmd, []string{"s1"}))
+	require.Error(t, cmd.Args(cmd, []string{"s1", "s2"}), "never more than one session")
 }
