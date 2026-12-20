@@ -7,11 +7,13 @@ package run
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
@@ -88,6 +90,18 @@ type runWorktree struct {
 	startedAt    time.Time
 }
 
+// resolveRunWorktree reads options.worktree.default_base through the
+// config layers of cwd and resolves or creates the worktree.
+func resolveRunWorktree(
+	ctx context.Context, cwd, dataDirFlag, slug, base, branch string, stderr io.Writer,
+) (wtree.WorktreeTarget, error) {
+	defaultBase, err := config.ResolveWorktreeDefaultBase(cwd, dataDirFlag)
+	if err != nil {
+		return wtree.WorktreeTarget{}, err
+	}
+	return wtree.PrepareWorktree(ctx, cwd, slug, base, branch, defaultBase, stderr)
+}
+
 // prepareRunWorktree resolves or creates the worktree, chdirs into it,
 // defaults the session id, and installs the stream mirror. Called only
 // when slug != "".
@@ -98,67 +112,16 @@ func prepareRunWorktree(
 	if err != nil {
 		return nil, fmt.Errorf("resolve current directory: %w", err)
 	}
-	mainRoot, err := wtree.MainCheckoutRoot(ctx, cwd)
+	target, err := resolveRunWorktree(ctx, cwd, dataFlag(cmd), slug, base, branch, os.Stderr)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := wtree.ListGitWorktrees(ctx, mainRoot)
-	if err != nil {
-		return nil, err
-	}
-	wantBranch := branch
-	if wantBranch == "" {
-		wantBranch = slug
-	}
-	plan, err := wtree.PlanWorktree(entries, mainRoot, slug, wantBranch,
-		func(p string) bool {
-			_, err := os.Stat(p)
-			return err == nil
-		},
-		func(b string) bool {
-			ok, err := wtree.LocalBranchExists(ctx, mainRoot, b)
-			return err == nil && ok
-		})
-	if err != nil {
-		return nil, err
-	}
-
-	switch plan.Kind {
-	case wtree.WorktreePlanReuse:
-		fmt.Fprintf(os.Stderr, "reusing worktree %s (branch %s)\n",
-			plan.Path, plan.Branch)
-	case wtree.WorktreePlanCreate:
-		baseRef := base
-		if baseRef == "" {
-			baseRef = "HEAD"
-		}
-		if _, err := wtree.GitIn(ctx, mainRoot, "worktree", "add", "-q",
-			"-b", plan.Branch, plan.Path, baseRef); err != nil {
-			return nil, err
-		}
-	case wtree.WorktreePlanCreateExistingBranch:
-		if _, err := wtree.GitIn(ctx, mainRoot, "worktree", "add", "-q",
-			plan.Path, plan.Branch); err != nil {
-			return nil, err
-		}
-		if base != "" {
-			fmt.Fprintf(os.Stderr,
-				"note: --base %s is ignored: branch %s already exists\n",
-				base, plan.Branch)
-		}
-	}
-
-	ignored, err := wtree.IsGitIgnored(ctx, mainRoot, plan.Path)
-	if err == nil && !ignored {
-		fmt.Fprintf(os.Stderr, "warning: %s is not ignored by git — "+
-			"add %q to .gitignore to keep worktrees out of git status\n",
-			filepath.Join(mainRoot, wtree.WorktreeDirName)+string(os.PathSeparator),
-			wtree.WorktreeDirName+"/")
-	}
+	mainRoot := target.MainRoot
+	planPath := target.Path
 
 	prevCwd := cwd
-	if err := os.Chdir(plan.Path); err != nil {
-		return nil, fmt.Errorf("chdir into worktree %s: %w", plan.Path, err)
+	if err := os.Chdir(planPath); err != nil {
+		return nil, fmt.Errorf("chdir into worktree %s: %w", planPath, err)
 	}
 	if sessionID == "" {
 		sessionID = slug
@@ -176,7 +139,7 @@ func prepareRunWorktree(
 	return &runWorktree{
 		sessionID:    sessionID,
 		mainRoot:     mainRoot,
-		worktreePath: plan.Path,
+		worktreePath: planPath,
 		mirror:       mirror,
 		prevCwd:      prevCwd,
 		startedAt:    startedAt,

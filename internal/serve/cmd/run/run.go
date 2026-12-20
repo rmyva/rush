@@ -505,7 +505,7 @@ func NewRunCmd() *cobra.Command {
 		// directory. See run_worktree.go.
 		runCmd.Flags().String("worktree", "", "Resolve or create the git worktree <main>/worktrees/<slug>, run there, default --session to the slug, and mirror stdout/stderr into <main>/.rush/stdin/<session>.{out,err}. Incompatible with --cwd. Manage with `rush worktree list` / `rush worktree remove <slug>`.")
 		runCmd.Flags().Bool("isolated-store", false, "With --worktree: use an isolated session store under <main>/.rush/agent-dbs/<session>/.rush unless --data-dir is explicitly set.")
-		runCmd.Flags().String("base", "", "With --worktree: the ref the worktree's branch is created from (default: the main checkout's HEAD). Ignored when the branch already exists. Requires --worktree.")
+		runCmd.Flags().String("base", "", "With --worktree: the ref the worktree's branch is created from (default: options.worktree.default_base, or the main checkout's HEAD when unset). An unresolvable options.worktree.default_base refuses the run instead of falling back; when the base used lags or is not contained in its locally known upstream, a stderr warning names how far and the fix (no network). Ignored when the branch already exists. Requires --worktree.")
 		runCmd.Flags().String("branch", "", "With --worktree: the branch the worktree uses, created when missing (default: the slug). Required to match when reusing a worktree that sits on a different branch. Requires --worktree.")
 		runCmd.MarkFlagsMutuallyExclusive("session", "continue")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")

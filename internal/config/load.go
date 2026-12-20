@@ -402,6 +402,64 @@ func ResolveDataDirectory(workingDir, dataDir string) (string, error) {
 	return dataDirResolved, nil
 }
 
+// ResolveWorktreeDefaultBase resolves options.worktree.default_base by
+// replaying the pure, local, pre-network part of Load: the global and
+// project/local candidates, then the workspace config merged last with
+// the same precedence. No provider discovery, no network, no ktav
+// migration, no disk writes. Empty string means the default: the main
+// checkout's HEAD.
+func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
+	groups := docread.LookupConfigCandidateGroups(workingDir)
+	configPaths := append(groups.Global, groups.Project...)
+
+	cfg, loadedPaths, _, _, err := loadConfigCandidateStableForWorkingDir(configPaths, workingDir)
+	if err != nil {
+		return "", fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
+	}
+
+	// Same ordered data-directory resolution Load performs, so the
+	// workspace file we merge below is the one Load would pick.
+	configuredDataDir := ""
+	if cfg.Options != nil {
+		configuredDataDir = cfg.Options.DataDirectory
+	}
+	dataDirResolved, _ := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
+	setDefaults(cfg, workingDir, dataDirResolved)
+
+	workspaceDiscoveryPath := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
+	workspacePath := docread.NormalizeReloadPath(workspaceDiscoveryPath)
+	if !docread.PathAlreadyLoaded(loadedPaths, workspacePath) && workingDir != "" {
+		expectedOwner, enforceOwner, ownerErr := docread.ConfigOwnerForWorkingDir(workingDir)
+		if ownerErr != nil {
+			return "", fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
+		}
+		wsData, _, readErr := docread.ReadStableConfigFileOwned(workspaceDiscoveryPath, expectedOwner, enforceOwner)
+		if readErr == nil {
+			wsData, err = docread.DecodeConfigDocument(workspaceDiscoveryPath, wsData)
+			if err != nil {
+				return "", fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
+			}
+		}
+		if readErr == nil && len(wsData) > 0 {
+			if !json.Valid(wsData) {
+				return "", fmt.Errorf("invalid JSON in config file %s", workspacePath)
+			}
+			merged, mergeErr := loadFromBytes(append([][]byte{mustMarshalConfig(cfg)}, wsData))
+			if mergeErr != nil {
+				return "", fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
+			}
+			// Preserve defaults that setDefaults already applied.
+			setDefaults(merged, workingDir, cfg.Options.DataDirectory)
+			cfg = merged
+		}
+	}
+
+	if cfg.Options == nil || cfg.Options.Worktree == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(cfg.Options.Worktree.DefaultBase), nil
+}
+
 // mustMarshalConfig marshals the config to JSON bytes, returning empty JSON on
 // error.
 func mustMarshalConfig(cfg *Config) []byte {

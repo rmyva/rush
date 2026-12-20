@@ -145,6 +145,76 @@ func TestConfig_setDefaults(t *testing.T) {
 	})
 }
 
+func TestResolveWorktreeDefaultBaseLayers(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	configDir, _ := isolateAllGlobalConfigPaths(t)
+
+	repo := t.TempDir()
+	gitInit := platform.Command(t.Context(), "git", "init", "-q")
+	gitInit.Dir = repo
+	require.NoError(t, gitInit.Run())
+
+	writeJSON := func(path, json string) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(json), 0o644))
+	}
+
+	t.Run("unset returns empty", func(t *testing.T) {
+		got, err := ResolveWorktreeDefaultBase(repo, "")
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("global layer", func(t *testing.T) {
+		writeJSON(filepath.Join(configDir, "rush.json"),
+			`{"options":{"worktree":{"default_base":"origin/main"}}}`)
+		got, err := ResolveWorktreeDefaultBase(repo, "")
+		require.NoError(t, err)
+		require.Equal(t, "origin/main", got)
+	})
+
+	t.Run("project overrides global", func(t *testing.T) {
+		writeJSON(filepath.Join(repo, "rush.json"),
+			`{"options":{"worktree":{"default_base":"project-main"}}}`)
+		got, err := ResolveWorktreeDefaultBase(repo, "")
+		require.NoError(t, err)
+		require.Equal(t, "project-main", got)
+	})
+
+	t.Run("project .rush.json alone is picked up", func(t *testing.T) {
+		// Remove the visible rush.json so only the hidden candidate
+		// exists; discovery still reads it.
+		require.NoError(t, os.Remove(filepath.Join(repo, "rush.json")))
+		writeJSON(filepath.Join(repo, ".rush.json"),
+			`{"options":{"worktree":{"default_base":"hidden-main"}}}`)
+		got, err := ResolveWorktreeDefaultBase(repo, "")
+		require.NoError(t, err)
+		require.Equal(t, "hidden-main", got)
+	})
+
+	t.Run("visible rush.json beats same-dir .rush.json", func(t *testing.T) {
+		// Documents the existing discovery policy (candidates.go): the
+		// visible rush.json keeps historical priority over the hidden
+		// pair within the same directory.
+		writeJSON(filepath.Join(repo, "rush.json"),
+			`{"options":{"worktree":{"default_base":"project-main"}}}`)
+		got, err := ResolveWorktreeDefaultBase(repo, "")
+		require.NoError(t, err)
+		require.Equal(t, "project-main", got)
+	})
+
+	t.Run("workspace overrides all", func(t *testing.T) {
+		writeJSON(filepath.Join(repo, ".rush", "rush.json"),
+			`{"options":{"worktree":{"default_base":"workspace-main"}}}`)
+		got, err := ResolveWorktreeDefaultBase(repo, "")
+		require.NoError(t, err)
+		require.Equal(t, "workspace-main", got)
+	})
+}
+
 func TestConfig_setDefaultsDisableDefaultProvidersEnvVar(t *testing.T) {
 	t.Run("sets option from environment variable", func(t *testing.T) {
 		t.Setenv("RUSH_DISABLE_DEFAULT_PROVIDERS", "true")

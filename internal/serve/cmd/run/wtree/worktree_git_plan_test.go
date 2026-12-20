@@ -6,6 +6,7 @@ package wtree
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -380,4 +381,229 @@ func TestRemoveGitWorktree_RespectsForce(t *testing.T) {
 	require.NoError(t, removeGitWorktree(ctx, root, wtPath, true, logf))
 	_, statErr = os.Stat(wtPath)
 	require.True(t, os.IsNotExist(statErr))
+}
+
+// makeWorktreeOriginTestRepo builds a main checkout with a bare "origin"
+// pushed: main holds a committed README.md and a .gitignore containing
+// worktrees/ so PrepareWorktree's ignore check stays silent.
+func makeWorktreeOriginTestRepo(t *testing.T) (string, string) {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	origin := filepath.Join(base, "origin.git")
+	main := filepath.Join(base, "main")
+	require.NoError(t, os.MkdirAll(origin, 0o755))
+	require.NoError(t, os.MkdirAll(main, 0o755))
+	wtTestGitRun(t, origin, "init", "-q", "--bare")
+	wtTestGitRun(t, main, "init", "-q")
+	wtTestGitRun(t, main, "symbolic-ref", "HEAD", "refs/heads/main")
+	wtTestGitRun(t, main, "config", "user.email", "test@example.com")
+	wtTestGitRun(t, main, "config", "user.name", "test")
+	wtCommit(t, main, "README.md", "x\n")
+	require.NoError(t, os.WriteFile(filepath.Join(main, ".gitignore"),
+		[]byte("worktrees/\n"), 0o644))
+	wtTestGitRun(t, main, "add", ".gitignore")
+	wtTestGitRun(t, main, "commit", "-q", "-m", "gitignore")
+	wtTestGitRun(t, main, "remote", "add", "origin", origin)
+	wtTestGitRun(t, main, "push", "-q", "-u", "origin", "main")
+	return main, origin
+}
+
+// wtCommit writes a file and commits it on the current branch.
+func wtCommit(t *testing.T, dir, name, content string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
+	wtTestGitRun(t, dir, "add", ".")
+	wtTestGitRun(t, dir, "commit", "-q", "-m", "commit "+name)
+}
+
+// advanceOrigin moves origin/main forward by n commits without touching
+// local main, using a temporary branch and a refspec push (no network).
+func advanceOrigin(t *testing.T, main string, n int) {
+	t.Helper()
+	wtTestGitRun(t, main, "checkout", "-q", "-b", "tmp-advance", "origin/main")
+	for i := 0; i < n; i++ {
+		wtCommit(t, main, fmt.Sprintf("adv-%d.txt", i), "x\n")
+	}
+	wtTestGitRun(t, main, "push", "-q", "origin", "tmp-advance:main")
+	wtTestGitRun(t, main, "checkout", "-q", "main")
+	wtTestGitRun(t, main, "branch", "-q", "-D", "tmp-advance")
+	wtTestGitRun(t, main, "fetch", "-q", "origin")
+}
+
+func TestResolveWorktreeBase(t *testing.T) {
+	// Revert-check: reorder the precedence in ResolveWorktreeBase and an
+	// explicit --base gets overridden by the configured option.
+	baseRef, fromDefault := ResolveWorktreeBase("alt", "origin/main")
+	require.Equal(t, "alt", baseRef)
+	require.False(t, fromDefault)
+
+	baseRef, fromDefault = ResolveWorktreeBase("", "origin/main")
+	require.Equal(t, "origin/main", baseRef)
+	require.True(t, fromDefault)
+
+	baseRef, fromDefault = ResolveWorktreeBase("", "")
+	require.Equal(t, "HEAD", baseRef)
+	require.False(t, fromDefault)
+}
+
+// TestPrepareWorktreeDefaultBaseOption creates from the configured
+// option ref; Revert-check: ignore default_base and the new branch is
+// cut from HEAD instead of origin/main.
+func TestPrepareWorktreeDefaultBaseOptionCreatesFromRef(t *testing.T) {
+	main, _ := makeWorktreeOriginTestRepo(t)
+	ctx := context.Background()
+	c1 := wtTestGitRun(t, main, "rev-parse", "origin/main")
+	wtCommit(t, main, "local.txt", "x\n") // local main now ahead of origin/main.
+
+	var buf strings.Builder
+	target, err := PrepareWorktree(ctx, main, "lane-a", "", "", "origin/main", &buf)
+	require.NoError(t, err)
+	got := wtTestGitRun(t, main, "rev-parse", "lane-a")
+	require.Equal(t, c1, got, "branch must be cut from origin/main, not local HEAD")
+	require.Equal(t, c1, wtTestGitRun(t, target.MainRoot, "rev-parse", target.Branch))
+	require.Equal(t, "", buf.String(), "origin/main has no upstream; nothing to warn about")
+}
+
+func TestPrepareWorktreeExplicitBaseWinsOverOption(t *testing.T) {
+	// Revert-check: let the option win over --base and the branch is cut
+	// from the option ref instead of the explicit one.
+	main, _ := makeWorktreeOriginTestRepo(t)
+	ctx := context.Background()
+	wtTestGitRun(t, main, "branch", "alt")
+	wtTestGitRun(t, main, "checkout", "-q", "alt")
+	wtCommit(t, main, "alt.txt", "x\n")
+	alt := wtTestGitRun(t, main, "rev-parse", "alt")
+	wtTestGitRun(t, main, "checkout", "-q", "main")
+
+	var buf strings.Builder
+	_, err := PrepareWorktree(ctx, main, "lane-x", "alt", "", "origin/main", &buf)
+	require.NoError(t, err)
+	require.Equal(t, alt, wtTestGitRun(t, main, "rev-parse", "lane-x"))
+	require.Equal(t, "", buf.String())
+}
+
+func TestPrepareWorktreeExistingBranchIgnoresBoth(t *testing.T) {
+	// Revert-check: verify the option ref on the existing-branch path and
+	// a stale option blocks worktrees that do not need it at all.
+	main, _ := makeWorktreeOriginTestRepo(t)
+	ctx := context.Background()
+	wtTestGitRun(t, main, "branch", "lane-b")
+	c1 := wtTestGitRun(t, main, "rev-parse", "lane-b")
+
+	var buf strings.Builder
+	target, err := PrepareWorktree(ctx, main, "lane-b", "", "", "no-such-ref", &buf)
+	require.NoError(t, err)
+	require.Equal(t, "lane-b", target.Branch)
+	require.Equal(t, c1, wtTestGitRun(t, main, "rev-parse", "lane-b"))
+	require.Equal(t, "", buf.String())
+	entries, err := ListGitWorktrees(ctx, main)
+	require.NoError(t, err)
+	listed := false
+	for _, entry := range entries {
+		if entry.Branch == "lane-b" {
+			listed = true
+		}
+	}
+	require.True(t, listed, "worktree must be registered on the existing branch")
+
+	// Explicit --base on an existing branch: ignored with the note.
+	wtTestGitRun(t, main, "branch", "lane-c")
+	target, err = PrepareWorktree(ctx, main, "lane-c", "origin/main", "", "no-such-ref", &buf)
+	require.NoError(t, err)
+	require.Equal(t, "lane-c", target.Branch)
+	out := buf.String()
+	require.Contains(t, out, "--base origin/main")
+	require.Contains(t, out, "ignored")
+}
+
+func TestPrepareWorktreeUnresolvableDefaultBaseTypedRefusal(t *testing.T) {
+	// Revert-check: fall back to HEAD on a broken option ref and the
+	// stale option silently changes what new branches are cut from.
+	main, _ := makeWorktreeOriginTestRepo(t)
+	ctx := context.Background()
+
+	var buf strings.Builder
+	_, err := PrepareWorktree(ctx, main, "lane-bad", "", "", "no-such-ref", &buf)
+	require.Error(t, err)
+	var typed *InvalidDefaultBaseError
+	require.ErrorAs(t, err, &typed)
+	require.Equal(t, WorktreeDefaultBaseOption, typed.Option)
+	require.Equal(t, "no-such-ref", typed.Ref)
+	require.Contains(t, err.Error(), "options.worktree.default_base")
+	require.Contains(t, err.Error(), "no-such-ref")
+	_, statErr := os.Stat(filepath.Join(main, WorktreeDirName, "lane-bad"))
+	require.True(t, os.IsNotExist(statErr))
+	exists, err := LocalBranchExists(ctx, main, "lane-bad")
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
+func TestPrepareWorktreeStaleBaseWarnings(t *testing.T) {
+	// Revert-check: drop WarnStaleWorktreeBase and worktrees are cut from
+	// a stale base with no hint pointing at origin/main.
+
+	t.Run("default HEAD lagging", func(t *testing.T) {
+		main, _ := makeWorktreeOriginTestRepo(t)
+		advanceOrigin(t, main, 2)
+		var buf strings.Builder
+		_, err := PrepareWorktree(context.Background(), main, "lane-lag", "", "", "", &buf)
+		require.NoError(t, err)
+		c1 := wtTestGitRun(t, main, "rev-parse", "origin/main~2")
+		require.Equal(t, c1, wtTestGitRun(t, main, "rev-parse", "lane-lag"))
+		line := strings.TrimSpace(buf.String())
+		require.NotEmpty(t, line)
+		require.Equal(t, 0, strings.Count(line, "\n"), "exactly one warning line")
+		require.Contains(t, line, "warning: worktree base HEAD lags origin/main by 2 commits")
+		require.Contains(t, line, "--base origin/main")
+		require.Contains(t, line, "options.worktree.default_base")
+	})
+
+	t.Run("explicit base main lagging", func(t *testing.T) {
+		main, _ := makeWorktreeOriginTestRepo(t)
+		advanceOrigin(t, main, 2)
+		var buf strings.Builder
+		_, err := PrepareWorktree(context.Background(), main, "lane-lag2", "main", "", "", &buf)
+		require.NoError(t, err)
+		line := strings.TrimSpace(buf.String())
+		require.Contains(t, line, "worktree base main lags origin/main by 2 commits")
+	})
+
+	t.Run("not contained", func(t *testing.T) {
+		main, _ := makeWorktreeOriginTestRepo(t)
+		wtCommit(t, main, "local-only.txt", "x\n") // origin/main stays at c1.
+		var buf strings.Builder
+		_, err := PrepareWorktree(context.Background(), main, "lane-local", "", "", "", &buf)
+		require.NoError(t, err)
+		line := strings.TrimSpace(buf.String())
+		require.Contains(t, line, "not contained in origin/main")
+		require.Contains(t, line, "1 commit")
+		require.Contains(t, line, "--base origin/main")
+		require.Contains(t, line, "options.worktree.default_base")
+		c2 := wtTestGitRun(t, main, "rev-parse", "main")
+		require.Equal(t, c2, wtTestGitRun(t, main, "rev-parse", "lane-local"))
+	})
+}
+
+func TestPrepareWorktreeCurrentBaseAndNoUpstreamSilent(t *testing.T) {
+	// Revert-check: warn when base equals upstream and every run on an
+	// up-to-date repository grows a spurious warning line.
+	main, _ := makeWorktreeOriginTestRepo(t)
+	ctx := context.Background()
+	c1 := wtTestGitRun(t, main, "rev-parse", "main")
+
+	var buf strings.Builder
+	_, err := PrepareWorktree(ctx, main, "lane-cur", "", "", "", &buf)
+	require.NoError(t, err)
+	require.Equal(t, c1, wtTestGitRun(t, main, "rev-parse", "lane-cur"))
+	require.Equal(t, "", buf.String())
+
+	_, err = PrepareWorktree(ctx, main, "lane-cur2", "main", "", "", &buf)
+	require.NoError(t, err)
+	require.Equal(t, "", buf.String())
+
+	wtTestGitRun(t, main, "branch", "noup")
+	_, err = PrepareWorktree(ctx, main, "lane-noup", "noup", "", "", &buf)
+	require.NoError(t, err)
+	require.Equal(t, "", buf.String())
 }

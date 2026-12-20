@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -306,4 +308,180 @@ func removeGitWorktree(
 func gitPrune(ctx context.Context, mainRoot string) error {
 	_, err := GitIn(ctx, mainRoot, "worktree", "prune")
 	return err
+}
+
+// WorktreeDefaultBaseOption is the config option holding the ref new
+// worktree branches are created from when --base is not passed.
+const WorktreeDefaultBaseOption = "options.worktree.default_base"
+
+// InvalidDefaultBaseError is the typed refusal returned when the
+// configured default_base option names a ref that does not resolve to a
+// commit. It deliberately does not fall back to HEAD: a stale option
+// must be fixed or removed, not silently ignored.
+type InvalidDefaultBaseError struct {
+	Option string
+	Ref    string
+}
+
+func (e *InvalidDefaultBaseError) Error() string {
+	return fmt.Sprintf("%s: ref %q does not resolve to a commit in this repository; "+
+		"pass --base with a valid ref or update/remove the option", e.Option, e.Ref)
+}
+
+// ResolveWorktreeBase returns the ref a new worktree branch is created
+// from (explicit --base wins; else defaultBase; else "HEAD") and
+// whether it came from the configured default_base option.
+func ResolveWorktreeBase(explicitBase, defaultBase string) (string, bool) {
+	switch {
+	case explicitBase != "":
+		return explicitBase, false
+	case defaultBase != "":
+		return defaultBase, true
+	default:
+		return "HEAD", false
+	}
+}
+
+// VerifyWorktreeDefaultBase checks that ref resolves to a commit in the
+// repository at dir; on failure it returns a *InvalidDefaultBaseError
+// naming WorktreeDefaultBaseOption and ref.
+func VerifyWorktreeDefaultBase(ctx context.Context, dir, ref string) error {
+	if _, err := GitIn(ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
+		return &InvalidDefaultBaseError{Option: WorktreeDefaultBaseOption, Ref: ref}
+	}
+	return nil
+}
+
+// WarnStaleWorktreeBase writes ONE warning line to w when baseRef has a
+// locally known upstream ref and either has commits not contained in
+// that upstream or lags it. No network is used: only the local
+// remote-tracking ref is consulted. Everything is silent when there is
+// no upstream, when base equals upstream, or when git fails to answer.
+func WarnStaleWorktreeBase(
+	ctx context.Context, dir, baseRef string, w io.Writer,
+) {
+	upstream, err := GitIn(ctx, dir,
+		"rev-parse", "--abbrev-ref", "--symbolic-full-name", baseRef+"@{upstream}")
+	if err != nil || upstream == "" || upstream == baseRef+"@{upstream}" {
+		return
+	}
+	counts, err := GitIn(ctx, dir,
+		"rev-list", "--left-right", "--count", baseRef+"..."+upstream)
+	if err != nil {
+		return
+	}
+	leftStr, rightStr, ok := strings.Cut(counts, "\t")
+	if !ok {
+		return
+	}
+	left, lerr := strconv.Atoi(strings.TrimSpace(leftStr))
+	right, rerr := strconv.Atoi(strings.TrimSpace(rightStr))
+	if lerr != nil || rerr != nil || (left == 0 && right == 0) {
+		return
+	}
+	plural := func(n int) string {
+		if n == 1 {
+			return "commit"
+		}
+		return "commits"
+	}
+	var facts []string
+	if left > 0 {
+		facts = append(facts, fmt.Sprintf(
+			"is not contained in %s (%d %s not in %s)",
+			upstream, left, plural(left), upstream))
+	}
+	if right > 0 {
+		facts = append(facts, fmt.Sprintf("lags %s by %d %s", upstream, right, plural(right)))
+	}
+	fmt.Fprintf(w,
+		"warning: worktree base %s %s; pass --base %s or set %s=%s\n",
+		baseRef, strings.Join(facts, " and "), upstream,
+		WorktreeDefaultBaseOption, upstream)
+}
+
+// WorktreeTarget describes the worktree PrepareWorktree resolved or
+// created.
+type WorktreeTarget struct {
+	MainRoot string
+	Path     string
+	Branch   string
+}
+
+// PrepareWorktree resolves or creates <main>/worktrees/<slug>. cwd
+// locates the repository, base is explicit --base, defaultBase is the
+// configured options.worktree.default_base ("" when unset) and branch
+// is explicit --branch. The configured option is honored only when a
+// NEW branch is created; an existing branch ignores both --base and the
+// option.
+func PrepareWorktree(
+	ctx context.Context, cwd, slug, base, branch, defaultBase string,
+	stderr io.Writer,
+) (WorktreeTarget, error) {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	mainRoot, err := MainCheckoutRoot(ctx, cwd)
+	if err != nil {
+		return WorktreeTarget{}, err
+	}
+	entries, err := ListGitWorktrees(ctx, mainRoot)
+	if err != nil {
+		return WorktreeTarget{}, err
+	}
+	wantBranch := branch
+	if wantBranch == "" {
+		wantBranch = slug
+	}
+	plan, err := PlanWorktree(entries, mainRoot, slug, wantBranch,
+		func(p string) bool {
+			_, err := os.Stat(p)
+			return err == nil
+		},
+		func(b string) bool {
+			ok, err := LocalBranchExists(ctx, mainRoot, b)
+			return err == nil && ok
+		})
+	if err != nil {
+		return WorktreeTarget{}, err
+	}
+
+	switch plan.Kind {
+	case WorktreePlanReuse:
+		fmt.Fprintf(stderr, "reusing worktree %s (branch %s)\n",
+			plan.Path, plan.Branch)
+	case WorktreePlanCreate:
+		baseRef, fromDefault := ResolveWorktreeBase(base, defaultBase)
+		if fromDefault {
+			if err := VerifyWorktreeDefaultBase(ctx, mainRoot, baseRef); err != nil {
+				return WorktreeTarget{}, err
+			}
+		}
+		if _, err := GitIn(ctx, mainRoot, "worktree", "add", "-q",
+			"-b", plan.Branch, plan.Path, baseRef); err != nil {
+			return WorktreeTarget{}, err
+		}
+		WarnStaleWorktreeBase(ctx, mainRoot, baseRef, stderr)
+	case WorktreePlanCreateExistingBranch:
+		if _, err := GitIn(ctx, mainRoot, "worktree", "add", "-q",
+			plan.Path, plan.Branch); err != nil {
+			return WorktreeTarget{}, err
+		}
+		if base != "" {
+			fmt.Fprintf(stderr,
+				"note: --base %s is ignored: branch %s already exists\n",
+				base, plan.Branch)
+		}
+	}
+
+	if ignored, err := IsGitIgnored(ctx, mainRoot, plan.Path); err == nil && !ignored {
+		fmt.Fprintf(stderr, "warning: %s is not ignored by git — add %q to .gitignore to keep worktrees out of git status\n",
+			filepath.Join(mainRoot, WorktreeDirName)+string(os.PathSeparator), WorktreeDirName+"/")
+	}
+
+	return WorktreeTarget{
+		MainRoot: mainRoot,
+		Path:     plan.Path,
+		Branch:   plan.Branch,
+	}, nil
 }
