@@ -11,12 +11,18 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	park "github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // localQuestionKind is the only record kind this reader returns; the
@@ -349,4 +355,360 @@ func batchOwnerMarkerDepth(ctx context.Context, conn *sql.DB, owner string, ref 
 		return unavailable(errors.New("no persisted question marker"))
 	}
 	return depth, nil
+}
+
+// ---- PORT-F local drive ----------------------------------------------------
+
+var (
+	ErrLocalDriveUnavailable = errors.New("batch drive: runtime unavailable")
+	ErrLocalDriveNotAttached = errors.New("batch drive: root is not attached on this host")
+	ErrLocalDriveAborted     = errors.New("batch drive: parked question aborted")
+
+	// errLocalDriveCrash is the simulated-process-death sentinel: a hook that
+	// returns it aborts the drive with NO compensation (like a killed
+	// process); tests retry by driving again.
+	errLocalDriveCrash = errors.New("batch drive: simulated crash")
+)
+
+// LocalDriveResult is the honest observation of one DriveLocalRoot call.
+type LocalDriveResult struct {
+	Owner     string
+	Root      string
+	Verdict   portable.GateVerdict
+	Enabled   bool
+	Completed bool
+	RootState jobbatch.State
+	Returns   int
+}
+
+// localDriveState is the per-root drive memory: mutual exclusion and the
+// gate-open latch (the gate runs before the FIRST dispatch only).
+type localDriveState struct {
+	mu       sync.Mutex
+	gateOpen bool
+}
+
+var (
+	localDriveStatesMu sync.Mutex
+	localDriveStates   = map[string]*localDriveState{}
+)
+
+func localDriveStateFor(key string) *localDriveState {
+	localDriveStatesMu.Lock()
+	defer localDriveStatesMu.Unlock()
+	if s, ok := localDriveStates[key]; ok {
+		return s
+	}
+	s := &localDriveState{}
+	localDriveStates[key] = s
+	return s
+}
+
+// DriveLocalRoot gates one attached root (claimant host time via clock), then
+// enables adopted dispatch, drives every parked live leaf to consumption and,
+// once the root settled, delivers the owner return points. Test hooks at the
+// drive_* stages abort on error; errLocalDriveCrash models process death.
+func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, clock func() int64) (LocalDriveResult, error) {
+	res := LocalDriveResult{Owner: owner, Root: root}
+	install := p.BatchInstall()
+	unavailable := func(detail string) error {
+		return fmt.Errorf("%w: %s", ErrLocalDriveUnavailable, detail)
+	}
+	switch {
+	case !BatchOwnerRuntime(p):
+		return res, unavailable("batch owner runtime not installed")
+	case install == nil:
+		return res, unavailable("batch install unavailable")
+	case install.Runner == nil:
+		return res, unavailable("installed runner unavailable")
+	case p.DataDir == nil || DataDirectory(p) == "":
+		return res, unavailable("data directory unavailable")
+	case owner == "" || root == "":
+		return res, unavailable("owner or root missing")
+	case CutoverWriter(p) == nil:
+		return res, unavailable("database writer unavailable")
+	case install.ParkResumeRegistry() == nil, install.ParkResumePort() == nil:
+		return res, unavailable("park resume profile unavailable")
+	case clock == nil:
+		return res, unavailable("clock unavailable")
+	}
+	hs := BatchHostStore(p)
+	if hs == nil {
+		return res, unavailable("host store unavailable")
+	}
+	host, err := hs.EnsureHost(ctx)
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrLocalDriveUnavailable, err)
+	}
+	iHost, iRunner := install.BatchIdentity()
+	if iHost != host {
+		return res, unavailable("installed host is not this host")
+	}
+	writer := CutoverWriter(p)
+
+	// Only a root attached on THIS host by THIS runner is drivable.
+	driver := localAttachDriverFor(host)
+	driver.mu.Lock()
+	attached := driver.attached[root]
+	driver.mu.Unlock()
+	if attached == nil || attached.Owner != owner || attached.Root != root ||
+		attached.Host != host || attached.RunnerID != iRunner || attached.Batch == nil {
+		return res, fmt.Errorf("%w: %s", ErrLocalDriveNotAttached, root)
+	}
+
+	// Per-root serialization for the whole call.
+	dir := DataDirectory(p)
+	state := localDriveStateFor(dir + "\x00" + host + "\x00" + root)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	// Gate before the FIRST dispatch only; the clock is read exactly here.
+	if !state.gateOpen {
+		now := clock()
+		verdict, gerr := portable.GateBeforeDispatch(ctx, writer, root, attached.Host, now)
+		if gerr != nil {
+			return res, gerr
+		}
+		res.Verdict = verdict
+		if verdict == portable.GateAllExpired {
+			// Dispatch stays disabled and NO timeout policy applies.
+			rs, rerr := localDriveRootState(ctx, writer, owner, root)
+			if rerr != nil {
+				return res, rerr
+			}
+			res.RootState = rs
+			return res, nil
+		}
+		if err := localAttachStage(dir, root, "drive_after_gate"); err != nil {
+			return res, err
+		}
+		if err := install.Runner.EnableAdoptedDispatch(ctx, jobbatch.ID(root)); err != nil {
+			return res, fmt.Errorf("batch drive: enable dispatch: %w", err)
+		}
+		state.gateOpen = true
+	} else {
+		res.Verdict = portable.GateOpen
+	}
+
+	res.Enabled = true
+	if err := localAttachStage(dir, root, "drive_before_consume"); err != nil {
+		return res, err
+	}
+	deps := childagent.ExactDriveDeps{
+		Park:     install.ParkResumePort(),
+		Registry: install.ParkResumeRegistry(),
+		ReadAnswer: func(ctx context.Context, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
+			answer, err := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+				RootID:       ref.RootID,
+				NodeID:       ref.NodeID,
+				LogicalToken: ref.Token,
+				QuestionSeq:  ref.Sequence,
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				return db.BatchAnswer{}, false, nil
+			}
+			if err != nil {
+				return db.BatchAnswer{}, false, err
+			}
+			return answer, true, nil
+		},
+		ReadImages: func(ctx context.Context, o, r string) ([]db.BatchParkImageRow, error) {
+			return db.New(writer).ReadBatchParkImages(ctx, o, r)
+		},
+	}
+	for _, leaf := range attached.Scope.LiveLeaves {
+		ref := resume.QuestionRef{
+			RootID: root, NodeID: leaf.NodeID,
+			Token: leaf.QuestionToken, Sequence: leaf.QuestionSeq,
+		}
+		addr := childagent.ExactDriveAddress{
+			Owner: owner, Ref: ref, ChildSessionID: leaf.ChildSessionID,
+			Depth: leaf.Depth, RouteRevision: leaf.RouteRevision,
+		}
+		progress, derr := childagent.DriveExactAnswer(ctx, deps, addr)
+		if derr != nil {
+			return res, fmt.Errorf("batch drive: drive leaf %s: %w", leaf.NodeID, derr)
+		}
+		if progress == childagent.DriveAborted {
+			return res, fmt.Errorf("%w: %s/%s", ErrLocalDriveAborted, root, leaf.NodeID)
+		}
+	}
+	if err := localAttachStage(dir, root, "drive_after_consume"); err != nil {
+		return res, err
+	}
+
+	// Wait only when a continuation is actually in flight: the latest park
+	// image of a live leaf shows the resumed phase and the root is not yet
+	// settled.
+	rootState, err := localDriveRootState(ctx, writer, owner, root)
+	if err != nil {
+		return res, err
+	}
+	images, ierr := db.New(writer).ReadBatchParkImages(ctx, owner, root)
+	if ierr != nil {
+		return res, fmt.Errorf("batch drive: park images: %w", ierr)
+	}
+	latestPhase := map[string]string{}
+	for i := range images {
+		latestPhase[images[i].NodeID] = images[i].State.Phase
+	}
+	resumed := false
+	for _, leaf := range attached.Scope.LiveLeaves {
+		if latestPhase[leaf.NodeID] == string(park.PhaseResumed) {
+			resumed = true
+			break
+		}
+	}
+	if !rootState.Terminal() && resumed {
+		summary, werr := attached.Batch.Wait(ctx)
+		if werr != nil {
+			return res, fmt.Errorf("batch drive: wait: %w", werr)
+		}
+		res.RootState = summary.State
+		if err := localAttachStage(dir, root, "drive_after_done"); err != nil {
+			return res, err
+		}
+	} else {
+		res.RootState = rootState
+	}
+
+	res.Completed = res.RootState.Terminal()
+	if res.Completed {
+		n, rerr := localDeliverOwnerReturns(ctx, writer, p.Messages(), owner, root, attached.Scope.ParentReturns)
+		if rerr != nil {
+			return res, rerr
+		}
+		res.Returns = n
+		if err := localAttachStage(dir, root, "drive_after_return"); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// localDriveRootState reads the committed root state.
+func localDriveRootState(ctx context.Context, writer *sql.DB, owner, root string) (jobbatch.State, error) {
+	node, err := db.New(writer).GetBatchNode(ctx, db.GetBatchNodeParams{
+		RootID: root, NodeID: root, OwnerSessionID: owner,
+	})
+	if err != nil {
+		return "", fmt.Errorf("batch drive: root state: %w", err)
+	}
+	return jobbatch.State(node.State), nil
+}
+
+// localDeliverOwnerReturns delivers the recorded owner return points once the
+// root settled; idempotent retries reuse the recorded receipt message.
+func localDeliverOwnerReturns(ctx context.Context, writer *sql.DB, messages message.Service, owner, root string, keys []resume.JoinKey) (int, error) {
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if messages == nil {
+		return 0, fmt.Errorf("%w: message service unavailable", ErrLocalDriveUnavailable)
+	}
+	q := db.New(writer)
+	rootNode, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{
+		RootID: root, NodeID: root, OwnerSessionID: owner,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("batch drive: root state: %w", err)
+	}
+	revision := rootNode.RootSequence
+	if revision <= 0 {
+		revision = 1
+	}
+	recorder := resume.EffectRecorder{Conn: writer}
+	delivered := 0
+	for _, key := range keys {
+		row, err := q.GetBatchDelegationJoin(ctx, db.GetBatchDelegationJoinParams{
+			OwnerSessionID:     key.OwnerSessionID,
+			AssistantMessageID: key.AssistantMessageID,
+			ToolCallID:         key.ToolCallID,
+			CallPosition:       key.CallPosition,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return delivered, fmt.Errorf("%w: join %s missing", ErrLocalDriveAborted, key.ToolCallID)
+		}
+		if err != nil {
+			return delivered, fmt.Errorf("batch drive: join read: %w", err)
+		}
+		if row.RootID != root || row.OwnerSessionID != owner {
+			return delivered, fmt.Errorf("%w: join %s foreign", ErrLocalDriveAborted, key.ToolCallID)
+		}
+		if row.DeliveryReceiptMessageID.Valid {
+			continue // Idempotent retry: already delivered.
+		}
+		node, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{
+			RootID: root, NodeID: row.NodeID, OwnerSessionID: owner,
+		})
+		if err != nil {
+			return delivered, fmt.Errorf("batch drive: node read: %w", err)
+		}
+		if !jobbatch.State(node.State).Terminal() {
+			continue // Only a terminal result is returnable.
+		}
+		msgID, err := localOwnerReturnMessage(ctx, messages, owner, row, node)
+		if err != nil {
+			return delivered, err
+		}
+		replayed, err := recorder.DeliverJoin(ctx, key, msgID, revision, key)
+		if err != nil {
+			return delivered, fmt.Errorf("batch drive: owner return: %w", err)
+		}
+		if !replayed {
+			delivered++
+		}
+	}
+	return delivered, nil
+}
+
+// localOwnerReturnMessage finds or creates the owner-session tool-result
+// receipt message for one delegation join, never crossing into a sibling
+// generation.
+func localOwnerReturnMessage(ctx context.Context, messages message.Service, owner string, row db.BatchDelegationJoin, node db.BatchNode) (string, error) {
+	list, err := messages.List(ctx, owner)
+	if err != nil {
+		return "", fmt.Errorf("batch drive: owner messages: %w", err)
+	}
+	seen := false
+	for _, m := range list {
+		if !seen {
+			if m.ID == row.AssistantMessageID {
+				seen = true
+			}
+			continue
+		}
+		if m.Role == message.Assistant {
+			break // Do not cross a sibling generation.
+		}
+		if m.Role != message.Tool {
+			continue
+		}
+		for _, part := range m.Parts {
+			if tr, ok := part.(message.ToolResult); ok && tr.ToolCallID == row.ToolCallID {
+				return m.ID, nil // Idempotent retry reuses the recorded receipt.
+			}
+		}
+	}
+	if !seen {
+		return "", fmt.Errorf("%w: owner generation %s missing", ErrLocalDriveAborted, row.AssistantMessageID)
+	}
+	content := node.OutcomeSummary
+	if content == "" {
+		content = node.OutcomeState
+	}
+	if content == "" {
+		content = "completed"
+	}
+	msg, err := messages.Create(ctx, owner, message.CreateMessageParams{
+		Role: message.Tool,
+		Parts: []message.ContentPart{message.ToolResult{
+			ToolCallID: row.ToolCallID, Name: "agent", Content: content,
+			IsError: node.OutcomeState != string(jobbatch.StateCompleted),
+		}},
+	})
+	if err != nil {
+		return "", fmt.Errorf("batch drive: owner receipt: %w", err)
+	}
+	return msg.ID, nil
 }

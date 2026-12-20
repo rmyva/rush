@@ -166,6 +166,9 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 	if q.op == runnerRequestAdoptReady {
 		return runnerAnswer{err: r.adoptReadyOnLoop()}
 	}
+	if q.op == runnerRequestEnableAdopted {
+		return runnerAnswer{err: r.enableAdoptedOnLoop(q.node)}
+	}
 	if q.op == runnerRequestHandoff {
 		r.beginHandoff(q)
 		return runnerAnswer{}

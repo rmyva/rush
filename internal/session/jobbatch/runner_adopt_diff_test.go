@@ -251,6 +251,8 @@ func adoptDiffClone(t *testing.T, src *adoptSide) (*adoptSide, []ID) {
 	}
 	dst := adoptSideNew(t)
 	require.NoError(t, dst.r.importAdopted(dst.ctx, image))
+	// PORT-F: these differentials resume the imported root, so its gate opens here.
+	require.NoError(t, dst.r.EnableAdoptedDispatch(dst.ctx, image.RootID))
 	src.floor, dst.floor = src.head(), dst.head()
 	src.log.reset()
 	ids := make([]ID, 0, len(image.Nodes))
@@ -727,5 +729,59 @@ func TestImportAdoptedAtomicUnderSeedFault(t *testing.T) {
 	epochs, _, _, seqs = adoptFloorsSnapshot(t, s.r)
 	require.Equal(t, map[ID]uint64{"ar": 3}, epochs)
 	require.Equal(t, map[ID]uint64{"ar": 11}, seqs)
+	runtimeTestClose(t, s.ctx, s.r)
+}
+
+// TestAdoptedDispatchEnableGate: an imported root refuses dispatch-opening
+// events until EnableAdoptedDispatch opens it; non-imported roots are never
+// closed. The engine's capacity sweeps launch imported leaves regardless,
+// so the enable asserts run before any sweep.
+func TestAdoptedDispatchEnableGate(t *testing.T) {
+	t.Parallel()
+	s := adoptSideNew(t)
+	img := adoptTestImage()
+	// Park ar.3 in W (ask published, answer pending) so a fresh A1 applies cleanly.
+	img.Nodes[3].Park.Image.Phase = park.PhaseWaiting
+	_, err := s.r.ImportAdopted(s.ctx, &img)
+	require.NoError(t, err)
+
+	// 1. A park event for the imported root is refused and changes nothing.
+	before := observeAdopt(t, s.r)
+	err = s.r.DeliverParkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: "ar.3", Token: 7, Seq: 1})
+	require.ErrorIs(t, err, ErrAdoptDispatchDisabled)
+	require.Equal(t, before, observeAdopt(t, s.r), "the refused event changed the Runner")
+	require.Empty(t, s.log.take(), "the refused event reached the commit hook")
+	require.Zero(t, s.head(), "the refused event appended a feed record")
+
+	// 2. A root this Runner never imported is refused.
+	require.ErrorIs(t, s.r.EnableAdoptedDispatch(s.ctx, "br"), ErrNotAdoptedRoot)
+
+	// 3. Enabling the imported root is idempotent and dispatches nothing.
+	require.NoError(t, s.r.EnableAdoptedDispatch(s.ctx, "ar"))
+	require.NoError(t, s.r.EnableAdoptedDispatch(s.ctx, "ar"))
+	require.Empty(t, s.log.take(), "EnableAdoptedDispatch reached the commit hook")
+	require.Equal(t, before.feedHead, observeAdopt(t, s.r).feedHead, "EnableAdoptedDispatch appended a feed record")
+	select {
+	case att := <-s.exec.starts:
+		t.Fatalf("EnableAdoptedDispatch started %s", att.launch.ID)
+	default:
+	}
+
+	// 4. After the enable, the same park event is no longer refused. The
+	// A1 commit may legitimately sweep the admittable ar.4, so no zero-start
+	// assertion follows here.
+	require.NoError(t, s.r.DeliverParkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: "ar.3", Token: 7, Seq: 1}))
+
+	// 5. A fresh root still submits and dispatches normally.
+	b := runtimeTestSubmit(t, s.ctx, s.r, "br", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()))
+	seen := map[ID]bool{}
+	for len(seen) < 2 {
+		a := s.start(t)
+		seen[a.launch.ID] = true
+		s.accept(t, a)
+		s.settle(t, a, StateCompleted)
+	}
+	require.True(t, seen["br.1"], "the fresh root started")
+	runtimeTestWait(t, s.ctx, b)
 	runtimeTestClose(t, s.ctx, s.r)
 }

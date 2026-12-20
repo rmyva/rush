@@ -2,7 +2,9 @@ package jobbatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,10 +72,13 @@ type Runner struct {
 	// monotone numeric watermark above every saved id.
 	adoptEpochs         map[ID]uint64
 	adoptDispatchFloors map[ID]uint64
-	nextDispatchID      uint64
-	adoptParks          map[ID]park.SavedImage
-	adoptAnnounced      map[ID]bool
-	adoptSeedFault      func() error
+	// PORT-F (dormant): adopted roots whose dispatch was explicitly enabled
+	// per root. Absent entry + adoptEpochs[root] != 0 means dispatch-closed.
+	adoptOpen      map[ID]bool
+	nextDispatchID uint64
+	adoptParks     map[ID]park.SavedImage
+	adoptAnnounced map[ID]bool
+	adoptSeedFault func() error
 
 	// Published state and lifetime cleanup survive the engine loop.
 	mu             sync.Mutex
@@ -110,6 +115,16 @@ func (runnerRealClock) Now() time.Time                                  { return
 func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	return newRunnerWithClock(ctx, cfg, runnerRealClock{})
 }
+
+// PORT-F (dormant): an imported (adopted) root's dispatch stays disabled
+// until EnableAdoptedDispatch opens it per root; a root this Runner never
+// imported is refused there.
+var (
+	ErrAdoptDispatchDisabled = errors.New("jobbatch: adopted root dispatch is disabled until enabled")
+	ErrNotAdoptedRoot        = errors.New("jobbatch: root was not imported for adoption")
+)
+
+const runnerRequestEnableAdopted runnerRequestOp = 201
 
 type runnerRequestHooks struct {
 	beforeRequestSubmit     func()
@@ -169,7 +184,7 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
 		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
-		adoptEpochs: make(map[ID]uint64), adoptDispatchFloors: make(map[ID]uint64),
+		adoptEpochs: make(map[ID]uint64), adoptDispatchFloors: make(map[ID]uint64), adoptOpen: make(map[ID]bool),
 		adoptAnnounced: make(map[ID]bool),
 		views:          make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
 		feed: runnerFeed{known: make(map[ID]bool)},
@@ -340,6 +355,67 @@ func (r *Runner) loop() {
 
 func (r *Runner) isClosed() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.closed }
 
+// adoptDispatchClosed reports whether root is an imported root whose
+// dispatch has not been explicitly enabled yet. Non-imported roots and
+// enabled adopted roots are never closed.
+func (r *Runner) adoptDispatchClosed(root ID) bool {
+	return r.adoptEpochs[root] != 0 && !r.adoptOpen[root]
+}
+
+// eventRoot resolves the root identity of one event. Loop-only read.
+func (r *Runner) eventRoot(e Event) ID {
+	if e.Type == EventSubmit || e.Type == EventRelease {
+		return e.Root
+	}
+	node := e.Node
+	if e.Type == EventAdd {
+		node = e.Parent
+	}
+	if node == "" {
+		return ""
+	}
+	if n := r.engine.nodes[node]; n != nil {
+		return n.view.Root
+	}
+	root, _, _ := strings.Cut(string(node), ".")
+	return ID(root)
+}
+
+// EnableAdoptedDispatch explicitly enables dispatch for ONE imported root
+// after its claim gate said open. Idempotent; writes nothing, dispatches
+// nothing and appends no feed record. A root this Runner did not import is
+// refused with ErrNotAdoptedRoot. Dormant (PORT-F): only the local drive
+// calls it.
+func (r *Runner) EnableAdoptedDispatch(ctx context.Context, root ID) error {
+	if root == "" {
+		return fmt.Errorf("%w: empty root", ErrNotAdoptedRoot)
+	}
+	if err := r.FaultErr(); err != nil {
+		return err
+	}
+	if r.isClosed() {
+		return r.resultAfterFault(ErrClosed)
+	}
+	return r.request(ctx, &runnerRequest{op: runnerRequestEnableAdopted, node: root}).err
+}
+
+func (r *Runner) enableAdoptedOnLoop(root ID) error {
+	if err := r.FaultErr(); err != nil {
+		return err
+	}
+	if r.closing || r.finalApplied {
+		return ErrClosing
+	}
+	if r.detached[root] || r.released[root] {
+		return fmt.Errorf("%w: %s", ErrReleased, root)
+	}
+	if r.adoptEpochs[root] == 0 {
+		return fmt.Errorf("%w: %s", ErrNotAdoptedRoot, root)
+	}
+	r.adoptOpen[root] = true
+	return nil
+}
+
 // apply publishes records before settlement channels or committed replies.
 func (r *Runner) apply(e Event) (Transition, error) {
 	r.mu.Lock()
@@ -351,6 +427,15 @@ func (r *Runner) apply(e Event) (Transition, error) {
 	if r.finalApplied {
 		r.mu.Unlock()
 		return Transition{}, ErrClosed
+	}
+	// Only dispatch-opening events open a closed adopted root. Internal
+	// lifecycle events (started/settled records for leaves an engine sweep
+	// already launched) must still apply or the root could never settle.
+	if e.Type == EventSubmit || e.Type == EventRelease || e.Type == EventAdd || isParkEvent(e.Type) {
+		if root := r.eventRoot(e); root != "" && r.adoptDispatchClosed(root) {
+			r.mu.Unlock()
+			return Transition{}, fmt.Errorf("%w: %s", ErrAdoptDispatchDisabled, root)
+		}
 	}
 	// Skipping ordinary no-live-park undo reverts to pre-D2 (only Add carried undo), safe because failed commits irrecoverably fault the Runner;
 	// Add, park inputs, pending resume, and listed live-park lifecycle events stay checkpointed.

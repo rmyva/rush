@@ -586,10 +586,7 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 	}
 	// Floors: seed AT the floors so the first new transition and token are
 	// strictly above every imported floor.
-	seq := image.SeqFloor
-	if image.ProjectionFloor > seq {
-		seq = image.ProjectionFloor
-	}
+	seq := max(image.SeqFloor, image.ProjectionFloor, image.RootSequence)
 	for i := range image.Nodes {
 		if n := &image.Nodes[i]; n.Park != nil && !n.State.Terminal() && n.Park.ProjectionSeq > seq {
 			seq = n.Park.ProjectionSeq

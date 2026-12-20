@@ -117,12 +117,21 @@ type localHost struct {
 
 func newLocalHost(t *testing.T, dir, ownerSession, registryID string) *localHost {
 	t.Helper()
+	exec := &localTestExecutor{reports: map[jobbatch.ID]func(jobbatch.Result){}}
+	host := newLocalHostExec(t, dir, ownerSession, registryID, exec, exec.settle)
+	host.exec = exec
+	return host
+}
+
+// newLocalHostExec is newLocalHost with an injected executor (PORT-F drive
+// fixtures): settle runs at cleanup and host.exec stays nil.
+func newLocalHostExec(t *testing.T, dir, ownerSession, registryID string, exec jobbatch.Executor, settle func()) *localHost {
+	t.Helper()
 	conn := openRawWriter(t, dir) // cleanup registers FIRST
 	queries := db.New(conn)
 	messages := message.NewService(queries)
 	sessions := coresession.NewService(queries, conn)
 	ownerKey := &Owner{}
-	exec := &localTestExecutor{reports: map[jobbatch.ID]func(jobbatch.Result){}}
 	var rt *BatchRuntime
 	var install *agent.BatchInstall
 	var ingress agent.BatchWorkIngress
@@ -179,7 +188,7 @@ func newLocalHost(t *testing.T, dir, ownerSession, registryID string) *localHost
 	hostID := hostStore.HostID()
 	require.NotEmpty(t, hostID, "InstallRuntime registers the host identity up front")
 	t.Cleanup(func() {
-		exec.settle()
+		settle()
 		StopBatchMaintenance(cli)
 		ReleaseBatchRuntimeGate(params, context.Background(), false, func(error) {})
 		// An imported resting root makes the drain fault-fence and retain the
@@ -187,7 +196,7 @@ func newLocalHost(t *testing.T, dir, ownerSession, registryID string) *localHost
 		// the retained OS host lock so the temp dir can be removed.
 		_ = BatchHostRelease(cli, context.Background())
 	})
-	return &localHost{dir: dir, conn: conn, cli: cli, params: params, rt: rt, install: install, hostStore: hostStore, ownerKey: ownerKey, exec: exec}
+	return &localHost{dir: dir, conn: conn, cli: cli, params: params, rt: rt, install: install, hostStore: hostStore, ownerKey: ownerKey}
 }
 
 // ---- role contracts --------------------------------------------------------
