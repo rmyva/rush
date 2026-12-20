@@ -7,6 +7,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,30 +25,78 @@ const (
 	StatusCancelled TaskStatus = "cancelled"
 )
 
+// Derived waiting states: a task in the waiting state is stored as
+// status='pending' plus a wait_reason ('retry' or 'quota') and a due_at unix
+// timestamp; State exposes the derived state on every read.
+const (
+	StateWaitingRetry = "waiting_retry"
+	StateWaitingQuota = "waiting_quota"
+)
+
 // Task is a row from the queue_tasks table.
 type Task struct {
-	ID            string
-	SessionID     string
-	Prompt        string
-	Role          string
-	MaxCost       float64
-	MaxTokens     int64
-	TimeoutSec    int64
-	Status        TaskStatus
-	Cost          float64
-	Tokens        int64
-	ExitReason    string
-	CreatedAt     int64
-	StartedAt     sql.NullInt64
-	FinishedAt    sql.NullInt64
-	WorkspaceRoot string
+	ID             string
+	SessionID      string
+	Prompt         string
+	Role           string
+	MaxCost        float64
+	MaxTokens      int64
+	TimeoutSec     int64
+	Status         TaskStatus
+	Cost           float64
+	Tokens         int64
+	ExitReason     string
+	CreatedAt      int64
+	StartedAt      sql.NullInt64
+	FinishedAt     sql.NullInt64
+	WorkspaceRoot  string
+	Worktree       string
+	WorktreeBase   string
+	WorktreeBranch string
+	Attempts       int64
+	RetryCount     int64
+	WaitReason     string
+	DueAt          int64
+	State          string
+}
+
+// deriveState maps (status, wait_reason) to the public State value: a pending
+// row waiting on retry or quota backoff reports the dedicated waiting state;
+// everything else reports its raw status.
+func deriveState(status TaskStatus, waitReason string) string {
+	if status == StatusPending {
+		switch waitReason {
+		case "retry":
+			return StateWaitingRetry
+		case "quota":
+			return StateWaitingQuota
+		}
+	}
+	return string(status)
+}
+
+// scanTask scans one row of taskColumns into t, setting Status and the
+// derived State. Shared by List, Get, and ClaimPendingAt.
+func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
+	var t Task
+	if err := scanner.Scan(&t.ID, &t.SessionID, &t.Prompt, &t.Role,
+		&t.MaxCost, &t.MaxTokens, &t.TimeoutSec, &t.Status,
+		&t.Cost, &t.Tokens, &t.ExitReason,
+		&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.WorkspaceRoot,
+		&t.Worktree, &t.WorktreeBase, &t.WorktreeBranch,
+		&t.Attempts, &t.RetryCount, &t.WaitReason, &t.DueAt,
+	); err != nil {
+		return Task{}, err
+	}
+	t.State = deriveState(t.Status, t.WaitReason)
+	return t, nil
 }
 
 // taskColumns is the explicit column list every queue_tasks read scans
 // ("SELECT *" style expansion, matching internal/db/sql). workspace_root is
 // part of it since WS-1 (#1142 step C): an operator listing the queue must
 // see which checkout a task belongs to.
-const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COALESCE(max_cost,0), COALESCE(max_tokens,0), COALESCE(timeout_sec,0), status, cost, tokens, COALESCE(exit_reason,''), created_at, started_at, finished_at, workspace_root`
+const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COALESCE(max_cost,0), COALESCE(max_tokens,0), COALESCE(timeout_sec,0), status, cost, tokens, COALESCE(exit_reason,''), created_at, started_at, finished_at, workspace_root, COALESCE(worktree,''), COALESCE(worktree_base,''), COALESCE(worktree_branch,''), COALESCE(attempts,0), COALESCE(retry_count,0), COALESCE(wait_reason,''), COALESCE(due_at,0)`
 
 // Service provides CRUD for the queue_tasks table.
 type Service struct {
@@ -64,6 +114,11 @@ type Service struct {
 	// not the workspace root, decides whether legacy '' rows are claimable
 	// here.
 	home bool
+
+	// ensureOnce/ensureErr back s.ensure: the runtime column migration below
+	// (ensureQueueColumns) must run exactly once per Service.
+	ensureOnce sync.Once
+	ensureErr  error
 }
 
 // NewService creates a queue service backed by the given database. It is a
@@ -80,6 +135,82 @@ func NewService(db *sql.DB) *Service {
 // root is non-empty.
 func NewServiceWithWorkspace(db *sql.DB, workspaceRoot string, home bool) *Service {
 	return &Service{db: db, workspaceRoot: workspaceRoot, home: home}
+}
+
+// ensure lazily adds the lane/retry columns (worktree, attempts, wait state,
+// ...) and the partial unique index, exactly once per Service. No migration
+// file can be added (the migrations package is version-pinned by tests), so
+// the schema upgrade happens here at runtime; it is idempotent and tolerant
+// of a table that already has some of the columns.
+func (s *Service) ensure(ctx context.Context) error {
+	s.ensureOnce.Do(func() { s.ensureErr = ensureQueueColumns(ctx, s.db) })
+	return s.ensureErr
+}
+
+// queueColumns lists the current column names of queue_tasks (empty when the
+// table does not exist yet).
+func queueColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info(queue_tasks)")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		existing[name] = true
+	}
+	return existing, rows.Err()
+}
+
+// ensureQueueColumns adds any missing queue_tasks columns via ALTER TABLE and
+// creates the active-worktree uniqueness index. If PRAGMA table_info returns
+// no rows (table not created yet), it returns nil and lets the normal
+// queries fail naturally.
+func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
+	existing, err := queueColumns(ctx, db)
+	if err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+
+	type colDef struct{ name, ddl string }
+	wanted := []colDef{
+		{"worktree", "ALTER TABLE queue_tasks ADD COLUMN worktree TEXT NOT NULL DEFAULT ''"},
+		{"worktree_base", "ALTER TABLE queue_tasks ADD COLUMN worktree_base TEXT NOT NULL DEFAULT ''"},
+		{"worktree_branch", "ALTER TABLE queue_tasks ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''"},
+		{"attempts", "ALTER TABLE queue_tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"},
+		{"retry_count", "ALTER TABLE queue_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"},
+		{"wait_reason", "ALTER TABLE queue_tasks ADD COLUMN wait_reason TEXT NOT NULL DEFAULT ''"},
+		{"due_at", "ALTER TABLE queue_tasks ADD COLUMN due_at INTEGER"},
+	}
+	for _, c := range wanted {
+		if existing[c.name] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+			// A concurrent process added it between our PRAGMA read and this ALTER.
+			if strings.Contains(err.Error(), "duplicate column name") {
+				continue
+			}
+			return fmt.Errorf("queue ensure column %s: %w", c.name, err)
+		}
+	}
+	_, err = db.ExecContext(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_worktree_active ON queue_tasks(workspace_root, worktree) WHERE worktree != '' AND status IN ('pending','running')`)
+	if err != nil {
+		return fmt.Errorf("queue ensure worktree index: %w", err)
+	}
+	return nil
 }
 
 // ownsRow reports whether a queue row's workspace_root belongs to this
@@ -123,14 +254,72 @@ func homeFlag(home bool) int64 {
 // so the claim/reclaim ownership filters can keep it with this checkout's
 // runner.
 func (s *Service) Add(ctx context.Context, sessionID, prompt, role string, maxCost float64, maxTokens, timeoutSec int64) (string, error) {
+	return s.AddTask(ctx, Task{
+		SessionID: sessionID, Prompt: prompt, Role: role,
+		MaxCost: maxCost, MaxTokens: maxTokens, TimeoutSec: timeoutSec,
+	})
+}
+
+// AddTask inserts a new pending task, storing lane worktree metadata
+// (worktree/worktree_base/worktree_branch). When a worktree slug is given, a
+// transaction first refuses to enqueue a second ACTIVE task for the same
+// worktree (the (workspace_root, worktree) partial unique index is the
+// concurrency backstop).
+func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
+	if err := s.ensure(ctx); err != nil {
+		return "", err
+	}
 	id := fmt.Sprintf("q-%d-%s", time.Now().Unix(), uuid.New().String()[:8])
 	now := time.Now().Unix()
+
+	ws, home := s.ownershipArgs()
+
+	if t.Worktree != "" {
+		rx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return "", fmt.Errorf("queue add: %w", err)
+		}
+		dup := "worktree %q already has an active queue task"
+		var count int
+		if err := rx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM queue_tasks WHERE worktree = ? AND status IN ('pending','running')"+ownershipFilter,
+			t.Worktree, ws, home,
+		).Scan(&count); err != nil {
+			rx.Rollback()
+			return "", fmt.Errorf("queue add: %w", err)
+		}
+		if count > 0 {
+			rx.Rollback()
+			return "", fmt.Errorf(dup, t.Worktree)
+		}
+		_, err = rx.ExecContext(ctx,
+			`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+			id, sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
+			t.Prompt, sql.NullString{String: t.Role, Valid: t.Role != ""},
+			t.MaxCost, t.MaxTokens, t.TimeoutSec, now, s.workspaceRoot,
+			t.Worktree, t.WorktreeBase, t.WorktreeBranch,
+		)
+		if err != nil {
+			rx.Rollback()
+			if strings.Contains(err.Error(), "UNIQUE") {
+				return "", fmt.Errorf(dup, t.Worktree)
+			}
+			return "", fmt.Errorf("queue add: %w", err)
+		}
+		if err := rx.Commit(); err != nil {
+			return "", fmt.Errorf("queue add: %w", err)
+		}
+		return id, nil
+	}
+
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-		id, sql.NullString{String: sessionID, Valid: sessionID != ""},
-		prompt, sql.NullString{String: role, Valid: role != ""},
-		maxCost, maxTokens, timeoutSec, now, s.workspaceRoot,
+		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+		id, sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
+		t.Prompt, sql.NullString{String: t.Role, Valid: t.Role != ""},
+		t.MaxCost, t.MaxTokens, t.TimeoutSec, now, s.workspaceRoot,
+		t.Worktree, t.WorktreeBase, t.WorktreeBranch,
 	)
 	if err != nil {
 		return "", fmt.Errorf("queue add: %w", err)
@@ -145,9 +334,19 @@ func (s *Service) Add(ctx context.Context, sessionID, prompt, role string, maxCo
 // the web session list shows every workspace's sessions. A runner must NOT
 // use it to pick work; ClaimPending is the ownership-scoped path.
 func (s *Service) List(ctx context.Context, status TaskStatus) ([]Task, error) {
+	if err := s.ensure(ctx); err != nil {
+		return nil, err
+	}
 	query := "SELECT " + taskColumns + " FROM queue_tasks"
 	var args []any
-	if status != "" {
+	switch status {
+	case "":
+		// all
+	case TaskStatus(StateWaitingRetry):
+		query += " WHERE status = 'pending' AND wait_reason = 'retry'"
+	case TaskStatus(StateWaitingQuota):
+		query += " WHERE status = 'pending' AND wait_reason = 'quota'"
+	default:
 		query += " WHERE status = ?"
 		args = append(args, string(status))
 	}
@@ -161,12 +360,8 @@ func (s *Service) List(ctx context.Context, status TaskStatus) ([]Task, error) {
 
 	var tasks []Task
 	for rows.Next() {
-		var t Task
-		if err := rows.Scan(&t.ID, &t.SessionID, &t.Prompt, &t.Role,
-			&t.MaxCost, &t.MaxTokens, &t.TimeoutSec, &t.Status,
-			&t.Cost, &t.Tokens, &t.ExitReason,
-			&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.WorkspaceRoot,
-		); err != nil {
+		t, err := scanTask(rows)
+		if err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, t)
@@ -178,16 +373,13 @@ func (s *Service) List(ctx context.Context, status TaskStatus) ([]Task, error) {
 // web payload) asking for one task by its ID gets it, whatever workspace it
 // belongs to -- same operator-view rule as List.
 func (s *Service) Get(ctx context.Context, id string) (Task, error) {
-	var t Task
-	err := s.db.QueryRowContext(ctx,
+	if err := s.ensure(ctx); err != nil {
+		return Task{}, err
+	}
+	return scanTask(s.db.QueryRowContext(ctx,
 		"SELECT "+taskColumns+" FROM queue_tasks WHERE id = ?",
 		id,
-	).Scan(&t.ID, &t.SessionID, &t.Prompt, &t.Role,
-		&t.MaxCost, &t.MaxTokens, &t.TimeoutSec, &t.Status,
-		&t.Cost, &t.Tokens, &t.ExitReason,
-		&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.WorkspaceRoot,
-	)
-	return t, err
+	))
 }
 
 // ClaimPending atomically picks up to n pending tasks and sets them to
@@ -200,6 +392,21 @@ func (s *Service) Get(ctx context.Context, id string) (Task, error) {
 // service ("") claims only legacy ” rows; a linked worktree's rows are none
 // of its business.
 func (s *Service) ClaimPending(ctx context.Context, n int) ([]Task, error) {
+	if err := s.ensure(ctx); err != nil {
+		return nil, err
+	}
+	return s.ClaimPendingAt(ctx, n, time.Now().Unix())
+}
+
+// ClaimPendingAt is ClaimPending with an explicit claim clock: rows whose
+// due_at backoff has not elapsed (waiting_retry/waiting_quota) are skipped.
+// The returned Task values keep the PRE-claim WaitReason so the caller can
+// recognise a requeued retry/quota task and continue its session, but report
+// status/State running and Attempts incremented by one, matching the UPDATE.
+func (s *Service) ClaimPendingAt(ctx context.Context, n int, now int64) ([]Task, error) {
+	if err := s.ensure(ctx); err != nil {
+		return nil, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -208,19 +415,15 @@ func (s *Service) ClaimPending(ctx context.Context, n int) ([]Task, error) {
 
 	ws, home := s.ownershipArgs()
 	rows, err := tx.QueryContext(ctx,
-		"SELECT "+taskColumns+" FROM queue_tasks WHERE status = 'pending'"+ownershipFilter+" ORDER BY created_at ASC LIMIT ?", ws, home, n)
+		"SELECT "+taskColumns+" FROM queue_tasks WHERE status = 'pending' AND (due_at IS NULL OR due_at <= ?)"+ownershipFilter+" ORDER BY created_at ASC LIMIT ?", now, ws, home, n)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var tasks []Task
 	for rows.Next() {
-		var t Task
-		if err := rows.Scan(&t.ID, &t.SessionID, &t.Prompt, &t.Role,
-			&t.MaxCost, &t.MaxTokens, &t.TimeoutSec, &t.Status,
-			&t.Cost, &t.Tokens, &t.ExitReason,
-			&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.WorkspaceRoot,
-		); err != nil {
+		t, err := scanTask(rows)
+		if err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, t)
@@ -233,28 +436,37 @@ func (s *Service) ClaimPending(ctx context.Context, n int) ([]Task, error) {
 	// harmless no-op.
 	rows.Close()
 
-	now := time.Now().Unix()
-	for _, t := range tasks {
+	for i := range tasks {
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE queue_tasks SET status = 'running', started_at = ? WHERE id = ?",
-			now, t.ID,
+			"UPDATE queue_tasks SET status = 'running', started_at = ?, attempts = COALESCE(attempts,0)+1, wait_reason = '', due_at = NULL WHERE id = ?",
+			now, tasks[i].ID,
 		); err != nil {
 			return nil, err
 		}
+		tasks[i].Status = StatusRunning
+		tasks[i].State = string(StatusRunning)
+		tasks[i].Attempts++
 	}
 	return tasks, tx.Commit()
 }
 
 // UpdateStatus sets the task's final state and metrics.
 func (s *Service) UpdateStatus(ctx context.Context, id string, status TaskStatus, cost float64, tokens int64, exitReason string) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
 	return s.UpdateStatusWithSession(ctx, id, "", status, cost, tokens, exitReason)
 }
 
-// UpdateStatusWithSession also records the child run's resolved session ID.
+// UpdateStatusWithSession also records the child run's resolved session ID and
+// clears any retry/quota wait state: a terminal status ends the waiting.
 func (s *Service) UpdateStatusWithSession(ctx context.Context, id, sessionID string, status TaskStatus, cost float64, tokens int64, exitReason string) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
 	now := time.Now().Unix()
 	_, err := s.db.ExecContext(ctx,
-		"UPDATE queue_tasks SET session_id = CASE WHEN ? = '' THEN session_id ELSE ? END, status = ?, cost = ?, tokens = ?, exit_reason = ?, finished_at = ? WHERE id = ?",
+		"UPDATE queue_tasks SET session_id = CASE WHEN ? = '' THEN session_id ELSE ? END, status = ?, cost = ?, tokens = ?, exit_reason = ?, finished_at = ?, wait_reason = '', due_at = NULL WHERE id = ?",
 		sessionID, sessionID, string(status), cost, tokens, exitReason, now, id,
 	)
 	return err
@@ -294,11 +506,14 @@ func (s *Service) UpdateStatusWithSession(ctx context.Context, id, sessionID str
 // other checkout's backlog to reclaim, not this one's — the same ownership
 // predicate as ClaimPending (and session.Owns).
 func (s *Service) ReclaimRunning(ctx context.Context) (int64, error) {
+	if err := s.ensure(ctx); err != nil {
+		return 0, err
+	}
 	ws, home := s.ownershipArgs()
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE queue_tasks
 		    SET status = 'pending', cost = 0, tokens = 0, exit_reason = '',
-		        started_at = NULL, finished_at = NULL
+		        started_at = NULL, finished_at = NULL, wait_reason = '', due_at = NULL
 		  WHERE status = 'running'`+ownershipFilter,
 		ws, home,
 	)
@@ -310,6 +525,9 @@ func (s *Service) ReclaimRunning(ctx context.Context) (int64, error) {
 
 // Remove deletes a task by ID (only if in a terminal state).
 func (s *Service) Remove(ctx context.Context, id string) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
 		"DELETE FROM queue_tasks WHERE id = ? AND status IN ('pending', 'done', 'failed', 'cancelled')",
 		id,
@@ -319,6 +537,9 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 
 // Clear removes tasks matching the given statuses. Empty means all terminal states.
 func (s *Service) Clear(ctx context.Context, statuses ...TaskStatus) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
 	if len(statuses) == 0 {
 		statuses = []TaskStatus{StatusPending, StatusDone, StatusFailed, StatusCancelled}
 	}
@@ -336,4 +557,61 @@ func (s *Service) Clear(ctx context.Context, statuses ...TaskStatus) error {
 		args...,
 	)
 	return err
+}
+
+// MarkWaiting puts a task back into the pending queue under a wait reason
+// ('retry' or 'quota') with a due_at backoff deadline, recording the metrics
+// of the failed attempt. The task becomes claimable again once ClaimPendingAt's
+// clock passes dueAt.
+func (s *Service) MarkWaiting(ctx context.Context, id, sessionID, reason string, dueAt int64, retryCount int, cost float64, tokens int64, exitReason string) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE queue_tasks
+		    SET session_id = CASE WHEN ? = '' THEN session_id ELSE ? END,
+		        status = 'pending', wait_reason = ?, due_at = ?, retry_count = ?,
+		        cost = ?, tokens = ?, exit_reason = ?,
+		        started_at = NULL, finished_at = NULL
+		  WHERE id = ?`,
+		sessionID, sessionID, reason, dueAt, retryCount, cost, tokens, exitReason, id,
+	)
+	return err
+}
+
+// NextPendingAt reports the earliest due_at among pending tasks still waiting
+// (due_at strictly in the future relative to now), if any.
+func (s *Service) NextPendingAt(ctx context.Context, now int64) (int64, bool, error) {
+	if err := s.ensure(ctx); err != nil {
+		return 0, false, err
+	}
+	ws, home := s.ownershipArgs()
+	var due sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		"SELECT MIN(due_at) FROM queue_tasks WHERE status = 'pending' AND due_at IS NOT NULL AND due_at > ?"+ownershipFilter,
+		now, ws, home,
+	).Scan(&due)
+	if err != nil {
+		return 0, false, err
+	}
+	return due.Int64, due.Valid, nil
+}
+
+// WaitingQuotaUntil reports the latest due_at among pending quota-waiting
+// tasks, if any: the runner should idle until then before looking for more
+// work.
+func (s *Service) WaitingQuotaUntil(ctx context.Context, now int64) (int64, bool, error) {
+	if err := s.ensure(ctx); err != nil {
+		return 0, false, err
+	}
+	ws, home := s.ownershipArgs()
+	var due sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		"SELECT MAX(due_at) FROM queue_tasks WHERE status = 'pending' AND wait_reason = 'quota' AND due_at IS NOT NULL AND due_at > ?"+ownershipFilter,
+		now, ws, home,
+	).Scan(&due)
+	if err != nil {
+		return 0, false, err
+	}
+	return due.Int64, due.Valid, nil
 }

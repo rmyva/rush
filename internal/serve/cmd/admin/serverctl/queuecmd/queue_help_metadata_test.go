@@ -4,8 +4,10 @@ package queuecmd
 // subcommand help metadata, verified against the implementations:
 //   - `queue list --status` filters with an exact SQL match
 //     (queue.Service.List, WHERE status = ?); the usage must list only the
-//     real statuses pending|running|done|failed|cancelled (queue.go status
-//     constants) — the earlier "…|all" value matched nothing. The flag is
+//     real statuses pending|waiting_retry|waiting_quota|running|done|failed|
+//     cancelled — the raw status constants plus the two derived waiting
+//     states (queue.StateWaitingRetry/StateWaitingQuota), which List resolves
+//     via the wait_reason column. The flag is
 //     registered inside NewQueueCmd()'s sync.Once, so the test must call
 //     NewQueueCmd() before looking the flag up on the package-level
 //     command variable (a bare Lookup on the un-constructed command finds
@@ -30,7 +32,7 @@ import (
 
 func TestQueueListStatusUsage_ListsOnlyRealStatuses(t *testing.T) {
 	NewQueueCmd() // registers the flags (sync.Once) before the lookup
-	require.Equal(t, "Filter by status: pending|running|done|failed|cancelled",
+	require.Equal(t, "Filter by status: pending|waiting_retry|waiting_quota|running|done|failed|cancelled",
 		queueListCmd.Flags().Lookup("status").Usage)
 }
 

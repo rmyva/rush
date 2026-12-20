@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
 
@@ -68,6 +69,20 @@ var queueAddCmd = &cobra.Command{
 		maxTokens, _ := cmd.Flags().GetInt64("max-tokens")
 		timeout, _ := cmd.Flags().GetDuration("timeout")
 		promptFile, _ := cmd.Flags().GetString("prompt-file")
+		worktree, _ := cmd.Flags().GetString("worktree")
+		base, _ := cmd.Flags().GetString("base")
+		branch, _ := cmd.Flags().GetString("branch")
+
+		// Flag-shape validation happens BEFORE any stdin read or app setup so a
+		// malformed invocation fails fast instead of blocking on a pipe.
+		if worktree == "" && (base != "" || branch != "") {
+			return fmt.Errorf("--base/--branch require --worktree")
+		}
+		if worktree != "" {
+			if err := wtree.ValidateWorktreeSlug(worktree); err != nil {
+				return err
+			}
+		}
 
 		var prompt string
 		if promptFile != "" {
@@ -104,7 +119,17 @@ var queueAddCmd = &cobra.Command{
 		if timeout > 0 {
 			timeoutSec = int64(timeout.Seconds())
 		}
-		id, err := q.Add(cmd.Context(), sessionID, prompt, role, maxCost, maxTokens, timeoutSec)
+		id, err := q.AddTask(cmd.Context(), queue.Task{
+			SessionID:      sessionID,
+			Prompt:         prompt,
+			Role:           role,
+			MaxCost:        maxCost,
+			MaxTokens:      maxTokens,
+			TimeoutSec:     timeoutSec,
+			Worktree:       worktree,
+			WorktreeBase:   base,
+			WorktreeBranch: branch,
+		})
 		if err != nil {
 			return err
 		}
@@ -143,12 +168,19 @@ var queueListCmd = &cobra.Command{
 		}
 
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "ID\tSTATUS\tSESSION\tCOST\tTOKENS\tCREATED")
+		fmt.Fprintln(tw, "ID\tSTATE\tSESSION\tWORKTREE\tATTEMPTS\tDUE\tCOST\tTOKENS\tCREATED")
 		for _, t := range tasks {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t$%.4f\t%d\t%s\n",
+			due := "-"
+			if t.DueAt > 0 {
+				due = time.Unix(t.DueAt, 0).Format(time.RFC3339)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t$%.4f\t%d\t%s\n",
 				t.ID,
-				t.Status,
+				t.State,
 				t.SessionID,
+				t.Worktree,
+				t.Attempts,
+				due,
 				t.Cost,
 				t.Tokens,
 				time.Unix(t.CreatedAt, 0).Format("2006-01-02 15:04"),
@@ -178,7 +210,21 @@ var queueShowCmd = &cobra.Command{
 
 		fmt.Printf("ID:          %s\n", t.ID)
 		fmt.Printf("Status:      %s\n", t.Status)
+		fmt.Printf("State:       %s\n", t.State)
 		fmt.Printf("Session:     %s\n", t.SessionID)
+		if t.Worktree != "" {
+			fmt.Printf("Worktree:    %s\n", t.Worktree)
+		}
+		if t.WorktreeBase != "" {
+			fmt.Printf("Base:        %s\n", t.WorktreeBase)
+		}
+		if t.WorktreeBranch != "" {
+			fmt.Printf("Branch:      %s\n", t.WorktreeBranch)
+		}
+		fmt.Printf("Attempts:    %d\n", t.Attempts)
+		if t.DueAt > 0 {
+			fmt.Printf("Due:         %s\n", time.Unix(t.DueAt, 0).Format(time.RFC3339))
+		}
 		fmt.Printf("Role:        %s\n", t.Role)
 		fmt.Printf("Prompt:      %s\n", cliout.Truncate(t.Prompt, 200))
 		fmt.Printf("Max Cost:    %.4f\n", t.MaxCost)
@@ -211,9 +257,13 @@ reason) are written back to the queue.`,
 		concurrent, _ := cmd.Flags().GetInt("concurrent")
 		stopOnFail, _ := cmd.Flags().GetBool("stop-on-fail")
 		maxTasks, _ := cmd.Flags().GetInt("max-tasks")
+		retries, _ := cmd.Flags().GetInt("retries")
 
 		if concurrent < 1 {
 			return fmt.Errorf("--concurrent must be >= 1")
+		}
+		if retries < 0 {
+			return fmt.Errorf("--retries must be >= 0")
 		}
 
 		a, err := cmdkit.SetupApp(cmd)
@@ -278,8 +328,23 @@ reason) are written back to the queue.`,
 		}
 
 		processed := 0
+		var quotaUntil time.Time
 
 		for maxTasks <= 0 || processed < maxTasks {
+			now := queueNow()
+			if due, ok, err := q.WaitingQuotaUntil(ctx, now.Unix()); err != nil {
+				return fmt.Errorf("read quota pause: %w", err)
+			} else if ok {
+				if d := time.Unix(due, 0); d.After(quotaUntil) {
+					quotaUntil = d
+				}
+			}
+			if !quotaUntil.IsZero() && now.Before(quotaUntil) {
+				if err := queueSleep(ctx, quotaUntil.Sub(now)); err != nil {
+					return err
+				}
+				continue
+			}
 
 			limit := concurrent
 			if maxTasks > 0 {
@@ -289,78 +354,143 @@ reason) are written back to the queue.`,
 				}
 			}
 
-			tasks, err := q.ClaimPending(ctx, limit)
+			tasks, err := q.ClaimPendingAt(ctx, limit, now.Unix())
 			if err != nil {
 				return fmt.Errorf("failed to claim tasks: %w", err)
 			}
 			if len(tasks) == 0 {
-				break
+				next, ok, err := q.NextPendingAt(ctx, now.Unix())
+				if err != nil {
+					return fmt.Errorf("read next due task: %w", err)
+				}
+				if !ok {
+					break
+				}
+				if err := queueSleep(ctx, time.Unix(next, 0).Sub(now)); err != nil {
+					return err
+				}
+				continue
 			}
 
-			type taskResult struct {
-				task       queue.Task
-				sessionID  string
-				cost       float64
-				tokens     int64
-				exitReason string
-				err        error
-			}
-			ch := make(chan taskResult, len(tasks))
-
+			ch := make(chan queueTaskResult, len(tasks))
 			batchErr := func() error {
 				runCtx, runCancel := context.WithCancel(ctx)
-				defer runCancel()
-
 				for _, t := range tasks {
 					go func(task queue.Task) {
-						sessionID, cost, tokens, exitReason, runErr := runQueueTask(runCtx, cwd, dataDir, task)
-						ch <- taskResult{task: task, sessionID: sessionID, cost: cost, tokens: tokens, exitReason: exitReason, err: runErr}
+						ch <- queueTaskResult{task: task, outcome: runQueueTaskOutcome(runCtx, cwd, dataDir, task)}
 					}(t)
 				}
 
 				var firstErr error
 				var statusErr error
+				var quotaUnknownErr error
 				for range tasks {
 					r := <-ch
 					processed++
-					finalStatus := queue.StatusDone
-					if r.err != nil {
-						slog.Error("queue task failed", "id", r.task.ID, "err", r.err)
-						finalStatus = queue.StatusFailed
+					o := r.outcome
+					if o.err == nil {
+						// Surface, never swallow: a failed status write here is
+						// worse than a failed task — the row is left stuck in
+						// 'running' with no lease/heartbeat to time it out.
+						// Record it, keep draining, and fail the command after.
+						if uerr := q.UpdateStatusWithSession(ctx, r.task.ID, o.sessionID, queue.StatusDone, o.cost, o.tokens, o.exitReason); uerr != nil {
+							wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, queue.StatusDone, uerr)
+							slog.Error("queue task status update failed", "id", r.task.ID, "status", queue.StatusDone, "err", uerr)
+							if statusErr == nil {
+								statusErr = wrapped
+							} else {
+								statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+							}
+						}
+						continue
 					}
-					// Surface, never swallow: the pre-fix code did
-					// `_ = q.UpdateStatus(...)` on both branches. A failed
-					// status write here is worse than a failed task — the
-					// row is left stuck in 'running' with no lease/heartbeat
-					// to time it out (see queue.ReclaimRunning's doc comment
-					// for why THIS process's own crash between here and its
-					// next `queue run` invocation is exactly what that
-					// reclaim path is for; a live DB error in this same
-					// process must still be reported, not hidden). Record it
-					// and keep draining the channel so every task still gets
-					// its UpdateStatus attempt and every goroutine is
-					// reaped, but remember to fail the command afterward.
-					if uerr := q.UpdateStatusWithSession(ctx, r.task.ID, r.sessionID, finalStatus, r.cost, r.tokens, r.exitReason); uerr != nil {
-						wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, finalStatus, uerr)
-						slog.Error("queue task status update failed", "id", r.task.ID, "status", finalStatus, "err", uerr)
-						if statusErr == nil {
-							statusErr = wrapped
-						} else {
-							statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+
+					class, reset := queue.ClassifyRunOutcome(o.exitReason, o.errorText, o.quotaResetAt)
+					switch class {
+					case queue.OutcomeTransient:
+						if r.task.RetryCount < int64(retries) {
+							retryNo := r.task.RetryCount + 1
+							due := queueNow().Add(queue.BackoffDelay(int(retryNo))).Unix()
+							if werr := q.MarkWaiting(ctx, r.task.ID, o.sessionID, "retry", due, int(retryNo), o.cost, o.tokens, o.exitReason); werr != nil {
+								wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, queue.StateWaitingRetry, werr)
+								if statusErr == nil {
+									statusErr = wrapped
+								} else {
+									statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+								}
+							}
+							continue
+						}
+						// Retries exhausted: terminal failure, counts for stop-on-fail.
+						slog.Error("queue task failed", "id", r.task.ID, "err", o.err)
+						if uerr := q.UpdateStatusWithSession(ctx, r.task.ID, o.sessionID, queue.StatusFailed, o.cost, o.tokens, o.exitReason); uerr != nil {
+							wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, queue.StatusFailed, uerr)
+							if statusErr == nil {
+								statusErr = wrapped
+							} else {
+								statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+							}
+						}
+						if stopOnFail && firstErr == nil {
+							firstErr = fmt.Errorf("task %s failed: %w", r.task.ID, o.err)
+							runCancel()
+						}
+					case queue.OutcomeQuotaKnown:
+						if werr := q.MarkWaiting(ctx, r.task.ID, o.sessionID, "quota", reset.Unix(), int(r.task.RetryCount), o.cost, o.tokens, o.exitReason); werr != nil {
+							wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, queue.StateWaitingQuota, werr)
+							if statusErr == nil {
+								statusErr = wrapped
+							} else {
+								statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+							}
+						}
+						if reset.After(quotaUntil) {
+							quotaUntil = reset
+						}
+					case queue.OutcomeQuotaUnknown:
+						if uerr := q.UpdateStatusWithSession(ctx, r.task.ID, o.sessionID, queue.StatusFailed, o.cost, o.tokens, o.exitReason); uerr != nil {
+							wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, queue.StatusFailed, uerr)
+							slog.Error("queue task status update failed", "id", r.task.ID, "status", queue.StatusFailed, "err", uerr)
+							if statusErr == nil {
+								statusErr = wrapped
+							} else {
+								statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+							}
+						}
+						resume := o.resumeCommand
+						if resume == "" {
+							resume = fmt.Sprintf("rush run --role %s --session %s", roleOrDefault(r.task.Role), o.sessionID)
+						}
+						if quotaUnknownErr == nil {
+							quotaUnknownErr = fmt.Errorf("task %s hit a provider quota with an unknown reset instant; resume with: %s", r.task.ID, resume)
+						}
+					default: // queue.OutcomeFailed
+						slog.Error("queue task failed", "id", r.task.ID, "err", o.err)
+						if uerr := q.UpdateStatusWithSession(ctx, r.task.ID, o.sessionID, queue.StatusFailed, o.cost, o.tokens, o.exitReason); uerr != nil {
+							wrapped := fmt.Errorf("persist final status for task %s (%s): %w", r.task.ID, queue.StatusFailed, uerr)
+							slog.Error("queue task status update failed", "id", r.task.ID, "status", queue.StatusFailed, "err", uerr)
+							if statusErr == nil {
+								statusErr = wrapped
+							} else {
+								statusErr = fmt.Errorf("%w; %w", statusErr, wrapped)
+							}
+						}
+						if stopOnFail && firstErr == nil {
+							firstErr = fmt.Errorf("task %s failed: %w", r.task.ID, o.err)
+							runCancel()
 						}
 					}
-					if r.err != nil && stopOnFail && firstErr == nil {
-						firstErr = fmt.Errorf("task %s failed: %w", r.task.ID, r.err)
-						runCancel()
-					}
 				}
-				// A status-persistence failure takes priority: it means the
-				// task's outcome could not be recorded at all (stuck in
-				// 'running' until the next `queue run` reclaims it), which
-				// is a strictly worse outcome than a recorded task failure
-				// and must not be masked by firstErr staying nil.
+				runCancel()
+				// A status-persistence failure takes priority: the task's
+				// outcome could not be recorded at all, which is strictly
+				// worse than a recorded task failure. An unresolvable quota
+				// pause comes next; a stop-on-fail task failure last.
 				if statusErr != nil {
 					return statusErr
+				}
+				if quotaUnknownErr != nil {
+					return quotaUnknownErr
 				}
 				return firstErr
 			}()
@@ -429,12 +559,71 @@ var queueClearCmd = &cobra.Command{
 // production.
 var queueTaskExecOverride func(args []string, cwd, prompt string) ([]byte, error)
 
-// runQueueTask executes a single queue task by spawning rush run.
-// Returns the resolved session ID, session cost/tokens, exit reason, and any error.
+// queueNow and queueSleep are test-only clock seams for `queue run`'s
+// dispatch loop (due-at waiting and quota pauses). Always time.Now and a
+// context-aware timer sleep in production.
+var queueNow = time.Now
+
+var queueSleep = func(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// queueTaskOutcome is everything one child run reports: the resolved session,
+// usage, exit reason, the quota-diagnostic envelope fields, and any error.
+type queueTaskOutcome struct {
+	sessionID     string
+	cost          float64
+	tokens        int64
+	exitReason    string
+	errorText     string
+	quotaResetAt  string
+	resumeCommand string
+	err           error
+}
+
+// queueTaskResult pairs a claimed task with its outcome, shipped from the
+// per-task goroutine back to the dispatch loop.
+type queueTaskResult struct {
+	task    queue.Task
+	outcome queueTaskOutcome
+}
+
+// roleOrDefault maps an empty task role to the runner default.
+func roleOrDefault(role string) string {
+	if role == "" {
+		return "smart"
+	}
+	return role
+}
+
+// runQueueTask is the legacy tuple-shaped wrapper around runQueueTaskOutcome.
 func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (string, float64, int64, string, error) {
+	out := runQueueTaskOutcome(ctx, cwd, dataDir, task)
+	return out.sessionID, out.cost, out.tokens, out.exitReason, out.err
+}
+
+// runQueueTaskOutcome executes a single queue task by spawning rush run.
+func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Task) queueTaskOutcome {
 	sessionID := task.SessionID
 	if sessionID == "" {
-		sessionID = task.ID
+		if task.Worktree != "" {
+			// rush run --worktree defaults --session to the worktree slug;
+			// the queue follows by using the slug as the session id and
+			// passing it explicitly via --session.
+			sessionID = task.Worktree
+		} else {
+			sessionID = task.ID
+		}
 	}
 
 	// os.Executable() resolves to whatever binary the OS currently has
@@ -451,19 +640,25 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 	// to the parent's version was considered and rejected as incoherent.
 	rushBin, err := os.Executable()
 	if err != nil {
-		return sessionID, 0, 0, "", err
+		return queueTaskOutcome{sessionID: sessionID, err: err}
 	}
 
-	role := "smart"
-	if task.Role != "" {
-		role = task.Role
-	}
+	role := roleOrDefault(task.Role)
 	cmdArgs := []string{
 		"run",
 		"--session", sessionID,
 		"--json",
 		"--role", role,
 		"--data-dir", dataDir,
+	}
+	if task.Worktree != "" {
+		cmdArgs = append(cmdArgs, "--worktree", task.Worktree)
+	}
+	if task.WorktreeBase != "" {
+		cmdArgs = append(cmdArgs, "--base", task.WorktreeBase)
+	}
+	if task.WorktreeBranch != "" {
+		cmdArgs = append(cmdArgs, "--branch", task.WorktreeBranch)
 	}
 	if task.MaxCost > 0 {
 		cmdArgs = append(cmdArgs, "--max-cost", fmt.Sprintf("%.4f", task.MaxCost))
@@ -475,13 +670,22 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 		cmdArgs = append(cmdArgs, "--timeout", fmt.Sprintf("%ds", task.TimeoutSec))
 	}
 
+	// A retried task continues the SAME session prompt-less: the claimed task
+	// carries its original WaitReason ("retry"/"quota"), and `rush run
+	// --session <existing>` uses the built-in continuation text.
+	prompt := task.Prompt
+	if task.WaitReason != "" {
+		prompt = ""
+	}
+
 	// The child may print a complete JSON envelope before exiting non-zero.
 	cost, tokens := 0.0, int64(0)
 	exitReason := ""
 
 	// mergeEnvelope folds a decoded child envelope into the outcome: it
 	// overrides the fallback session ID, usage and exit reason with whatever
-	// the envelope actually carries.
+	// the envelope actually carries, and records the quota diagnostics
+	// (provider reset instant, resume command) verbatim.
 	mergeEnvelope := func(env queueRunEnvelope) {
 		if env.SessionID != "" {
 			sessionID = env.SessionID
@@ -499,11 +703,11 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 	var output []byte
 	var execErr error
 	if queueTaskExecOverride != nil {
-		output, execErr = queueTaskExecOverride(cmdArgs, cwd, task.Prompt)
+		output, execErr = queueTaskExecOverride(cmdArgs, cwd, prompt)
 	} else {
 		execCmd := platform.Command(ctx, rushBin, cmdArgs...)
 		execCmd.Dir = cwd
-		execCmd.Stdin = strings.NewReader(task.Prompt)
+		execCmd.Stdin = strings.NewReader(prompt)
 		output, execErr = execCmd.Output()
 	}
 
@@ -511,6 +715,20 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 	if ok {
 		mergeEnvelope(env)
 	}
+
+	failed := func(err error) queueTaskOutcome {
+		return queueTaskOutcome{
+			sessionID:     sessionID,
+			cost:          cost,
+			tokens:        tokens,
+			exitReason:    exitReason,
+			errorText:     env.Error,
+			quotaResetAt:  env.QuotaResetAt,
+			resumeCommand: env.ResumeCommand,
+			err:           err,
+		}
+	}
+
 	if execErr != nil {
 		if exitErr, isExitErr := execErr.(*exec.ExitError); isExitErr {
 			if exitReason == "" {
@@ -522,17 +740,25 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 				diagnostic = fmt.Sprintf(" (stdout excerpt: %q)", cliout.Truncate(string(output), 512))
 			}
 			if stderr == "" {
-				return sessionID, cost, tokens, exitReason, fmt.Errorf("rush run failed%s: %w", diagnostic, execErr)
+				return failed(fmt.Errorf("rush run failed%s: %w", diagnostic, execErr))
 			}
-			return sessionID, cost, tokens, exitReason, fmt.Errorf("rush run failed (stderr: %q)%s: %w", stderr, diagnostic, execErr)
+			return failed(fmt.Errorf("rush run failed (stderr: %q)%s: %w", stderr, diagnostic, execErr))
 		}
-		return sessionID, cost, tokens, exitReason, fmt.Errorf("rush run failed (exec: %v): %w", execErr, execErr)
+		return failed(fmt.Errorf("rush run failed (exec: %v): %w", execErr, execErr))
 	}
 	if !ok {
 		excerpt := cliout.Truncate(string(output), 512)
-		return sessionID, 0, 0, "", fmt.Errorf("parse rush run JSON output: %w (stdout excerpt: %q)", env.parseErr, excerpt)
+		return queueTaskOutcome{sessionID: sessionID, err: fmt.Errorf("parse rush run JSON output: %w (stdout excerpt: %q)", env.parseErr, excerpt)}
 	}
-	return sessionID, cost, tokens, exitReason, nil
+	return queueTaskOutcome{
+		sessionID:     sessionID,
+		cost:          cost,
+		tokens:        tokens,
+		exitReason:    exitReason,
+		errorText:     env.Error,
+		quotaResetAt:  env.QuotaResetAt,
+		resumeCommand: env.ResumeCommand,
+	}
 }
 
 // queueRunEnvelope is the subset of the child `rush run --json` envelope the
@@ -540,7 +766,12 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 type queueRunEnvelope struct {
 	SessionID  string `json:"session_id"`
 	ExitReason string `json:"exit_reason"`
-	Usage      struct {
+	// Quota diagnostics: provider-reported reset instant and a suggested
+	// resume command, present when the child hit a hard provider quota.
+	Error         string `json:"error"`
+	QuotaResetAt  string `json:"quota_reset_at"`
+	ResumeCommand string `json:"resume_command"`
+	Usage         struct {
 		DeltaTokens  int64   `json:"delta_tokens"`
 		DeltaCostUSD float64 `json:"delta_cost_usd"`
 		Session      *struct {
@@ -581,13 +812,17 @@ func NewQueueCmd() *cobra.Command {
 		queueAddCmd.Flags().Int64("max-tokens", 0, "Abort if tokens exceed this value")
 		queueAddCmd.Flags().Duration("timeout", 0, "Timeout for the run (e.g. 10m)")
 		queueAddCmd.Flags().String("prompt-file", "", "Read prompt from this file instead of stdin")
+		queueAddCmd.Flags().String("worktree", "", "Worktree slug forwarded verbatim to the spawned `rush run --worktree <slug>` (queue run); defaults the session to the slug")
+		queueAddCmd.Flags().String("base", "", "Base ref forwarded verbatim to `rush run --base <ref>`; requires --worktree")
+		queueAddCmd.Flags().String("branch", "", "Branch forwarded verbatim to `rush run --branch <branch>`; requires --worktree")
 
-		queueListCmd.Flags().String("status", "", "Filter by status: pending|running|done|failed|cancelled")
+		queueListCmd.Flags().String("status", "", "Filter by status: pending|waiting_retry|waiting_quota|running|done|failed|cancelled")
 		queueListCmd.Flags().Bool("json", false, "Emit NDJSON (one object per line)")
 
 		queueRunCmd.Flags().Int("concurrent", 1, "Number of tasks to run concurrently")
 		queueRunCmd.Flags().Bool("stop-on-fail", false, "Stop processing if any task fails")
 		queueRunCmd.Flags().Int("max-tasks", 0, "Maximum number of tasks to process (0 = unlimited)")
+		queueRunCmd.Flags().Int("retries", 2, "Maximum transient rate-limit retries per task (0 disables)")
 
 		queueClearCmd.Flags().String("status", "", "Only clear tasks with this status")
 

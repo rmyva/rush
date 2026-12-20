@@ -327,12 +327,15 @@ ps|--json||bool|false
 ps|--model||string|
 ps|--watch||bool|false
 ps|ps
+queue add|--base||string|
+queue add|--branch||string|
 queue add|--max-cost||float64|0
 queue add|--max-tokens||int64|0
 queue add|--prompt-file||string|
 queue add|--role||string|
 queue add|--session||string|
 queue add|--timeout||duration|0s
+queue add|--worktree||string|
 queue add|add
 queue clear|--status||string|
 queue clear|clear
@@ -342,6 +345,7 @@ queue list|list
 queue rm|rm <task-id>
 queue run|--concurrent||int|1
 queue run|--max-tasks||int|0
+queue run|--retries||int|2
 queue run|--stop-on-fail||bool|false
 queue run|run
 queue show|show <task-id>
