@@ -609,7 +609,27 @@ func ExpireQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observed
 		return "", err
 	}
 	defer tx.Rollback()
-	q := db.New(tx)
+	receipt, err := ExpireQuestionTx(ctx, db.New(tx), ref, observedAt)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return receipt, nil
+}
+
+// ExpireQuestionTx is ExpireQuestion's transactional core on a
+// caller-supplied Queries handle inside the CALLER's transaction: no begin,
+// no commit, no rollback. Behavior is identical to the wrapper, including
+// the refusals and the emitted events.
+func ExpireQuestionTx(ctx context.Context, q *db.Queries, ref QuestionRef, observedAt int64) (string, error) {
+	if err := ValidateRef(ref); err != nil {
+		return "", err
+	}
+	if observedAt <= 0 {
+		return "", ErrValidation
+	}
 	question, err := q.GetBatchQuestion(ctx, routeParams(ref))
 	if err != nil {
 		return "", err
@@ -631,9 +651,6 @@ func ExpireQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observed
 			return "", ErrRouteStale
 		}
 		if _, err := appendWork(ctx, q, ref.RootID, question.OwnerSessionID, "resume_unavailable", ref, floor); err != nil {
-			return "", err
-		}
-		if err := tx.Commit(); err != nil {
 			return "", err
 		}
 		return "resume_unavailable", nil
@@ -669,9 +686,6 @@ func ExpireQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observed
 		return "", ErrRouteStale
 	}
 	if _, err = appendWork(ctx, q, ref.RootID, question.OwnerSessionID, kind, ref, floor); err != nil {
-		return "", err
-	}
-	if err = tx.Commit(); err != nil {
 		return "", err
 	}
 	return receipt, nil

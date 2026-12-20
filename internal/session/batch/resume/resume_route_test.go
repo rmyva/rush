@@ -2,6 +2,7 @@ package resume
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -244,4 +245,269 @@ func TestExpiryStopAnswerRace(t *testing.T) {
 			}
 		})
 	}
+}
+
+// PORT-D3 claim-time deadline reconciliation on the
+// REAL SQLite store: the three deadlines of every open question are applied
+// at the claimant's observed time with equality counted as elapsed, a
+// rolled-back clock writes nothing, a 48-hour offline wait expires, a
+// repeated pass never rewrites a stored deadline, a consumed question keeps
+// its message, and ExpireQuestionTx is behavior-identical to ExpireQuestion.
+const deadlineD = int64(500)
+
+type deadlineKind struct {
+	name   string
+	column string
+}
+
+func deadlineKinds() []deadlineKind {
+	return []deadlineKind{
+		{name: "answer_deadline", column: "expires_at"},
+		{name: "hard_deadline", column: "hard_deadline"},
+		{name: "resume_by", column: "resume_by"},
+	}
+}
+
+// seedDeadlineFixture returns a fresh root1 with ONE open question whose
+// named deadline column is set to deadlineD. For resume_by the question is
+// first answered (the accepted resume window is then overwritten by the
+// stored deadline).
+func seedDeadlineFixture(t *testing.T, kind deadlineKind) (*sql.DB, context.Context, QuestionRef) {
+	t.Helper()
+	conn, ctx, ref, _ := resumeFixture(t)
+	if kind.name == "resume_by" {
+		_, err := Accept(ctx, conn, acceptInput(ref, "8080", "answerer"))
+		require.NoError(t, err)
+	}
+	_, err := conn.ExecContext(ctx,
+		`UPDATE batch_questions SET `+kind.column+`=500 WHERE root_id='root1'`)
+	require.NoError(t, err)
+	return conn, ctx, ref
+}
+
+func questionRow(t *testing.T, ctx context.Context, conn *sql.DB, ref QuestionRef) (phase, disposition string, expires, hard, resumeBy, floor int64) {
+	t.Helper()
+	err := conn.QueryRowContext(ctx, `SELECT phase, disposition_reason, COALESCE(expires_at,0),
+		COALESCE(hard_deadline,0), COALESCE(resume_by,0), time_floor
+		FROM batch_questions WHERE root_id=? AND node_id=? AND logical_token=? AND question_seq=?`,
+		ref.RootID, ref.NodeID, ref.Token, ref.Sequence,
+	).Scan(&phase, &disposition, &expires, &hard, &resumeBy, &floor)
+	require.NoError(t, err)
+	return phase, disposition, expires, hard, resumeBy, floor
+}
+
+func eventCount(t *testing.T, ctx context.Context, conn *sql.DB, ref QuestionRef, kinds ...string) int64 {
+	t.Helper()
+	var n int64
+	query := `SELECT count(*) FROM batch_resume_events WHERE root_id=? AND question_ref=?`
+	args := []any{ref.RootID, questionRefText(ref)}
+	if len(kinds) > 0 {
+		query += ` AND kind IN (`
+		for i := range kinds {
+			if i > 0 {
+				query += ","
+			}
+			query += "?"
+			args = append(args, kinds[i])
+		}
+		query += ")"
+	}
+	err := conn.QueryRowContext(ctx, query, args...).Scan(&n)
+	require.NoError(t, err)
+	return n
+}
+
+func requireZeroWrites(t *testing.T, ctx context.Context, conn *sql.DB, ref QuestionRef, before [2]string) {
+	t.Helper()
+	phase, disposition, _, _, _, _ := questionRow(t, ctx, conn, ref)
+	require.Equal(t, before[0], phase, "phase must be untouched after a refused pass")
+	require.Equal(t, before[1], disposition, "disposition must be untouched after a refused pass")
+	require.Zero(t, eventCount(t, ctx, conn, ref, "question_expired", "question_timed_out", "resume_unavailable"), "a refused pass writes no work event")
+}
+
+// TestReconcileRootDeadlines applies each of the three deadlines at
+// deadline-1s, ==deadline and deadline+1s: only equality and beyond elapse.
+func TestReconcileRootDeadlines(t *testing.T) {
+	t.Parallel()
+	for _, kind := range deadlineKinds() {
+		kind := kind
+		for _, offset := range []struct {
+			name    string
+			now     int64
+			expired bool
+		}{
+			{"before", deadlineD - 1, false},
+			{"at_equality", deadlineD, true},
+			{"after", deadlineD + 1, true},
+		} {
+			t.Run(kind.name+"/"+offset.name, func(t *testing.T) {
+				t.Parallel()
+				conn, ctx, ref := seedDeadlineFixture(t, kind)
+				open, err := ReconcileRootDeadlines(ctx, conn, "root1", "owner", offset.now)
+				require.NoError(t, err)
+				require.Equal(t, !offset.expired, open, "open verdict must follow the deadline")
+				phase, disposition, expires, hard, resumeBy, _ := questionRow(t, ctx, conn, ref)
+				require.EqualValues(t, deadlineD, map[string]int64{
+					"expires_at": expires, "hard_deadline": hard, "resume_by": resumeBy,
+				}[kind.column], "the stored deadline never moves")
+				if !offset.expired {
+					wantPhase := PhaseWaiting
+					if kind.name == "resume_by" {
+						wantPhase = PhaseAnswered
+					}
+					require.Equal(t, wantPhase, phase, "unelapsed question untouched")
+					require.Zero(t, eventCount(t, ctx, conn, ref, "question_expired", "question_timed_out", "resume_unavailable"), "no event before elapsing")
+					return
+				}
+				if kind.name == "resume_by" {
+					require.Equal(t, PhaseAnswered, phase, "an elapsed resume-by keeps the answered phase")
+					require.Equal(t, "resume_unavailable", disposition)
+					var text string
+					require.NoError(t, conn.QueryRowContext(ctx,
+						`SELECT answer_text FROM batch_answers WHERE root_id=?`, ref.RootID).Scan(&text))
+					require.Equal(t, "8080", text, "the accepted bytes are kept")
+					require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "resume_unavailable"))
+					return
+				}
+				require.Equal(t, PhaseExpired, phase)
+				want := "question_expired"
+				if kind.name == "hard_deadline" {
+					want = "hard_deadline_exceeded"
+				}
+				require.Equal(t, want, disposition, "hard timeout wins over the TTL")
+				require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "question_expired", "question_timed_out"))
+			})
+		}
+	}
+}
+
+// TestReconcileRollbackRefused: a floor above the observed time refuses the
+// whole pass for every deadline kind; zero writes.
+func TestReconcileRollbackRefused(t *testing.T) {
+	t.Parallel()
+	for _, kind := range deadlineKinds() {
+		kind := kind
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			conn, ctx, ref := seedDeadlineFixture(t, kind)
+			_, err := conn.ExecContext(ctx, `UPDATE batch_questions SET time_floor=600 WHERE root_id='root1'`)
+			require.NoError(t, err)
+			phase, disposition, _, _, _, _ := questionRow(t, ctx, conn, ref)
+			before := [2]string{phase, disposition}
+			_, err = ReconcileRootDeadlines(ctx, conn, "root1", "owner", 500)
+			require.ErrorIs(t, err, ErrClockRollback, "a clock below the stored floor is refused")
+			requireZeroWrites(t, ctx, conn, ref, before)
+		})
+	}
+}
+
+// TestReconcileOfflineWaitExpires: a 48-hour offline wait past the answer
+// deadline still expires; deadlines keep running while handed off.
+func TestReconcileOfflineWaitExpires(t *testing.T) {
+	t.Parallel()
+	conn, ctx, ref := seedDeadlineFixture(t, deadlineKind{name: "answer_deadline", column: "expires_at"})
+	now := deadlineD + 48*60*60 // a 48-hour offline wait past the deadline
+	open, err := ReconcileRootDeadlines(ctx, conn, "root1", "owner", now)
+	require.NoError(t, err)
+	require.False(t, open, "a 48-hour offline wait expires the question")
+	phase, disposition, _, _, _, _ := questionRow(t, ctx, conn, ref)
+	require.Equal(t, PhaseExpired, phase)
+	require.Equal(t, "question_expired", disposition)
+	require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "question_expired"))
+}
+
+// TestReconcileRepeatIsNoOp: a second pass rewrites no stored deadline and
+// appends no second event, for both a waiting and an answered question.
+func TestReconcileRepeatIsNoOp(t *testing.T) {
+	t.Parallel()
+	conn, ctx, ref := seedDeadlineFixture(t, deadlineKind{name: "answer_deadline", column: "expires_at"})
+	_, err := ReconcileRootDeadlines(ctx, conn, "root1", "owner", 600)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "question_expired", "question_timed_out"))
+	_, _, expires, hard, resumeBy, floorAfter := questionRow(t, ctx, conn, ref)
+	_, err = ReconcileRootDeadlines(ctx, conn, "root1", "owner", 700)
+	require.NoError(t, err)
+	_, _, expires2, hard2, resumeBy2, floorAfter2 := questionRow(t, ctx, conn, ref)
+	require.Equal(t, expires, expires2, "expires_at never moves")
+	require.Equal(t, hard, hard2, "hard_deadline never moves")
+	require.Equal(t, resumeBy, resumeBy2, "resume_by never moves")
+	require.Equal(t, floorAfter, floorAfter2, "the floor is stable across passes")
+	require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "question_expired", "question_timed_out"), "no duplicate expiry event")
+
+	conn, ctx, ref = seedDeadlineFixture(t, deadlineKind{name: "resume_by", column: "resume_by"})
+	_, err = ReconcileRootDeadlines(ctx, conn, "root1", "owner", 600)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "resume_unavailable"))
+	_, err = ReconcileRootDeadlines(ctx, conn, "root1", "owner", 700)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "resume_unavailable"), "no duplicate resume_unavailable event")
+	_, disposition, _, _, _, _ := questionRow(t, ctx, conn, ref)
+	require.Equal(t, "resume_unavailable", disposition)
+}
+
+// TestReconcileConsumedUntouched: a consumed question keeps its phase and
+// its consumed message; the pass writes nothing and reports no open
+// question.
+func TestReconcileConsumedUntouched(t *testing.T) {
+	t.Parallel()
+	conn, ctx, ref := seedDeadlineFixture(t, deadlineKind{name: "resume_by", column: "resume_by"})
+	seedToolResultMessage(t, ctx, conn, "consumed-msg-1", "call-1", "8080")
+	_, err := Consume(ctx, conn, ref, "consumed-msg-1", 1)
+	require.NoError(t, err)
+	_, err = ReconcileRootDeadlines(ctx, conn, "root1", "owner", 600)
+	require.NoError(t, err)
+	phase, disposition, _, _, _, _ := questionRow(t, ctx, conn, ref)
+	require.Equal(t, PhaseConsumed, phase, "a consumed question is untouched")
+	require.Equal(t, "consumed", disposition)
+	var text string
+	var consumed sql.NullString
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT answer_text, consumed_message_id FROM batch_answers WHERE root_id=?`, ref.RootID).Scan(&text, &consumed))
+	require.Equal(t, "8080", text, "the accepted bytes survive")
+	require.Equal(t, "consumed-msg-1", consumed.String, "the consumed message survives")
+	require.Zero(t, eventCount(t, ctx, conn, ref, "question_expired", "question_timed_out", "resume_unavailable"), "a consumed question produces no terminal event")
+}
+
+// TestExpireQuestionTxParity: the transactional core returns the same
+// receipt and the same stored outcome as the wrapper for the expiry, the
+// resume-unavailable and the unelapsed refusals.
+func TestExpireQuestionTxParity(t *testing.T) {
+	t.Parallel()
+	// Waiting past the answer deadline: identical receipt and row.
+	txConn, txCtx, txRef := seedDeadlineFixture(t, deadlineKind{name: "answer_deadline", column: "expires_at"})
+	wrapConn, wrapCtx, wrapRef := seedDeadlineFixture(t, deadlineKind{name: "answer_deadline", column: "expires_at"})
+	txQ, err := txConn.BeginTx(txCtx, nil)
+	require.NoError(t, err)
+	receiptTx, err := ExpireQuestionTx(txCtx, db.New(txQ), txRef, deadlineD)
+	require.NoError(t, err, "the core expires inside the caller transaction")
+	require.NoError(t, txQ.Commit())
+	receiptWrap, err := ExpireQuestion(wrapCtx, wrapConn, wrapRef, deadlineD)
+	require.NoError(t, err)
+	require.Equal(t, receiptWrap, receiptTx)
+	phaseTx, dispTx, _, _, _, _ := questionRow(t, txCtx, txConn, txRef)
+	phaseWrap, dispWrap, _, _, _, _ := questionRow(t, wrapCtx, wrapConn, wrapRef)
+	require.Equal(t, phaseWrap, phaseTx)
+	require.Equal(t, dispWrap, dispTx)
+
+	// Answered past the resume-by: identical resume_unavailable outcome.
+	ansConn, ansCtx, ansRef := seedDeadlineFixture(t, deadlineKind{name: "resume_by", column: "resume_by"})
+	txQ2, err := ansConn.BeginTx(ansCtx, nil)
+	require.NoError(t, err)
+	receiptAns, err := ExpireQuestionTx(ansCtx, db.New(txQ2), ansRef, deadlineD)
+	require.NoError(t, err, "the core marks an elapsed resume-by")
+	require.NoError(t, txQ2.Commit())
+	require.Equal(t, "resume_unavailable", receiptAns)
+
+	// Unelapsed waiting question: identical refusal, nothing written.
+	freshConn, freshCtx, freshRef := seedDeadlineFixture(t, deadlineKind{name: "answer_deadline", column: "expires_at"})
+	txQ3, err := freshConn.BeginTx(freshCtx, nil)
+	require.NoError(t, err)
+	_, err = ExpireQuestionTx(freshCtx, db.New(txQ3), freshRef, deadlineD-1)
+	require.ErrorIs(t, err, ErrRouteExpired)
+	require.NoError(t, txQ3.Rollback())
+	phase, _, _, _, _, _ := questionRow(t, freshCtx, freshConn, freshRef)
+	require.Equal(t, PhaseWaiting, phase)
+	require.Zero(t, eventCount(t, freshCtx, freshConn, freshRef, "question_expired", "question_timed_out"))
+	_, err = ExpireQuestion(freshCtx, freshConn, freshRef, deadlineD-1)
+	require.ErrorIs(t, err, ErrRouteExpired, "the wrapper refuses identically")
 }
