@@ -378,6 +378,24 @@ export interface BatchWorkDelivery {
   delivered: number;
 }
 
+// BatchQuestion mirrors wswork.BatchQuestionWire: the whitelisted exact
+// question attached to a snapshot node (WEB-Q-1). Token, sequence and
+// routeRevision are strings on the wire; batch_answer echoes them back as
+// numbers. Absent when the server option is off and for legacy
+// marker-only questions (heldQuestion stays text-only).
+export interface BatchQuestion {
+  rootID: string;
+  nodeID: string;
+  token: string;
+  sequence: string;
+  routeRevision: string;
+  phase: string;
+  question: string;
+  options: string[];
+  deadline: number;
+  actionable: boolean;
+}
+
 export interface BatchWorkNode {
   nodeID: string;
   parentID: string;
@@ -398,6 +416,7 @@ export interface BatchWorkNode {
   if?: string;
   decisionReason?: string;
   heldQuestion?: string;
+  question?: BatchQuestion;
   noticeSelected: boolean;
   noticeState?: string;
 }

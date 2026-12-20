@@ -33,6 +33,7 @@ test("control verbs and addressed node retain nested session/root identity", () 
     stop: "batch_stop",
     add: "batch_add",
     drain: "batch_drain",
+    answer: "batch_answer",
   });
   assert.deepEqual(batchControlPayload({ sessionID: "child", rootID: "root", nodeID: "leaf", waitMS: 5000 }), {
     sessionID: "child",

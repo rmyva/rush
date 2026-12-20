@@ -7,7 +7,11 @@ import { isStopConfirmed } from "./isStopConfirmed.ts";
  * @param node - the node
  */
 export function batchNodeNotice(node: Pick<BatchWorkNode, "noticeSelected" | "noticeState" | "state">): string {
-  if (node.noticeSelected && node.noticeState === "pending") return "Delayed notice";
+  // The wire's noticeState is the persisted terminal state ('completed') for
+  // a selected notice; mock frames also use the legacy 'pending' literal.
+  if (node.noticeSelected && (node.noticeState === "pending" || node.noticeState === "completed")) {
+    return "Delayed notice";
+  }
   if (!node.noticeSelected && isStopConfirmed(node)) return "Notice suppressed";
   return "";
 }

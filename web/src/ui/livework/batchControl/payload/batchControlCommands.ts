@@ -5,4 +5,5 @@ export const batchControlCommands = {
   stop: "batch_stop",
   add: "batch_add",
   drain: "batch_drain",
+  answer: "batch_answer",
 } as const;

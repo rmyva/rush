@@ -193,3 +193,20 @@ test("unknown session and absent snapshot are empty", () => {
   assert.equal(pickBatchWork(tableOf(store), null), null);
   assert.equal(pickBatchWork(tableOf(store), "missing"), null);
 });
+
+test("WEB-Q-1 an exact question rides its node through the built tree unchanged", () => {
+  const question = {
+    rootID: "r",
+    nodeID: "n1",
+    token: "11",
+    sequence: "3",
+    routeRevision: "7",
+    phase: "waiting_for_answer",
+    question: "Which port?",
+    options: ["8080"],
+    deadline: 1900000000,
+    actionable: true,
+  };
+  const tree = buildBatchTree([root("r", [node("n1", "", 0, { question })])]);
+  assert.deepEqual(tree[0].nodes[0].node.question, question);
+});

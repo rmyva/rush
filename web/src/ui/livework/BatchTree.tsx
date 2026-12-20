@@ -10,9 +10,12 @@ import {
   batchResultMessage,
   isStopConfirmed,
   requestBatchControl,
+  questionOffered,
+  sendBatchAnswer,
   type BatchControlResult,
   type BatchControlTarget,
 } from "./batchControl/batchControls";
+import { BatchQuestionForm, type QuestionAnswerPayload } from "./BatchQuestionForm";
 import type { BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types";
 
 /** Items textarea seed of a fresh node. */
@@ -44,6 +47,7 @@ interface IBatchNodeProps {
   item: BatchTreeNode;
   target: BatchControlTarget;
   refresh: RefreshFn;
+  complete: boolean;
 }
 
 /** Local state of one batch node. */
@@ -60,6 +64,7 @@ interface IBatchNodeState {
 interface IBatchRootSectionProps {
   batch: BatchTreeRoot;
   refresh: RefreshFn;
+  complete: boolean;
   className?: string;
 }
 
@@ -96,6 +101,18 @@ class BatchNode extends AntiHookComponent<IBatchNodeProps, IBatchNodeState> {
   @bind
   protected onAdd(): void {
     void this.add();
+  }
+
+  /**
+   * Sends one exact answer; resolves with the batch_control_result result.
+   *
+   * @param payload - the batch_answer payload echoing the displayed snapshot
+   */
+  @bind
+  protected async onQuestionSubmit(payload: QuestionAnswerPayload): Promise<string> {
+    const reply = await sendBatchAnswer(payload);
+    const result = (reply.payload as Partial<BatchControlResult> | undefined)?.result;
+    return reply.type === "batch_control_result" && typeof result === "string" ? result : "";
   }
 
   /**
@@ -197,7 +214,15 @@ class BatchNode extends AntiHookComponent<IBatchNodeProps, IBatchNodeState> {
    */
   @bind
   protected renderChild(child: BatchTreeNode) {
-    return <BatchNode key={child.node.nodeID} item={child} target={this.props.target} refresh={this.props.refresh} />;
+    return (
+      <BatchNode
+        key={child.node.nodeID}
+        item={child}
+        target={this.props.target}
+        refresh={this.props.refresh}
+        complete={this.props.complete}
+      />
+    );
   }
 
   /**
@@ -207,12 +232,19 @@ class BatchNode extends AntiHookComponent<IBatchNodeProps, IBatchNodeState> {
    */
   @bind
   protected renderChildBatch(batch: BatchTreeRoot) {
-    return <BatchRootSection key={batch.root.rootID} batch={batch} refresh={this.props.refresh} />;
+    return (
+      <BatchRootSection
+        key={batch.root.rootID}
+        batch={batch}
+        refresh={this.props.refresh}
+        complete={this.props.complete}
+      />
+    );
   }
 
   /** Renders the node row, its controls, output and children. */
   public render() {
-    const { item } = this.props;
+    const { item, target, complete } = this.props;
     const { open, busy, message, output, outputRef, items } = this.state;
     const { node, children, childBatches } = item;
     const expandable = children.length > 0 || childBatches.length > 0;
@@ -263,6 +295,16 @@ class BatchNode extends AntiHookComponent<IBatchNodeProps, IBatchNodeState> {
             {node.heldQuestion}
           </div>
         )}
+        {node.question && (
+          <BatchQuestionForm
+            key={`${node.nodeID}:${questionOffered(node.question, complete) ? "form" : "static"}`}
+            question={node.question}
+            sessionID={target.sessionID}
+            complete={complete}
+            onSubmit={this.onQuestionSubmit}
+            onStale={this.props.refresh}
+          />
+        )}
         <textarea
           aria-label={`Items to add under ${node.nodeID}`}
           data-batch-add={node.nodeID}
@@ -302,9 +344,17 @@ class BatchRootSection extends AntiHookComponent<IBatchRootSectionProps> {
    */
   @bind
   protected renderNode(item: BatchTreeNode) {
-    const { batch, refresh } = this.props;
+    const { batch, refresh, complete } = this.props;
     const target = { sessionID: batch.root.ownerSessionID, rootID: batch.root.rootID };
-    return <BatchNode key={item.node.nodeID} item={item} target={target} refresh={refresh} />;
+    return (
+      <BatchNode
+        key={item.node.nodeID}
+        item={item}
+        target={target}
+        refresh={refresh}
+        complete={complete}
+      />
+    );
   }
 
   /** Renders the root's section. */
@@ -337,6 +387,12 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
   private readonly rootsView = this.connectSelection(
     batchWorkCarburetor,
     (data) => data.bySession[this.props.sessionID]?.lastGood?.roots ?? EMPTY_ROOTS,
+  );
+
+  /** Whether the last applied session snapshot was complete. */
+  private readonly completeView = this.connectSelection(
+    batchWorkCarburetor,
+    (data) => data.bySession[this.props.sessionID]?.lastGood?.complete ?? false,
   );
 
   /** Fetches a fresh status snapshot and applies it; resolves with it, or null on failure. */
@@ -401,7 +457,15 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
    */
   @bind
   protected renderRoot(root: BatchTreeRoot) {
-    return <BatchRootSection key={root.root.rootID} batch={root} refresh={this.refresh} className="py-1" />;
+    return (
+      <BatchRootSection
+        key={root.root.rootID}
+        batch={root}
+        refresh={this.refresh}
+        complete={this.completeView()}
+        className="py-1"
+      />
+    );
   }
 
   /** Renders the controls, the status message and the root sections. */

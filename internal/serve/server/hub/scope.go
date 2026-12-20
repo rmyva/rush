@@ -57,6 +57,7 @@ var commandScopes = map[string]string{
 	"batch_stop":                 "run",    // Stops batch work.
 	"batch_add":                  "run",    // Adds batch work.
 	"batch_drain":                "run",    // Drains batch work.
+	"batch_answer":               "run",    // Answers held batch questions.
 	"cancel_wake_schedule":       "run",    // Cancels scheduled work.
 	"shutdown_server":            "admin",  // Shuts down the service.
 	"set_debug":                  "config", // Changes diagnostic configuration.

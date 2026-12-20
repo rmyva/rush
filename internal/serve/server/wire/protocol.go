@@ -118,6 +118,10 @@ const (
 	CmdBatchStop           = "batch_stop"
 	CmdBatchAdd            = "batch_add"
 	CmdBatchDrain          = "batch_drain"
+	// CmdBatchAnswer submits one exact answer for a held batch node
+	// question (WEB-Q-1); handleBatchAnswer answers it. Dormant off by
+	// default behind the App's BatchExactQuestions option.
+	CmdBatchAnswer = "batch_answer"
 	// CmdCancelWakeSchedule cancels one of the session's own wake schedules
 	// (stage 5b); handleCancelWakeSchedule answers it with a fresh snapshot.
 	CmdCancelWakeSchedule = "cancel_wake_schedule"

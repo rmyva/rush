@@ -22,8 +22,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/server/server"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 type fixtureState struct {
@@ -76,7 +78,7 @@ func main() {
 	store.SetupAgents()
 	conn, err := db.Connect(context.Background(), data)
 	must(err)
-	a, err := app.New(context.Background(), conn, store)
+	a, err := app.New(context.Background(), conn, store, app.WithBatchExactQuestions())
 	must(err)
 	defer a.Shutdown()
 	gates = filepath.Join(temp, "gates")
@@ -102,6 +104,19 @@ func main() {
 		}
 		must(os.WriteFile(filepath.Join(gates, id), []byte("go"), 0o600))
 		w.WriteHeader(204)
+	})
+	// WEB-Q-1: seeds ONE durable exact question on the submitted batch's
+	// first task node through the public BatchStore.BatchPublishQuestion
+	// with a resume.Ask routed to the owner session, mirroring
+	// seedExactQuestionRouted; the publish's child_question wake notice is
+	// disarmed and dropped because the seeded question has no engine park
+	// record.
+	mux.HandleFunc("/fixture/seed-question", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		seedQuestion(w, r, a)
 	})
 	mux.HandleFunc("/fixture/notices", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -142,8 +157,23 @@ func reset(w http.ResponseWriter, r *http.Request, a *app.App) {
 	mu.Lock()
 	defer mu.Unlock()
 	if rootID != "" {
-		http.Error(w, "fixture batch already submitted", http.StatusConflict)
-		return
+		// Repeated resets are supported: the real-backend suite has two spec
+		// files sharing one fixture process. The previous batch's child file
+		// gates are released before starting the new one.
+		for _, id := range children {
+			_ = os.WriteFile(filepath.Join(gates, id), []byte("go"), 0o600)
+		}
+		dir, derr := os.MkdirTemp(filepath.Dir(gates), "gates-")
+		if derr != nil {
+			http.Error(w, derr.Error(), 500)
+			return
+		}
+		gates = dir
+		noticesSet = false
+		rootID = ""
+		owner = ""
+		noticeNode = ""
+		suppressedNode = ""
 	}
 	sess, err := a.Sessions.Create(r.Context(), "r15b fixture")
 	if err != nil {
@@ -183,7 +213,7 @@ func reset(w http.ResponseWriter, r *http.Request, a *app.App) {
 
 // notices makes delayed and suppressed batch notices observable through the
 // PUBLIC session batch store projection: noticeNode (root.2) is completed with a
-// pending selected notice (delayed), suppressedNode (root.3) is completed without a notice
+// completed selected notice (delayed), suppressedNode (root.3) is completed without a notice
 // (suppressed, NoticeSelected stays 0).
 func notices(w http.ResponseWriter, r *http.Request, a *app.App) {
 	mu.Lock()
@@ -211,7 +241,7 @@ func notices(w http.ResponseWriter, r *http.Request, a *app.App) {
 		seq := max(rootNode.RootSequence, rootNode.ProjectionSequence, node.ProjectionSequence) + 1
 		p := session.BatchProjection{Host: host, RunnerID: node.RunnerID, Sequence: seq, Roots: []session.BatchRootProjection{{Owner: owner, Root: rootID, Updates: []db.ProjectBatchNodeParams{{NodeID: id, State: "completed", ControlState: "none", OutcomeCode: "ok", OutcomeSummary: "fixture " + id}}}}}
 		if withNotice {
-			p.Roots[0].Notices = []db.SelectBatchNodeNoticeParams{{NodeID: id, NoticeKind: sql.NullString{String: "task", Valid: true}, NoticeState: sql.NullString{String: "pending", Valid: true}, NoticeCause: sql.NullString{String: "", Valid: true}, NoticeOrdinal: sql.NullInt64{Int64: 0, Valid: true}, NoticeCompleted: 1, Wake: 1}}
+			p.Roots[0].Notices = []db.SelectBatchNodeNoticeParams{{NodeID: id, NoticeKind: sql.NullString{String: "task", Valid: true}, NoticeState: sql.NullString{String: "completed", Valid: true}, NoticeCause: sql.NullString{String: "", Valid: true}, NoticeOrdinal: sql.NullInt64{Int64: 0, Valid: true}, NoticeCompleted: 1, Wake: 1}}
 		}
 		return store.Project(ctx, p)
 	}
@@ -225,6 +255,105 @@ func notices(w http.ResponseWriter, r *http.Request, a *app.App) {
 	}
 	noticesSet = true
 	w.WriteHeader(204)
+}
+
+// seedQuestion publishes the exact question on the submitted batch's task
+// node: an assistant tool-call message and its matching tool result are
+// written into the node's child session, then the ask is published with the
+// owner session as route principal and route revision 1.
+func seedQuestion(w http.ResponseWriter, r *http.Request, a *app.App) {
+	mu.Lock()
+	defer mu.Unlock()
+	if rootID == "" {
+		http.Error(w, "fixture batch not submitted", http.StatusConflict)
+		return
+	}
+	ctx := r.Context()
+	fac, err := a.BatchCLIStore()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	snapshot, err := fac.Store.Read(ctx, owner, rootID)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	var leaf db.BatchNode
+	callID := "call-r15bq-" + rootID
+	for _, node := range snapshot.Nodes {
+		if node.Kind != "task" || (node.State != "starting" && node.State != "running") {
+			continue
+		}
+		if node.ChildSessionID.Valid && node.ChildSessionID.String != callID {
+			continue
+		}
+		if node.ChildSessionID.Valid {
+			leaf = node
+			break
+		}
+		if leaf.NodeID == "" {
+			leaf = node
+		}
+	}
+	if leaf.NodeID == "" {
+		http.Error(w, "the batch has no live task leaf yet", http.StatusConflict)
+		return
+	}
+	childSession, err := a.Sessions.CreateTaskSession(ctx, callID, owner, "r15b fixture question")
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if !leaf.ChildSessionID.Valid {
+		if err := fac.Store.BatchBindChildSession(ctx, owner, leaf.HostID, leaf.RunnerID, rootID, leaf.NodeID, uint64(leaf.Token), childSession.ID); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+	}
+	child := childSession.ID
+	assistant, err := a.Messages.Create(ctx, child, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.ToolCall{ID: callID, Name: "ask_question", Input: "{}", Finished: true}},
+	})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if _, err := a.Messages.Create(ctx, child, message.CreateMessageParams{
+		Role:  message.Tool,
+		Parts: []message.ContentPart{message.ToolResult{ToolCallID: callID, Name: "ask_question"}},
+	}); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	ask := resume.Ask{
+		RootID: rootID, NodeID: leaf.NodeID, OwnerSessionID: owner, Token: leaf.Token, AttemptOrdinal: 1,
+		ChildSessionID: child, AssistantMessageID: assistant.ID, ToolCallID: callID,
+		CallPosition: 0, QuestionText: "Which port?", Options: []string{"8080", "9090"},
+		RouteRevision: 1, RoutePrincipalKind: "session", RoutePrincipalID: owner,
+		RouteReason: "r15b fixture exact question", CreatedAt: time.Now().Unix(),
+	}
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\n", leaf.NodeID, leaf.Token, child)
+	if err := fac.Store.BatchPublishQuestion(ctx, owner, leaf.NodeID, leaf.Token, marker,
+		marker+"SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent for this existing batch node.", ask); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	// The marker notice stays ARMED: the exact answer derives its depth
+	// from the persisted marker (batchOwnerMarkerDepth). The engine's park
+	// lane never ran for this seeded ask, so write the park_published image
+	// the served answer's live fence reads (mirrors seedExactQuestionRouted
+	// keepMarker).
+	if _, err := a.DB().ExecContext(ctx,
+		`INSERT INTO batch_park_images (root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase, question_token, charged, quiesced, projection_sequence, created_at)
+VALUES (?, ?, ?, ?, 1, 'park_published', 'waiting_for_answer', ?, 1, 0, 1, 1)`,
+		rootID, leaf.NodeID, owner, leaf.Token, leaf.Token); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"root": rootID, "node": leaf.NodeID})
 }
 
 func child() {

@@ -153,6 +153,16 @@ test("partial snapshots keep omitted logic metadata; complete ones clear it", as
   await expect(node).toContainText("Decision: gate_opened");
 });
 
+/**
+ * Builds a batch_control_result payload for the leaf answer.
+ *
+ * @param result - the result string
+ * @param ok - the ok flag
+ */
+function answerResult(result: string, ok: boolean) {
+  return { sessionID: "child", rootID: "child-root", nodeID: "leaf", action: "batch_answer", result, ok };
+}
+
 /** Browser-side: the types of all frames the page has sent. */
 function readSentTypes() {
   const types: string[] = [];
@@ -213,4 +223,150 @@ test("drain has independent busy state and refusal notice", async ({ page }) => 
   });
   await expect(page.getByTestId("batch-tree-message")).toContainText("Refused: not supported");
   await expect(page.getByRole("button", { name: "Drain" })).toBeEnabled();
+});
+
+// ── WEB-Q-1: exact question answering on a batch node ────────────────────────
+
+/** The leaf node's exact question as the snapshot wire carries it. */
+function leafQuestion(token = "11", sequence = "3", routeRevision = "7") {
+  return {
+    rootID: "child-root",
+    nodeID: "leaf",
+    token,
+    sequence,
+    routeRevision,
+    phase: "waiting_for_answer",
+    question: "Which port?",
+    options: ["8080", "9090"],
+    deadline: 1900000000,
+    actionable: true,
+  };
+}
+
+/** The batch tree with an exact question on the leaf. */
+function questionPayload(token?: string, sequence?: string, routeRevision?: string) {
+  const payload = treePayload() as ReturnType<typeof treePayload> & { complete?: boolean };
+  const leaf = payload.roots[1].nodes[0] as Record<string, unknown>;
+  delete leaf.heldQuestion;
+  leaf.question = leafQuestion(token, sequence, routeRevision);
+  return payload;
+}
+
+/** Opens the tree with a waiting question on the leaf node. */
+async function enterQuestionTree(page: import("@playwright/test").Page, token?: string) {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  await sendMockWSMessage(page, { type: "session_batch_work", id: request.id, payload: questionPayload(token) });
+  await page.getByTestId("live-work-tab-batches").click();
+  return page.locator('[data-batch-node="leaf"]');
+}
+
+test("WEB-Q-1 question form renders and submit sends the exact displayed batch_answer payload", async ({ page }) => {
+  const node = await enterQuestionTree(page);
+  const form = node.getByTestId("batch-question");
+  await expect(form).toContainText("Which port?");
+  await expect(form).toContainText("Waiting");
+  // A newer snapshot arrives while the form is displayed: the draft keeps
+  // the binding of the snapshot shown when the form appeared.
+  await sendMockWSMessage(page, { type: "session_batch_work", payload: questionPayload("12", "4", "8") });
+  await expect(form).toContainText("Which port?");
+  await form.getByRole("textbox", { name: "Answer for leaf" }).fill("8080");
+  await form.getByRole("button", { name: "Answer" }).click();
+  const sent = await waitForWSSend(page, "batch_answer");
+  expect(sent.payload).toEqual({
+    sessionID: "child",
+    rootID: "child-root",
+    nodeID: "leaf",
+    token: 11,
+    sequence: 3,
+    routeRevision: 7,
+    text: "8080",
+  });
+  await sendMockWSMessage(page, {
+    type: "batch_control_result",
+    id: sent.id,
+    payload: answerResult("saved", true),
+  });
+  const sentTypes = await page.evaluate(readSentTypes);
+  expect(sentTypes).not.toContain("send_message");
+  expect(await page.evaluate(webStorageCounts)).toEqual({ local: 0, session: 0 });
+  expect(await page.context().cookies()).toEqual([]);
+});
+
+test("WEB-Q-1 stale reply requests a status refresh and rebinds to the new question", async ({ page }) => {
+  const node = await enterQuestionTree(page);
+  const form = node.getByTestId("batch-question");
+  await form.getByRole("textbox", { name: "Answer for leaf" }).fill("8080");
+  await form.getByRole("button", { name: "Answer" }).click();
+  const sent = await waitForWSSend(page, "batch_answer");
+  await sendMockWSMessage(page, {
+    type: "batch_control_result",
+    id: sent.id,
+    payload: answerResult("stale", false),
+  });
+  const statusReq = await waitForWSSend(page, "batch_status");
+  // The refresh must rebind to the NEWER snapshot's question, not the stale one.
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    id: statusReq.id,
+    payload: questionPayload("12", "4", "8"),
+  });
+  const again = form.getByRole("textbox", { name: "Answer for leaf" });
+  await expect(again).toHaveValue("");
+  await again.fill("9090");
+  await form.getByRole("button", { name: "Answer" }).click();
+  const resent = await waitForWSSend(page, "batch_answer");
+  expect(resent.payload).toMatchObject({ token: 12, sequence: 4, routeRevision: 8, text: "9090" });
+});
+
+test("WEB-Q-1 a partial snapshot (complete:false) shows the question but no form", async ({ page }) => {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  const partial = questionPayload();
+  partial.complete = false;
+  (partial.roots[1] as Record<string, unknown>).complete = false;
+  await sendMockWSMessage(page, { type: "session_batch_work", id: request.id, payload: partial });
+  await page.getByTestId("live-work-tab-batches").click();
+  const node = page.locator('[data-batch-node="leaf"]');
+  await expect(node.getByTestId("batch-question")).toContainText("Which port?");
+  await expect(node.getByRole("textbox", { name: "Answer for leaf" })).toHaveCount(0);
+  await expect(node.getByRole("button", { name: "Answer" })).toHaveCount(0);
+});
+
+test("WEB-Q-1 a legacy heldQuestion node keeps text-only rendering with no form", async ({ page }) => {
+  await enterTree(page);
+  const node = page.locator('[data-batch-node="leaf"]');
+  await expect(node.getByTestId("held-question")).toContainText("Approve?");
+  await expect(node.getByRole("textbox", { name: "Answer for leaf" })).toHaveCount(0);
+  await expect(node.getByRole("button", { name: "Answer" })).toHaveCount(0);
+  const sentTypes = await page.evaluate(readSentTypes);
+  expect(sentTypes).not.toContain("batch_answer");
+});
+
+/** Browser-side: the localStorage and sessionStorage item counts. */
+function webStorageCounts() {
+  return { local: localStorage.length, session: sessionStorage.length };
+}
+
+/** Browser-side: how many batch_answer frames the page has sent. */
+function countAnswerFrames() {
+  const sent = (window as unknown as { __wsSent: { type: string }[] }).__wsSent;
+  let n = 0;
+  for (const frame of sent) if (frame.type === "batch_answer") n++;
+  return n;
+}
+
+test("WEB-Q-1 double click on Answer sends at most one batch_answer frame", async ({ page }) => {
+  const node = await enterQuestionTree(page);
+  const form = node.getByTestId("batch-question");
+  await form.getByRole("textbox", { name: "Answer for leaf" }).fill("8080");
+  const button = form.getByRole("button", { name: "Answer" });
+  await button.click();
+  await button.click({ force: true });
+  await waitForWSSend(page, "batch_answer");
+  await page.waitForTimeout(50);
+  const frames = await page.evaluate(countAnswerFrames);
+  expect(frames).toBe(1);
+  const sentTypes = await page.evaluate(readSentTypes);
+  expect(sentTypes).not.toContain("send_message");
 });

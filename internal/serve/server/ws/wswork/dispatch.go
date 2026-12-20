@@ -23,6 +23,9 @@ func Dispatch(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMess
 	case wire.CmdBatchStop, wire.CmdBatchAdd, wire.CmdBatchDrain:
 		c.DispatchControl("handleBatchControl", msg.ID, func() { handleBatchControl(ctx, a, c, msg, seams) })
 		return true
+	case wire.CmdBatchAnswer:
+		c.DispatchControl("handleBatchAnswer", msg.ID, func() { handleBatchAnswer(ctx, a, c, msg, seams) })
+		return true
 	case wire.CmdGetSessionWakeSchedules:
 		c.Dispatch("handleGetSessionWakeSchedules", msg.ID, func() { handleGetSessionWakeSchedules(ctx, a, c, msg) })
 		return true
