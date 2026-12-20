@@ -303,13 +303,14 @@ func runCustomRolesRead(cmd *cobra.Command, args []string) error {
 }
 
 // CustomRoleRestrictionSummary is the single source of the restriction
-// wording shared by `rush roles list` and `rush models state`: "unrestricted
-// within existing permissions" when the role has no tools field, otherwise
-// the JSON pattern list (an empty list means no tools at all). json.Marshal
-// of a []string cannot fail.
+// wording shared by `rush roles list` and `rush models state`: the one word
+// "unrestricted" (no extra filter on top of the normal permissions) when the
+// role has no tools field, otherwise the JSON pattern list (an empty list
+// means no tools at all). One word keeps the last table column narrow.
+// json.Marshal of a []string cannot fail.
 func CustomRoleRestrictionSummary(role config.CustomRole) string {
 	if role.Tools == nil {
-		return "unrestricted within existing permissions"
+		return "unrestricted"
 	}
 	encoded, _ := json.Marshal(*role.Tools)
 	return string(encoded)

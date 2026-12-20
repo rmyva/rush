@@ -52,7 +52,7 @@ func TestModelsState_CustomRoles_None(t *testing.T) {
 	setupOwnerCommands(t)
 
 	text, doc := stateTextAndJSON(t)
-	assert.NotContains(t, text, "unrestricted within existing permissions",
+	assert.NotContains(t, text, "unrestricted",
 		"no custom roles configured, so no custom NOTE may appear")
 	assert.Contains(t, text, "(nothing is set explicitly)")
 	roles := rolesBlock(t, doc)
@@ -79,7 +79,7 @@ func TestModelsState_CustomRoles_GlobalOnly(t *testing.T) {
 	assert.Equal(t, "on", cells[3])
 	assert.Equal(t, "global", cells[5], "SCOPE is the effective definition's scope")
 	assert.Equal(t, "glm4_6-on", cells[6], "ATOM resolves like the built-in slots")
-	assert.Equal(t, "unrestricted within existing permissions", cells[7])
+	assert.Equal(t, "unrestricted", cells[7])
 
 	assert.Contains(t, text, "rush roles set cr_g glm4_6-on", "RESTORE must include the custom role")
 	commands := []string{}
@@ -138,9 +138,9 @@ func TestAppendScopeCustomRoleRows_Statuses(t *testing.T) {
 	rows := tw.rows
 	require.Len(t, rows, 4)
 	assert.Equal(t, []string{"global", "cr_l", "—", "—", "—", "—", "not set", ""}, rows[0])
-	assert.Equal(t, []string{"global", "cr_r", "zai", "glm-4.6", "—", "—", "overridden by local", "unrestricted within existing permissions; unset -> thinking on, high"}, rows[1])
-	assert.Equal(t, []string{"local", "cr_l", "zai", "glm-5-turbo", "—", "—", "effective", "unrestricted within existing permissions; unset -> thinking on, high"}, rows[2])
-	assert.Equal(t, []string{"local", "cr_r", "zai", "glm-4.7-flash", "—", "—", "effective", "unrestricted within existing permissions; unset -> thinking on, high"}, rows[3])
+	assert.Equal(t, []string{"global", "cr_r", "zai", "glm-4.6", "—", "—", "overridden by local", "unrestricted; unset -> thinking on, high"}, rows[1])
+	assert.Equal(t, []string{"local", "cr_l", "zai", "glm-5-turbo", "—", "—", "effective", "unrestricted; unset -> thinking on, high"}, rows[2])
+	assert.Equal(t, []string{"local", "cr_r", "zai", "glm-4.7-flash", "—", "—", "effective", "unrestricted; unset -> thinking on, high"}, rows[3])
 }
 
 // TestAppendScopeCustomRoleRows_OneSided pins the global-only and local-only
@@ -159,8 +159,8 @@ func TestAppendScopeCustomRoleRows_OneSided(t *testing.T) {
 	appendScopeCustomRoleRows(tw, "local", localOnly, nil)
 	rows := tw.rows
 	require.Len(t, rows, 4)
-	assert.Equal(t, []string{"global", "cr_g", "zai", "glm-4.6", "—", "—", "effective", "unrestricted within existing permissions; unset -> thinking on, high"}, rows[0])
+	assert.Equal(t, []string{"global", "cr_g", "zai", "glm-4.6", "—", "—", "effective", "unrestricted; unset -> thinking on, high"}, rows[0])
 	assert.Equal(t, []string{"local", "cr_g", "—", "—", "—", "—", "not set", ""}, rows[1])
 	assert.Equal(t, []string{"global", "cr_l", "—", "—", "—", "—", "not set", ""}, rows[2])
-	assert.Equal(t, []string{"local", "cr_l", "zai", "glm-5-turbo", "—", "—", "effective", "unrestricted within existing permissions; unset -> thinking on, high"}, rows[3])
+	assert.Equal(t, []string{"local", "cr_l", "zai", "glm-5-turbo", "—", "—", "effective", "unrestricted; unset -> thinking on, high"}, rows[3])
 }
