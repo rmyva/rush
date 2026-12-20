@@ -163,6 +163,9 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 		batch, err := r.importAdoptedOnLoop(q.adopt)
 		return runnerAnswer{batch: batch, err: err}
 	}
+	if q.op == runnerRequestAdoptReady {
+		return runnerAnswer{err: r.adoptReadyOnLoop()}
+	}
 	if q.op == runnerRequestHandoff {
 		r.beginHandoff(q)
 		return runnerAnswer{}

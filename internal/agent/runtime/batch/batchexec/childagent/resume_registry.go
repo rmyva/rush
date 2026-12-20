@@ -128,6 +128,7 @@ var (
 type ResumeRegistry struct {
 	mu      sync.Mutex
 	entries map[resumeScopeKey]*ResumeEntry
+	adopted map[string]bool
 }
 
 // resumeScopeKey keys ONE parked leaf: (root, node). The OWNER is carried
@@ -138,7 +139,7 @@ type resumeScopeKey struct{ Root, Node string }
 
 // NewResumeRegistry builds an empty registry value.
 func NewResumeRegistry() *ResumeRegistry {
-	return &ResumeRegistry{entries: make(map[resumeScopeKey]*ResumeEntry)}
+	return &ResumeRegistry{entries: make(map[resumeScopeKey]*ResumeEntry), adopted: make(map[string]bool)}
 }
 
 func keyOf(root, node string) resumeScopeKey { return resumeScopeKey{Root: root, Node: node} }
@@ -165,6 +166,11 @@ func (r *ResumeRegistry) Resolve(probe ResumeRef, token uint64) (*ResumeEntry, R
 	defer r.mu.Unlock()
 	entry, ok := r.entries[keyOf(probe.Root, probe.Node)]
 	if !ok {
+		if r.adopted[probe.Root] {
+			// An adopted (imported resting) root is sealed: a Start probe that
+			// misses the registry fails closed — never a fresh Start.
+			return nil, ResumeStale
+		}
 		return nil, ResumeNone
 	}
 	if entry.Owner != probe.Owner {
@@ -196,6 +202,89 @@ func (r *ResumeRegistry) Resolve(probe ResumeRef, token uint64) (*ResumeEntry, R
 	}
 	entry.ResumedToken = token
 	return entry, ResumeUse
+}
+
+// AdoptedLeaf is one stored parked leaf of an imported resting root: the
+// exact scope the continuation registry reconstructs from the stored ask.
+type AdoptedLeaf struct {
+	Owner          string
+	Root, Node     string
+	QuestionToken  int64
+	Seq            int64
+	ChildSessionID string
+	RouteRevision  int64
+	ToolCallID     string
+	Depth          int
+}
+
+// AdoptRoot reconstructs and seals the scoped continuation registry of ONE
+// imported resting root: each stored parked leaf is registered with an armed
+// park hold at its depth, and the root is marked adopted so a later Start
+// probe that misses the registry fails closed (never a fresh Start). It is
+// atomic and idempotent: identical repeated calls change nothing and return
+// nil; a conflicting existing entry or an invalid leaf returns an error and
+// writes nothing.
+func (r *ResumeRegistry) AdoptRoot(root string, leaves []AdoptedLeaf) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.entries == nil {
+		r.entries = make(map[resumeScopeKey]*ResumeEntry)
+	}
+	if r.adopted == nil {
+		r.adopted = make(map[string]bool)
+	}
+	if root == "" {
+		return errors.New("resume registry: empty adopted root")
+	}
+	for i := range leaves {
+		leaf := &leaves[i]
+		if leaf.Root != root || leaf.Owner == "" || leaf.Node == "" ||
+			leaf.ChildSessionID == "" || leaf.RouteRevision <= 0 ||
+			leaf.QuestionToken <= 0 || leaf.Seq <= 0 || leaf.Depth <= 0 {
+			return errors.New("resume registry: invalid adopted leaf")
+		}
+		for j := 0; j < i; j++ {
+			if leaves[j].Node == leaf.Node {
+				return errors.New("resume registry: conflicting adopted leaf")
+			}
+		}
+	}
+	entries := make([]*ResumeEntry, 0, len(leaves))
+	for i := range leaves {
+		leaf := &leaves[i]
+		scope := NewScope()
+		if _, err := scope.HoldPark(leaf.Depth); err != nil {
+			return err
+		}
+		if err := scope.PublishQuestionExact(func() (uint64, error) { return uint64(leaf.Seq), nil }, func(uint64) error { return nil }); err != nil {
+			return err
+		}
+		entry := &ResumeEntry{
+			Owner: leaf.Owner, Root: leaf.Root, Node: leaf.Node,
+			QuestionToken: leaf.QuestionToken, Seq: leaf.Seq,
+			ChildSessionID: leaf.ChildSessionID, RouteRevision: leaf.RouteRevision,
+			ToolCallID: leaf.ToolCallID, Scope: scope,
+		}
+		if existing := r.entries[keyOf(leaf.Root, leaf.Node)]; existing != nil {
+			identical := existing.Owner == entry.Owner &&
+				existing.Root == entry.Root && existing.Node == entry.Node &&
+				existing.QuestionToken == entry.QuestionToken && existing.Seq == entry.Seq &&
+				existing.ChildSessionID == entry.ChildSessionID &&
+				existing.RouteRevision == entry.RouteRevision &&
+				existing.ToolCallID == entry.ToolCallID
+			if !identical {
+				return errors.New("resume registry: conflicting adopted leaf")
+			}
+			scope.ReleaseHeld(uint64(leaf.Seq))
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	for _, entry := range entries {
+		r.entries[keyOf(entry.Root, entry.Node)] = entry
+	}
+	r.adopted[root] = true
+	return nil
 }
 
 // releaseLocked resolves the entry's live hold (exact-fence release).

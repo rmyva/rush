@@ -86,6 +86,33 @@ func hostLivenessDetailFor(dataDir, hostID string) (HostLockStatus, error) {
 	return status, nil
 }
 
+// ClaimSessionDriverReady reports whether ClaimSessionDriver would win
+// sessionID's marker without writing: an absent marker, this store's own
+// marker, or a provably dead host's marker is claimable; a live or unknown
+// foreign host is ErrSessionDrivenElsewhere. The store must already hold a
+// registered host identity.
+func (s *HostStore) ClaimSessionDriverReady(ctx context.Context, sessionID string) error {
+	hostID := s.HostID()
+	if hostID == "" {
+		return fmt.Errorf("%w: host identity not registered", ErrDriverMarkerUnavailable)
+	}
+	row, err := s.q.GetSessionDriver(ctx, sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("session driver: read: %w", err)
+	}
+	if row.HostID == hostID {
+		return nil
+	}
+	status, probeErr := hostLivenessDetailFor(s.dataDir, row.HostID)
+	if status != HostStatusDead {
+		return &ErrSessionDrivenElsewhere{SessionID: sessionID, HostID: row.HostID, PID: row.Pid, Status: status, ProbeErr: probeErr}
+	}
+	return nil
+}
+
 // claimSessionDriverFor is ClaimSessionDriver's core, shared by every
 // store. hostID must already be the caller's registered host id: each store
 // registers through its OWN ensure path above this helper (HostStore's does

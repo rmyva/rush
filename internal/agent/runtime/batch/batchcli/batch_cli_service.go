@@ -139,6 +139,41 @@ func (s *Service) submitCLI(ctx context.Context, owner string, spec jobbatch.Spe
 	return batch, nil
 }
 
+// ErrCLIRootOwned refuses registering a root already owned by another
+// session or with a different handle.
+var ErrCLIRootOwned = errors.New("batch CLI: root is owned by another owner or handle")
+
+// AttachCLIRoot registers an already-imported root handle with the installed
+// CLI owner EXACTLY once: the owner-only root lease, the owner record and the
+// Done watcher that releases the lease at Done, plus the installed control
+// pump. Repeating the call with the same owner and handle is an idempotent
+// no-op (no second lease/watcher/record); another owner or handle is
+// ErrCLIRootOwned. Dormant PORT-E entry.
+func (s *Service) AttachCLIRoot(ctx context.Context, owner string, batch *jobbatch.Batch) error {
+	if s == nil || s.Env == nil || s.Handle == nil || s.Env.Runner() == nil || !s.Env.Ready() || owner == "" || batch == nil {
+		return errors.New("batch CLI: installed runner, owner and batch root are required")
+	}
+	if batch.ID() == "" {
+		return errors.New("batch CLI: empty batch root")
+	}
+	if s.Pump == nil {
+		return errors.New("batch CLI: control pump unavailable")
+	}
+	root := batch.ID()
+	if existing := s.Handle.OwnerFor(root); existing != "" {
+		if existing != owner || s.Handle.BatchFor(root) != batch {
+			return fmt.Errorf("%w: %s", ErrCLIRootOwned, root)
+		}
+		return nil
+	}
+	if err := s.Env.LeaseAcquire(root, owner); err != nil {
+		return fmt.Errorf("batch CLI: record root owner: %w", err)
+	}
+	s.Handle.RecordOwner(root, owner, batch)
+	_ = s.Env.LeaseAdopt(root, batch.Done())
+	return nil
+}
+
 func (s *Service) OwnsCLI(root jobbatch.ID) bool {
 	return s != nil && s.Handle != nil && s.Handle.OwnerFor(root) != ""
 }

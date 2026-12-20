@@ -335,3 +335,38 @@ func TestSessionDrivers_CascadeOnSessionDelete(t *testing.T) {
 	_, ok = driverRow(t, ctx, stores[0].q, "s1")
 	require.False(t, ok)
 }
+
+// TestClaimSessionDriverReadyPureProbe: the ready probe is ClaimSessionDriver
+// without writing -- an absent marker and this store's own marker are ready;
+// a live sibling's marker is refused with the typed error and writes nothing;
+// once that sibling is provably dead the probe is ready again.
+//
+// Revert-check: make the probe claim (write) -- the "no row" assertions fail.
+func TestClaimSessionDriverReadyPureProbe(t *testing.T) {
+	t.Parallel()
+	stores, _, ctx, _ := nStores(t, 2, "absent", "own", "elsewhere")
+	a, b := stores[0], stores[1]
+	_, err := a.EnsureHost(ctx)
+	require.NoError(t, err)
+	_, err = b.EnsureHost(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, a.ClaimSessionDriverReady(ctx, "absent"))
+	_, ok := driverRow(t, ctx, a.q, "absent")
+	require.False(t, ok, "the probe must not create a marker row")
+
+	require.NoError(t, a.ClaimSessionDriver(ctx, "own"))
+	require.NoError(t, a.ClaimSessionDriverReady(ctx, "own"))
+
+	require.NoError(t, b.ClaimSessionDriver(ctx, "elsewhere"))
+	err = a.ClaimSessionDriverReady(ctx, "elsewhere")
+	var elsewhere *ErrSessionDrivenElsewhere
+	require.ErrorAs(t, err, &elsewhere)
+	require.Equal(t, b.HostID(), elsewhere.HostID)
+	row2, ok2 := driverRow(t, ctx, a.q, "elsewhere")
+	require.True(t, ok2)
+	require.Equal(t, b.HostID(), row2.HostID, "the probe must not change the marker")
+
+	require.NoError(t, b.SimulateCrashForTest())
+	require.NoError(t, a.ClaimSessionDriverReady(ctx, "elsewhere"))
+}

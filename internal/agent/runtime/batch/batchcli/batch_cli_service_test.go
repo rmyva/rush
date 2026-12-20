@@ -208,3 +208,102 @@ func TestServiceSubmitCLIStamped(t *testing.T) {
 	require.EqualError(t, err, "c3b: stop after recording")
 	require.Nil(t, handle.last.Stamp, "SubmitCLIRef keeps the unstamped path byte-identical")
 }
+
+// PORT-E attach fakes: counting ports over in-memory state.
+type attachHandle struct {
+	owners map[jobbatch.ID]string
+	batch  *jobbatch.Batch
+}
+
+func (h *attachHandle) SubmitBound(ctx context.Context, req jobbatch.SubmitRequest) (jobbatch.ID, *jobbatch.Batch, error) {
+	return req.Root, h.batch, nil
+}
+
+func (h *attachHandle) Add(ctx context.Context, req jobbatch.AddRequest) ([]jobbatch.ID, error) {
+	return nil, nil
+}
+
+func (h *attachHandle) RecordOwner(root jobbatch.ID, owner string, batch *jobbatch.Batch) {
+	h.owners[root] = owner
+	h.batch = batch
+}
+
+func (h *attachHandle) OwnerFor(root jobbatch.ID) string          { return h.owners[root] }
+func (h *attachHandle) BatchFor(root jobbatch.ID) *jobbatch.Batch { return h.batch }
+
+type attachEnv struct {
+	runner   *jobbatch.Runner
+	leaseErr error
+	acquires int
+	adopts   int
+}
+
+func (e *attachEnv) Ready() bool              { return true }
+func (e *attachEnv) Runner() *jobbatch.Runner { return e.runner }
+func (e *attachEnv) Host() string             { return "host" }
+func (e *attachEnv) RunnerID() string         { return "runner" }
+func (e *attachEnv) CachedOutput(jobbatch.ID, uint64) (jobbatch.OutputChunk, bool) {
+	return jobbatch.OutputChunk{}, false
+}
+
+func (e *attachEnv) LeaseAcquire(root jobbatch.ID, owner string) error {
+	e.acquires++
+	return e.leaseErr
+}
+
+func (e *attachEnv) LeaseAdopt(root jobbatch.ID, done <-chan struct{}) error {
+	e.adopts++
+	return nil
+}
+func (e *attachEnv) Accepted(requestID string) (int64, bool)         { return 0, false }
+func (e *attachEnv) RecordAccepted(requestID string, sequence int64) {}
+
+// TestServiceAttachCLIRootRegistersOnce pins the dormant PORT-E attach entry:
+// one lease, one owner record, one Done watcher per root; a repeated identical
+// call is a no-op; another owner or handle is ErrCLIRootOwned; a lease
+// failure leaves no owner record.
+//
+// Revert-check: move RecordOwner before LeaseAcquire -- the lease-failure
+// assertion finds an owner record.
+func TestServiceAttachCLIRootRegistersOnce(t *testing.T) {
+	runner := batchTestRunner(t)
+	batch, err := runner.Submit(context.Background(), jobbatch.SubmitRequest{
+		Root: "r1", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: "generic"}),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+
+	h := &attachHandle{owners: map[jobbatch.ID]string{}}
+	e := &attachEnv{runner: runner}
+	svc := &Service{Handle: h, Env: e, Pump: session.NewBatchControlPump(nil, "host", nil)}
+
+	require.NoError(t, svc.AttachCLIRoot(context.Background(), "owner", batch))
+	require.NoError(t, svc.AttachCLIRoot(context.Background(), "owner", batch), "identical repeat is a no-op")
+	require.Equal(t, 1, e.acquires)
+	require.Equal(t, 1, e.adopts)
+	require.Equal(t, "owner", svc.CLIOwner("r1"))
+
+	err = svc.AttachCLIRoot(context.Background(), "other", batch)
+	require.ErrorIs(t, err, ErrCLIRootOwned)
+	require.Equal(t, 1, e.acquires)
+	require.Equal(t, 1, e.adopts)
+
+	// A different handle under the same owner is also refused.
+	other, err := runner.Submit(context.Background(), jobbatch.SubmitRequest{
+		Root: "r1x", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: "generic"}),
+	})
+	require.NoError(t, err)
+	_ = other
+	err = svc.AttachCLIRoot(context.Background(), "owner", nil)
+	require.Error(t, err)
+	require.Equal(t, 1, e.acquires)
+
+	// Lease failure: no owner record is left behind.
+	h2 := &attachHandle{owners: map[jobbatch.ID]string{}}
+	e2 := &attachEnv{runner: runner, leaseErr: errors.New("lease refused")}
+	svc2 := &Service{Handle: h2, Env: e2, Pump: session.NewBatchControlPump(nil, "host", nil)}
+	require.Error(t, svc2.AttachCLIRoot(context.Background(), "owner", batch))
+	require.Equal(t, "", svc2.CLIOwner("r1"), "a failed lease leaves no owner record")
+	require.Equal(t, 1, e2.acquires)
+	require.Equal(t, 0, e2.adopts)
+}

@@ -14,6 +14,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -803,4 +804,27 @@ func ParseBatchExternalSpecJSONWithLogic(raw []byte) (jobbatch.Spec, error) {
 // stamp keeps the unstamped path byte-identical.
 func (i *BatchInstall) SubmitCLIStamped(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string, stamp *jobbatch.AdmissionStamp) (*jobbatch.Batch, error) {
 	return i.cliService().SubmitCLIStamped(ctx, owner, spec, ref, stamp)
+}
+
+// AttachCLIRoot registers an imported resting root handle with the installed
+// CLI owner once (dormant PORT-E entry).
+func (i *BatchInstall) AttachCLIRoot(ctx context.Context, owner string, batch *jobbatch.Batch) error {
+	return i.cliService().AttachCLIRoot(ctx, owner, batch)
+}
+
+// ParkResumeRegistry exposes the attached park-resume profile's shared
+// continuation registry (nil when the profile is OFF).
+func (i *BatchInstall) ParkResumeRegistry() *childagent.ResumeRegistry {
+	if i == nil {
+		return nil
+	}
+	return i.parkResumeRegistry
+}
+
+// BatchIdentity returns the installed Runner's host and runner identity.
+func (i *BatchInstall) BatchIdentity() (host, runner string) {
+	if i == nil || i.Runtime == nil {
+		return "", ""
+	}
+	return i.Runtime.cfg.Host, i.Runtime.cfg.RunnerID
 }
