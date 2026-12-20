@@ -291,9 +291,15 @@ func TestRunCmdRunEStoppedJSONEnvelopeExactFieldsAndSameSessionResume(t *testing
 	sort.Strings(keys)
 	// app.RunResult wire fields minus every omitempty field that a plain
 	// stopped run leaves empty (review*, assistant_notes, stripped_bytes,
-	// sub_agent_outputs, recovered*, warnings, resume_command,
-	// quota_reset_at, finished_work, pending_child_questions).
-	require.Equal(t, []string{"duration_ms", "error", "exit_reason", "final_text", "session_id", "tool_calls", "usage"}, keys)
+	// sub_agent_outputs, recovered*, resume_command, quota_reset_at,
+	// finished_work, pending_child_questions). The fixture's working
+	// directory is not a git work tree, so changed_files is omitted and the
+	// envelope carries its one explaining warning.
+	require.Equal(t, []string{"duration_ms", "error", "exit_reason", "final_text", "session_id", "tool_calls", "usage", "warnings"}, keys)
+	warnings, ok := rawEnvelope["warnings"].([]any)
+	require.True(t, ok, "warnings must be a list: %v", rawEnvelope["warnings"])
+	require.Len(t, warnings, 1, "exactly one changed_files warning")
+	require.Contains(t, warnings[0], "changed_files omitted")
 	var envelope struct {
 		SessionID  string         `json:"session_id"`
 		ExitReason string         `json:"exit_reason"`

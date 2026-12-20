@@ -1,9 +1,26 @@
 package app
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -149,4 +166,373 @@ func TestRunEnvelope_EstimatedIsFlagged(t *testing.T) {
 		},
 	}
 	require.True(t, buildSessionUsageInfo(report).Estimated)
+}
+
+// ---------------------------------------------------------------------------
+// changed_files envelope acceptance tests (Task #514 lane RUSH-ENVELOPE pt 2).
+//
+// These drive the REAL run path — config.Init + app.New + ExecuteRun (and the
+// real `rush run --json` loop for the CLI-loop test) — against a mock
+// openaicompat SSE provider, with the working directory inside a real git
+// repository. The primary request's handler mutates the repo exactly once, so
+// the before/after GitSnapshot pair used by changed_files brackets a real,
+// timed mutation.
+// ---------------------------------------------------------------------------
+
+// changedFilesHarness is the shared app+git harness; everything prefixed
+// changedFiles* below is unique in package app.
+type changedFilesHarness struct {
+	app   *App
+	store *config.ConfigStore
+	dir   string // the git working directory the run executes in
+
+	mu     sync.Mutex
+	bodies []string
+	models []string
+	mutErr error
+	mutted bool
+
+	mutateOnce sync.Once
+	mutate     func(dir string) error
+}
+
+func (h *changedFilesHarness) primaryMutationRan() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.mutted
+}
+
+func (h *changedFilesHarness) mutationErr() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.mutErr
+}
+
+func (h *changedFilesHarness) recordedBodies() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.bodies...)
+}
+
+// changedFilesGitRun runs one git command in dir, failing the test on error.
+func changedFilesGitRun(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := platform.Command(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	var out strings.Builder
+	cmd.Stdout = &out
+	require.NoError(t, cmd.Run(), "git %v", args)
+	return out.String()
+}
+
+// changedFilesInitRepo creates a git repo with the four tracked files the
+// status tests need, committed on main.
+func changedFilesInitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	changedFilesGitRun(t, dir, "init", "--initial-branch=main")
+	changedFilesGitRun(t, dir, "config", "user.email", "test@example.com")
+	changedFilesGitRun(t, dir, "config", "user.name", "Test")
+	for _, name := range []string{"edit.txt", "delete.txt", "rename_old.txt", "reviewed.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("one\n"), 0o644))
+	}
+	changedFilesGitRun(t, dir, "add", ".")
+	changedFilesGitRun(t, dir, "commit", "-m", "initial")
+	return dir
+}
+
+// newChangedFilesTestApp isolates global config/data, points an
+// openaicompat provider at an httptest SSE server, and builds a real App
+// whose working directory is workingDir. mutate runs exactly once on the
+// primary (non-reviewer) request, inside the handler goroutine, so it must
+// not call require; its error surfaces via mutationErr().
+func newChangedFilesTestApp(t *testing.T, workingDir string, withReviewer bool, mutate func(dir string) error) *changedFilesHarness {
+	t.Helper()
+	isolationTmp := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", isolationTmp)
+	t.Setenv("RUSH_GLOBAL_DATA", isolationTmp)
+	configDir := filepath.Join(isolationTmp, "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o755))
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	t.Setenv("RUSH_GLOBAL_CONFIG", configDir)
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+
+	h := &changedFilesHarness{dir: workingDir, mutate: mutate}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		if uerr := json.Unmarshal(body, &req); uerr != nil {
+			req.Model = "unknown"
+		}
+		isReviewer := strings.Contains(string(body), reviewerPassMarker)
+		h.mu.Lock()
+		h.models = append(h.models, req.Model)
+		h.bodies = append(h.bodies, string(body))
+		if !isReviewer && h.mutate != nil && !h.mutted {
+			h.mutted = true
+			if merr := h.mutate(h.dir); merr != nil {
+				h.mutErr = merr
+			}
+		}
+		h.mu.Unlock()
+
+		content := "PRIMARY ANSWER"
+		if isReviewer {
+			content = "VERDICT: PASS"
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		contentJSON, mErr := json.Marshal(content)
+		if mErr != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{"role":"assistant","content":`+string(contentJSON)+`},"finish_reason":null}]}`)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}`)
+		_, _ = fmt.Fprintln(w, "data: [DONE]")
+	}))
+	t.Cleanup(srv.Close)
+
+	dataDir := t.TempDir()
+	store, err := config.Init(workingDir, dataDir, false)
+	require.NoError(t, err)
+	store.Config().Providers.Set("openaicompat", config.ProviderConfig{
+		ID:      "openaicompat",
+		Type:    openaicompat.Name,
+		BaseURL: srv.URL,
+		APIKey:  "probe",
+		Models: []catwalk.Model{
+			{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000},
+		},
+	})
+	store.SetSelectedModelRuntime(config.SelectedModelTypeSmart, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
+	store.SetSelectedModelRuntime(config.SelectedModelTypeFast, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
+	if withReviewer {
+		store.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
+	}
+	store.SetupAgents()
+
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) }) // pool accounting, not conn.Close
+	application, err := New(context.Background(), conn, store)
+	require.NoError(t, err)
+	t.Cleanup(application.Shutdown)
+	h.app = application
+	h.store = store
+	return h
+}
+
+// changedFilesWire decodes only the changed_files slice and warnings of a
+// marshalled envelope.
+type changedFilesWire struct {
+	ChangedFiles []struct {
+		Path   string `json:"path"`
+		Status string `json:"status"`
+		From   string `json:"from,omitempty"`
+	} `json:"changed_files"`
+	Warnings []string `json:"warnings"`
+}
+
+func TestRunEnvelopeChangedFiles_Statuses(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, false, func(d string) error {
+		if err := os.WriteFile(filepath.Join(d, "edit.txt"), []byte("two\n"), 0o644); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(d, "new.txt"), []byte("fresh\n"), 0o644); err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(d, "delete.txt")); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := platform.Command(ctx, "git", "mv", "rename_old.txt", "rename_new.txt")
+		cmd.Dir = d
+		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		return cmd.Run()
+	})
+	sess := createModelOverrideSession(t, h.app, "changed-files-statuses")
+
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt:            "do it",
+		ContinueSessionID: sess.ID,
+		Overrides:         RunOverrides{ModelRole: config.SelectedModelTypeFast},
+		Mode:              RunModeJSON,
+		Stdout:            io.Discard,
+		Stderr:            io.Discard,
+		HideSpinner:       true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, h.mutationErr())
+	require.True(t, h.primaryMutationRan())
+
+	require.NotNil(t, result.ChangedFiles)
+	require.Equal(t, []review.ChangedFile{
+		{Path: "delete.txt", Status: "deleted"},
+		{Path: "edit.txt", Status: "modified"},
+		{Path: "new.txt", Status: "added"},
+		{Path: "rename_new.txt", Status: "renamed", From: "rename_old.txt"},
+	}, *result.ChangedFiles)
+
+	raw, mErr := json.Marshal(result)
+	require.NoError(t, mErr)
+	var wire changedFilesWire
+	require.NoError(t, json.Unmarshal(raw, &wire))
+	require.Len(t, wire.ChangedFiles, 4)
+	for _, f := range wire.ChangedFiles {
+		require.NotEmpty(t, f.Path)
+		require.NotEmpty(t, f.Status)
+		require.False(t, filepath.IsAbs(f.Path), "paths must be relative, got %q", f.Path)
+		require.NotContains(t, f.Path, " => ")
+	}
+	require.Equal(t, "renamed", wire.ChangedFiles[3].Status)
+	require.Equal(t, "rename_old.txt", wire.ChangedFiles[3].From)
+	for _, warning := range wire.Warnings {
+		require.NotContains(t, warning, "changed_files")
+	}
+}
+
+func TestRunEnvelopeChangedFiles_NoChange(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, false, nil)
+	sess := createModelOverrideSession(t, h.app, "changed-files-nochange")
+
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "do nothing", ContinueSessionID: sess.ID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeFast},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result.ChangedFiles)
+	require.Len(t, *result.ChangedFiles, 0)
+
+	raw, mErr := json.Marshal(result)
+	require.NoError(t, mErr)
+	require.Contains(t, string(raw), `"changed_files":[]`)
+	require.NotContains(t, string(raw), "changed_files_total")
+	require.NotContains(t, string(raw), "changed_files_truncated")
+}
+
+func TestRunEnvelopeChangedFiles_NonGit(t *testing.T) {
+	dir := t.TempDir() // not a git repository
+	h := newChangedFilesTestApp(t, dir, false, nil)
+	sess := createModelOverrideSession(t, h.app, "changed-files-nongit")
+
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "do it", ContinueSessionID: sess.ID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeFast},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.ChangedFiles)
+
+	var warnings []string
+	for _, warning := range result.Warnings {
+		if strings.Contains(warning, "changed_files") {
+			warnings = append(warnings, warning)
+		}
+	}
+	require.Len(t, warnings, 1)
+
+	raw, mErr := json.Marshal(result)
+	require.NoError(t, mErr)
+	require.NotContains(t, string(raw), `"changed_files"`)
+}
+
+func TestRunEnvelopeChangedFiles_Truncated(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, false, func(d string) error {
+		// Flat root-level names ONLY: porcelain collapses untracked
+		// directories into one entry, which would not produce 501 paths.
+		for i := 1; i <= 501; i++ {
+			name := fmt.Sprintf("f-%04d.txt", i)
+			if err := os.WriteFile(filepath.Join(d, name), []byte("x\n"), 0o644); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	sess := createModelOverrideSession(t, h.app, "changed-files-truncated")
+
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "make many files", ContinueSessionID: sess.ID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeFast},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, h.mutationErr())
+	require.NotNil(t, result.ChangedFiles)
+	require.Len(t, *result.ChangedFiles, 500)
+	require.True(t, result.ChangedFilesTruncated)
+	require.Equal(t, 501, result.ChangedFilesTotal)
+
+	raw, mErr := json.Marshal(result)
+	require.NoError(t, mErr)
+	require.Contains(t, string(raw), `"changed_files_truncated":true`)
+	require.Contains(t, string(raw), `"changed_files_total":501`)
+	var wire changedFilesWire
+	require.NoError(t, json.Unmarshal(raw, &wire))
+	require.Len(t, wire.ChangedFiles, 500)
+}
+
+func TestRunEnvelopeChangedFiles_CLILoopJSONPath(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, false, func(d string) error {
+		return os.WriteFile(filepath.Join(d, "edit.txt"), []byte("two\n"), 0o644)
+	})
+	sess := createModelOverrideSession(t, h.app, "changed-files-cli-loop")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	result, runErr := h.app.RunNonInteractiveWithResult(ctx, &out, "edit a file",
+		RunOverrides{Origin: message.OriginCLI, ModelRole: config.SelectedModelTypeFast}, true, RunModeJSON, sess.ID, false)
+	require.NoError(t, runErr)
+	require.NoError(t, h.mutationErr())
+
+	require.NotNil(t, result.ChangedFiles)
+	require.Contains(t, *result.ChangedFiles, review.ChangedFile{Path: "edit.txt", Status: "modified"})
+
+	var wire changedFilesWire
+	require.NoError(t, json.Unmarshal(out.Bytes(), &wire))
+	require.Len(t, wire.ChangedFiles, 1)
+	require.Equal(t, "edit.txt", wire.ChangedFiles[0].Path)
+	require.Equal(t, "modified", wire.ChangedFiles[0].Status)
+}
+
+func TestRunEnvelopeChangedFiles_ReviewerPathKeepsEvidence(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, true, func(d string) error {
+		return os.WriteFile(filepath.Join(d, "reviewed.txt"), []byte("two\n"), 0o644)
+	})
+	sess := createModelOverrideSession(t, h.app, "changed-files-reviewer")
+
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt: "do the reviewed work", ContinueSessionID: sess.ID,
+		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeSmart},
+		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, h.mutationErr())
+
+	require.NotNil(t, result.ChangedFiles)
+	require.Contains(t, *result.ChangedFiles, review.ChangedFile{Path: "reviewed.txt", Status: "modified"})
+	require.NotEmpty(t, result.Review)
+	require.NotEmpty(t, result.ReviewVerdict)
+
+	var reviewerBody string
+	for _, body := range h.recordedBodies() {
+		if strings.Contains(body, reviewerPassMarker) {
+			reviewerBody = body
+			break
+		}
+	}
+	require.NotEmpty(t, reviewerBody, "a reviewer request must have been recorded")
+	require.Contains(t, reviewerBody, "computed changes (before/after snapshots and diff)")
+	require.Contains(t, reviewerBody, "reviewed.txt")
 }

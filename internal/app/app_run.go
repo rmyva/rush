@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/charmbracelet/x/ansi"
@@ -521,9 +522,16 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// trailing-newline defer below stays registered here (before the
 	// first phase) so its LIFO position among this function's defers is
 	// unchanged.
+	trackChanges := !controls.ReviewerTurn && !controls.DrainTurn && !controls.DeferReviewer
 	basis := controls.ReviewBasis
-	if basis == nil && !controls.ReviewerTurn && !controls.DrainTurn && !controls.DeferReviewer {
+	if basis == nil && trackChanges {
 		basis = apprun.CaptureReviewBasis(runGateParams(env), ctx, overrides.ModelRole, prompt, runStart)
+	}
+	// changed_files envelope fields: capture the pre-run snapshot once, and
+	// attach the after-snapshot diff to the final result just before return.
+	var changes review.ChangedFilesBaseline
+	if trackChanges {
+		changes = review.CaptureChangedFilesBaseline(ctx, env.Config.WorkingDir(), basis)
 	}
 	// C7 (design §3.8): the loop lives in apprun; it is built through the
 	// exported construction API instead of a private-field literal.
@@ -755,6 +763,9 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// R5-3: terse output is published only now — after the gate has
 	// decided which phase's result is the run's single final answer.
 	loop.FlushTerseOutput()
+	if trackChanges {
+		changes.AttachTo(ctx, result)
+	}
 	return result, resultErr
 }
 

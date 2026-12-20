@@ -99,6 +99,17 @@ type RunResult struct {
 	FinishedWork          []FinishedWork         `json:"finished_work,omitempty"`
 	PendingChildQuestions []PendingChildQuestion `json:"pending_child_questions,omitempty"`
 
+	// ChangedFiles lists the files this run changed, relative to the
+	// working-directory root. It is nil (omitted on the wire) when there was
+	// no git work tree or a snapshot was unavailable; when present it is a
+	// non-nil list — possibly empty. Additive, stable envelope field.
+	ChangedFiles *[]ChangedFile `json:"changed_files,omitempty"`
+	// ChangedFilesTruncated is true when ChangedFiles was cut at
+	// ChangedFilesLimit entries; ChangedFilesTotal then holds the untruncated
+	// count (set only when truncated).
+	ChangedFilesTruncated bool `json:"changed_files_truncated,omitempty"`
+	ChangedFilesTotal     int  `json:"changed_files_total,omitempty"`
+
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`
 	// loop drops it for a turn another turn superseded as the answer.

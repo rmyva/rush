@@ -65,6 +65,9 @@ type GitSnapshot struct {
 	Branch  string
 	Status  map[string]string // path -> "XY"
 	Numstat map[string]string // path -> "<added>\t<deleted>"
+	// Renames maps each porcelain rename entry's new path to its old path,
+	// so a rename can be reported as a move rather than add+delete.
+	Renames map[string]string // new path -> old path (porcelain rename entries)
 }
 
 // ReviewBasis is what the first turn records for the reviewer pass: when the

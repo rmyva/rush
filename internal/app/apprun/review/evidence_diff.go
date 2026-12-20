@@ -28,6 +28,7 @@ func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 		OK:      true,
 		Status:  make(map[string]string),
 		Numstat: make(map[string]string),
+		Renames: make(map[string]string),
 	}
 	for i, line := range strings.Split(out, "\n") {
 		line = strings.TrimRight(line, "\r")
@@ -37,6 +38,9 @@ func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 		}
 		if path, xy, ok := evidenceStatusEntry(line); ok {
 			snap.Status[path] = xy
+			if from, ok := evidenceStatusRename(line); ok {
+				snap.Renames[path] = from
+			}
 		}
 	}
 	// An empty repository has no HEAD, and `git diff HEAD` fails there; the
@@ -126,6 +130,25 @@ func evidenceStatusEntry(line string) (path, xy string, ok bool) {
 		return "", "", false
 	}
 	return rest, xy, true
+}
+
+// evidenceStatusRename reports whether one porcelain status line is a
+// rename/copy entry ("XY old -> new") and, if so, returns the old path.
+// It reuses the same line[2:] remainder logic as evidenceStatusEntry.
+func evidenceStatusRename(line string) (from string, ok bool) {
+	if len(line) < 4 {
+		return "", false
+	}
+	rest := strings.TrimRight(strings.TrimPrefix(line[2:], " "), "\r")
+	i := strings.LastIndex(rest, " -> ")
+	if i <= 0 {
+		return "", false
+	}
+	from = rest[:i]
+	if from == "" {
+		return "", false
+	}
+	return from, true
 }
 
 // evidenceNumstatEntry splits one `git diff --numstat` line

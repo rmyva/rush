@@ -725,6 +725,9 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 			}
 		}
 	}
+	// changed_files envelope fields: attach the after-snapshot diff to the
+	// final result (no-op for a nil receiver).
+	l.changedFiles.AttachTo(l.ctx, l.final)
 	l.clearHonouredCancel(l.final, err)
 	l.persistEndedReason(l.final, err)
 	if flushErr := flushLoopExit(l.output, l.mode, l.final, l.lastBuffered); flushErr != nil {

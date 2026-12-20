@@ -105,6 +105,10 @@ type cliLoop struct {
 	// captured from the FIRST turn's ExecuteRun (which owns the user prompt)
 	// and carried forward, since the loop's later calls do not repeat it.
 	reviewBasis *review.ReviewBasis
+	// changedFiles is the pre-run working-tree snapshot for the
+	// changed_files envelope fields. Captured once at loop construction so
+	// the mid-run recapture of reviewBasis cannot overwrite it.
+	changedFiles review.ChangedFilesBaseline
 
 	// firstSubmitted: the user's own turn was launched (every setup step that
 	// can fail before it had passed). A failure before that ends the run.
@@ -239,6 +243,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		started: started, sessionID: continueSessionID, lastBuffered: &bytes.Buffer{},
 		reportRetryRemaining: max(overrides.ReportRetries, 0),
 		reviewBasis:          captureReviewBasis(env, ctx, overrides.ModelRole, prompt, started),
+		changedFiles:         review.CaptureChangedFilesBaseline(ctx, env.Config.WorkingDir(), nil),
 	}
 	// Doc sec.3.4: this loop IS the external driver for its session -- claimed
 	// (durably, so no other process starts a reaction turn for it) as soon as

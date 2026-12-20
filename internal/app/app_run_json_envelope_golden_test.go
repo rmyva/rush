@@ -175,7 +175,13 @@ func TestRunJSONEnvelopeGolden(t *testing.T) {
 	require.Equal(t, "Done: notes.md says hello golden.", envelope.FinalText)
 	require.Equal(t, []ToolCallStat{{Name: "view", Count: 1}}, envelope.ToolCalls)
 	require.Empty(t, envelope.Error)
-	require.Empty(t, envelope.Warnings)
+	// The golden working dir is not a git repository, so the run now
+	// legitimately reports why changed_files was omitted (exactly one
+	// warning, and the field itself stays off the wire).
+	require.Len(t, envelope.Warnings, 1)
+	require.Contains(t, envelope.Warnings[0], "changed_files omitted")
+	require.Nil(t, envelope.ChangedFiles)
+	require.NotContains(t, output.String(), `"changed_files"`)
 
 	// Normalize the two run-dependent fields, then compare the typed
 	// round-trip against the fixture: any json-tag rename, added or
