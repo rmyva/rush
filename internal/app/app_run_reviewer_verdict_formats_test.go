@@ -98,7 +98,58 @@ func TestParseReviewVerdictFormatVariants(t *testing.T) {
 			text: "VERDICT: FAIL.",
 			want: "fail",
 		},
+		// Code-review synonyms: the 2026-12-20 lane reviews, verbatim first lines.
+		{
+			name: "request changes",
+			text: "verdict: REQUEST CHANGES\n\nThe round-3 production work is in the tree.",
+			want: "fail",
+		},
+		{
+			name: "changes requested in bold with a dash tail",
+			text: "**VERDICT: CHANGES REQUESTED** — D2 is close and honestly reported",
+			want: "fail",
+		},
+		{
+			name: "revise",
+			text: "**VERDICT: REVISE — not mergeable as delivered.**",
+			want: "fail",
+		},
+		{
+			name: "reject",
+			text: "VERDICT: REJECTED",
+			want: "fail",
+		},
+		{
+			name: "accept",
+			text: "VERDICT: ACCEPT",
+			want: "pass",
+		},
+		{
+			name: "approved",
+			text: "Verdict: Approved.",
+			want: "pass",
+		},
+		{
+			name: "conditional accept is pass with notes",
+			text: "verdict: ACCEPT (conditional: the orchestrator must sign off the deletion); no P0/P1 found",
+			want: "pass_with_notes",
+		},
+		{
+			name: "a qualifier on a later line does not count",
+			text: "VERDICT: ACCEPT\n\nconditional items are listed below",
+			want: "pass",
+		},
 		// Look-alikes that must stay unparsed.
+		{
+			name: "ACCEPTABLE is not ACCEPT",
+			text: "VERDICT: ACCEPTABLE",
+			want: "",
+		},
+		{
+			name: "REVISED is not REVISE",
+			text: "VERDICT: REVISED",
+			want: "",
+		},
 		{
 			name: "PASSED is not PASS",
 			text: "VERDICT: PASSED",

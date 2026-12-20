@@ -57,7 +57,16 @@ import (
 // prefix of ПРОЙДЕНО С ЗАМЕЧАНИЯМИ. The FIRST match still wins, so a review
 // that repeats a token in its body (quoting the prompt's rules, say) cannot
 // change what the run recorded.
-var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDICT|ВЕРДИКТ|ПРОВЕРКА)\s*:\s*(PASS_WITH_NOTES|ПРОЙДЕНО С ЗАМЕЧАНИЯМИ|ЗАЧЁТ С ЗАМЕЧАНИЯМИ|ЗАЧЕТ С ЗАМЕЧАНИЯМИ|PASS|ПРОЙДЕНО|ЗАЧЁТ|ЗАЧЕТ|FAIL|ОТКАЗ|ПРОВАЛ)(?:$|[^\p{L}0-9_])`)
+//
+// Code-review synonyms real reviewers write instead of the demanded tokens
+// (2026-12-20: every lane review read "unparsed") map by meaning: ACCEPT and
+// APPROVE are a pass, REQUEST CHANGES, CHANGES REQUESTED, REVISE and REJECT a
+// fail. A pass synonym qualified on the same line ("ACCEPT (conditional:
+// ...)") is pass_with_notes.
+var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDICT|ВЕРДИКТ|ПРОВЕРКА)\s*:\s*(PASS_WITH_NOTES|ПРОЙДЕНО С ЗАМЕЧАНИЯМИ|ЗАЧЁТ С ЗАМЕЧАНИЯМИ|ЗАЧЕТ С ЗАМЕЧАНИЯМИ|REQUEST[ _]CHANGES|CHANGES[ _]REQUESTED|ACCEPTED|ACCEPT|APPROVED|APPROVE|REJECTED|REJECT|REVISE|PASS|ПРОЙДЕНО|ЗАЧЁТ|ЗАЧЕТ|FAIL|ОТКАЗ|ПРОВАЛ)(?:$|[^\p{L}0-9_])`)
+
+// reviewVerdictQualified marks a pass synonym the reviewer qualified.
+var reviewVerdictQualified = regexp.MustCompile(`(?i)condition|with notes|условн|с замечаниями`)
 
 // parseReviewVerdict returns the review's verdict as the lowercase wire value
 // RunResult.ReviewVerdict carries: "pass", "pass_with_notes" or "fail". The
@@ -68,11 +77,19 @@ var reviewVerdictPattern = regexp.MustCompile(`(?mi)^[^\p{L}\p{N}_\r\n]*(?:VERDI
 // "unparsed"; an unknown captured token also records "unparsed" instead of
 // inventing a verdict.
 func parseReviewVerdict(text string) string {
-	m := reviewVerdictPattern.FindStringSubmatch(text)
-	if m == nil {
+	idx := reviewVerdictPattern.FindStringSubmatchIndex(text)
+	if idx == nil {
 		return ""
 	}
-	switch strings.ToUpper(m[1]) {
+	rest, _, _ := strings.Cut(text[idx[3]:], "\n")
+	switch strings.ToUpper(text[idx[2]:idx[3]]) {
+	case "ACCEPTED", "ACCEPT", "APPROVED", "APPROVE":
+		if reviewVerdictQualified.MatchString(rest) {
+			return "pass_with_notes"
+		}
+		return "pass"
+	case "REQUEST CHANGES", "REQUEST_CHANGES", "CHANGES REQUESTED", "CHANGES_REQUESTED", "REJECTED", "REJECT", "REVISE":
+		return "fail"
 	case "PASS_WITH_NOTES", "ПРОЙДЕНО С ЗАМЕЧАНИЯМИ", "ЗАЧЁТ С ЗАМЕЧАНИЯМИ", "ЗАЧЕТ С ЗАМЕЧАНИЯМИ":
 		return "pass_with_notes"
 	case "PASS", "ПРОЙДЕНО", "ЗАЧЁТ", "ЗАЧЕТ":
