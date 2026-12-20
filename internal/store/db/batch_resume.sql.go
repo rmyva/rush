@@ -191,6 +191,51 @@ func (q *Queries) CountBatchQuestionsWithDebt(ctx context.Context, rootID string
 	return count, err
 }
 
+const countBatchStopUnparkedLeaves = `-- name: CountBatchStopUnparkedLeaves :one
+WITH RECURSIVE stop_subtree(node_id) AS (
+    SELECT n2.node_id FROM batch_nodes n2
+    WHERE n2.root_id = ?1 AND n2.node_id = ?3
+      AND n2.owner_session_id = ?2
+    UNION ALL
+    SELECT c.node_id FROM batch_nodes c
+    JOIN stop_subtree s ON c.parent_id = s.node_id
+    WHERE c.root_id = ?1 AND c.owner_session_id = ?2
+)
+SELECT count(*) FROM batch_nodes n
+WHERE n.root_id = ?1 AND n.owner_session_id = ?2
+  AND n.kind = 'task'
+  AND n.state IN ('pending', 'starting', 'running', 'cancelling')
+  AND n.node_id IN (SELECT node_id FROM stop_subtree)
+  AND NOT EXISTS (
+    SELECT 1 FROM batch_nodes gc
+    WHERE gc.root_id = n.root_id AND gc.parent_id = n.node_id
+  )
+  AND COALESCE((
+    SELECT CASE WHEN pi.quiesced = 1 AND pi.charged = 0 THEN 1 ELSE 0 END
+    FROM batch_park_images pi
+    WHERE pi.root_id = n.root_id AND pi.node_id = n.node_id
+      AND pi.owner_session_id = n.owner_session_id
+    ORDER BY pi.projection_sequence DESC, pi.rowid DESC LIMIT 1
+  ), 0) = 0
+`
+
+type CountBatchStopUnparkedLeavesParams struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	NodeID         string `json:"node_id"`
+}
+
+// Containment proof: live task leaves of the stop subtree whose ONE latest
+// park image (the engine's order: projection_sequence DESC, rowid DESC) is
+// not quiesced=1 and charged=0, or that have none. Any such leaf means the
+// subtree is not parked on confirmed questions and the stop refuses.
+func (q *Queries) CountBatchStopUnparkedLeaves(ctx context.Context, arg CountBatchStopUnparkedLeavesParams) (int64, error) {
+	row := q.queryRow(ctx, q.countBatchStopUnparkedLeavesStmt, countBatchStopUnparkedLeaves, arg.RootID, arg.OwnerSessionID, arg.NodeID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOpenBatchQuestionsForOwner = `-- name: CountOpenBatchQuestionsForOwner :one
 SELECT count(*) FROM batch_questions q
 JOIN batch_question_routes r ON r.root_id=q.root_id AND r.node_id=q.node_id
@@ -471,6 +516,41 @@ func (q *Queries) GetBatchResumeRootState(ctx context.Context, rootID string) (s
 	var state string
 	err := row.Scan(&state)
 	return state, err
+}
+
+const getBatchStopRoot = `-- name: GetBatchStopRoot :one
+SELECT node_id, host_id, runner_id, root_sequence, state FROM batch_nodes
+WHERE root_id = ?1 AND batch_nodes.node_id = batch_nodes.root_id
+  AND owner_session_id = ?2
+`
+
+type GetBatchStopRootParams struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+}
+
+type GetBatchStopRootRow struct {
+	NodeID       string `json:"node_id"`
+	HostID       string `json:"host_id"`
+	RunnerID     string `json:"runner_id"`
+	RootSequence int64  `json:"root_sequence"`
+	State        string `json:"state"`
+}
+
+// Transactional stop of a parked root (PORT-D1): the root row re-read for
+// EXACTLY the owner inside the stop transaction. Missing root and foreign
+// owner are the same absence to the caller.
+func (q *Queries) GetBatchStopRoot(ctx context.Context, arg GetBatchStopRootParams) (GetBatchStopRootRow, error) {
+	row := q.queryRow(ctx, q.getBatchStopRootStmt, getBatchStopRoot, arg.RootID, arg.OwnerSessionID)
+	var i GetBatchStopRootRow
+	err := row.Scan(
+		&i.NodeID,
+		&i.HostID,
+		&i.RunnerID,
+		&i.RootSequence,
+		&i.State,
+	)
+	return i, err
 }
 
 const getOpenBatchQuestionForNode = `-- name: GetOpenBatchQuestionForNode :one
@@ -930,6 +1010,123 @@ func (q *Queries) ListBatchResumeEvents(ctx context.Context, rootID string) ([]B
 	return items, nil
 }
 
+const listBatchStopSubtreeNodes = `-- name: ListBatchStopSubtreeNodes :many
+WITH RECURSIVE stop_subtree(node_id) AS (
+    SELECT t.node_id FROM batch_nodes t
+    WHERE t.root_id = ?1 AND t.node_id = ?2
+      AND t.owner_session_id = ?3
+    UNION ALL
+    SELECT c.node_id FROM batch_nodes c
+    JOIN stop_subtree s ON c.parent_id = s.node_id
+    WHERE c.root_id = ?1 AND c.owner_session_id = ?3
+)
+SELECT node_id FROM stop_subtree
+`
+
+type ListBatchStopSubtreeNodesParams struct {
+	RootID         string `json:"root_id"`
+	NodeID         string `json:"node_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+}
+
+// The node ids of the TARGET'S SUBTREE (target node included), fenced on
+// root and owner.
+func (q *Queries) ListBatchStopSubtreeNodes(ctx context.Context, arg ListBatchStopSubtreeNodesParams) ([]string, error) {
+	rows, err := q.query(ctx, q.listBatchStopSubtreeNodesStmt, listBatchStopSubtreeNodes, arg.RootID, arg.NodeID, arg.OwnerSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var node_id string
+		if err := rows.Scan(&node_id); err != nil {
+			return nil, err
+		}
+		items = append(items, node_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBatchStopSubtreeQuestions = `-- name: ListBatchStopSubtreeQuestions :many
+WITH RECURSIVE stop_subtree(node_id) AS (
+    SELECT n3.node_id FROM batch_nodes n3
+    WHERE n3.root_id = ?1 AND n3.node_id = ?3
+      AND n3.owner_session_id = ?2
+    UNION ALL
+    SELECT c.node_id FROM batch_nodes c
+    JOIN stop_subtree s ON c.parent_id = s.node_id
+    WHERE c.root_id = ?1 AND c.owner_session_id = ?2
+)
+SELECT q.root_id, q.node_id, q.owner_session_id, q.logical_token, q.question_seq, q.child_session_id, q.parent_key, q.assistant_message_id, q.tool_call_id, q.call_position, q.question_text, q.options_json, q.export_id, q.route_revision, q.phase, q.disposition_reason, q.created_at, q.expires_at, q.endpoint_kind, q.endpoint_id, q.hard_deadline, q.resume_by, q.time_floor, q.recovery_decision_id FROM batch_questions q
+WHERE q.root_id = ?1 AND q.owner_session_id = ?2
+  AND q.node_id IN (SELECT node_id FROM stop_subtree)
+  AND q.phase IN ('waiting_for_answer', 'answered')
+ORDER BY q.node_id, q.logical_token, q.question_seq
+`
+
+type ListBatchStopSubtreeQuestionsParams struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	NodeID         string `json:"node_id"`
+}
+
+// Open questions (waiting or answered) of the stop subtree, target node
+// included, fenced on root and owner.
+func (q *Queries) ListBatchStopSubtreeQuestions(ctx context.Context, arg ListBatchStopSubtreeQuestionsParams) ([]BatchQuestion, error) {
+	rows, err := q.query(ctx, q.listBatchStopSubtreeQuestionsStmt, listBatchStopSubtreeQuestions, arg.RootID, arg.OwnerSessionID, arg.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchQuestion{}
+	for rows.Next() {
+		var i BatchQuestion
+		if err := rows.Scan(
+			&i.RootID,
+			&i.NodeID,
+			&i.OwnerSessionID,
+			&i.LogicalToken,
+			&i.QuestionSeq,
+			&i.ChildSessionID,
+			&i.ParentKey,
+			&i.AssistantMessageID,
+			&i.ToolCallID,
+			&i.CallPosition,
+			&i.QuestionText,
+			&i.OptionsJson,
+			&i.ExportID,
+			&i.RouteRevision,
+			&i.Phase,
+			&i.DispositionReason,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.EndpointKind,
+			&i.EndpointID,
+			&i.HardDeadline,
+			&i.ResumeBy,
+			&i.TimeFloor,
+			&i.RecoveryDecisionID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const nextBatchResumeEventRevision = `-- name: NextBatchResumeEventRevision :one
 SELECT CAST(COALESCE(MAX(revision), 0) AS INTEGER) AS next_revision FROM batch_resume_events WHERE root_id = ?1
 `
@@ -1098,6 +1295,44 @@ func (q *Queries) UpdateBatchQuestionRoute(ctx context.Context, arg UpdateBatchQ
 		arg.QuestionSeq,
 		arg.RouteRevision,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateBatchStopIntent = `-- name: UpdateBatchStopIntent :execrows
+UPDATE batch_nodes SET
+    cause = CASE WHEN cause = '' THEN 'stop' ELSE cause END,
+    control_pending = CASE WHEN kind = 'task' AND NOT EXISTS (
+        SELECT 1 FROM batch_nodes gc
+        WHERE gc.root_id = batch_nodes.root_id
+          AND gc.parent_id = batch_nodes.node_id
+      ) THEN 1 ELSE control_pending END,
+    control_state = CASE WHEN kind = 'task' AND NOT EXISTS (
+        SELECT 1 FROM batch_nodes gc
+        WHERE gc.root_id = batch_nodes.root_id
+          AND gc.parent_id = batch_nodes.node_id
+      ) THEN 'pending' ELSE control_state END
+WHERE root_id = ?1 AND owner_session_id = ?2
+  AND node_id = ?3
+  AND state IN ('pending', 'starting', 'running', 'cancelling')
+`
+
+type UpdateBatchStopIntentParams struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	NodeID         string `json:"node_id"`
+}
+
+// Stop intent on ONE live node of the target's subtree (the caller walks
+// ListBatchStopSubtreeNodes inside the same transaction; sqlc's SQLite
+// analyzer rejects a recursive CTE attached to an UPDATE, so scoping by
+// subtree is done by the caller's id list): cause='stop' unless a cause is
+// already recorded; task leaves (no children) additionally arm the control
+// pair, batch nodes never do.
+func (q *Queries) UpdateBatchStopIntent(ctx context.Context, arg UpdateBatchStopIntentParams) (int64, error) {
+	result, err := q.exec(ctx, q.updateBatchStopIntentStmt, updateBatchStopIntent, arg.RootID, arg.OwnerSessionID, arg.NodeID)
 	if err != nil {
 		return 0, err
 	}

@@ -691,7 +691,29 @@ func StopQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observedAt
 		return "", err
 	}
 	defer tx.Rollback()
-	q := db.New(tx)
+	receipt, err := StopQuestionTx(ctx, db.New(tx), ref, observedAt)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return receipt, nil
+}
+
+// StopQuestionTx is StopQuestion's transactional core on a caller-supplied
+// Queries handle inside the CALLER's transaction: no begin, no commit, no
+// rollback. Behavior is identical to the wrapper, including the accepted-
+// receipt classification: a consumed answer is untouched, an unconsumed
+// answer becomes resume_unavailable with one resume_unavailable event, and
+// a waiting question is cancelled with one question_stopped event.
+func StopQuestionTx(ctx context.Context, q *db.Queries, ref QuestionRef, observedAt int64) (string, error) {
+	if err := ValidateRef(ref); err != nil {
+		return "", err
+	}
+	if observedAt <= 0 {
+		return "", ErrValidation
+	}
 	question, err := q.GetBatchQuestion(ctx, routeParams(ref))
 	if err != nil {
 		return "", err
@@ -700,17 +722,14 @@ func StopQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observedAt
 	if err != nil {
 		return "", err
 	}
-	var accepted int64
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM batch_answers WHERE root_id=? AND node_id=? AND logical_token=? AND question_seq=?`, ref.RootID, ref.NodeID, ref.Token, ref.Sequence).Scan(&accepted)
-	if err != nil {
-		return "", err
+	answer, answerErr := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if answerErr != nil && !errors.Is(answerErr, sql.ErrNoRows) {
+		return "", answerErr
 	}
-	if accepted > 0 {
-		var consumed int64
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM batch_answers WHERE root_id=? AND node_id=? AND logical_token=? AND question_seq=? AND consumed_message_id IS NOT NULL`, ref.RootID, ref.NodeID, ref.Token, ref.Sequence).Scan(&consumed); err != nil {
-			return "", err
-		}
-		if consumed > 0 || question.Phase != PhaseAnswered {
+	if answerErr == nil {
+		if answer.ConsumedMessageID.Valid || question.Phase != PhaseAnswered {
 			return "", ErrNotWaiting
 		}
 		rows, err := q.TransitionBatchQuestion(ctx, db.TransitionBatchQuestionParams{
@@ -725,9 +744,6 @@ func StopQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observedAt
 			return "", ErrRouteStale
 		}
 		if _, err = appendWork(ctx, q, ref.RootID, question.OwnerSessionID, "resume_unavailable", ref, floor); err != nil {
-			return "", err
-		}
-		if err = tx.Commit(); err != nil {
 			return "", err
 		}
 		return "resume_unavailable", nil
@@ -747,9 +763,6 @@ func StopQuestion(ctx context.Context, conn *sql.DB, ref QuestionRef, observedAt
 		return "", ErrRouteStale
 	}
 	if _, err = appendWork(ctx, q, ref.RootID, question.OwnerSessionID, "question_stopped", ref, floor); err != nil {
-		return "", err
-	}
-	if err = tx.Commit(); err != nil {
 		return "", err
 	}
 	return "question_stopped", nil

@@ -193,6 +193,11 @@ type Querier interface {
 	// phase-independent: an unconsumed answer stays debt even after its
 	// question's phase moves to 'aborted'/'cancelled'/'expired'.
 	CountBatchQuestionsWithDebt(ctx context.Context, rootID string) (int64, error)
+	// Containment proof: live task leaves of the stop subtree whose ONE latest
+	// park image (the engine's order: projection_sequence DESC, rowid DESC) is
+	// not quiesced=1 and charged=0, or that have none. Any such leaf means the
+	// subtree is not parked on confirmed questions and the stop refuses.
+	CountBatchStopUnparkedLeaves(ctx context.Context, arg CountBatchStopUnparkedLeavesParams) (int64, error)
 	CountMessagesBySession(ctx context.Context, sessionID string) (int64, error)
 	// Assistant rows in a session that carry no usage at all. Reported alongside
 	// any aggregate so "12% cache hit" is never presented without saying how many
@@ -370,6 +375,10 @@ type Querier interface {
 	// Resolve the owner of any projected root, including roots this Runner only
 	// touches through admission; the caller fences host and incarnation itself.
 	GetBatchRootIdentity(ctx context.Context, rootID string) (GetBatchRootIdentityRow, error)
+	// Transactional stop of a parked root (PORT-D1): the root row re-read for
+	// EXACTLY the owner inside the stop transaction. Missing root and foreign
+	// owner are the same absence to the caller.
+	GetBatchStopRoot(ctx context.Context, arg GetBatchStopRootParams) (GetBatchStopRootRow, error)
 	// call_tree_activity.sql: freshest message activity across a session's whole
 	// descendant call tree (root + every sub-agent session reachable via
 	// parent_session_id), in ONE recursive-CTE query per root.
@@ -544,6 +553,12 @@ type Querier interface {
 	ListBatchNodes(ctx context.Context, arg ListBatchNodesParams) ([]BatchNode, error)
 	ListBatchQuestionRoutes(ctx context.Context, arg ListBatchQuestionRoutesParams) ([]BatchQuestionRoute, error)
 	ListBatchResumeEvents(ctx context.Context, rootID string) ([]BatchResumeEvent, error)
+	// The node ids of the TARGET'S SUBTREE (target node included), fenced on
+	// root and owner.
+	ListBatchStopSubtreeNodes(ctx context.Context, arg ListBatchStopSubtreeNodesParams) ([]string, error)
+	// Open questions (waiting or answered) of the stop subtree, target node
+	// included, fenced on root and owner.
+	ListBatchStopSubtreeQuestions(ctx context.Context, arg ListBatchStopSubtreeQuestionsParams) ([]BatchQuestion, error)
 	// task #774: startup recovery (app.recoverInterruptedTurns) used to call
 	// Sessions.ListAll then, for EVERY session, Messages.List (the full message
 	// history) just to find the last assistant message. Measured on a real dev
@@ -915,6 +930,13 @@ type Querier interface {
 	// Rootless lifecycle checkpoint for one (host, incarnation). Lower or equal
 	// sequences are ignored; 0 is never written (Runner sequences start at 1).
 	UpdateBatchRunnerCheckpoint(ctx context.Context, arg UpdateBatchRunnerCheckpointParams) (int64, error)
+	// Stop intent on ONE live node of the target's subtree (the caller walks
+	// ListBatchStopSubtreeNodes inside the same transaction; sqlc's SQLite
+	// analyzer rejects a recursive CTE attached to an UPDATE, so scoping by
+	// subtree is done by the caller's id list): cause='stop' unless a cause is
+	// already recorded; task leaves (no children) additionally arm the control
+	// pair, batch nodes never do.
+	UpdateBatchStopIntent(ctx context.Context, arg UpdateBatchStopIntentParams) (int64, error)
 	// task #595: was :exec (rows-affected discarded). The terminal write path in
 	// message.Service.Update used to hardcode rowsAffected = 1 for this branch,
 	// which was true for the normal case (the row exists, one row updates) but

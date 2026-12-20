@@ -207,6 +207,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.countBatchQuestionsWithDebtStmt, err = db.PrepareContext(ctx, countBatchQuestionsWithDebt); err != nil {
 		return nil, fmt.Errorf("error preparing query CountBatchQuestionsWithDebt: %w", err)
 	}
+	if q.countBatchStopUnparkedLeavesStmt, err = db.PrepareContext(ctx, countBatchStopUnparkedLeaves); err != nil {
+		return nil, fmt.Errorf("error preparing query CountBatchStopUnparkedLeaves: %w", err)
+	}
 	if q.countMessagesBySessionStmt, err = db.PrepareContext(ctx, countMessagesBySession); err != nil {
 		return nil, fmt.Errorf("error preparing query CountMessagesBySession: %w", err)
 	}
@@ -378,6 +381,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getBatchRootIdentityStmt, err = db.PrepareContext(ctx, getBatchRootIdentity); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchRootIdentity: %w", err)
 	}
+	if q.getBatchStopRootStmt, err = db.PrepareContext(ctx, getBatchStopRoot); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchStopRoot: %w", err)
+	}
 	if q.getCallTreeActivityStmt, err = db.PrepareContext(ctx, getCallTreeActivity); err != nil {
 		return nil, fmt.Errorf("error preparing query GetCallTreeActivity: %w", err)
 	}
@@ -533,6 +539,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.listBatchResumeEventsStmt, err = db.PrepareContext(ctx, listBatchResumeEvents); err != nil {
 		return nil, fmt.Errorf("error preparing query ListBatchResumeEvents: %w", err)
+	}
+	if q.listBatchStopSubtreeNodesStmt, err = db.PrepareContext(ctx, listBatchStopSubtreeNodes); err != nil {
+		return nil, fmt.Errorf("error preparing query ListBatchStopSubtreeNodes: %w", err)
+	}
+	if q.listBatchStopSubtreeQuestionsStmt, err = db.PrepareContext(ctx, listBatchStopSubtreeQuestions); err != nil {
+		return nil, fmt.Errorf("error preparing query ListBatchStopSubtreeQuestions: %w", err)
 	}
 	if q.listCandidateInterruptedAssistantSessionsStmt, err = db.PrepareContext(ctx, listCandidateInterruptedAssistantSessions); err != nil {
 		return nil, fmt.Errorf("error preparing query ListCandidateInterruptedAssistantSessions: %w", err)
@@ -737,6 +749,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.updateBatchRunnerCheckpointStmt, err = db.PrepareContext(ctx, updateBatchRunnerCheckpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateBatchRunnerCheckpoint: %w", err)
+	}
+	if q.updateBatchStopIntentStmt, err = db.PrepareContext(ctx, updateBatchStopIntent); err != nil {
+		return nil, fmt.Errorf("error preparing query UpdateBatchStopIntent: %w", err)
 	}
 	if q.updateMessageStmt, err = db.PrepareContext(ctx, updateMessage); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateMessage: %w", err)
@@ -1105,6 +1120,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing countBatchQuestionsWithDebtStmt: %w", cerr)
 		}
 	}
+	if q.countBatchStopUnparkedLeavesStmt != nil {
+		if cerr := q.countBatchStopUnparkedLeavesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countBatchStopUnparkedLeavesStmt: %w", cerr)
+		}
+	}
 	if q.countMessagesBySessionStmt != nil {
 		if cerr := q.countMessagesBySessionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countMessagesBySessionStmt: %w", cerr)
@@ -1390,6 +1410,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getBatchRootIdentityStmt: %w", cerr)
 		}
 	}
+	if q.getBatchStopRootStmt != nil {
+		if cerr := q.getBatchStopRootStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchStopRootStmt: %w", cerr)
+		}
+	}
 	if q.getCallTreeActivityStmt != nil {
 		if cerr := q.getCallTreeActivityStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getCallTreeActivityStmt: %w", cerr)
@@ -1648,6 +1673,16 @@ func (q *Queries) Close() error {
 	if q.listBatchResumeEventsStmt != nil {
 		if cerr := q.listBatchResumeEventsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listBatchResumeEventsStmt: %w", cerr)
+		}
+	}
+	if q.listBatchStopSubtreeNodesStmt != nil {
+		if cerr := q.listBatchStopSubtreeNodesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listBatchStopSubtreeNodesStmt: %w", cerr)
+		}
+	}
+	if q.listBatchStopSubtreeQuestionsStmt != nil {
+		if cerr := q.listBatchStopSubtreeQuestionsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listBatchStopSubtreeQuestionsStmt: %w", cerr)
 		}
 	}
 	if q.listCandidateInterruptedAssistantSessionsStmt != nil {
@@ -1990,6 +2025,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing updateBatchRunnerCheckpointStmt: %w", cerr)
 		}
 	}
+	if q.updateBatchStopIntentStmt != nil {
+		if cerr := q.updateBatchStopIntentStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing updateBatchStopIntentStmt: %w", cerr)
+		}
+	}
 	if q.updateMessageStmt != nil {
 		if cerr := q.updateMessageStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing updateMessageStmt: %w", cerr)
@@ -2185,6 +2225,7 @@ type Queries struct {
 	countBatchAdoptionRootNodesStmt                      *sql.Stmt
 	countBatchQuestionsForRootStmt                       *sql.Stmt
 	countBatchQuestionsWithDebtStmt                      *sql.Stmt
+	countBatchStopUnparkedLeavesStmt                     *sql.Stmt
 	countMessagesBySessionStmt                           *sql.Stmt
 	countMessagesMissingUsageStmt                        *sql.Stmt
 	countMessagesMissingUsageInRangeStmt                 *sql.Stmt
@@ -2242,6 +2283,7 @@ type Queries struct {
 	getBatchResumeRootStateStmt                          *sql.Stmt
 	getBatchRootStmt                                     *sql.Stmt
 	getBatchRootIdentityStmt                             *sql.Stmt
+	getBatchStopRootStmt                                 *sql.Stmt
 	getCallTreeActivityStmt                              *sql.Stmt
 	getCallTreeActivityBatchStmt                         *sql.Stmt
 	getFileStmt                                          *sql.Stmt
@@ -2294,6 +2336,8 @@ type Queries struct {
 	listBatchNodesStmt                                   *sql.Stmt
 	listBatchQuestionRoutesStmt                          *sql.Stmt
 	listBatchResumeEventsStmt                            *sql.Stmt
+	listBatchStopSubtreeNodesStmt                        *sql.Stmt
+	listBatchStopSubtreeQuestionsStmt                    *sql.Stmt
 	listCandidateInterruptedAssistantSessionsStmt        *sql.Stmt
 	listDueWakeSchedulesStmt                             *sql.Stmt
 	listFilesBySessionStmt                               *sql.Stmt
@@ -2362,6 +2406,7 @@ type Queries struct {
 	updateBatchQuestionRevisionStmt                      *sql.Stmt
 	updateBatchQuestionRouteStmt                         *sql.Stmt
 	updateBatchRunnerCheckpointStmt                      *sql.Stmt
+	updateBatchStopIntentStmt                            *sql.Stmt
 	updateMessageStmt                                    *sql.Stmt
 	updateMessageIfNotTerminalStmt                       *sql.Stmt
 	updateMessagePinnedStmt                              *sql.Stmt
@@ -2448,6 +2493,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		countBatchAdoptionRootNodesStmt:                      q.countBatchAdoptionRootNodesStmt,
 		countBatchQuestionsForRootStmt:                       q.countBatchQuestionsForRootStmt,
 		countBatchQuestionsWithDebtStmt:                      q.countBatchQuestionsWithDebtStmt,
+		countBatchStopUnparkedLeavesStmt:                     q.countBatchStopUnparkedLeavesStmt,
 		countMessagesBySessionStmt:                           q.countMessagesBySessionStmt,
 		countMessagesMissingUsageStmt:                        q.countMessagesMissingUsageStmt,
 		countMessagesMissingUsageInRangeStmt:                 q.countMessagesMissingUsageInRangeStmt,
@@ -2505,6 +2551,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getBatchResumeRootStateStmt:                          q.getBatchResumeRootStateStmt,
 		getBatchRootStmt:                                     q.getBatchRootStmt,
 		getBatchRootIdentityStmt:                             q.getBatchRootIdentityStmt,
+		getBatchStopRootStmt:                                 q.getBatchStopRootStmt,
 		getCallTreeActivityStmt:                              q.getCallTreeActivityStmt,
 		getCallTreeActivityBatchStmt:                         q.getCallTreeActivityBatchStmt,
 		getFileStmt:                                          q.getFileStmt,
@@ -2557,6 +2604,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listBatchNodesStmt:                                   q.listBatchNodesStmt,
 		listBatchQuestionRoutesStmt:                          q.listBatchQuestionRoutesStmt,
 		listBatchResumeEventsStmt:                            q.listBatchResumeEventsStmt,
+		listBatchStopSubtreeNodesStmt:                        q.listBatchStopSubtreeNodesStmt,
+		listBatchStopSubtreeQuestionsStmt:                    q.listBatchStopSubtreeQuestionsStmt,
 		listCandidateInterruptedAssistantSessionsStmt:        q.listCandidateInterruptedAssistantSessionsStmt,
 		listDueWakeSchedulesStmt:                             q.listDueWakeSchedulesStmt,
 		listFilesBySessionStmt:                               q.listFilesBySessionStmt,
@@ -2625,6 +2674,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		updateBatchQuestionRevisionStmt:                      q.updateBatchQuestionRevisionStmt,
 		updateBatchQuestionRouteStmt:                         q.updateBatchQuestionRouteStmt,
 		updateBatchRunnerCheckpointStmt:                      q.updateBatchRunnerCheckpointStmt,
+		updateBatchStopIntentStmt:                            q.updateBatchStopIntentStmt,
 		updateMessageStmt:                                    q.updateMessageStmt,
 		updateMessageIfNotTerminalStmt:                       q.updateMessageIfNotTerminalStmt,
 		updateMessagePinnedStmt:                              q.updateMessagePinnedStmt,

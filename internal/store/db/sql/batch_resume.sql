@@ -201,6 +201,100 @@ WHERE ((r.assignee_kind='session' AND r.assignee_id=@owner_session_id)
     OR q.owner_session_id=@owner_session_id)
   AND q.phase='waiting_for_answer';
 
+-- name: GetBatchStopRoot :one
+-- Transactional stop of a parked root (PORT-D1): the root row re-read for
+-- EXACTLY the owner inside the stop transaction. Missing root and foreign
+-- owner are the same absence to the caller.
+SELECT node_id, host_id, runner_id, root_sequence, state FROM batch_nodes
+WHERE root_id = @root_id AND batch_nodes.node_id = batch_nodes.root_id
+  AND owner_session_id = @owner_session_id;
+
+-- name: CountBatchStopUnparkedLeaves :one
+-- Containment proof: live task leaves of the stop subtree whose ONE latest
+-- park image (the engine's order: projection_sequence DESC, rowid DESC) is
+-- not quiesced=1 and charged=0, or that have none. Any such leaf means the
+-- subtree is not parked on confirmed questions and the stop refuses.
+WITH RECURSIVE stop_subtree(node_id) AS (
+    SELECT n2.node_id FROM batch_nodes n2
+    WHERE n2.root_id = @root_id AND n2.node_id = @node_id
+      AND n2.owner_session_id = @owner_session_id
+    UNION ALL
+    SELECT c.node_id FROM batch_nodes c
+    JOIN stop_subtree s ON c.parent_id = s.node_id
+    WHERE c.root_id = @root_id AND c.owner_session_id = @owner_session_id
+)
+SELECT count(*) FROM batch_nodes n
+WHERE n.root_id = @root_id AND n.owner_session_id = @owner_session_id
+  AND n.kind = 'task'
+  AND n.state IN ('pending', 'starting', 'running', 'cancelling')
+  AND n.node_id IN (SELECT node_id FROM stop_subtree)
+  AND NOT EXISTS (
+    SELECT 1 FROM batch_nodes gc
+    WHERE gc.root_id = n.root_id AND gc.parent_id = n.node_id
+  )
+  AND COALESCE((
+    SELECT CASE WHEN pi.quiesced = 1 AND pi.charged = 0 THEN 1 ELSE 0 END
+    FROM batch_park_images pi
+    WHERE pi.root_id = n.root_id AND pi.node_id = n.node_id
+      AND pi.owner_session_id = n.owner_session_id
+    ORDER BY pi.projection_sequence DESC, pi.rowid DESC LIMIT 1
+  ), 0) = 0;
+
+-- name: ListBatchStopSubtreeQuestions :many
+-- Open questions (waiting or answered) of the stop subtree, target node
+-- included, fenced on root and owner.
+WITH RECURSIVE stop_subtree(node_id) AS (
+    SELECT n3.node_id FROM batch_nodes n3
+    WHERE n3.root_id = @root_id AND n3.node_id = @node_id
+      AND n3.owner_session_id = @owner_session_id
+    UNION ALL
+    SELECT c.node_id FROM batch_nodes c
+    JOIN stop_subtree s ON c.parent_id = s.node_id
+    WHERE c.root_id = @root_id AND c.owner_session_id = @owner_session_id
+)
+SELECT q.* FROM batch_questions q
+WHERE q.root_id = @root_id AND q.owner_session_id = @owner_session_id
+  AND q.node_id IN (SELECT node_id FROM stop_subtree)
+  AND q.phase IN ('waiting_for_answer', 'answered')
+ORDER BY q.node_id, q.logical_token, q.question_seq;
+
+-- name: ListBatchStopSubtreeNodes :many
+-- The node ids of the TARGET'S SUBTREE (target node included), fenced on
+-- root and owner.
+WITH RECURSIVE stop_subtree(node_id) AS (
+    SELECT t.node_id FROM batch_nodes t
+    WHERE t.root_id = @root_id AND t.node_id = @node_id
+      AND t.owner_session_id = @owner_session_id
+    UNION ALL
+    SELECT c.node_id FROM batch_nodes c
+    JOIN stop_subtree s ON c.parent_id = s.node_id
+    WHERE c.root_id = @root_id AND c.owner_session_id = @owner_session_id
+)
+SELECT node_id FROM stop_subtree;
+
+-- name: UpdateBatchStopIntent :execrows
+-- Stop intent on ONE live node of the target's subtree (the caller walks
+-- ListBatchStopSubtreeNodes inside the same transaction; sqlc's SQLite
+-- analyzer rejects a recursive CTE attached to an UPDATE, so scoping by
+-- subtree is done by the caller's id list): cause='stop' unless a cause is
+-- already recorded; task leaves (no children) additionally arm the control
+-- pair, batch nodes never do.
+UPDATE batch_nodes SET
+    cause = CASE WHEN cause = '' THEN 'stop' ELSE cause END,
+    control_pending = CASE WHEN kind = 'task' AND NOT EXISTS (
+        SELECT 1 FROM batch_nodes gc
+        WHERE gc.root_id = batch_nodes.root_id
+          AND gc.parent_id = batch_nodes.node_id
+      ) THEN 1 ELSE control_pending END,
+    control_state = CASE WHEN kind = 'task' AND NOT EXISTS (
+        SELECT 1 FROM batch_nodes gc
+        WHERE gc.root_id = batch_nodes.root_id
+          AND gc.parent_id = batch_nodes.node_id
+      ) THEN 'pending' ELSE control_state END
+WHERE root_id = @root_id AND owner_session_id = @owner_session_id
+  AND node_id = @node_id
+  AND state IN ('pending', 'starting', 'running', 'cancelling');
+
 -- name: CountBatchQuestionsForRoot :one
 SELECT count(*) FROM batch_questions WHERE root_id = @root_id;
 
