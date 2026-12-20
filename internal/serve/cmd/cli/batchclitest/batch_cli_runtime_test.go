@@ -15,12 +15,14 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -507,4 +509,26 @@ func TestCLIOfflineAnswerWrongPasswordRefusedByGate(t *testing.T) {
 	accept := runBatchAnswerProcessLockedAt(t, f.fixture.dir, "yes\n", lockPath, batchAnswerArgs(f.fixture.root, f.node, 1)...)
 	require.Equal(t, 0, accept.code, "an answer WITHOUT a password is not blocked by the lock: %s %s", accept.stdout, accept.stderr)
 	require.Contains(t, accept.stdout, "replayed=false")
+}
+
+// TestBatchResumeAbsentFromDefaultBatchTree pins that the default batch
+// command tree carries no resume subcommand (LOCAL-Q-D stays dormant).
+func TestBatchResumeAbsentFromDefaultBatchTree(t *testing.T) {
+	root := cli.NewRootCmd()
+	var batch *cobra.Command
+	for _, c := range root.Commands() {
+		if c.Name() == "batch" {
+			batch = c
+		}
+	}
+	require.NotNil(t, batch)
+	if found, _, err := batch.Find([]string{"resume"}); err == nil && found != nil && found.Name() == "resume" {
+		t.Fatal("resume must not be registered under the default batch command")
+	}
+	names := make([]string, 0)
+	for _, c := range batch.Commands() {
+		names = append(names, c.Name())
+	}
+	require.NotContains(t, names, "resume")
+	require.ElementsMatch(t, []string{"run", "show", "add", "stop", "validate"}, names)
 }

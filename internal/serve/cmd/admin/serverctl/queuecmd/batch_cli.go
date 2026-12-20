@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/spf13/cobra"
 )
@@ -591,4 +592,156 @@ func NewBatchCmd() *cobra.Command {
 		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd)
 	})
 	return cmdkit.DeepFreshCmd(batchCmd)
+}
+
+// ---- LOCAL-Q-D: dormant `batch resume ROOT` (fixture composition only;
+// never registered in the default tree). -------------------------------
+
+// batchResumeFixtureKey carries the fixture's capabilities and clock into
+// the resume command. Only NewBatchResumeCmd sets it; the default tree never
+// does.
+type batchResumeFixtureKey struct{}
+
+// batchResumeFixtureResult carries the caller-supplied capability port and
+// controllable clock for the fixture resume command. A nil Capabilities
+// uses appbatch.ProductionDurableCapabilities (park_unavailable).
+type batchResumeFixtureResult struct {
+	Capabilities appbatch.DurableBatchCapabilities
+	Clock        func() int64
+}
+
+// NewBatchResumeCmd composes the fixture `resume` command used ONLY by
+// tests: a fresh command that reuses the production batchResume with the
+// fixture capabilities and clock carried in its context. The DEFAULT
+// NewBatchCmd tree is untouched.
+func NewBatchResumeCmd(result *batchResumeFixtureResult) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:          "resume <root-id|prefix>",
+		Short:        "Resume a handed-off durable local batch root",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if result != nil {
+				cmd.SetContext(context.WithValue(cmd.Context(), batchResumeFixtureKey{}, result))
+			}
+			return batchResume(cmd, args)
+		},
+	}
+	cmd.Flags().Bool("json", false, "Emit structured JSON")
+	return cmd
+}
+
+// batchResumeResult is the JSON shape of one resume: finished renders the
+// same root/owner/state/leaves object as batch run (questions omitted);
+// paused/expired adds the local question projection.
+type batchResumeResult struct {
+	RootID         string                   `json:"root_id"`
+	OwnerSessionID string                   `json:"owner_session_id"`
+	State          string                   `json:"state"`
+	Leaves         []batchRunLeafResult     `json:"leaves"`
+	Questions      []appbatch.LocalQuestion `json:"questions,omitempty"`
+}
+
+// batchResumeError maps the typed appbatch resume refusal onto the command
+// exit codes: park/restore unavailable is 8, principal/scope denials are 3,
+// a stale or consumed question is 7, any other refusal is 1. Non-refusal
+// errors pass through unchanged.
+func batchResumeError(err error) error {
+	var refusal *appbatch.ResumeRefusal
+	if !errors.As(err, &refusal) {
+		return err
+	}
+	switch refusal.Reason {
+	case appbatch.CapsReasonParkUnavailable, appbatch.CapsReasonRestoreUnavailable:
+		return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
+	case appbatch.ResumeReasonPrincipalMismatch, appbatch.ResumeReasonScopeMismatch:
+		return &batchQuestionsError{reason: "denied: " + refusal.Reason, code: 3}
+	case appbatch.ResumeReasonStaleQuestion:
+		return &batchQuestionsError{reason: "conflict: " + refusal.Reason, code: 7}
+	default:
+		return &batchQuestionsError{reason: "refused: " + refusal.Reason, code: 1}
+	}
+}
+
+func batchResume(cmd *cobra.Command, args []string) error {
+	a, err := batchApp(cmd, false)
+	if err != nil {
+		return err
+	}
+	defer a.Shutdown()
+	if !a.BatchOwnerRuntime() {
+		return errors.New("batch resume requires an owning runtime")
+	}
+	caps := appbatch.ProductionDurableCapabilities
+	var clock func() int64
+	if fixture, ok := cmd.Context().Value(batchResumeFixtureKey{}).(*batchResumeFixtureResult); ok && fixture != nil {
+		if fixture.Capabilities != nil {
+			caps = fixture.Capabilities
+		}
+		clock = fixture.Clock
+	}
+	res, err := a.BatchResumeLocal(cmd.Context(), args[0], caps, clock)
+	if err != nil {
+		return batchResumeError(err)
+	}
+	if err := renderBatchResume(cmd, res); err != nil {
+		return err
+	}
+	return batchResumeOutcomeError(res)
+}
+
+// renderBatchResume prints the resume result: finished renders the batch
+// run lines (root/state + leaf lines); paused/expired also prints the local
+// question projection and the answer hint for each actionable question.
+func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error {
+	out := batchResumeResult{
+		RootID:         res.Root,
+		OwnerSessionID: res.Owner,
+		State:          string(res.State),
+		Leaves:         batchLeafResults(res.Nodes, res.Outputs, res.Statuses),
+		Questions:      res.Questions,
+	}
+	if j, _ := cmd.Flags().GetBool("json"); j {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
+	}
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "batch %s %s\n", res.Root, res.State); err != nil {
+		return err
+	}
+	for _, leaf := range out.Leaves {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", batchLeafLine(leaf)); err != nil {
+			return err
+		}
+	}
+	for _, line := range batchShowQuestionLines(out.Questions) {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
+			return err
+		}
+	}
+	for _, q := range out.Questions {
+		if !q.Actionable {
+			continue
+		}
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(),
+			"answer with: rush batch answer %s %s --token %s --sequence %s --route-revision %s --stdin\n",
+			res.Root, q.NodeID, q.Token, q.Sequence, q.RouteRevision); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// batchResumeOutcomeError maps the typed resume outcome onto the exit codes:
+// paused is 6, an expired or non-completed root is the incomplete error, and
+// a completed root is success.
+func batchResumeOutcomeError(res appbatch.LocalResumeResult) error {
+	switch res.Outcome {
+	case appbatch.LocalResumePaused:
+		return &batchQuestionsError{reason: "paused: batch " + res.Root + " awaits an answer", code: 6}
+	case appbatch.LocalResumeExpired:
+		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))
+	}
+	if res.State != jobbatch.StateCompleted {
+		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))
+	}
+	return nil
 }

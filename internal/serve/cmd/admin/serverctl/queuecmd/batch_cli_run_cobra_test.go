@@ -561,3 +561,240 @@ func TestBatchAddRouteRefusalMapping(t *testing.T) {
 		require.Equal(t, 3, qe.ExitCode())
 	})
 }
+
+// ---- LOCAL-Q-D fixture-only `batch resume ROOT` (never in the default tree)
+
+func TestBatchResumeNotRegisteredInDefaultTree(t *testing.T) {
+	root := NewBatchCmd()
+	if _, _, err := root.Find([]string{"resume"}); err == nil {
+		t.Fatal("resume must not be registered in the default batch tree")
+	}
+	names := make([]string, 0)
+	for _, c := range root.Commands() {
+		names = append(names, c.Name())
+	}
+	require.NotContains(t, names, "resume")
+	require.ElementsMatch(t, []string{"run", "show", "add", "stop", "validate"}, names)
+	var buf bytes.Buffer
+	root.SetOut(&buf)
+	root.SetErr(&buf)
+	root.SetArgs([]string{"--help"})
+	require.NoError(t, root.Execute())
+	require.NotContains(t, buf.String(), "resume")
+}
+
+func TestBatchResumeErrorMapping(t *testing.T) {
+	cases := []struct {
+		reason string
+		code   int
+		text   string
+	}{
+		{appbatch.CapsReasonParkUnavailable, 8, "unavailable: park_unavailable"},
+		{appbatch.CapsReasonRestoreUnavailable, 8, "unavailable: restore_unavailable"},
+		{appbatch.ResumeReasonPrincipalMismatch, 3, "denied: principal_mismatch"},
+		{appbatch.ResumeReasonScopeMismatch, 3, "denied: scope_mismatch"},
+		{appbatch.ResumeReasonStaleQuestion, 7, "conflict: stale_question"},
+		{appbatch.ResumeReasonFinished, 1, "refused: finished"},
+		{appbatch.ResumeReasonUnknownRoot, 1, "refused: unknown_root"},
+		{appbatch.ResumeReasonHostSelf, 1, "refused: host_self"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			mapped := batchResumeError(&appbatch.ResumeRefusal{Reason: tc.reason})
+			var qe *batchQuestionsError
+			require.ErrorAs(t, mapped, &qe)
+			require.Equal(t, tc.code, qe.ExitCode())
+			require.Equal(t, tc.text, qe.Error())
+		})
+	}
+	plain := fmt.Errorf("boom")
+	require.Equal(t, plain, batchResumeError(plain))
+	require.NoError(t, batchResumeError(nil))
+}
+
+func TestBatchResumePausedOutputAndExit6(t *testing.T) {
+	q := appbatch.LocalQuestion{
+		RootID: "r1", NodeID: "r1.1", Token: "5", Sequence: "1", RouteRevision: "7",
+		QuestionText: "which port?", Phase: "waiting_for_answer", Actionable: true,
+	}
+	res := appbatch.LocalResumeResult{
+		Owner: "owner", Root: "r1", Outcome: appbatch.LocalResumePaused,
+		State: jobbatch.StateRunning, Questions: []appbatch.LocalQuestion{q},
+	}
+	cmd := NewBatchResumeCmd(nil)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	require.NoError(t, renderBatchResume(cmd, res))
+	require.Contains(t, out.String(), "batch r1 running")
+	require.Contains(t, out.String(), "node=r1.1 seq=1 token=5 status=actionable")
+	require.Contains(t, out.String(), "which port?")
+	require.Contains(t, out.String(), "answer with: rush batch answer r1 r1.1 --token 5 --sequence 1 --route-revision 7 --stdin")
+	err := batchResumeOutcomeError(res)
+	var qe *batchQuestionsError
+	require.ErrorAs(t, err, &qe)
+	require.Equal(t, 6, qe.ExitCode())
+	require.Contains(t, qe.Error(), "paused")
+
+	jsonCmd := NewBatchResumeCmd(nil)
+	require.NoError(t, jsonCmd.Flags().Set("json", "true"))
+	var jout bytes.Buffer
+	jsonCmd.SetOut(&jout)
+	jsonCmd.SetErr(&jout)
+	require.NoError(t, renderBatchResume(jsonCmd, res))
+	var got struct {
+		RootID         string                   `json:"root_id"`
+		OwnerSessionID string                   `json:"owner_session_id"`
+		State          string                   `json:"state"`
+		Leaves         []map[string]any         `json:"leaves"`
+		Questions      []appbatch.LocalQuestion `json:"questions"`
+	}
+	require.NoError(t, json.Unmarshal(jout.Bytes(), &got))
+	require.Equal(t, "r1", got.RootID)
+	require.Equal(t, "owner", got.OwnerSessionID)
+	require.Equal(t, "running", got.State)
+	require.Empty(t, got.Leaves)
+	require.Len(t, got.Questions, 1)
+	require.Equal(t, "r1.1", got.Questions[0].NodeID)
+
+	fin := appbatch.LocalResumeResult{
+		Owner: "owner", Root: "r1", Outcome: appbatch.LocalResumeFinished,
+		State:    jobbatch.StateCompleted,
+		Nodes:    []db.BatchNode{{NodeID: "r1.1", Kind: "task", State: "completed", OutcomeCode: "ok", OutcomeSummary: "done"}},
+		Outputs:  map[string]string{"r1.1": "out"},
+		Statuses: map[string]string{"r1.1": appbatch.BatchOutputAvailable},
+	}
+	cmd = NewBatchResumeCmd(nil)
+	require.NoError(t, cmd.Flags().Set("json", "true"))
+	out.Reset()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	require.NoError(t, renderBatchResume(cmd, fin))
+	require.NotContains(t, out.String(), `"questions"`)
+	require.Contains(t, out.String(), `"leaves":[{"node_id":"r1.1","state":"completed","code":"ok","summary":"done","output":"out","output_status":"available"}]`)
+	require.NoError(t, batchResumeOutcomeError(fin))
+}
+
+func c3dRowCounts(t *testing.T, dataDir string) string {
+	t.Helper()
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	defer func() { _ = db.ReleaseConn(conn) }()
+	var b strings.Builder
+	for _, table := range []string{
+		"batch_nodes", "batch_adoptions", "batch_questions", "batch_answers",
+		"batch_local_question_profiles", "batch_resume_roots", "batch_resume_events",
+	} {
+		var n int
+		require.NoError(t, conn.QueryRowContext(context.Background(), "SELECT count(*) FROM "+table).Scan(&n))
+		fmt.Fprintf(&b, "%s=%d\n", table, n)
+	}
+	return b.String()
+}
+
+func runBatchResumeFixtureComm(t *testing.T, dataDir string, fixture *batchResumeFixtureResult, args []string) (string, error) {
+	t.Helper()
+	cmd := NewBatchResumeCmd(fixture)
+	ensureRootFlagStandIns(cmd, dataDir)
+	cmd.SetArgs(args)
+	var out, errBuf bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func TestBatchResumeRefusalsThroughCommandRealApp(t *testing.T) {
+	parseRoot := func(t *testing.T, out string) string {
+		t.Helper()
+		fields := strings.Fields(out)
+		require.GreaterOrEqual(t, len(fields), 2, out)
+		return fields[1]
+	}
+
+	t.Run("park_unavailable", func(t *testing.T) {
+		dataDir := c3cSetupBatchProject(t)
+		out, err := runBatchRunDefaultTree(t, dataDir, []string{"--spec", "-"}, c3cEchoSpecJSON())
+		require.NoError(t, err, out)
+		root := parseRoot(t, out)
+		before := c3dRowCounts(t, dataDir)
+		resumeOut, err := runBatchResumeFixtureComm(t, dataDir, &batchResumeFixtureResult{}, []string{root})
+		var qe *batchQuestionsError
+		require.ErrorAs(t, err, &qe, "out: %q", resumeOut)
+		require.Equal(t, 8, qe.ExitCode())
+		require.Equal(t, "unavailable: park_unavailable", qe.Error())
+		require.Empty(t, resumeOut)
+		require.Equal(t, before, c3dRowCounts(t, dataDir), "the refusal wrote nothing")
+	})
+
+	t.Run("unknown_root", func(t *testing.T) {
+		dataDir := c3cSetupBatchProject(t)
+		caps := &c3cCaps{dataDir: dataDir}
+		t.Cleanup(caps.Close)
+		resumeOut, err := runBatchResumeFixtureComm(t, dataDir, &batchResumeFixtureResult{Capabilities: caps}, []string{"no-such-root"})
+		var qe *batchQuestionsError
+		require.ErrorAs(t, err, &qe, "out: %q", resumeOut)
+		require.Equal(t, 1, qe.ExitCode())
+		require.Equal(t, "refused: unknown_root", qe.Error())
+		require.Empty(t, resumeOut)
+		require.Equal(t, "batch_nodes=0\nbatch_adoptions=0\nbatch_questions=0\nbatch_answers=0\nbatch_local_question_profiles=0\nbatch_resume_roots=0\nbatch_resume_events=0\n", c3dRowCounts(t, dataDir))
+	})
+
+	t.Run("legacy_not_resumable", func(t *testing.T) {
+		dataDir := c3cSetupBatchProject(t)
+		out, err := runBatchRunDefaultTree(t, dataDir, []string{"--spec", "-"}, c3cEchoSpecJSON())
+		require.NoError(t, err, out)
+		root := parseRoot(t, out)
+		caps := &c3cCaps{dataDir: dataDir}
+		t.Cleanup(caps.Close)
+		before := c3dRowCounts(t, dataDir)
+		_, err = runBatchResumeFixtureComm(t, dataDir, &batchResumeFixtureResult{Capabilities: caps}, []string{root})
+		var qe *batchQuestionsError
+		require.ErrorAs(t, err, &qe)
+		require.Equal(t, 1, qe.ExitCode())
+		require.Equal(t, "refused: not_resumable", qe.Error())
+		require.Equal(t, before, c3dRowCounts(t, dataDir))
+	})
+
+	t.Run("finished_and_foreign_owner", func(t *testing.T) {
+		dataDir := c3cSetupBatchProject(t)
+		submitCaps := &c3cCaps{dataDir: dataDir}
+		t.Cleanup(submitCaps.Close)
+		fixture := &batchQuestionsFixtureResult{Capabilities: submitCaps}
+		out, err := runBatchRunFixture(t, dataDir, fixture, []string{"--questions", "durable", "--spec", "-"}, c3cEchoSpecJSON())
+		require.NoError(t, err, out)
+		root := fixture.RootID
+		require.NotEmpty(t, root)
+
+		caps := &c3cCaps{dataDir: dataDir}
+		t.Cleanup(caps.Close)
+		before := c3dRowCounts(t, dataDir)
+		_, err = runBatchResumeFixtureComm(t, dataDir, &batchResumeFixtureResult{Capabilities: caps}, []string{root})
+		var qe *batchQuestionsError
+		require.ErrorAs(t, err, &qe)
+		require.Equal(t, 1, qe.ExitCode())
+		require.Equal(t, "refused: finished", qe.Error())
+		require.Equal(t, before, c3dRowCounts(t, dataDir), "a finished root refusal wrote nothing")
+
+		conn, err := db.Connect(context.Background(), dataDir)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(context.Background(),
+			`UPDATE batch_local_question_profiles SET principal_id='deadbeef' WHERE root_id=?`, root)
+		require.NoError(t, err)
+		require.NoError(t, db.ReleaseConn(conn))
+		before = c3dRowCounts(t, dataDir)
+		_, err = runBatchResumeFixtureComm(t, dataDir, &batchResumeFixtureResult{Capabilities: caps}, []string{root})
+		var qe2 *batchQuestionsError
+		require.ErrorAs(t, err, &qe2)
+		require.Equal(t, 3, qe2.ExitCode())
+		require.Equal(t, "denied: principal_mismatch", qe2.Error())
+		require.Equal(t, before, c3dRowCounts(t, dataDir), "a foreign-owner refusal wrote nothing")
+	})
+
+	t.Run("stale_question_is_exit_7", func(t *testing.T) {
+		mapped := batchResumeError(&appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonStaleQuestion})
+		var qe *batchQuestionsError
+		require.ErrorAs(t, mapped, &qe)
+		require.Equal(t, 7, qe.ExitCode())
+	})
+}

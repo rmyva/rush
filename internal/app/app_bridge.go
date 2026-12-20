@@ -795,3 +795,11 @@ func (app *App) finalizationAuthorityRegistry() *agent.FinalizationAuthorityRegi
 func (app *App) BatchSubmitDurable(ctx context.Context, owner string, spec jobbatch.Spec, caps appbatch.DurableBatchCapabilities) (string, error) {
 	return appbatch.BatchSubmitDurable(app.batchCLIParams(), ctx, owner, spec, caps)
 }
+
+// BatchResumeLocal drives one handed-off durable local root from this
+// process (appbatch.ResumeLocalRoot): exact root resolution, owner-principal
+// check, old-host probe, claim/attach and drive. caps and clock are caller
+// parameters; the production default caps refuse with park_unavailable.
+func (app *App) BatchResumeLocal(ctx context.Context, target string, caps appbatch.DurableBatchCapabilities, clock func() int64) (appbatch.LocalResumeResult, error) {
+	return appbatch.ResumeLocalRoot(ctx, app.batchCLIParams(), target, caps, clock)
+}

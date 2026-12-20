@@ -8,6 +8,7 @@ package appbatch
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -441,4 +442,276 @@ func TestLocalDriveConcurrentCallsOneDispatch(t *testing.T) {
 	require.Len(t, driveToolMessages(t, c.host.conn, "owner"), 1)
 	require.Equal(t, 1, driveEventCount(t, c.host.conn, "r1", "answer_consumed"))
 	driveLeaseReleased(t, c.host, "r1")
+}
+
+// ---- LOCAL-Q-D resume operation tests --------------------------------------
+
+// resumeTestCaps is the capable fixture DurableBatchCapabilities of the
+// resume tests: the real store, a non-refusing writer list and no-op park /
+// consume ports (attach and drive use the host install ports).
+type resumeTestCaps struct{ conn *sql.DB }
+
+func (c *resumeTestCaps) DurableStore(context.Context) (*sql.DB, *CapabilityRefusal) {
+	return c.conn, nil
+}
+
+func (c *resumeTestCaps) CompatibleWriters(context.Context) ([]string, *CapabilityRefusal) {
+	return []string{"resume-test"}, nil
+}
+
+func (c *resumeTestCaps) ParkRestore(context.Context) (DurableParkRestore, *CapabilityRefusal) {
+	return DurableParkRestore{
+		Park: childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+		Consume: func(context.Context, *sql.DB, resume.QuestionRef, string, int64) (resume.ConsumeResult, error) {
+			return resume.ConsumeResult{}, nil
+		},
+	}, nil
+}
+
+func (c *resumeTestCaps) LeafBindings(context.Context, jobbatch.Spec) *CapabilityRefusal {
+	return nil
+}
+
+type resumeCase struct {
+	dir      string
+	host     *localHost
+	exec     *driveFixtureExecutor
+	root     string
+	leaf     string
+	token    int64
+	seq      int64
+	routeRev int64
+	op       resume.RoutePrincipal
+}
+
+// resumeSeedOperatorRoute re-addresses the seeded question to THE local
+// operator principal (the production durable-local route).
+func resumeSeedOperatorRoute(t *testing.T, conn *sql.DB, root, node string) resume.RoutePrincipal {
+	t.Helper()
+	op, err := LocalOperatorPrincipalChecked()
+	require.NoError(t, err)
+	hops := `[{"kind":"human","id":"` + op.ID + `","endpoint_kind":"invoking_process"}]`
+	_, err = conn.ExecContext(t.Context(),
+		`UPDATE batch_questions SET endpoint_kind='invoking_process', endpoint_id=? WHERE root_id=? AND node_id=?`,
+		op.ID, root, node)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(t.Context(),
+		`UPDATE batch_question_routes SET principal_kind='human', principal_id=?, assignee_kind='human', assignee_id=?, endpoint_kind='invoking_process', endpoint_id=?, reached_hops_json=? WHERE root_id=? AND node_id=?`,
+		op.ID, op.ID, op.ID, hops, root, node)
+	require.NoError(t, err)
+	return op
+}
+
+func newResumeCase(t *testing.T) *resumeCase {
+	t.Helper()
+	dir := t.TempDir()
+	seedConn := openSeedDB(t, dir)
+	host, exec := newDriveTestHost(t, dir, "owner")
+	role := localRole(t, "coder")
+	leafID := seedLocalParkedRoot(t, dir, seedConn, "owner", "child", "r1", "host-old", "runner-old", "", role, localSeedOpts{})
+	op := resumeSeedOperatorRoute(t, seedConn, "r1", leafID)
+	var token, seq, rev int64
+	require.NoError(t, seedConn.QueryRowContext(t.Context(),
+		`SELECT logical_token, question_seq, route_revision FROM batch_questions WHERE root_id='r1' AND node_id=?`, leafID).
+		Scan(&token, &seq, &rev))
+	return &resumeCase{
+		dir: dir, host: host, exec: exec, root: "r1", leaf: leafID,
+		token: token, seq: seq, routeRev: rev, op: op,
+	}
+}
+
+// resumeAccept commits one authorized A1 answer from a second connection.
+func resumeAccept(t *testing.T, conn *sql.DB, c *resumeCase, acceptedAt int64, text string) {
+	t.Helper()
+	_, err := resume.Accept(t.Context(), conn, resume.AnswerInput{
+		Ref:            resume.QuestionRef{RootID: c.root, NodeID: c.leaf, Token: c.token, Sequence: c.seq},
+		Text:           text,
+		ActorSessionID: c.op.ID, ActorKind: "human",
+		RouteRevision: c.routeRev, AcceptedRevision: 1, AcceptedAt: acceptedAt,
+	})
+	require.NoError(t, err)
+}
+
+func requireResumeReason(t *testing.T, err error, want string) {
+	t.Helper()
+	var refusal *ResumeRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("expected *ResumeRefusal, got %v", err)
+	}
+	require.Equal(t, want, refusal.Reason)
+}
+
+func TestResumeLocalRootEndToEndFromHandoff(t *testing.T) {
+	t.Parallel()
+	c := newResumeCase(t)
+	answerConn := openSeedDB(t, c.dir)
+	resumeAccept(t, answerConn, c, 100, "8080")
+	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 120 })
+	require.NoError(t, err)
+	require.Equal(t, LocalResumeFinished, res.Outcome)
+	require.Equal(t, jobbatch.StateCompleted, res.State)
+	require.Equal(t, portable.GateOpen, res.Verdict)
+	dc := &driveCase{
+		dir: c.dir, host: c.host, exec: c.exec, owner: "owner", root: c.root, leaf: c.leaf,
+		token: c.token, seq: c.seq, routeRev: c.routeRev,
+	}
+	requireDriveCompleted(t, dc, LocalDriveResult{
+		Verdict: res.Verdict, Enabled: true, Completed: true, RootState: res.State, Returns: res.Returns,
+	}, "8080")
+	states := map[string]string{}
+	for _, n := range res.Nodes {
+		states[n.NodeID] = n.State
+	}
+	require.Equal(t, "completed", states[c.root])
+	require.Equal(t, "completed", states[c.leaf])
+
+	// A second resume is a typed refusal and writes nothing.
+	base := localDumpStore(t, c.host.conn)
+	_, err = ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 130 })
+	requireResumeReason(t, err, ResumeReasonFinished)
+	require.Equal(t, base, localDumpStore(t, c.host.conn), "the second resume wrote nothing")
+	require.Equal(t, 1, c.exec.startCount(), "the second resume dispatched nothing")
+}
+
+func TestResumeLocalRootPausedAgainReturnsQuestionData(t *testing.T) {
+	t.Parallel()
+	c := newResumeCase(t)
+	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 120 })
+	require.NoError(t, err)
+	require.Equal(t, LocalResumePaused, res.Outcome)
+	require.Equal(t, jobbatch.StateRunning, res.State)
+	require.Equal(t, portable.GateOpen, res.Verdict)
+	require.Zero(t, c.exec.startCount())
+	require.Len(t, res.Questions, 1)
+	q := res.Questions[0]
+	require.Equal(t, c.root, q.RootID)
+	require.Equal(t, c.leaf, q.NodeID)
+	require.True(t, q.Actionable)
+	require.Equal(t, "which port?", q.QuestionText)
+	require.Equal(t, fmt.Sprintf("%d", c.token), q.Token)
+	require.Equal(t, fmt.Sprintf("%d", c.seq), q.Sequence)
+}
+
+func TestResumeLocalRootExpiredAnswerReconcilesDeadlines(t *testing.T) {
+	t.Parallel()
+	c := newResumeCase(t)
+	answerConn := openSeedDB(t, c.dir)
+	resumeAccept(t, answerConn, c, 100, "8080")
+	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 86500 })
+	require.NoError(t, err)
+	require.Equal(t, LocalResumeExpired, res.Outcome)
+	require.Equal(t, portable.GateAllExpired, res.Verdict)
+	require.Equal(t, jobbatch.StateRunning, res.State)
+	require.Zero(t, c.exec.startCount())
+	phase, reason := driveQuestionPhase(t, c.host.conn, c.root)
+	require.Equal(t, "answered", phase)
+	require.Equal(t, "resume_unavailable", reason)
+	var events int
+	require.NoError(t, c.host.conn.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM batch_resume_events WHERE root_id=? AND kind='resume_unavailable'`, c.root).Scan(&events))
+	require.Equal(t, 1, events)
+}
+
+func TestResumeLocalRootRefusalsWriteNothing(t *testing.T) {
+	t.Parallel()
+	runResume := func(t *testing.T, c *resumeCase, target string) error {
+		t.Helper()
+		_, err := ResumeLocalRoot(t.Context(), c.host.cli, target, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 120 })
+		return err
+	}
+	t.Run("unknown_root", func(t *testing.T) {
+		t.Parallel()
+		c := newResumeCase(t)
+		before := localDumpStore(t, c.host.conn)
+		requireResumeReason(t, runResume(t, c, "no-such-root"), ResumeReasonUnknownRoot)
+		require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	})
+	t.Run("not_root", func(t *testing.T) {
+		t.Parallel()
+		c := newResumeCase(t)
+		before := localDumpStore(t, c.host.conn)
+		requireResumeReason(t, runResume(t, c, c.leaf), ResumeReasonNotRoot)
+		require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	})
+	t.Run("legacy_not_resumable", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seedConn := openSeedDB(t, dir)
+		host, _ := newDriveTestHost(t, dir, "owner")
+		role := localRole(t, "coder")
+		seedLocalParkedRoot(t, dir, seedConn, "owner", "child", "r1", "host-old", "runner-old", "", role, localSeedOpts{skipProfile: true, noHandoff: true})
+		before := localDumpStore(t, host.conn)
+		_, err := ResumeLocalRoot(t.Context(), host.cli, "r1", &resumeTestCaps{conn: host.conn}, func() int64 { return 120 })
+		requireResumeReason(t, err, ResumeReasonNotResumable)
+		require.Equal(t, before, localDumpStore(t, host.conn), "refusal wrote nothing")
+	})
+	t.Run("foreign_owner", func(t *testing.T) {
+		t.Parallel()
+		c := newResumeCase(t)
+		_, err := c.host.conn.ExecContext(t.Context(),
+			`UPDATE batch_local_question_profiles SET principal_id='deadbeef' WHERE root_id='r1'`)
+		require.NoError(t, err)
+		before := localDumpStore(t, c.host.conn)
+		requireResumeReason(t, runResume(t, c, c.root), ResumeReasonPrincipalMismatch)
+		require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	})
+	t.Run("scope_mismatch", func(t *testing.T) {
+		t.Parallel()
+		c := newResumeCase(t)
+		_, err := c.host.conn.ExecContext(t.Context(),
+			`UPDATE batch_local_question_profiles SET scope_key='deadbeef' WHERE root_id='r1'`)
+		require.NoError(t, err)
+		before := localDumpStore(t, c.host.conn)
+		requireResumeReason(t, runResume(t, c, c.root), ResumeReasonScopeMismatch)
+		require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	})
+	t.Run("no_handoff_record", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seedConn := openSeedDB(t, dir)
+		host, _ := newDriveTestHost(t, dir, "owner")
+		role := localRole(t, "coder")
+		seedLocalParkedRoot(t, dir, seedConn, "owner", "child", "r1", "host-old", "runner-old", "", role, localSeedOpts{noHandoff: true})
+		before := localDumpStore(t, host.conn)
+		_, err := ResumeLocalRoot(t.Context(), host.cli, "r1", &resumeTestCaps{conn: host.conn}, func() int64 { return 120 })
+		requireResumeReason(t, err, ResumeReasonNotHandedOff)
+		require.Equal(t, before, localDumpStore(t, host.conn), "refusal wrote nothing")
+	})
+	t.Run("already_driven_by_live_process", func(t *testing.T) {
+		t.Parallel()
+		c := newResumeCase(t)
+		_, err := c.host.conn.ExecContext(t.Context(),
+			`UPDATE batch_adoptions SET claim_host_id = ? WHERE root_id='r1'`, c.host.hostStore.HostID())
+		require.NoError(t, err)
+		before := localDumpStore(t, c.host.conn)
+		requireResumeReason(t, runResume(t, c, c.root), ResumeReasonAlreadyDriven)
+		require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	})
+	t.Run("host_self_rule", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seedConn := openSeedDB(t, dir)
+		host, exec := newDriveTestHost(t, dir, "owner")
+		_, runnerID := host.install.BatchIdentity()
+		role := localRole(t, "coder")
+		seedLocalParkedRoot(t, dir, seedConn, "owner", "child", "r1", host.hostStore.HostID(), runnerID, "", role, localSeedOpts{})
+		before := localDumpStore(t, host.conn)
+		_, err := ResumeLocalRoot(t.Context(), host.cli, "r1", &resumeTestCaps{conn: host.conn}, func() int64 { return 120 })
+		requireResumeReason(t, err, ResumeReasonHostSelf)
+		require.Equal(t, before, localDumpStore(t, host.conn), "refusal wrote nothing")
+		require.Zero(t, exec.startCount())
+	})
+}
+
+func TestResumeLocalRootParkCapabilityOffWritesNothing(t *testing.T) {
+	t.Parallel()
+	c := newResumeCase(t)
+	before := localDumpStore(t, c.host.conn)
+	_, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, nil, func() int64 { return 120 })
+	requireResumeReason(t, err, CapsReasonParkUnavailable)
+	require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	_, err = ResumeLocalRoot(t.Context(), c.host.cli, c.root, ProductionDurableCapabilities, func() int64 { return 120 })
+	requireResumeReason(t, err, CapsReasonParkUnavailable)
+	require.Equal(t, before, localDumpStore(t, c.host.conn), "refusal wrote nothing")
+	require.Zero(t, c.exec.startCount())
 }

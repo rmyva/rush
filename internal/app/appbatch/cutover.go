@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
@@ -364,3 +368,355 @@ func BatchNoticeStore(p BatchCLIParams) *session.SessionNoticeStore {
 // code reads dataDir and the DB pools from the App at the same lazy moments
 // as before. The blank byte is load-bearing: a zero-size struct makes every
 // &Owner{} the same address (runtime.zerobase), so all Apps would share
+
+// ---- LOCAL-Q-D: dormant local resume of a handed-off durable root --------
+
+// Stable typed refusal reasons of the local resume operation. The capability
+// reasons reuse the durable-submit vocabulary; the denial reasons reuse the
+// add-route profile vocabulary.
+const (
+	ResumeReasonUnavailable        = "unavailable"
+	ResumeReasonParkUnavailable    = CapsReasonParkUnavailable
+	ResumeReasonRestoreUnavailable = CapsReasonRestoreUnavailable
+	ResumeReasonUnknownRoot        = "unknown_root"
+	ResumeReasonInvalidTarget      = "invalid_target"
+	ResumeReasonNotRoot            = "not_root"
+	ResumeReasonFinished           = "finished"
+	ResumeReasonNotResumable       = "not_resumable"
+	ResumeReasonProfileUnsupported = resume.AddRouteProfileUnsupported
+	ResumeReasonPrincipalMismatch  = resume.AddRoutePrincipalMismatch
+	ResumeReasonScopeMismatch      = resume.AddRouteScopeMismatch
+	ResumeReasonNotHandedOff       = "not_handed_off"
+	ResumeReasonAlreadyDriven      = "already_driven"
+	ResumeReasonHostSelf           = "host_self"
+	ResumeReasonHostUnknown        = "host_unknown"
+	ResumeReasonStaleQuestion      = "stale_question"
+	ResumeReasonClockRollback      = "clock_rollback"
+	ResumeReasonRunnerBusy         = "runner_busy"
+	ResumeReasonDriverBusy         = "driver_busy"
+	ResumeReasonClaimLost          = "claim_lost"
+)
+
+// ResumeRefusal is the typed refusal of one local resume: a stable reason
+// plus the underlying cause. It never carries a silent success.
+type ResumeRefusal struct {
+	Reason string
+	Cause  error
+}
+
+func (r *ResumeRefusal) Error() string {
+	if r == nil {
+		return ""
+	}
+	if r.Cause != nil {
+		return "batch resume: " + r.Reason + ": " + r.Cause.Error()
+	}
+	return "batch resume: " + r.Reason
+}
+
+func (r *ResumeRefusal) Unwrap() error {
+	if r == nil {
+		return nil
+	}
+	return r.Cause
+}
+
+func resumeRefuse(reason string, cause error) error {
+	return &ResumeRefusal{Reason: reason, Cause: cause}
+}
+
+// LocalResumeOutcome is the typed outcome of one resume operation.
+type LocalResumeOutcome uint8
+
+const (
+	LocalResumeFinished LocalResumeOutcome = iota
+	LocalResumePaused
+	LocalResumeExpired
+)
+
+// LocalResumeResult is the typed observation of one ResumeLocalRoot call:
+// finished (nodes/output/status like the batch run result), paused again
+// (the operator's questions) or expired (the gate reconciled the deadlines).
+type LocalResumeResult struct {
+	Owner     string
+	Root      string
+	Outcome   LocalResumeOutcome
+	State     jobbatch.State
+	Nodes     []db.BatchNode
+	Outputs   map[string]string
+	Statuses  map[string]string
+	Questions []LocalQuestion
+	Verdict   portable.GateVerdict
+	Returns   int
+}
+
+// ResumeLocalRoot drives one handed-off durable local root from THIS host:
+// exact root resolution, owner-principal check, capability gate, old-host
+// probe, claim/attach (AttachLocalRoot) and drive (DriveLocalRoot). Every
+// refusal precedes any attach write; caps and clock are caller parameters
+// (the production default caps refuse with park_unavailable).
+func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps DurableBatchCapabilities, clock func() int64) (LocalResumeResult, error) {
+	var res LocalResumeResult
+	install := p.BatchInstall()
+	writer := CutoverWriter(p)
+	switch {
+	case !BatchOwnerRuntime(p):
+		return res, resumeRefuse(ResumeReasonUnavailable, errors.New("batch owner runtime not installed"))
+	case install == nil || install.Runner == nil:
+		return res, resumeRefuse(ResumeReasonUnavailable, errors.New("installed runner unavailable"))
+	case writer == nil:
+		return res, resumeRefuse(ResumeReasonUnavailable, errors.New("database writer unavailable"))
+	case DataDirectory(p) == "":
+		return res, resumeRefuse(ResumeReasonUnavailable, errors.New("data directory unavailable"))
+	}
+	principal, err := LocalOperatorPrincipalChecked()
+	if err != nil {
+		return res, resumeRefuse(CapsReasonIdentityUnavailable, err)
+	}
+	scopeKey, err := durableScopeKey(DataDirectory(p))
+	if err != nil {
+		return res, resumeRefuse(CapsReasonScopeUnavailable, err)
+	}
+	if err := resumeCapabilityGate(ctx, caps); err != nil {
+		return res, err
+	}
+	fac, err := NewBatchCLIStore(p)
+	if err != nil {
+		return res, resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	identity, nodeID, err := fac.Store.BatchCLIFind(ctx, target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return res, resumeRefuse(ResumeReasonUnknownRoot, err)
+	}
+	if err != nil {
+		return res, resumeRefuse(ResumeReasonInvalidTarget, err)
+	}
+	if nodeID != identity.Root {
+		return res, resumeRefuse(ResumeReasonNotRoot, nil)
+	}
+	root := identity.Root
+	mode, err := resume.ReadRootMode(ctx, writer, root)
+	if err != nil {
+		return res, resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	if mode != resume.ModeResumable {
+		return res, resumeRefuse(ResumeReasonNotResumable, nil)
+	}
+	prof, found, err := resume.ReadRootProfileTx(ctx, db.New(writer), root)
+	if err != nil {
+		return res, resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	if !found {
+		return res, resumeRefuse(ResumeReasonNotResumable, nil)
+	}
+	if resume.ValidateRootProfile(prof) != nil ||
+		prof.ProfileVersion != resume.ProfileVersionV1 ||
+		prof.EndpointKind != resume.ProfileEndpointInvokingProcess {
+		return res, resumeRefuse(ResumeReasonProfileUnsupported, nil)
+	}
+	if prof.PrincipalKind != resume.ProfilePrincipalHuman || prof.PrincipalID != principal.ID {
+		return res, resumeRefuse(ResumeReasonPrincipalMismatch, nil)
+	}
+	if prof.ScopeKey != scopeKey {
+		return res, resumeRefuse(ResumeReasonScopeMismatch, nil)
+	}
+	if jobbatch.State(identity.State).Terminal() {
+		return res, resumeRefuse(ResumeReasonFinished, nil)
+	}
+	if err := resumeAdoptionGate(ctx, p, root, identity.Host); err != nil {
+		return res, err
+	}
+	if _, err := AttachLocalRoot(ctx, p, identity.Owner, root); err != nil {
+		return res, resumeAttachRefusal(ctx, writer, root, err)
+	}
+	if clock == nil {
+		clock = func() int64 { return time.Now().Unix() }
+	}
+	drive, derr := DriveLocalRoot(ctx, p, identity.Owner, root, clock)
+	if derr != nil {
+		return res, resumeDriveRefusal(derr)
+	}
+	nodes, outputs, statuses, rerr := resumeBatchResult(p, ctx, identity.Owner, root)
+	if rerr != nil {
+		return res, resumeRefuse(ResumeReasonUnavailable, rerr)
+	}
+	res = LocalResumeResult{
+		Owner: identity.Owner, Root: root, State: drive.RootState,
+		Nodes: nodes, Outputs: outputs, Statuses: statuses,
+		Verdict: drive.Verdict, Returns: drive.Returns,
+	}
+	switch {
+	case drive.Completed:
+		res.Outcome = LocalResumeFinished
+		if relErr := BatchRelease(p, ctx, identity.Owner, root); relErr != nil {
+			return res, resumeRefuse(ResumeReasonUnavailable, relErr)
+		}
+	case drive.Verdict == portable.GateAllExpired:
+		res.Outcome = LocalResumeExpired
+	default:
+		res.Outcome = LocalResumePaused
+		if scope, serr := LocalQuestionScopeFromOperator(principal.ID); serr == nil && !scope.IsZero() {
+			if qs, _, qerr := ReadLocalRootQuestions(ctx, writer, scope, root, resume.LocalInboxMax); qerr == nil {
+				res.Questions = qs
+			}
+		}
+	}
+	return res, nil
+}
+
+// resumeBatchResult reads the stored result of a resumed root: the nodes come
+// from the store snapshot and every task node's output is read best-effort
+// (an adopted root has no retained Runner output history, reported expired).
+func resumeBatchResult(p BatchCLIParams, ctx context.Context, owner, root string) ([]db.BatchNode, map[string]string, map[string]string, error) {
+	fac, err := NewBatchCLIStore(p)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	snapshot, err := fac.Store.Read(ctx, owner, root)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	outputs := make(map[string]string, len(snapshot.Nodes))
+	statuses := make(map[string]string, len(snapshot.Nodes))
+	for _, node := range snapshot.Nodes {
+		if node.Kind != "task" {
+			continue
+		}
+		chunk, oerr := p.BatchInstall().CLIOutput(ctx, owner, jobbatch.ID(root), jobbatch.ID(node.NodeID))
+		switch {
+		case oerr == nil:
+			outputs[node.NodeID] = string(chunk.Data)
+			statuses[node.NodeID] = BatchOutputAvailable
+		case errors.Is(oerr, jobbatch.ErrNotStarted):
+			statuses[node.NodeID] = BatchOutputNotStarted
+		default:
+			statuses[node.NodeID] = BatchOutputExpired
+		}
+	}
+	return snapshot.Nodes, outputs, statuses, nil
+}
+
+// resumeCapabilityGate applies the fail-closed durable capability chain in
+// the same order as BatchSubmitDurable, before any root read or write.
+func resumeCapabilityGate(ctx context.Context, caps DurableBatchCapabilities) error {
+	if caps == nil {
+		caps = ProductionDurableCapabilities
+	}
+	if _, ref := caps.DurableStore(ctx); ref != nil {
+		return resumeRefuse(ref.Reason, ref.Cause)
+	}
+	if _, ref := caps.CompatibleWriters(ctx); ref != nil {
+		return resumeRefuse(ref.Reason, ref.Cause)
+	}
+	ports, ref := caps.ParkRestore(ctx)
+	if ref != nil {
+		return resumeRefuse(ref.Reason, ref.Cause)
+	}
+	if ports.Park == nil {
+		return resumeRefuse(CapsReasonParkUnavailable, nil)
+	}
+	if ports.Consume == nil {
+		return resumeRefuse(CapsReasonRestoreUnavailable, nil)
+	}
+	return nil
+}
+
+// resumeAdoptionGate checks the handoff record and probes the old host
+// before any claim write: a missing or inactive handoff row, a live claimer
+// and this process's own host (the host rule) all refuse read-only.
+func resumeAdoptionGate(ctx context.Context, p BatchCLIParams, root, oldHost string) error {
+	adoption, err := resume.GetAdoption(ctx, CutoverWriter(p), root)
+	if errors.Is(err, resume.ErrUnknownAdoption) {
+		return resumeRefuse(ResumeReasonNotHandedOff, nil)
+	}
+	if err != nil {
+		return resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	if adoption.State != resume.AdoptionClaimed {
+		return resumeRefuse(ResumeReasonNotHandedOff, nil)
+	}
+	dir := DataDirectory(p)
+	if adoption.ClaimHostID == resume.PortableOwner {
+		if oldHost == "" {
+			return resumeRefuse(ResumeReasonUnavailable, errors.New("root host unavailable"))
+		}
+		status, perr := sessionhosts.ProbeHostShared(dir, oldHost)
+		if errors.Is(perr, sessionhosts.ErrProbeOwnHost) {
+			return resumeRefuse(ResumeReasonHostSelf, perr)
+		}
+		if perr != nil || status == sessionhosts.HostStatusUnknown {
+			return resumeRefuse(ResumeReasonHostUnknown, perr)
+		}
+		return nil
+	}
+	if sessionhosts.IsOwnHostID(adoption.ClaimHostID) {
+		return resumeRefuse(ResumeReasonAlreadyDriven, nil)
+	}
+	status, perr := sessionhosts.ProbeHostShared(dir, adoption.ClaimHostID)
+	if errors.Is(perr, sessionhosts.ErrProbeOwnHost) {
+		return resumeRefuse(ResumeReasonAlreadyDriven, perr)
+	}
+	if perr != nil || status == sessionhosts.HostStatusUnknown {
+		return resumeRefuse(ResumeReasonHostUnknown, perr)
+	}
+	if status == sessionhosts.HostStatusAlive {
+		return resumeRefuse(ResumeReasonAlreadyDriven, nil)
+	}
+	return nil
+}
+
+// resumeAttachRefusal classifies one AttachLocalRoot refusal into the resume
+// vocabulary; a consumed question is the stale-question refusal.
+func resumeAttachRefusal(ctx context.Context, writer *sql.DB, root string, err error) error {
+	switch {
+	case errors.Is(err, ErrLocalAttachProfileOff):
+		return resumeRefuse(CapsReasonParkUnavailable, err)
+	case errors.Is(err, ErrLocalAttachNotHandedOff):
+		return resumeRefuse(ResumeReasonNotHandedOff, err)
+	case errors.Is(err, ErrLocalAttachClaim):
+		return resumeRefuse(ResumeReasonClaimLost, err)
+	case errors.Is(err, ErrLocalAttachRunnerBusy):
+		return resumeRefuse(ResumeReasonRunnerBusy, err)
+	case errors.Is(err, ErrLocalAttachDriver):
+		return resumeRefuse(ResumeReasonDriverBusy, err)
+	case errors.Is(err, ErrLocalAttachBinding):
+		return resumeRefuse(ResumeReasonProfileUnsupported, err)
+	case errors.Is(err, ErrLocalAttachScope):
+		if resumeHasConsumedQuestion(ctx, writer, root) {
+			return resumeRefuse(ResumeReasonStaleQuestion, err)
+		}
+		return resumeRefuse(ResumeReasonUnavailable, err)
+	case errors.Is(err, jobbatch.ErrAdoptHandedOff):
+		return resumeRefuse(ResumeReasonHostSelf, err)
+	default:
+		return resumeRefuse(ResumeReasonUnavailable, err)
+	}
+}
+
+// resumeHasConsumedQuestion reports whether the root carries a consumed
+// question row (read-only).
+func resumeHasConsumedQuestion(ctx context.Context, writer *sql.DB, root string) bool {
+	if writer == nil {
+		return false
+	}
+	var n int
+	err := writer.QueryRowContext(ctx,
+		`SELECT count(*) FROM batch_questions WHERE root_id = ? AND phase = ?`,
+		root, resume.PhaseConsumed).Scan(&n)
+	return err == nil && n > 0
+}
+
+// resumeDriveRefusal classifies one DriveLocalRoot error into the resume
+// vocabulary.
+func resumeDriveRefusal(err error) error {
+	switch {
+	case errors.Is(err, portable.ErrGateClockRollback):
+		return resumeRefuse(ResumeReasonClockRollback, err)
+	case errors.Is(err, portable.ErrGateNotClaimed):
+		return resumeRefuse(ResumeReasonClaimLost, err)
+	case errors.Is(err, ErrLocalDriveAborted):
+		return resumeRefuse(ResumeReasonStaleQuestion, err)
+	default:
+		return resumeRefuse(ResumeReasonUnavailable, err)
+	}
+}
