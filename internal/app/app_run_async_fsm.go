@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 )
 
 // The `rush run` loop as an explicit state machine
@@ -731,6 +732,10 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 	// changed_files envelope fields: attach the after-snapshot diff to the
 	// final result (no-op for a nil receiver).
 	l.changedFiles.AttachTo(l.ctx, l.final)
+	// The exit attach overwrites any per-turn value (AttachDeletedFiles
+	// assigns), so the CLI loop's final envelope always carries the
+	// whole-invocation, in-order list.
+	review.AttachDeletedFiles(l.ctx, l.final, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started)
 	l.clearHonouredCancel(l.final, err)
 	l.persistEndedReason(l.final, err)
 	if flushErr := flushLoopExit(l.output, l.mode, l.final, l.lastBuffered); flushErr != nil {

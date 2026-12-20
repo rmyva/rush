@@ -30,7 +30,7 @@ const AgentToolName = "agent"
 // finished jobs' outputs; and a worker that started a background shell had
 // no way to read it at all before. await_tasks.md already forbids looping
 // on job_output.
-var workerToolNames = []string{"edit", "multiedit", "write", "bash", "todos", "download", "fetch", tools.AskQuestionToolName, tools.AwaitTasksToolName}
+var workerToolNames = []string{"edit", "multiedit", "write", "delete_files", "bash", "todos", "download", "fetch", tools.AskQuestionToolName, tools.AwaitTasksToolName}
 
 // WorkerToolNames returns a fresh copy: callers may append/sort/mutate the
 // result without ever corrupting the package-level table (or another

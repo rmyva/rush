@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"os/exec"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
@@ -543,7 +543,7 @@ func TestProjectStoppedRootRealProcess(t *testing.T) {
 	require.NoError(t, err)
 	run := func(t *testing.T, mode string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), exe, "-test.run=^TestHelperProjectStoppedRoot$")
+		cmd := platform.Command(context.Background(), exe, "-test.run=^TestHelperProjectStoppedRoot$")
 		cmd.Env = append(os.Environ(),
 			projectHelperEnv+"=1",
 			"RUSH_PORTABLE_PROJECT_DIR="+dir,

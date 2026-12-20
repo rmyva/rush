@@ -17,6 +17,18 @@ func TestWakeToolsRegisteredInAllToolNames(t *testing.T) {
 	}
 }
 
+func TestDeleteFiles_CoderGetsItTaskAgentDoesNot(t *testing.T) {
+	cfg := &Config{Options: &Options{}}
+	cfg.SetupAgents()
+	require.Contains(t, cfg.Agents[AgentCoder].AllowedTools, "delete_files", "the coder deletes files")
+	require.NotContains(t, cfg.Agents[AgentTask].AllowedTools, "delete_files",
+		"the task agent is read-only and must never get delete_files")
+}
+
+func TestDeleteFilesRegisteredInAllToolNames(t *testing.T) {
+	require.Contains(t, allToolNames(), "delete_files")
+}
+
 func TestWakeTools_CoderGetsThemTaskAgentDoesNot(t *testing.T) {
 	cfg := &Config{Options: &Options{}}
 	cfg.SetupAgents()

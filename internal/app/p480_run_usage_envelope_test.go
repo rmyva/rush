@@ -194,6 +194,12 @@ type changedFilesHarness struct {
 
 	mutateOnce sync.Once
 	mutate     func(dir string) error
+
+	// toolCallsArmed, when true, makes the FIRST primary (non-reviewer)
+	// request return a delete_files tool-call delta and the SECOND return the
+	// plain content answer; nil/old tests keep the exact current behavior.
+	toolCallsArmed bool
+	primaryN       int
 }
 
 func (h *changedFilesHarness) primaryMutationRan() bool {
@@ -280,6 +286,23 @@ func newChangedFilesTestApp(t *testing.T, workingDir string, withReviewer bool, 
 			}
 		}
 		h.mu.Unlock()
+
+		if !isReviewer {
+			h.mu.Lock()
+			h.primaryN++
+			first := h.primaryN == 1
+			h.mu.Unlock()
+			// Armed scripted tool-call phase: the first primary request
+			// invokes delete_files; the second answers plainly. Chunk shape
+			// copied from release_gate_test.go's openaicompat SSE format.
+			if h.toolCallsArmed && first {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_del","type":"function","function":{"name":"delete_files","arguments":"{\"paths\":[\"gone.txt\",\"keep.txt\"]}"}}]},"finish_reason":null}]}`)
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+				_, _ = fmt.Fprintln(w, "data: [DONE]")
+				return
+			}
+		}
 
 		content := "PRIMARY ANSWER"
 		if isReviewer {
@@ -535,4 +558,98 @@ func TestRunEnvelopeChangedFiles_ReviewerPathKeepsEvidence(t *testing.T) {
 	require.NotEmpty(t, reviewerBody, "a reviewer request must have been recorded")
 	require.Contains(t, reviewerBody, "computed changes (before/after snapshots and diff)")
 	require.Contains(t, reviewerBody, "reviewed.txt")
+}
+
+// ---------------------------------------------------------------------------
+// deleted_files envelope wire contract (Task #515 lane RUSH-DELETE chunk 2).
+//
+// Wire-contract tests pin RunResult's deleted_files through
+// review.AttachDeletedFiles with a minimal message.Service fake; the
+// end-to-end test below drives the real delete_files tool through a
+// scripted mock provider.
+// ---------------------------------------------------------------------------
+
+// deletedFilesFakeMessages is AttachDeletedFiles's minimal message.Service.
+type deletedFilesFakeMessages struct {
+	message.Service
+	rows []message.Message
+}
+
+func (f *deletedFilesFakeMessages) List(ctx context.Context, sessionID string) ([]message.Message, error) {
+	return f.rows, nil
+}
+
+func TestRunEnvelopeDeletedFiles_WirePresence(t *testing.T) {
+	rows := []message.Message{{Parts: []message.ContentPart{message.ToolResult{
+		Name: "delete_files", IsError: false,
+		Metadata: `{"deleted_files":["gone.txt","keep.txt"]}`,
+		ResultAt: time.Now().Unix(),
+	}}}}
+	r := &RunResult{}
+	review.AttachDeletedFiles(context.Background(), r,
+		nil, &deletedFilesFakeMessages{rows: rows}, "sess", time.Unix(0, 0))
+	require.Equal(t, []string{"gone.txt", "keep.txt"}, r.DeletedFiles)
+
+	raw, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"deleted_files":["gone.txt","keep.txt"]`)
+	require.NotContains(t, string(raw), "deleted_files_truncated")
+	require.NotContains(t, string(raw), "deleted_files_total")
+}
+
+func TestRunEnvelopeDeletedFiles_WireOmittedWhenNone(t *testing.T) {
+	r := &RunResult{}
+	review.AttachDeletedFiles(context.Background(), r,
+		nil, &deletedFilesFakeMessages{}, "sess", time.Unix(0, 0))
+	require.Nil(t, r.DeletedFiles)
+
+	raw, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), `"deleted_files"`)
+}
+
+// TestRunEnvelopeDeletedFiles_PresentAndOrdered drives the REAL delete_files
+// tool end to end: the mock provider's first primary request issues a
+// delete_files tool call, the agent executes it against the working dir, and
+// the envelope's deleted_files field reports the two paths in order.
+func TestRunEnvelopeDeletedFiles_PresentAndOrdered(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, false, nil)
+	h.toolCallsArmed = true
+	// Written before the run: the before-snapshot sees them as untracked
+	// files, so delete_files (and changed_files) can bracket the removal.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gone.txt"), []byte("bye\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("stay\n"), 0o644))
+	sess := createModelOverrideSession(t, h.app, "deleted-files-e2e")
+
+	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
+		Prompt:            "delete the files",
+		ContinueSessionID: sess.ID,
+		Overrides:         RunOverrides{ModelRole: config.SelectedModelTypeFast},
+		Mode:              RunModeJSON,
+		Stdout:            io.Discard,
+		Stderr:            io.Discard,
+		HideSpinner:       true,
+	})
+	require.NoError(t, err)
+
+	// The tool really ran: both targets are gone from disk.
+	_, goneErr := os.Stat(filepath.Join(dir, "gone.txt"))
+	require.True(t, os.IsNotExist(goneErr), "gone.txt must have been deleted")
+	_, keepErr := os.Stat(filepath.Join(dir, "keep.txt"))
+	require.True(t, os.IsNotExist(keepErr), "keep.txt must have been deleted")
+
+	// The sanctioned subset, in deletion order.
+	require.Equal(t, []string{"gone.txt", "keep.txt"}, result.DeletedFiles)
+
+	raw, mErr := json.Marshal(result)
+	require.NoError(t, mErr)
+	require.Contains(t, string(raw), `"deleted_files":["gone.txt","keep.txt"]`)
+	require.NotContains(t, string(raw), "deleted_files_truncated")
+	require.NotContains(t, string(raw), "deleted_files_total")
+
+	// changed_files remains the full superset, including the deletions.
+	require.NotNil(t, result.ChangedFiles)
+	require.Contains(t, *result.ChangedFiles, review.ChangedFile{Path: "gone.txt", Status: "deleted"})
+	require.Contains(t, *result.ChangedFiles, review.ChangedFile{Path: "keep.txt", Status: "deleted"})
 }

@@ -109,6 +109,17 @@ type RunResult struct {
 	// count (set only when truncated).
 	ChangedFilesTruncated bool `json:"changed_files_truncated,omitempty"`
 	ChangedFilesTotal     int  `json:"changed_files_total,omitempty"`
+	// DeletedFiles lists, in order, the paths this run deleted through the
+	// delete_files tool, relative to the working-directory root, slash-
+	// separated. It is the sanctioned subset: changed_files still lists every
+	// changed file including deleted ones. Omitted when empty. Additive,
+	// stable envelope field.
+	DeletedFiles []string `json:"deleted_files,omitempty"`
+	// DeletedFilesTruncated is true when DeletedFiles was cut at
+	// DeletedFilesLimit entries; DeletedFilesTotal then holds the untruncated
+	// count (set only when truncated).
+	DeletedFilesTruncated bool `json:"deleted_files_truncated,omitempty"`
+	DeletedFilesTotal     int  `json:"deleted_files_total,omitempty"`
 
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`

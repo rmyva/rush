@@ -431,10 +431,12 @@ func (p *Component) BuildPolicyTools(ctx context.Context, cfg *config.Config, ag
 	var attribution *config.Attribution
 	var skillsPaths []string
 	var logFile string
+	var dataDirectory string
 	if cfg.Options != nil {
 		allowPrivateNetworkFetch = cfg.Options.AllowPrivateNetworkFetch
 		attribution = cfg.Options.Attribution
 		skillsPaths = cfg.Options.SkillsPaths
+		dataDirectory = cfg.Options.DataDirectory
 		if cfg.Options.DataDirectory != "" {
 			logFile = filepath.Join(cfg.Options.DataDirectory, "logs", "rush.log")
 		}
@@ -544,6 +546,8 @@ func (p *Component) BuildPolicyTools(ctx context.Context, cfg *config.Config, ag
 		tools.NewTodosTool(p.host.Sessions()),
 		tools.NewViewTool(p.host.Permissions(), p.host.Filetracker(), p.host.Skills().Tracker, p.host.ConfigStore().WorkingDir(), skillsPaths...),
 		tools.NewWriteTool(p.host.Permissions(), p.host.History(), p.host.Filetracker(), p.host.ConfigStore().WorkingDir()),
+		// Guarded all-or-nothing delete_files: in-tree files, symlinks and directories; the rush data dir is refused.
+		tools.NewDeleteFilesTool(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), dataDirectory),
 
 		// Scoped, batch-capable fs_* family, constructed with THIS
 		// call's scope (see the extraction above; the zero value denies

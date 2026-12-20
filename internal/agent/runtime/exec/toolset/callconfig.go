@@ -40,7 +40,7 @@ var workerToolNames = slices.Clone(modelkit.WorkerToolNames())
 // orchestratorStrippedToolNames are REMOVED from the top-level coder's
 // AllowedTools when workerSubAgentActive(cfg) is true (worker configured AND
 // active role empty-or-smart). The orchestrator must delegate all file
-// mutation to the worker: as long as edit/multiedit/write are present, rule
+// mutation to the worker: as long as edit/multiedit/write/delete_files are
 // 7 in the prompt is only advice, and three real `rush run --role smart`
 // runs showed the smart model doing all the hands-on work itself (0 agent
 // calls out of 50/51/24 tool calls) with a configured worker never used.
@@ -52,7 +52,7 @@ var workerToolNames = slices.Clone(modelkit.WorkerToolNames())
 // files via sed, cat >, redirection — is accepted KNOWINGLY: it turns an
 // accidental edit into a deliberate act, it does not make the ban airtight.
 // (moved from internal/agent/coordinator_tools.go)
-var orchestratorStrippedToolNames = []string{"edit", "multiedit", "write"}
+var orchestratorStrippedToolNames = []string{"edit", "multiedit", "write", tools.DeleteFilesToolName}
 
 // folderScopeLegacyFileTools are the single-target file tools a scoped
 // call never sees: the fs_* family replaces all of them, with batch
@@ -61,7 +61,7 @@ var orchestratorStrippedToolNames = []string{"edit", "multiedit", "write"}
 var folderScopeLegacyFileTools = map[string]struct{}{
 	tools.ViewToolName: {}, tools.GlobToolName: {}, tools.GrepToolName: {},
 	tools.LSToolName: {}, tools.WriteToolName: {}, tools.EditToolName: {},
-	tools.MultiEditToolName: {},
+	tools.MultiEditToolName: {}, tools.DeleteFilesToolName: {},
 }
 
 // folderScopeEscapeHatchTools read or write outside any path policy a
@@ -97,7 +97,8 @@ var folderScopeOpForTool = tools.FolderScopeToolOperations()
 var noRealWorkspaceForbiddenTools = map[string]struct{}{
 	tools.BashToolName: {}, tools.RunCommandToolName: {}, tools.DownloadToolName: {},
 	tools.EditToolName: {}, tools.MultiEditToolName: {}, tools.WriteToolName: {},
-	tools.ViewToolName: {}, tools.GlobToolName: {}, tools.GrepToolName: {},
+	tools.DeleteFilesToolName: {},
+	tools.ViewToolName:        {}, tools.GlobToolName: {}, tools.GrepToolName: {},
 	tools.LSToolName:           {},
 	tools.RushLogsToolName:     {},
 	tools.GitReadToolName:      {},

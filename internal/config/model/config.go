@@ -496,6 +496,7 @@ func allToolNames() []string {
 		"todos",
 		"view",
 		"write",
+		"delete_files",
 		"list_mcp_resources",
 		"read_mcp_resource",
 		"fs_list",

@@ -7,10 +7,16 @@ package review
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
+
+	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // ChangedFile is one entry of RunResult.ChangedFiles.
@@ -164,4 +170,120 @@ func relativeToWorkingDir(prefix, p string) string {
 		return p
 	}
 	return filepath.ToSlash(rel)
+}
+
+// DeletedFilesLimit caps how many entries deleted_files carries; beyond it the
+// list is cut and deleted_files_total records the real count.
+const DeletedFilesLimit = 500
+
+// DeletedFilesFromMessages returns the paths deleted through the delete_files
+// tool, in encounter order over msgs in the slice's given order. Only
+// successful (IsError false) delete_files tool results count; each carries
+// metadata {"deleted_files":[...]} with working-dir-relative slash paths.
+// A result stamped with ResultAt < since is from before this run and is
+// skipped; ResultAt == since and legacy unstamped rows (ResultAt == 0) are
+// kept, because such rows cannot predate the run. The result is nil when
+// nothing matched; the envelope field is omitempty, so nil and empty are the
+// same on the wire.
+func DeletedFilesFromMessages(msgs []message.Message, since int64) []string {
+	var out []string
+	for _, msg := range msgs {
+		for _, part := range msg.Parts {
+			tr, ok := part.(message.ToolResult)
+			if !ok || tr.Name != "delete_files" || tr.IsError {
+				continue
+			}
+			if tr.ResultAt > 0 && tr.ResultAt < since {
+				continue
+			}
+			var meta struct {
+				DeletedFiles []string `json:"deleted_files"`
+			}
+			if err := json.Unmarshal([]byte(tr.Metadata), &meta); err != nil {
+				continue
+			}
+			out = append(out, meta.DeletedFiles...)
+		}
+	}
+	return out
+}
+
+// SubSessionLister is the part of the session service AttachDeletedFiles
+// walks to reach the worker sessions of a run: the usual lane is a parent
+// that delegates, so the delete_files calls live in child sessions.
+type SubSessionLister interface {
+	ListSubSessions(ctx context.Context, parentSessionID string) ([]session.Session, error)
+}
+
+// deletedFilesMaxSessions bounds the session walk of AttachDeletedFiles.
+const deletedFilesMaxSessions = 256
+
+// AttachDeletedFiles fills r's deleted_files fields from the persisted
+// messages of sessionID and, breadth-first, of every session below it (parent
+// first, then its sub-sessions in listing order; within one session in message
+// order). It is a no-op for a nil r; a nil message service or an empty session
+// ID sets nothing (the field is optional, so no warning). A nil sessions
+// lister reads only sessionID. A failure to list the root session's messages,
+// or to list/read a child, appends exactly one warning and keeps what was
+// read. When more than DeletedFilesLimit paths were deleted, the list is cut
+// and the truncation pair set, matching changed_files.
+func AttachDeletedFiles(ctx context.Context, r *RunResult, sessions SubSessionLister, msgs message.Service, sessionID string, since time.Time) {
+	if r == nil {
+		return
+	}
+	if msgs == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	var files []string
+	var problem error
+	queue := []string{sessionID}
+	seen := map[string]bool{sessionID: true}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		rows, err := msgs.List(ctx, id)
+		if err != nil {
+			if id == sessionID {
+				r.Warnings = append(r.Warnings, fmt.Sprintf("deleted_files omitted: %v", err))
+				return
+			}
+			if problem == nil {
+				problem = err
+			}
+			continue
+		}
+		files = append(files, DeletedFilesFromMessages(rows, since.Unix())...)
+		if sessions == nil {
+			continue
+		}
+		subs, err := sessions.ListSubSessions(ctx, id)
+		if err != nil {
+			if problem == nil {
+				problem = err
+			}
+			continue
+		}
+		for _, sub := range subs {
+			if seen[sub.ID] {
+				continue
+			}
+			if len(seen) >= deletedFilesMaxSessions {
+				if problem == nil {
+					problem = fmt.Errorf("more than %d sessions below the run", deletedFilesMaxSessions)
+				}
+				break
+			}
+			seen[sub.ID] = true
+			queue = append(queue, sub.ID)
+		}
+	}
+	if problem != nil {
+		r.Warnings = append(r.Warnings, fmt.Sprintf("deleted_files may be incomplete: %v", problem))
+	}
+	if len(files) > DeletedFilesLimit {
+		r.DeletedFilesTruncated = true
+		r.DeletedFilesTotal = len(files)
+		files = files[:DeletedFilesLimit]
+	}
+	r.DeletedFiles = files
 }

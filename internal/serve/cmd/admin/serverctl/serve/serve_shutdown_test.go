@@ -138,7 +138,7 @@ func TestRunServeReturnsInjectedShutdownFailure(t *testing.T) {
 	_ = cmd.Flags().Set("global-dir", globalDir)
 	signals <- os.Interrupt
 	err = runServe(cmd, nil)
-	if code, ok := cliout.ErrorExitCode(err, "tokens"); !ok || code != 1 || err.Error() != "injected shutdown failure" {
-		t.Fatalf("error=%v, exit=(%d,%t), want injected shutdown failure with code 1", err, code, ok)
+	if code, ok := cliout.ErrorExitCode(err, "tokens"); !ok || code != 1 || err.Error() != "serve app shutdown: injected shutdown failure" {
+		t.Fatalf("error=%v, exit=(%d,%t), want the labelled injected shutdown failure with code 1", err, code, ok)
 	}
 }

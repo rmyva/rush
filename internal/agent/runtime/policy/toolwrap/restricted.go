@@ -23,6 +23,7 @@ var restrictedToolActions = map[string]string{
 	"batch_run":                  "delegate",
 	"batch_status":               "read",
 	"batch_stop":                 "delete",
+	"delete_files":               "delete",
 	"download":                   "download",
 	"edit":                       "write",
 	"fetch":                      "fetch",

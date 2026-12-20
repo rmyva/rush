@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -231,4 +234,204 @@ func TestReadGitSnapshot_Renames(t *testing.T) {
 	require.True(t, snap.OK)
 	require.Equal(t, "old.txt", snap.Renames["new.txt"])
 	require.Contains(t, snap.Status["new.txt"], "R")
+}
+
+// ---------------------------------------------------------------------------
+// deleted_files envelope computation (Task #515 lane RUSH-DELETE chunk 2).
+// ---------------------------------------------------------------------------
+
+// fakeMessages is a minimal message.Service: only List is exercised by
+// AttachDeletedFiles, so the embedded interface stands in for the rest.
+type fakeMessages struct {
+	message.Service
+	rows []message.Message
+	err  error
+}
+
+func (f *fakeMessages) List(ctx context.Context, sessionID string) ([]message.Message, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.rows, nil
+}
+
+// deletedFilesMsg builds one message carrying a single delete_files tool
+// result with the given metadata payload.
+func deletedFilesMsg(metadata string, isError bool, resultAt int64) message.Message {
+	return message.Message{
+		Parts: []message.ContentPart{message.ToolResult{
+			Name: "delete_files", Metadata: metadata, IsError: isError, ResultAt: resultAt,
+		}},
+	}
+}
+
+func TestDeletedFilesFromMessages_OrderPreserved(t *testing.T) {
+	msgs := []message.Message{
+		deletedFilesMsg(`{"deleted_files":["a/b.txt"]}`, false, 0),
+		{Parts: []message.ContentPart{message.ToolResult{Name: "bash", Metadata: `{"deleted_files":["skipped.txt"]}`}}},
+		deletedFilesMsg(`{"deleted_files":["c.txt","d/e.txt"]}`, false, 0),
+	}
+	require.Equal(t, []string{"a/b.txt", "c.txt", "d/e.txt"},
+		DeletedFilesFromMessages(msgs, 100))
+}
+
+func TestDeletedFilesFromMessages_SkipsErrorsAndOtherTools(t *testing.T) {
+	msgs := []message.Message{
+		deletedFilesMsg(`{"deleted_files":["gone.txt"]}`, true, 0),
+	}
+	require.Nil(t, DeletedFilesFromMessages(msgs, 0))
+}
+
+func TestDeletedFilesFromMessages_ResultAtWindow(t *testing.T) {
+	meta := `{"deleted_files":["f.txt"]}`
+	require.Nil(t, DeletedFilesFromMessages(
+		[]message.Message{deletedFilesMsg(meta, false, 50)}, 100),
+		"ResultAt before the run start must be skipped")
+	require.Equal(t, []string{"f.txt"}, DeletedFilesFromMessages(
+		[]message.Message{deletedFilesMsg(meta, false, 100)}, 100),
+		"ResultAt == since is kept")
+	require.Equal(t, []string{"f.txt"}, DeletedFilesFromMessages(
+		[]message.Message{deletedFilesMsg(meta, false, 0)}, 100),
+		"unstamped legacy rows are kept")
+}
+
+func TestDeletedFilesFromMessages_BadMetadataSkipped(t *testing.T) {
+	msgs := []message.Message{
+		deletedFilesMsg(`{not json`, false, 0),
+		deletedFilesMsg(`{"deleted_files":["ok.txt"]}`, false, 0),
+	}
+	require.Equal(t, []string{"ok.txt"}, DeletedFilesFromMessages(msgs, 0))
+}
+
+func TestDeletedFiles_LimitTruncation(t *testing.T) {
+	var paths []string
+	for i := 0; i < DeletedFilesLimit+7; i++ {
+		paths = append(paths, fmt.Sprintf("f-%04d.txt", i))
+	}
+	raw, err := json.Marshal(map[string][]string{"deleted_files": paths})
+	require.NoError(t, err)
+	r := &RunResult{}
+	r.DeletedFiles = DeletedFilesFromMessages(
+		[]message.Message{deletedFilesMsg(string(raw), false, 0)}, 0)
+	require.Len(t, r.DeletedFiles, DeletedFilesLimit+7)
+	// Cap with the same truncation pair as changed_files.
+	if len(r.DeletedFiles) > DeletedFilesLimit {
+		r.DeletedFilesTruncated = true
+		r.DeletedFilesTotal = len(r.DeletedFiles)
+		r.DeletedFiles = r.DeletedFiles[:DeletedFilesLimit]
+	}
+	require.Len(t, r.DeletedFiles, DeletedFilesLimit)
+	require.True(t, r.DeletedFilesTruncated)
+	require.Equal(t, DeletedFilesLimit+7, r.DeletedFilesTotal)
+
+	out, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.Contains(t, string(out), `"deleted_files_truncated":true`)
+	require.Contains(t, string(out), `"deleted_files_total":507`)
+}
+
+func TestDeletedFiles_AttachNilRunResultNoop(t *testing.T) {
+	AttachDeletedFiles(context.Background(), nil, nil, &fakeMessages{}, "s", time.Unix(1, 0))
+}
+
+func TestDeletedFiles_AttachNilServiceOrEmptySession(t *testing.T) {
+	r := &RunResult{}
+	AttachDeletedFiles(context.Background(), r, nil, nil, "s", time.Unix(1, 0))
+	AttachDeletedFiles(context.Background(), r, nil, &fakeMessages{}, "", time.Unix(1, 0))
+	require.Nil(t, r.DeletedFiles)
+	require.Empty(t, r.Warnings)
+}
+
+func TestDeletedFiles_AttachListErrorOneWarning(t *testing.T) {
+	r := &RunResult{}
+	AttachDeletedFiles(context.Background(), r,
+		nil, &fakeMessages{err: context.DeadlineExceeded}, "s", time.Unix(1, 0))
+	require.Nil(t, r.DeletedFiles)
+	require.Len(t, r.Warnings, 1)
+	require.Contains(t, r.Warnings[0], "deleted_files omitted")
+}
+
+func TestDeletedFiles_AttachNothingMatchedStaysNil(t *testing.T) {
+	r := &RunResult{}
+	AttachDeletedFiles(context.Background(), r, nil, &fakeMessages{}, "s", time.Unix(1, 0))
+	require.Nil(t, r.DeletedFiles)
+	require.Empty(t, r.Warnings)
+
+	// Wire omission: no deleted_files key at all.
+	out, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), `"deleted_files"`)
+}
+
+func TestDeletedFiles_AttachAssignsInOrder(t *testing.T) {
+	msgs := []message.Message{
+		deletedFilesMsg(`{"deleted_files":["gone.txt","keep.txt"]}`, false, 200),
+	}
+	r := &RunResult{}
+	AttachDeletedFiles(context.Background(), r, nil, &fakeMessages{rows: msgs}, "s", time.Unix(100, 0))
+	require.Equal(t, []string{"gone.txt", "keep.txt"}, r.DeletedFiles)
+
+	out, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.Contains(t, string(out), `"deleted_files":["gone.txt","keep.txt"]`)
+}
+
+// fakeSubSessions is a SubSessionLister over a parent -> children map.
+type fakeSubSessions struct {
+	children map[string][]string
+	err      error
+}
+
+func (f *fakeSubSessions) ListSubSessions(ctx context.Context, parent string) ([]session.Session, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	var out []session.Session
+	for _, id := range f.children[parent] {
+		out = append(out, session.Session{ID: id})
+	}
+	return out, nil
+}
+
+// perSessionMessages serves different rows per session id.
+type perSessionMessages struct {
+	message.Service
+	rows map[string][]message.Message
+}
+
+func (f *perSessionMessages) List(ctx context.Context, sessionID string) ([]message.Message, error) {
+	return f.rows[sessionID], nil
+}
+
+// TestDeletedFiles_AttachWalksWorkerSessions pins that deletions made by a
+// delegated worker (a CHILD or grandchild session; the orchestrator itself has
+// no delete_files) reach the envelope, parent first then children in listing
+// order. Revert-check: reading only the root session leaves deleted_files empty
+// for the usual smart-parent lane.
+func TestDeletedFiles_AttachWalksWorkerSessions(t *testing.T) {
+	subs := &fakeSubSessions{children: map[string][]string{
+		"root": {"w1", "w2"}, "w1": {"w1a"},
+	}}
+	msgs := &perSessionMessages{rows: map[string][]message.Message{
+		"root": {deletedFilesMsg(`{"deleted_files":["root.txt"]}`, false, 100)},
+		"w1":   {deletedFilesMsg(`{"deleted_files":["w1.txt"]}`, false, 100)},
+		"w2":   {deletedFilesMsg(`{"deleted_files":["w2.txt"]}`, false, 100)},
+		"w1a":  {deletedFilesMsg(`{"deleted_files":["w1a.txt"]}`, false, 100)},
+	}}
+	r := &RunResult{}
+	AttachDeletedFiles(context.Background(), r, subs, msgs, "root", time.Unix(100, 0))
+	require.Equal(t, []string{"root.txt", "w1.txt", "w2.txt", "w1a.txt"}, r.DeletedFiles)
+	require.Empty(t, r.Warnings)
+
+	// A sub-session listing failure keeps what was read and warns once.
+	r = &RunResult{}
+	AttachDeletedFiles(context.Background(), r, &fakeSubSessions{err: context.DeadlineExceeded}, msgs, "root", time.Unix(100, 0))
+	require.Equal(t, []string{"root.txt"}, r.DeletedFiles)
+	require.Len(t, r.Warnings, 1)
+	require.Contains(t, r.Warnings[0], "incomplete")
+
+	// A cycle in the listing terminates.
+	r = &RunResult{}
+	AttachDeletedFiles(context.Background(), r, &fakeSubSessions{children: map[string][]string{"root": {"w1"}, "w1": {"root"}}}, msgs, "root", time.Unix(100, 0))
+	require.Equal(t, []string{"root.txt", "w1.txt"}, r.DeletedFiles)
 }

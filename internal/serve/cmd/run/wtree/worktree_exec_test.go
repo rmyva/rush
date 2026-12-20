@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -217,7 +218,7 @@ func TestWorktreeExecRunsInWorktreeAndPassesThrough(t *testing.T) {
 	require.Equal(t, "task-a", strings.TrimSpace(stdout))
 
 	// Byte-for-byte passthrough of a failing git invocation.
-	ref := exec.CommandContext(t.Context(), "git", "rev-parse", "--verify", "refs/heads/does-not-exist")
+	ref := platform.Command(t.Context(), "git", "rev-parse", "--verify", "refs/heads/does-not-exist")
 	ref.Dir = wt
 	var refOut, refErr bytes.Buffer
 	ref.Stdout, ref.Stderr = &refOut, &refErr

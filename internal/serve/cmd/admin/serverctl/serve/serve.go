@@ -461,14 +461,16 @@ func runServeWithPinSpecs(cmd *cobra.Command, _ []string, pinSpecs []string) err
 		apiStopErr = errors.Join(apiStopErr, serveAPIStop(api))
 	}
 	shutdownErr := serveAppShutdown(appInstance)
+	// Each failure names its stage, so a shutdown that exceeds a deadline on a slow
+	// host says WHICH stage did (listener, API stop or app cleanup).
 	if serverErr != nil {
-		return cliout.NewTokenCLIError(1, serverErr)
+		return cliout.NewTokenCLIError(1, fmt.Errorf("serve listener: %w", serverErr))
 	}
 	if apiStopErr != nil {
-		return cliout.NewTokenCLIError(1, apiStopErr)
+		return cliout.NewTokenCLIError(1, fmt.Errorf("serve api stop: %w", apiStopErr))
 	}
 	if shutdownErr != nil {
-		return cliout.NewTokenCLIError(1, shutdownErr)
+		return cliout.NewTokenCLIError(1, fmt.Errorf("serve app shutdown: %w", shutdownErr))
 	}
 	return nil
 }

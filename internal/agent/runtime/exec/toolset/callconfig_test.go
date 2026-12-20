@@ -62,7 +62,7 @@ func callCtx(opts *agentcall.CallOptions) context.Context {
 func readOnlyCheck(t *testing.T) {
 	t.Helper()
 	if !slices.Equal(workerToolNames, modelkit.WorkerToolNames()) ||
-		!slices.Equal(orchestratorStrippedToolNames, []string{"edit", "multiedit", "write"}) ||
+		!slices.Equal(orchestratorStrippedToolNames, []string{"edit", "multiedit", "write", tools.DeleteFilesToolName}) ||
 		!slices.Equal(reviewerReadOnlyToolNames, []string{
 			tools.ViewToolName, tools.GrepToolName, tools.GlobToolName, tools.LSToolName,
 			tools.GitReadToolName, tools.ReadDelegationTranscriptToolName,
@@ -304,6 +304,54 @@ func TestApplyNoRealWorkspaceToolFloor(t *testing.T) {
 	}
 	if unchanged := ApplyNoRealWorkspaceToolFloor(h, nil, agent, tools.OSDisk()); !slices.Equal(unchanged.AllowedTools, agent.AllowedTools) {
 		t.Fatalf("nil-config AllowedTools = %v, want unchanged", unchanged.AllowedTools)
+	}
+	readOnlyCheck(t)
+}
+
+// Revert-check: delete_files is classified as file mutation everywhere
+// write/edit are, but is NOT in the reviewer read-only allowlist.
+func TestDeleteFilesToolClassification(t *testing.T) {
+	h := newFakeHost()
+
+	// (a) Reviewer narrowing removes delete_files (allowlist; it must never
+	// be added to reviewerReadOnlyToolNames).
+	agent := config.Agent{AllowedTools: []string{"bash", tools.DeleteFilesToolName, tools.ViewToolName}}
+	got := ApplyCallReviewerReadOnly(h, callCtx(&agentcall.CallOptions{ModelRole: config.SelectedModelTypeReviewer}), agent, false)
+	if !slices.Equal(got.AllowedTools, []string{tools.ViewToolName}) {
+		t.Fatalf("reviewer AllowedTools = %v, want delete_files stripped", got.AllowedTools)
+	}
+	if slices.Contains(reviewerReadOnlyToolNames, tools.DeleteFilesToolName) {
+		t.Fatal("delete_files must not be in reviewerReadOnlyToolNames")
+	}
+
+	// (b) Orchestrator strip: worker-active top-level coder loses it.
+	h.workerSubAgentActive = true
+	ctx := callCtx(&agentcall.CallOptions{ModelRole: config.SelectedModelTypeWorker})
+	top := BuildToolsAgentConfigForCall(h, ctx, nil, config.Agent{AllowedTools: []string{"read", tools.DeleteFilesToolName}}, false)
+	if !slices.Equal(top.AllowedTools, []string{"read"}) {
+		t.Fatalf("top-level AllowedTools = %v, want delete_files stripped", top.AllowedTools)
+	}
+
+	// (c) Worker layering adds it to a sub-agent worker.
+	sub := BuildToolsAgentConfigForCall(h, ctx, nil, config.Agent{AllowedTools: []string{"read"}}, true)
+	if !slices.Contains(sub.AllowedTools, tools.DeleteFilesToolName) {
+		t.Fatalf("sub-agent worker AllowedTools missing delete_files: %v", sub.AllowedTools)
+	}
+
+	// (d) No-real-workspace floor strips it.
+	h.workerSubAgentActive = false
+	floorCfg := &config.Config{Options: &config.Options{NoRealWorkspace: true}}
+	floored := ApplyNoRealWorkspaceToolFloor(h, floorCfg, config.Agent{AllowedTools: []string{"todos", tools.DeleteFilesToolName}}, tools.OSDisk())
+	if !slices.Equal(floored.AllowedTools, []string{"todos"}) {
+		t.Fatalf("floor AllowedTools = %v, want delete_files stripped", floored.AllowedTools)
+	}
+
+	// Tables: it sits in the folder-scope legacy and no-real-workspace sets.
+	if _, ok := folderScopeLegacyFileTools[tools.DeleteFilesToolName]; !ok {
+		t.Fatal("delete_files missing from folderScopeLegacyFileTools")
+	}
+	if _, ok := noRealWorkspaceForbiddenTools[tools.DeleteFilesToolName]; !ok {
+		t.Fatal("delete_files missing from noRealWorkspaceForbiddenTools")
 	}
 	readOnlyCheck(t)
 }

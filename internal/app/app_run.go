@@ -765,6 +765,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	loop.FlushTerseOutput()
 	if trackChanges {
 		changes.AttachTo(ctx, result)
+		review.AttachDeletedFiles(ctx, result, env.Sessions(), env.Messages(), sess.ID, runStart)
 	}
 	return result, resultErr
 }

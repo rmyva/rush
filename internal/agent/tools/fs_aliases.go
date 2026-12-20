@@ -98,6 +98,7 @@ const (
 	EditToolName                 = fs.EditToolName
 	MultiEditToolName            = fs.MultiEditToolName
 	WriteToolName                = fs.WriteToolName
+	DeleteFilesToolName          = fs.DeleteFilesToolName
 	ViewToolName                 = fs.ViewToolName
 	ViewResourceSkill            = fs.ViewResourceSkill
 	ViewResourceUnset            = fs.ViewResourceUnset
@@ -139,6 +140,10 @@ func NewMultiEditTool(permissions permission.Service, files history.Service, fil
 
 func NewWriteTool(permissions permission.Service, files history.Service, filetracker filetracker.Service, workingDir string) fantasy.AgentTool {
 	return fs.NewWriteTool(permissions, files, filetracker, workingDir)
+}
+
+func NewDeleteFilesTool(permissions permission.Service, workingDir, dataDir string) fantasy.AgentTool {
+	return fs.NewDeleteFilesTool(permissions, workingDir, dataDir)
 }
 
 func NewViewTool(permissions permission.Service, filetracker filetracker.Service, skillTracker *skills.Tracker, workingDir string, skillsPaths ...string) fantasy.AgentTool {

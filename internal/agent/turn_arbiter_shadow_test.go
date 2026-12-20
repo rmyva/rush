@@ -312,6 +312,13 @@ func TestShadow_ForeignLiveDriver(t *testing.T) {
 	f := newShadowFixture(t, "shadow-foreign")
 	f.seedDebt(ctx, "shadow-foreign-1", true)
 	other := sessionhosts.NewHostStore(f.env.conn, f.env.workingDir, os.Getpid()+7777, "shadow-other-host")
+	// The foreign store holds its host lock file open: close it before TempDir
+	// cleanup (Windows cannot delete an open file).
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = other.Close(closeCtx)
+	})
 	require.NoError(t, other.ClaimSessionDriver(ctx, f.sessID))
 	rep := checkShadow(ctx, t, f, f.sessID, siteFact, "foreign live driver", false)
 	require.Contains(t, rep.code, "another process drives")

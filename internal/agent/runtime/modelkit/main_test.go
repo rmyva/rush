@@ -32,6 +32,12 @@ func TestWorkerToolNamesFreshCopy(t *testing.T) {
 	}
 }
 
+func TestWorkerToolNamesIncludeDeleteFiles(t *testing.T) {
+	if !slices.Contains(WorkerToolNames(), "delete_files") {
+		t.Fatalf("worker toolset missing delete_files: %v", WorkerToolNames())
+	}
+}
+
 func TestMain(m *testing.M) {
 	slog.SetLogLoggerLevel(slog.LevelError)
 	testguard.Main(m)
