@@ -56,6 +56,14 @@ type Runner struct {
 	// ordered with publication without channel sampling or global state.
 	dispatchProbe func(Launch)
 
+	// PORT-C2 Runner handoff (dormant, loop-only): at most one frozen root;
+	// detached lists roots handed off and removed from the Runner. The
+	// rootSequences map keeps every root's last committed sequence.
+	handoff        *runnerHandoff
+	detached       map[ID]bool
+	rootSequences  map[ID]uint64
+	closingPending bool // closing intent deferred behind an in-flight commit
+
 	// Epoch is retained for host-local callback fencing across adoption.
 	adoptEpoch     uint64
 	nextDispatchID uint64
@@ -156,7 +164,7 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		engine: engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
-		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool),
+		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
 		adoptAnnounced: make(map[ID]bool),
 		views:          make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
 		feed: runnerFeed{known: make(map[ID]bool)},
@@ -253,7 +261,9 @@ func (r *Runner) loop() {
 		case <-cleanup:
 		case <-hostDone:
 			hostDone = nil
-			if !r.closing {
+			if hf := r.handoff; hf != nil && hf.commit == nil {
+				r.closingPending = true // resolve the in-flight commit first
+			} else if !r.closing {
 				r.closing = true
 				r.apply(Event{Type: EventHostClosing})
 			}
@@ -270,6 +280,8 @@ func (r *Runner) loop() {
 			}
 			r.publicationQueue = r.publicationQueue[1:]
 			r.publish(result.item)
+			r.handoffAdvanceRevision(result.item)
+			r.stepHandoff()
 		case q := <-r.containmentRequests:
 			r.acceptRequest(q)
 		case q := <-requests:
@@ -287,6 +299,7 @@ func (r *Runner) loop() {
 				if r.requestHooks != nil && r.requestHooks.afterMessage != nil {
 					r.requestHooks.afterMessage(m)
 				}
+				r.stepHandoff()
 
 				if r.isClosed() {
 					break
@@ -612,6 +625,11 @@ type runnerRequest struct {
 	event         Event
 	node          ID
 	adopt         *AdoptedRoot
+	// PORT-C2 handoff (dormant): the reply travels on handoffDone, never on
+	// reply, so the acceptRequest publication fence cannot answer early.
+	handoffRoot   ID
+	handoffCommit func(revision uint64) error
+	handoffDone   chan error
 	probe         func()
 	reply         chan runnerAnswer
 }
@@ -624,6 +642,7 @@ const (
 	runnerRequestOutput
 	runnerRequestInject
 	runnerRequestAdopt
+	runnerRequestHandoff
 	runnerRequestProbe // test-only: run probe on the owner loop
 	runnerRequestClose
 )

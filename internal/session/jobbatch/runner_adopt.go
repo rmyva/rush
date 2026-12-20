@@ -92,7 +92,12 @@ type AdoptedRoot struct {
 	TokenFloor      uint64
 	ProjectionFloor uint64
 	ParkSeqFloor    uint64
-	Nodes           []AdoptedNode
+	// RootSequence is the root's last committed store revision (the
+	// root_sequence column of its root row); the Runner seeds its per-root
+	// revision map from it so a handoff commits at the observed revision.
+	// The PORT-C3 import increment fills it from the image.
+	RootSequence uint64
+	Nodes        []AdoptedNode
 }
 
 // importAdopted is the single dormant entry point: it validates the whole
@@ -115,8 +120,15 @@ func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) error {
 		return err
 	}
 	undo := r.engine.checkpoint()
+	priorSeq, hadSeq := r.rootSequences[image.RootID]
 	if err := r.seedAdopted(image); err != nil {
 		undo.restore(r.engine) // Atomicity: no partially imported state survives.
+		// The revision write precedes the seed fault probe; roll it back too.
+		if hadSeq {
+			r.rootSequences[image.RootID] = priorSeq
+		} else {
+			delete(r.rootSequences, image.RootID)
+		}
 		return err
 	}
 	r.publishAdopted(image)
@@ -483,6 +495,11 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 	if seq > r.engine.sequence {
 		r.engine.sequence = seq
 	}
+	// The adopted root carries its last committed store revision: the Runner's
+	// per-root revision map starts AT it (PORT-C2 handoff observed revision).
+	if image.RootSequence > r.rootSequences[image.RootID] {
+		r.rootSequences[image.RootID] = image.RootSequence
+	}
 	token := image.TokenFloor
 	for i := range image.Nodes {
 		if n := &image.Nodes[i]; n.Token > token {
@@ -551,4 +568,216 @@ func (r *Runner) publishAdopted(image *AdoptedRoot) {
 		}
 	}
 	r.mu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// PORT-C2 Runner handoff (dormant lane: no production caller, no command, no
+// flag, no config key). One root is frozen, its outgoing work joined, the
+// caller's commit runs OFF the owner loop at the root's last committed
+// sequence, and only a nil commit detaches that root. Every state read and
+// mutation below runs on the owner loop.
+// ---------------------------------------------------------------------------
+
+// runnerHandoff is the loop-only state of one in-progress handoff. commit
+// becomes nil while the commit callback runs off the loop.
+type runnerHandoff struct {
+	root     ID
+	commit   func(revision uint64) error
+	revision uint64
+	done     chan error
+}
+
+// Handoff freezes one root, joins its attempts and handles, runs commit with
+// the root's last committed sequence off the owner loop, and detaches only
+// that root after a nil commit. A failed commit thaws the root, returns the
+// error and detaches nothing; a refusal (ErrHandoffBusy) thaws the root
+// before returning. Other roots keep running.
+func (r *Runner) Handoff(ctx context.Context, root ID, commit func(revision uint64) error) error {
+	if commit == nil { // typed refusal: a handoff always commits (dormant lane).
+		return fmt.Errorf("%w: nil commit", ErrHandoffBusy)
+	}
+	if err := r.FaultErr(); err != nil {
+		return err
+	}
+	q := &runnerRequest{op: runnerRequestHandoff, handoffRoot: root, handoffCommit: commit, handoffDone: make(chan error, 1)}
+	select {
+	case r.requests <- q:
+	case <-ctx.Done():
+		return r.resultAfterFault(ctx.Err())
+	case <-r.faulted:
+		return r.FaultErr()
+	case <-r.exited:
+		return ErrClosed
+	}
+	select {
+	case err := <-q.handoffDone:
+		return r.resultAfterFault(err)
+	case <-r.faulted:
+		select {
+		case err := <-q.handoffDone:
+			return r.resultAfterFault(err)
+		default:
+			return r.FaultErr()
+		}
+	case <-ctx.Done():
+		// PORT-C2: retract the abandoned handoff so the owner loop thaws the
+		// root and never runs its queued commit (an already dispatched commit
+		// still resolves through finishHandoff).
+		r.enqueue(runnerMessage{kind: runnerHandoffAbandon, handoffRoot: root})
+		return r.resultAfterFault(ctx.Err())
+	case <-r.exited:
+		return ErrClosed
+	}
+}
+
+// beginHandoff installs the freeze on the owner loop and starts stepping.
+func (r *Runner) beginHandoff(q *runnerRequest) {
+	if r.handoff != nil {
+		q.handoffDone <- fmt.Errorf("%w: handoff of %s already in progress", ErrHandoffBusy, r.handoff.root)
+		return
+	}
+	if r.closing || r.finalApplied {
+		q.handoffDone <- ErrClosing
+		return
+	}
+	if r.detached[q.handoffRoot] {
+		q.handoffDone <- fmt.Errorf("%w: %s was handed off", ErrReleased, q.handoffRoot)
+		return
+	}
+	if _, ok := r.batches[q.handoffRoot]; !ok {
+		q.handoffDone <- fmt.Errorf("%w: %s", ErrUnknownNode, q.handoffRoot)
+		return
+	}
+	r.handoff = &runnerHandoff{
+		root: q.handoffRoot, commit: q.handoffCommit, done: q.handoffDone,
+		revision: r.rootSequences[q.handoffRoot],
+	}
+	r.stepHandoff()
+}
+
+// stepHandoff advances the handoff by one owner-loop step. The loop calls it
+// after every published commit and inbox message, so waiting for queued
+// publications or in-flight callbacks costs no sleep and never blocks the
+// loop; frozen roots admit no new work, so the wait converges.
+func (r *Runner) stepHandoff() {
+	hf := r.handoff
+	if hf == nil || hf.commit == nil {
+		return
+	}
+	if r.closing || r.finalApplied || r.FaultErr() != nil {
+		r.handoff = nil
+		r.resolveHandoffClosing()
+		hf.done <- ErrClosing
+		return
+	}
+	// Freeze ordered behind the queued publications OF THAT ROOT.
+	if r.handoffOwnPublicationLive(hf.root) {
+		return
+	}
+	if err := r.handoffRefusal(hf.root); err != nil {
+		r.handoff = nil // Thaw: the refusal detached nothing.
+		r.resolveHandoffClosing()
+		hf.done <- err
+		return
+	}
+	if !r.handoffJoined(hf.root) {
+		return
+	}
+	// Re-check admission one last time, immediately before the commit is
+	// dispatched: a leaf that could still be admitted once capacity frees
+	// must refuse and thaw, never be admitted during the handoff window.
+	if r.engine.HasAdmittableWork(hf.root) {
+		r.handoff = nil // Thaw: the refusal detached nothing.
+		r.resolveHandoffClosing()
+		hf.done <- fmt.Errorf("%w: %s still has admittable work", ErrHandoffBusy, hf.root)
+		return
+	}
+	commit := hf.commit
+	hf.commit = nil
+	revision := hf.revision
+	if r.commitHook == nil {
+		revision = r.engine.sequence
+	}
+	go func() {
+		err := func() (err error) {
+			defer func() {
+				if recover() != nil {
+					err = fmt.Errorf("%w: commit panicked", ErrHandoffBusy)
+				}
+			}()
+			return commit(revision)
+		}()
+		r.enqueue(runnerMessage{kind: runnerHandoffDone, handoffErr: err})
+	}()
+}
+
+// finishHandoff answers the waiting caller: a failed commit thaws and
+// detaches nothing; only a nil commit detaches. A closing intent received
+// while the commit was in flight is applied only AFTER the outcome is
+// resolved, so HostClosing can never interrupt a frozen subtree under a
+// committed handoff row.
+func (r *Runner) finishHandoff(err error) {
+	hf := r.handoff
+	if hf == nil || hf.commit != nil {
+		return
+	}
+	r.handoff = nil
+	if err != nil {
+		hf.done <- err
+	} else {
+		r.detachHandedOffRoot(hf.root)
+		hf.done <- nil
+	}
+	r.resolveHandoffClosing()
+}
+
+// resolveHandoffClosing applies a closing intent deferred behind an in-flight
+// handoff once the handoff is fully resolved. Every exit path that clears
+// r.handoff calls it, so a Close issued during the commit window can never
+// hang.
+func (r *Runner) resolveHandoffClosing() {
+	if !r.closingPending {
+		return
+	}
+	r.closingPending = false
+	if r.closing || r.FaultErr() != nil {
+		return
+	}
+	r.closing = true
+	r.apply(Event{Type: EventHostClosing})
+}
+
+// handoffAdvanceRevision tracks every root's last committed sequence as its
+// publications drain, so commit runs at the observed revision (PORT-C2). ONE
+// transition can touch MANY roots (a settle of one root admits another
+// root's leaf in the same transition), so the sequence is credited to the
+// WHOLE touched set: Event.Root ∪ Changed ∪ Park ∪ SettledRoots.
+func (r *Runner) handoffAdvanceRevision(item *runnerPublication) {
+	if r.commitHook == nil || item == nil || item.transition.Sequence == 0 {
+		return
+	}
+	t := item.transition
+	seen := make(map[ID]bool, 4)
+	credit := func(root ID) {
+		if root == "" || seen[root] {
+			return
+		}
+		seen[root] = true
+		if cur := r.rootSequences[root]; t.Sequence > cur {
+			r.rootSequences[root] = t.Sequence
+		}
+		if hf := r.handoff; hf != nil && hf.root == root && t.Sequence > hf.revision {
+			hf.revision = t.Sequence
+		}
+	}
+	credit(t.Event.Root)
+	for _, v := range t.Changed {
+		credit(v.Root)
+	}
+	for _, p := range t.Park {
+		credit(p.Root)
+	}
+	for _, s := range t.SettledRoots {
+		credit(s.Root)
+	}
 }

@@ -725,3 +725,98 @@ func (e *Engine) parkMirrorRelease(n *treeNode, t *coreTransition) {
 		Kind: string(EventStartRejected), Phase: out.Phase,
 	})
 }
+
+// Detach drops one handed-off root from the engine WITHOUT a host-closing
+// cancel (PORT-C2, dormant: called only by the Runner handoff detach). The
+// subtree leaves every index, live park states and admitted task units are
+// returned, and any later host closing skips the root because it is no longer
+// in e.roots. Stored floors are untouched.
+func (e *Engine) Detach(root ID) {
+	n := e.nodes[root]
+	if n == nil || n.parent != nil || n.view.Root != root {
+		return
+	}
+	for _, t := range e.nodes {
+		if t.view.Root == root && t.task != nil && t.view.State.Active() && (t.park == nil || t.park.Charged) {
+			e.releaseUnit(t)
+		}
+	}
+	e.remove(n)
+	kept := e.roots[:0]
+	for _, r := range e.roots {
+		if r != n {
+			kept = append(kept, r)
+		}
+	}
+	e.roots = kept
+	live := e.live[:0]
+	for i, l := range e.live {
+		if l != n {
+			live = append(live, l)
+		} else if i < e.cursor {
+			e.cursor--
+		}
+	}
+	e.live = live
+	logicLive := e.logicLive[:0]
+	for _, l := range e.logicLive {
+		if l != n {
+			logicLive = append(logicLive, l)
+		}
+	}
+	e.logicLive = logicLive
+	delete(e.known, root)
+}
+
+// HasAdmittableWork reports whether any node of the root could still be
+// admitted once capacity frees (PORT-C2 handoff, dormant). It mirrors
+// candidate() over parkResumeCandidate()/eligible() WITHOUT the capacity
+// gates and WITHOUT the temporal sibling gates (ancestor MaxParallel and
+// sequential order clear as the tree settles, like capacity): the question
+// is "could admission EVER start this leaf", not "can it start now". Only
+// non-temporal impossibility refuses: a released, terminal or cause-held
+// ancestor gets the leaf SKIPPED, never started. A consumed answer latched
+// for resume (parkResume) is admittable exactly like a fresh PENDING leaf;
+// a leaf holding an unconsumed park receipt (open question, or answer
+// accepted but not yet consumed) is dormant and admission never restarts it.
+func (e *Engine) HasAdmittableWork(root ID) bool {
+	for _, n := range e.nodes {
+		if n.view.Root != root || n.released || n.view.State.Terminal() || n.view.Cause != CauseNone {
+			continue
+		}
+		if n.task == nil {
+			continue // Only leaves are ever admitted.
+		}
+		if n.parkResume {
+			// Mirror parkResumeCandidate minus the capacity gates.
+			if n.park != nil && n.park.Quiesced && !n.park.Charged &&
+				(n.park.Phase == park.PhaseAnswered || n.park.Phase == park.PhaseResumed) {
+				return true
+			}
+			continue
+		}
+		if n.park != nil {
+			continue // Unconsumed receipt: admission never restarts the leaf.
+		}
+		// Mirror eligible minus the capacity and temporal gates: a PENDING
+		// leaf whose logic is decided and whose ancestors can never force a
+		// skip.
+		if n.view.State == StatePending && (n.logic == nil || n.decided) && e.parkAncestorsAdmittable(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// parkAncestorsAdmittable reports whether every ancestor still allows the
+// leaf to EVER be admitted: no released, terminal or cause-held ancestor.
+// The temporal sibling gates (MaxParallel, sequential order) are deliberately
+// omitted — they clear as the tree settles, exactly like global capacity.
+func (e *Engine) parkAncestorsAdmittable(n *treeNode) bool {
+	for p := n.parent; p != nil; p = p.parent {
+		if p.released || p.view.State.Terminal() || p.view.Cause != CauseNone {
+			return false
+		}
+	}
+	return true
+}

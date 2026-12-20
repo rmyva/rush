@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,6 +88,8 @@ const (
 	runnerStopReturned
 	runnerClosingIntent
 	runnerFaultSignal
+	runnerHandoffDone
+	runnerHandoffAbandon // PORT-C2: the waiting caller gave up; thaw if the commit is not yet dispatched
 )
 
 type runnerIdentity struct {
@@ -95,17 +99,19 @@ type runnerIdentity struct {
 }
 
 type runnerMessage struct {
-	kind       runnerMessageKind
-	token      uint64
-	node       ID // deadline messages may be node-keyed (park refusal re-arm)
-	identity   runnerIdentity
-	execution  Execution
-	reason     RejectReason
-	code       string
-	result     Result
-	control    *runnerStopCall
-	epoch      uint64
-	dispatchID uint64
+	kind        runnerMessageKind
+	token       uint64
+	node        ID // deadline messages may be node-keyed (park refusal re-arm)
+	identity    runnerIdentity
+	execution   Execution
+	reason      RejectReason
+	code        string
+	result      Result
+	control     *runnerStopCall
+	epoch       uint64
+	dispatchID  uint64
+	handoffErr  error // PORT-C2: the commit callback's outcome (dormant).
+	handoffRoot ID    // PORT-C2: the abandoned handoff's root (dormant).
 }
 
 func (r *Runner) dispatchStart(l Launch) {
@@ -132,6 +138,25 @@ func (r *Runner) dispatchStart(l Launch) {
 		a.physicalReturn = true
 		r.apply(Event{Type: EventStartRejected, Node: l.ID, Token: l.Token, Reason: RejectCancelled, Code: CodeStartFailed})
 		return
+	}
+	// PORT-C2 freeze (dormant): a start of the frozen root queued inside the
+	// handoff window must not become a rejected/failed leaf; refuse and thaw
+	// the handoff instead, then dispatch normally. Because handoffRefusal
+	// refuses while any leaf of the frozen root could still EVER be admitted
+	// (including a consumed answer latched for resume), a frozen start with
+	// no live commit is an invariant failure; both branches thaw, answer the
+	// caller and resolve any closing deferred behind the handoff.
+	if a.root != "" && r.handoffFrozenRoot(a.root) != "" {
+		if hf := r.handoff; hf != nil && hf.commit != nil {
+			r.handoff = nil
+			r.resolveHandoffClosing()
+			hf.done <- fmt.Errorf("%w: start of %s queued during handoff", ErrHandoffBusy, hf.root)
+		} else {
+			r.handoff = nil
+			r.resolveHandoffClosing()
+			hf.done <- fmt.Errorf("%w: invariant: start of %s dispatched after commit", ErrHandoffBusy, hf.root)
+			return
+		}
 	}
 	a.dispatched = true
 	ctx := a.ctx
@@ -244,6 +269,10 @@ func (r *Runner) handleMessage(m runnerMessage) {
 		if fault || r.finalApplied {
 			return
 		}
+		if hf := r.handoff; hf != nil && hf.commit == nil {
+			r.closingPending = true // resolve the in-flight commit first
+			return
+		}
 		if !r.closing {
 			r.closing = true
 			r.apply(Event{Type: EventHostClosing})
@@ -251,6 +280,20 @@ func (r *Runner) handleMessage(m runnerMessage) {
 		return
 	}
 	a := r.attempts[m.token]
+	if m.kind == runnerHandoffAbandon {
+		// PORT-C2: the caller's context ended while waiting. Thaw only while
+		// the commit is still queued on the loop; an already dispatched commit
+		// resolves through finishHandoff.
+		if hf := r.handoff; hf != nil && hf.root == m.handoffRoot && hf.commit != nil {
+			r.handoff = nil
+			r.resolveHandoffClosing()
+		}
+		return
+	}
+	if m.kind == runnerHandoffDone {
+		r.finishHandoff(m.handoffErr)
+		return
+	}
 	if a == nil && !(m.kind == runnerDeadline && m.node != "") {
 		return
 	}
@@ -343,6 +386,11 @@ func (r *Runner) handleMessage(m runnerMessage) {
 		node := m.node
 		if node == "" && a != nil {
 			node = a.launch.ID
+		}
+		// PORT-C2 (dormant): a deadline for a frozen or detached root is a
+		// no-op; an unstoppable timer of a detached root must change nothing.
+		if r.handoffFrozenRoot(node) != "" || r.detached[r.handoffRootOf(node)] {
+			return
 		}
 		if fault {
 			if a != nil {
@@ -660,4 +708,67 @@ func (b *Batch) Settle() {
 	once.Do(func() {
 		close(b.done)
 	})
+}
+
+// handoffFrozenRoot returns the frozen root covering id, or "" when the
+// handoff is idle or id belongs to another root.
+func (r *Runner) handoffFrozenRoot(id ID) ID {
+	hf := r.handoff
+	if hf == nil {
+		return ""
+	}
+	if hf.root == id {
+		return hf.root
+	}
+	if v, ok := r.engine.View(id); ok && v.Root == hf.root {
+		return hf.root
+	}
+	return ""
+}
+
+// handoffRootOf resolves a node id to its root via the published views.
+func (r *Runner) handoffRootOf(id ID) ID {
+	if v, ok := r.views[id]; ok {
+		return v.Root
+	}
+	if v, ok := r.engine.View(id); ok {
+		return v.Root
+	}
+	root, _, _ := strings.Cut(string(id), ".")
+	return ID(root)
+}
+
+// detachHandedOffRoot prunes the root's attempts, gives up its handles, drops
+// its views and Batch, and detaches it from the engine WITHOUT HostClosing
+// and WITHOUT a durable Release. No feed record is appended.
+func (r *Runner) detachHandedOffRoot(root ID) {
+	r.pruneRootAttempts(root)
+	for node := range r.resumeDeadlines {
+		if r.handoffRootOf(node) == root {
+			delete(r.resumeDeadlines, node)
+		}
+	}
+	r.mu.Lock()
+	r.detached[root] = true
+	for id, v := range r.views {
+		if v.Root == root {
+			delete(r.views, id)
+			delete(r.snapshots, id)
+			delete(r.frozenSnapshots, id)
+		}
+	}
+	delete(r.batches, root)
+	handles := append([]*runnerHandle(nil), r.handles...)
+	r.mu.Unlock()
+	for id := range r.feed.known {
+		if r.handoffRootOf(id) == root {
+			delete(r.feed.known, id)
+		}
+	}
+	for _, h := range handles {
+		if h.root == root {
+			h.giveUp()
+		}
+	}
+	r.engine.Detach(root)
 }

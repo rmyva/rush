@@ -547,6 +547,12 @@ var (
 	ErrExecutionDone = errors.New("jobbatch: execution already done")
 	ErrDispose       = errors.New("jobbatch: dispose")
 	ErrCapacity      = errors.New("jobbatch: capacity refused")
+	// ErrHandoffBusy refuses a PORT-C2 handoff (dormant lane): another
+	// handoff is in progress, the root still has live work (an outstanding
+	// pin, a starting or cancelling node, or work admission could still run
+	// once capacity frees), or a frozen root was handed new work. Every
+	// refusal thaws the root.
+	ErrHandoffBusy = errors.New("jobbatch: handoff refused or busy")
 )
 
 // DisposeFailure names one handle whose cleanup did not succeed.

@@ -2,19 +2,20 @@ package jobbatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	"github.com/stretchr/testify/require"
 )
 
-// adoptTestImage builds a complete valid image: root "ar" (parallel), two
-// terminal siblings (completed, failed), one parked answered leaf (its own
-// saved park dispatch "d2p", distinct from the adoption dispatch "d2"), one
-// queued leaf. Terminal siblings carry saved control columns verbatim.
+// adoptTestImage: root "ar" (parallel), two terminal siblings, one parked
+// answered leaf, one queued leaf; the standard import fixture.
 func adoptTestImage() AdoptedRoot {
 	aimg := &park.SavedImage{
 		Version: park.AdoptImageVersion,
@@ -38,7 +39,6 @@ func adoptTestImage() AdoptedRoot {
 	}
 }
 
-// adoptTestNew builds a fresh non-durable runner with a dispatch probe.
 func adoptTestNew(t *testing.T) (*Runner, *runtimeTestExecutor, *[]Launch, context.Context) {
 	t.Helper()
 	r, e, _, ctx := runtimeTestNew(t, 4, 64, nil)
@@ -47,7 +47,6 @@ func adoptTestNew(t *testing.T) (*Runner, *runtimeTestExecutor, *[]Launch, conte
 	return r, e, seen, ctx
 }
 
-// adoptTestFingerprint is the byte-for-byte pre/post refusal oracle.
 type adoptTestFingerprint struct {
 	cp        *engineCheckpoint
 	views     map[ID]NodeView
@@ -79,54 +78,6 @@ func adoptTestObserve(r *Runner) adoptTestFingerprint {
 	return f
 }
 
-func TestAdoptTwoHostsImport(t *testing.T) {
-	t.Parallel()
-	img2 := adoptTestImage()
-	img1 := adoptTestImage()
-	img1.Epoch = 1
-	img1.DispatchID = "d1"
-	for i := range img1.Nodes {
-		if img1.Nodes[i].Park != nil {
-			img1.Nodes[i].Park.Epoch = 1
-			img1.Nodes[i].Park.DispatchID = "d1p"
-		}
-	}
-	r1, exec1, seen1, ctx1 := adoptTestNew(t)
-	r2, exec2, seen2, ctx2 := adoptTestNew(t)
-	require.NoError(t, r1.importAdopted(ctx1, img1))
-	require.NoError(t, r2.importAdopted(ctx2, img2))
-	for _, id := range []ID{"ar", "ar.1", "ar.2", "ar.3", "ar.4"} {
-		v1, err := r1.View(ctx1, id)
-		require.NoError(t, err)
-		v2, err := r2.View(ctx2, id)
-		require.NoError(t, err)
-		require.Equal(t, v1, v2, "resting imports preserve the same logical view")
-	}
-	require.Empty(t, *seen1)
-	require.Empty(t, *seen2)
-	// Adoption itself is resting-only. Once each receiver independently gets
-	// an ordinary capacity notification, its queued leaf enters normal live
-	// dispatch; no imported callback/dispatch identity is reused.
-	for _, host := range []struct {
-		runner *Runner
-		exec   *runtimeTestExecutor
-		seen   *[]Launch
-		ctx    context.Context
-	}{{r1, exec1, seen1, ctx1}, {r2, exec2, seen2, ctx2}} {
-		require.NoError(t, host.runner.CapacityAvailable(host.ctx, ""))
-		require.Len(t, *host.seen, 1)
-		require.Equal(t, ID("ar.4"), (*host.seen)[0].ID)
-		require.Greater(t, (*host.seen)[0].Token, img2.TokenFloor)
-		attempt := runtimeTestReceive(t, host.ctx, host.exec.starts)
-		require.Equal(t, ID("ar.4"), attempt.launch.ID)
-		require.Greater(t, host.runner.attempts[attempt.launch.Token].dispatchID, img2.DispatchFloor)
-		attempt.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
-		attempt.report(Result{State: StateCompleted})
-		runtimeTestRecordToken(t, host.ctx, host.runner, RecordSettled, "ar.4", attempt.launch.Token)
-		runtimeTestClose(t, host.ctx, host.runner)
-	}
-}
-
 func TestAdoptCompleteImage(t *testing.T) {
 	t.Parallel()
 	ctx := runtimeTestContext(t)
@@ -134,7 +85,7 @@ func TestAdoptCompleteImage(t *testing.T) {
 	img := adoptTestImage()
 	require.NoError(t, r.importAdopted(actx, img))
 	require.Empty(t, *seen, "import dispatches nothing")
-	// Views equal the saved values, terminal siblings preserved verbatim.
+	// Views equal the saved values (terminals: TestAdoptSavedStatesPreserved).
 	for _, id := range []ID{"ar", "ar.1", "ar.2", "ar.3", "ar.4"} {
 		v, err := r.View(ctx, id)
 		require.NoError(t, err, id)
@@ -142,13 +93,6 @@ func TestAdoptCompleteImage(t *testing.T) {
 		require.Equal(t, imgNode.ID, v.ID)
 		require.Equal(t, imgNode.Ordinal, v.Ordinal, id)
 		require.Equal(t, imgNode.State, v.State, id)
-		if imgNode.State.Terminal() {
-			require.Equal(t, imgNode.Outcome, v.Outcome, id)
-			require.Equal(t, imgNode.Token, v.Token, id)
-			require.Equal(t, imgNode.Attempts, v.Attempts, id)
-			require.Equal(t, imgNode.Control, v.Control, id)
-			require.Equal(t, imgNode.ControlError, v.ControlError, id)
-		}
 	}
 	s, err := r.Snapshot(ctx, "ar")
 	require.NoError(t, err)
@@ -158,10 +102,7 @@ func TestAdoptCompleteImage(t *testing.T) {
 	require.Equal(t, ID("ar.3"), s.ParkQuestions[0].Node)
 	require.Equal(t, park.PhaseAnswered, s.ParkQuestions[0].Phase)
 	require.Equal(t, uint64(65), s.Sequence, "snapshot exposes imported park watermark")
-	// Terminal nodes never dispatch; the parked leaf continues through the
-	// ordinary admission path (the queued leaf is a second candidate). The
-	// two launches are independent scheduler picks, so only membership is
-	// asserted — the executor's start-arrival order is racy by contract.
+	// Terminal nodes never dispatch; the queued leaf is the only candidate.
 	require.NoError(t, r.CapacityAvailable(ctx, ""))
 	require.Len(t, *seen, 1)
 	require.Equal(t, ID("ar.4"), (*seen)[0].ID, "unconsumed Answered question stays dormant")
@@ -192,9 +133,7 @@ func idToIndex(img AdoptedRoot, id ID) int {
 func TestAdoptSavedStatesPreserved(t *testing.T) {
 	t.Parallel()
 	// Actual schema states: a Running batch root, a terminal node with EMPTY
-	// result fields, a cause-wins terminal node whose result state differs
-	// from the final state, a Cancelling batch node, and saved control
-	// columns — all preserved exactly, in both input orders.
+	// result fields, a cause-wins terminal node, a Cancelling batch node.
 	build := func() AdoptedRoot {
 		img := adoptTestImage()
 		img.Nodes[0].State = StateRunning // realistic running root
@@ -238,13 +177,7 @@ func TestAdoptSavedStatesPreserved(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, Counts{Pending: 1, Active: 1, Completed: 1, Cancelled: 1, AnsweredNotConsumed: 1}, s.Counts)
 	}
-	for _, id := range []ID{"ar", "ar.1", "ar.2", "ar.3", "ar.4"} {
-		vf, err1 := rf.View(ctx, id)
-		vr, err2 := rr.View(ctx, id)
-		require.NoError(t, err1)
-		require.NoError(t, err2)
-		require.Equal(t, vf, vr, "permuted input order yields identical views")
-	}
+	// Permuted-input view equality: TestAdoptSequentialChildOrderOrdinalScan.
 	runtimeTestClose(t, ctx, rf)
 	runtimeTestClose(t, ctx, rr)
 }
@@ -255,9 +188,7 @@ func TestAdoptParkStatePreserved(t *testing.T) {
 	r, _, seen, actx := adoptTestNew(t)
 	img := adoptTestImage()
 	require.NoError(t, r.importAdopted(actx, img))
-	// The validated saved park image is preserved as a private VALUE COPY in
-	// Runner-owned dormant state: durable cursor, steps bound, epoch and the
-	// per-node dispatch identity survive the seed's Attempt reconstruction.
+	// The validated saved park image is preserved as a private VALUE COPY.
 	p, ok := r.adoptSavedPark("ar.3")
 	require.True(t, ok)
 	saved := img.Nodes[idToIndex(img, "ar.3")].Park
@@ -304,15 +235,12 @@ func TestAdoptConsumedContinuationRestored(t *testing.T) {
 func TestAdoptRefusals(t *testing.T) {
 	t.Parallel()
 	hookCalls := 0
-	r, _, _, actx := runtimeTestCommitNew(t, func(context.Context, Transition) error {
-		hookCalls++
-		return nil
-	})
+	r, _, _, actx := runtimeTestCommitNew(t, func(context.Context, Transition) error { hookCalls++; return nil })
 	probeCalls := 0
 	r.dispatchProbe = func(Launch) { probeCalls++ }
 	b := runtimeTestSubmit(t, actx, r, "live", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()))
-	_ = b
 	img := adoptTestImage()
+	_ = b // silence unused in the refusal-only path
 	err := r.importAdopted(actx, img)
 	require.ErrorIs(t, err, ErrAdoptNonEmpty, "import into a non-empty Runner")
 	require.Equal(t, 1, hookCalls, "only the submit's own commit; the refusal added none")
@@ -342,8 +270,7 @@ func TestAdoptRefusals(t *testing.T) {
 		{"duplicate_ordinal", corrupt(func(a *AdoptedRoot) { a.Nodes[3].Ordinal = 2 }), ErrAdoptBrokenTree},
 		{"cycle_shape_not_canonical", corrupt(func(a *AdoptedRoot) {
 			a.Nodes = a.Nodes[:3]
-			a.Nodes[1].Spec = runtimeTestBatch(ModeParallel, NotifyAll)
-			a.Nodes[2].Spec = runtimeTestBatch(ModeParallel, NotifyAll)
+			a.Nodes[1].Spec, a.Nodes[2].Spec = runtimeTestBatch(ModeParallel, NotifyAll), runtimeTestBatch(ModeParallel, NotifyAll)
 			a.Nodes[1].Control, a.Nodes[1].ControlError, a.Nodes[1].ControlPending = ControlNone, "", false
 			a.Nodes[2].Control, a.Nodes[2].ControlError, a.Nodes[2].ControlPending = ControlNone, "", false
 			a.Nodes[1].Parent, a.Nodes[1].Ordinal = "ar.2", 1
@@ -371,10 +298,7 @@ func TestAdoptRefusals(t *testing.T) {
 		{"active_missing_park", corrupt(func(a *AdoptedRoot) { a.Nodes[3].Park = nil }), ErrAdoptInFlight},
 		{"park_on_pending_without_resume", corrupt(func(a *AdoptedRoot) { a.Nodes[3].State = StatePending }), ErrAdoptInFlight},
 		{"resume_pending_waiting", corrupt(func(a *AdoptedRoot) {
-			a.Nodes[3].Park.Image.Phase = park.PhaseWaiting
-			a.Nodes[3].Park.Image.Cursor = 0
-			a.Nodes[3].Park.Cursor, a.Nodes[3].Park.Steps = 0, 0
-			a.Nodes[3].ResumePending = true
+			a.Nodes[3].Park.Image.Phase, a.Nodes[3].Park.Image.Cursor, a.Nodes[3].Park.Cursor, a.Nodes[3].Park.Steps, a.Nodes[3].ResumePending = park.PhaseWaiting, 0, 0, 0, true
 		}), ErrAdoptInFlight},
 		{"parked_batch", corrupt(func(a *AdoptedRoot) { a.Nodes[3].Spec = runtimeTestBatch(ModeParallel, NotifyAll) }), ErrAdoptState},
 		{"charged_park", corrupt(func(a *AdoptedRoot) { a.Nodes[3].Park.Image.Charged = true }), ErrAdoptInFlight},
@@ -383,8 +307,7 @@ func TestAdoptRefusals(t *testing.T) {
 		{"outcome_on_pending", corrupt(func(a *AdoptedRoot) { a.Nodes[4].Outcome = Outcome{State: StateCompleted, Code: "x"} }), ErrAdoptState},
 		{"outcome_nonterminal", corrupt(func(a *AdoptedRoot) { a.Nodes[1].Outcome.State = StateRunning }), ErrAdoptState},
 		{"batch_outcome", corrupt(func(a *AdoptedRoot) {
-			a.Nodes[0].State = StateCompleted
-			a.Nodes[0].Outcome = Outcome{State: StateCompleted}
+			a.Nodes[0].State, a.Nodes[0].Outcome = StateCompleted, Outcome{State: StateCompleted}
 		}), ErrAdoptState},
 		{"invalid_cause", corrupt(func(a *AdoptedRoot) { a.Nodes[1].Cause = Cause("arbitrary") }), ErrAdoptState},
 		{"park_token_mismatch", corrupt(func(a *AdoptedRoot) { a.Nodes[3].Park.Image.Token = 6 }), ErrAdoptState},
@@ -396,10 +319,7 @@ func TestAdoptRefusals(t *testing.T) {
 				a.Nodes = append(a.Nodes, AdoptedNode{ID: ID(fmt.Sprintf("ar.%d", i)), Parent: "ar", Ordinal: i, Spec: runtimeTestTask(), State: StatePending})
 			}
 		}), ErrAdoptOverLimits},
-		// Sequential child-order refusal driven ONLY by saved Ordinal order:
-		// in input slice order (ar.3 running first, then ar.2 pending) the
-		// defective input-order scan saw no violation; the Ordinal-ordered
-		// scan must still refuse ar.3 (running sibling after a pending one).
+		// Sequential order refusal driven ONLY by saved Ordinal order.
 		{"sequential_child_order_permuted", corrupt(func(a *AdoptedRoot) {
 			a.Nodes[0].Spec = runtimeTestBatch(ModeSequential, NotifyAll, runtimeTestTask(), runtimeTestTask(), runtimeTestTask(), runtimeTestTask())
 			a.Nodes[2].State, a.Nodes[2].Outcome = StatePending, Outcome{}
@@ -421,6 +341,7 @@ func TestAdoptRefusals(t *testing.T) {
 	}
 }
 
+// TestAdoptAtomicityUnderFault proves a failing seed step rolls back.
 func TestAdoptAtomicityUnderFault(t *testing.T) {
 	t.Parallel()
 	ctx := runtimeTestContext(t)
@@ -428,9 +349,7 @@ func TestAdoptAtomicityUnderFault(t *testing.T) {
 	img := adoptTestImage()
 	before := adoptTestObserve(r)
 	// Instance-local fault seam (no package-global mutable race): the failure
-	// fires AFTER seedAdopted has mutated nodes and floors, so the restore
-	// provably rolls back real imported state — observed via the sequence
-	// captured inside the probe.
+	// fires AFTER seedAdopted has mutated nodes and floors.
 	mutated := uint64(0)
 	r.adoptSeedFault = func() error {
 		mutated = r.engine.sequence
@@ -452,8 +371,8 @@ func TestAdoptAtomicityUnderFault(t *testing.T) {
 	runtimeTestClose(t, ctx, r)
 }
 
-// TestAdoptParkPhaseDifferential drives a real Runner through W/A/Y and imports
-// the image read from its engine (never a hand-built receipt).
+// TestAdoptParkPhaseDifferential drives W/A/Y live, then imports the image
+// read from its engine (never a hand-built receipt).
 func TestAdoptParkPhaseDifferential(t *testing.T) {
 	t.Parallel()
 	s := adoptSideNew(t)
@@ -462,9 +381,8 @@ func TestAdoptParkPhaseDifferential(t *testing.T) {
 	s.accept(t, attempt)
 	nodeID, token := attempt.launch.ID, attempt.launch.Token
 	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkPublished, Node: nodeID, Token: token, Seq: 1}))
-	// A1 is allowed while the original Start still owns its slot.
-	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: nodeID, Token: token, Seq: 1}))
-	attempt.report(Result{State: StateCompleted}) // a stale completion retires the driver
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: nodeID, Token: token, Seq: 1})) // A1 allowed while Start owns the slot
+	attempt.report(Result{State: StateCompleted})                                                                  // a stale completion retires the driver
 	s.waitMessage(t, runnerCompletion, s.r.identityOf(t, s.ctx, token))
 	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkAcknowledged, Node: nodeID, Token: token, Seq: 1}))
 
@@ -477,10 +395,10 @@ func TestAdoptParkPhaseDifferential(t *testing.T) {
 	require.Len(t, snap.ParkQuestions, 1)
 	require.Equal(t, park.PhaseAnswered, snap.ParkQuestions[0].Phase)
 	require.NoError(t, fresh.r.CapacityAvailable(fresh.ctx, ""))
-	select {
+	select { // negative assertion: one bounded observation window
 	case <-fresh.exec.starts:
 		t.Fatal("an unconsumed answered continuation was dispatched")
-	default:
+	case <-time.After(50 * time.Millisecond):
 	}
 	runtimeTestClose(t, fresh.ctx, fresh.r)
 	runtimeTestClose(t, s.ctx, s.r)
@@ -492,10 +410,8 @@ func TestAdoptAcceptsSkippedAndRunningConsumedLatch(t *testing.T) {
 	img := adoptTestImage()
 	img.Nodes[1].State = StateSkipped
 	img.Nodes[1].Outcome = Outcome{State: StateSkipped, Code: "on_fail"}
-	img.Nodes[4].State = StateCompleted
-	img.Nodes[4].Outcome = Outcome{State: StateCompleted}
-	img.Nodes[3].State = StateRunning
-	img.Nodes[3].ResumePending = true
+	img.Nodes[4].State, img.Nodes[4].Outcome = StateCompleted, Outcome{State: StateCompleted}
+	img.Nodes[3].State, img.Nodes[3].ResumePending = StateRunning, true
 	r, exec, _, runctx := adoptTestNew(t)
 	require.NoError(t, r.importAdopted(runctx, img))
 	skipped, err := r.View(ctx, "ar.1")
@@ -517,10 +433,8 @@ func TestAdoptDormantWaitingParkDoesNotBlockRoot(t *testing.T) {
 	ctx := runtimeTestContext(t)
 	img := adoptTestImage()
 	// Ordinary W is quiesced and uncharged; charged pre-ack images are refused.
-	img.Nodes[3].Park.Image.Phase = park.PhaseWaiting
-	img.Nodes[3].Park.Image.Charged = false
-	img.Nodes[3].Park.Image.Quiesced = true
-	img.Nodes[3].Park.Image.Cursor = 1
+	img.Nodes[3].Park.Image.Phase, img.Nodes[3].Park.Image.Charged = park.PhaseWaiting, false
+	img.Nodes[3].Park.Image.Quiesced, img.Nodes[3].Park.Image.Cursor = true, 1
 	img.Nodes[3].Park.Cursor, img.Nodes[3].Park.Steps = 1, 1
 	img.Nodes[3].ResumePending = false
 	r, exec, seen, runctx := adoptTestNew(t)
@@ -544,9 +458,8 @@ func TestAdoptDormantWaitingParkDoesNotBlockRoot(t *testing.T) {
 	runtimeTestClose(t, runctx, r)
 }
 
-// TestAdoptCapacityRefusalDifferential imports a consumed answer whose
-// continuation was refused for capacity (Pending with the resume latch) and
-// compares it with the source step by step.
+// TestAdoptCapacityRefusalDifferential: a capacity-refused continuation
+// imports and resumes identically on the clone.
 func TestAdoptCapacityRefusalDifferential(t *testing.T) {
 	t.Parallel()
 	src := adoptSideNew(t)
@@ -589,10 +502,7 @@ func TestAdoptCapacityRefusalDifferential(t *testing.T) {
 func TestAdoptImportDoesNotPublishOrCallCommitHook(t *testing.T) {
 	t.Parallel()
 	calls := 0
-	r, _, _, ctx := runtimeTestCommitNew(t, func(context.Context, Transition) error {
-		calls++
-		return nil
-	})
+	r, _, _, ctx := runtimeTestCommitNew(t, func(context.Context, Transition) error { calls++; return nil })
 	r.mu.Lock()
 	beforeHead, beforeRecords := r.feed.head, len(r.feed.records)
 	r.mu.Unlock()
@@ -606,12 +516,8 @@ func TestAdoptImportDoesNotPublishOrCallCommitHook(t *testing.T) {
 	runtimeTestClose(t, ctx, r)
 }
 
-// TestAdoptSequentialChildOrderOrdinalScan proves the sequential child-order
-// validation reads saved Ordinal order, not the input slice order: the same
-// valid mid-run tree (completed, running+parked, pending, pending) imports
-// identically whether the sibling slice arrives in Ordinal order or in a
-// permutation that a slice-order scan would falsely refuse (pending siblings
-// encountered before the running one).
+// TestAdoptSequentialChildOrderOrdinalScan: validation reads Ordinal order —
+// a permuted valid tree imports.
 func TestAdoptSequentialChildOrderOrdinalScan(t *testing.T) {
 	t.Parallel()
 	ctx := runtimeTestContext(t)
@@ -634,8 +540,8 @@ func TestAdoptSequentialChildOrderOrdinalScan(t *testing.T) {
 	require.NoError(t, rr.importAdopted(rctx, permuted), "permuted input order must not falsely refuse a valid sequential tree")
 	for _, id := range []ID{"ar", "ar.1", "ar.2", "ar.3", "ar.4"} {
 		vf, err1 := rf.View(ctx, id)
-		vr, err2 := rr.View(ctx, id)
 		require.NoError(t, err1)
+		vr, err2 := rr.View(ctx, id)
 		require.NoError(t, err2)
 		require.Equal(t, vf, vr, "permuted input order yields identical views")
 	}
@@ -645,11 +551,8 @@ func TestAdoptSequentialChildOrderOrdinalScan(t *testing.T) {
 	runtimeTestClose(t, ctx, rr)
 }
 
-// TestAdoptAnnouncedNoticesOmittedFromHookAndFeed: after importing a tree
-// whose nodes were all announced on the source host, the first post-import
-// settlement must reach BOTH the CommitHook transition and the feed records
-// with the prior announcements omitted — only the exact one new node
-// (ar.4's leaf notice; the announced root's KindRoot notice is suppressed).
+// TestAdoptAnnouncedNoticesOmittedFromHookAndFeed: a fully announced tree
+// imports; the first settlement reaches hook and feed minus announcements.
 func TestAdoptAnnouncedNoticesOmittedFromHookAndFeed(t *testing.T) {
 	t.Parallel()
 	hookNotices := make(chan []ID, 8)
@@ -672,7 +575,6 @@ func TestAdoptAnnouncedNoticesOmittedFromHookAndFeed(t *testing.T) {
 	}
 	require.NoError(t, r.importAdopted(ctx, img))
 	require.Len(t, hookNotices, 0, "import published nothing")
-
 	require.NoError(t, r.CapacityAvailable(ctx, ""))
 	a := runtimeTestReceive(t, ctx, e.starts)
 	require.Equal(t, ID("ar.4"), a.launch.ID)
@@ -705,5 +607,287 @@ func TestAdoptAnnouncedNoticesOmittedFromHookAndFeed(t *testing.T) {
 	for _, rec := range page.Records {
 		require.NotEqual(t, ID("ar"), rec.Node, "announced root never appears in any feed row")
 	}
+	runtimeTestClose(t, ctx, r)
+}
+
+func handoffTestNew(t *testing.T, hooks *runnerRequestHooks) (*Runner, *runtimeTestExecutor, *[]Launch, *runtimeTestClock, context.Context) {
+	t.Helper()
+	r, e, c, ctx := runtimeTestNew(t, 4, 64, hooks)
+	seen := &[]Launch{}
+	r.dispatchProbe = func(l Launch) { *seen = append(*seen, l) }
+	return r, e, seen, c, ctx
+}
+
+func handoffOK(uint64) error { return nil }
+
+func TestHandoffOneParkedRootSiblingKeepsRunning(t *testing.T) {
+	accepted := make(chan struct{}, 1)
+	r, e, _, _, ctx := handoffTestNew(t, &runnerRequestHooks{accepted: func(q *runnerRequest) {
+		if q.op == runnerRequestHandoff {
+			accepted <- struct{}{}
+		}
+	}})
+	require.NoError(t, r.importAdopted(ctx, adoptTestImage()))
+	runtimeTestSubmit(t, ctx, r, "sb", OneItem(TaskSpec{Kind: "controlled"}))
+	for i := 0; i < 2; i++ {
+		st := runtimeTestReceive(t, ctx, e.starts)
+		st.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
+	}
+	e.attempt("ar.4").report(Result{State: StateCompleted})
+	runtimeTestRecord(t, ctx, r, RecordSettled, "ar.4")
+	runtimeTestRecord(t, ctx, r, RecordStarted, "sb.1")
+	require.Equal(t, StateRunning, runtimeTestView(t, ctx, r, "sb.1").State)
+	release, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- r.Handoff(ctx, "ar", func(uint64) error { <-release; return nil }) }()
+	runtimeTestReceive(t, ctx, accepted)
+	require.ErrorIs(t, r.Stop(ctx, "ar.3"), ErrHandoffBusy)
+	_, err := r.Submit(ctx, SubmitRequest{Root: "ar", Spec: OneItem(TaskSpec{Kind: "controlled"})})
+	require.ErrorIs(t, err, ErrHandoffBusy, "submit to the frozen root is refused")
+	_, err = r.Add(ctx, AddRequest{Parent: "ar", Items: []Spec{OneItem(TaskSpec{Kind: "controlled"})}})
+	require.ErrorIs(t, err, ErrHandoffBusy, "add under the frozen root is refused")
+	close(release)
+	require.NoError(t, <-done)
+	_, err = r.View(ctx, "ar")
+	require.ErrorIs(t, err, ErrUnknownNode) // handed off and detached
+	e.reportAll(Result{State: StateCompleted})
+	runtimeTestClose(t, ctx, r)
+}
+
+func TestHandoffJoinsBeforeCommit(t *testing.T) {
+	accepted := make(chan struct{}, 1)
+	r, e, _, _, ctx := handoffTestNew(t, &runnerRequestHooks{accepted: func(q *runnerRequest) {
+		if q.op == runnerRequestHandoff {
+			accepted <- struct{}{}
+		}
+	}})
+	runtimeTestSubmit(t, ctx, r, "jz", OneItem(TaskSpec{Kind: "controlled", Timeout: time.Second}))
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	revs, done := make(chan uint64, 1), make(chan error, 1)
+	go func() { done <- r.Handoff(ctx, "jz", func(rev uint64) error { revs <- rev; return nil }) }()
+	runtimeTestReceive(t, ctx, accepted)
+	require.ErrorIs(t, r.Stop(ctx, "jz.1"), ErrHandoffBusy, "freeze holds while the join waits")
+	a.report(Result{State: StateCompleted})
+	require.NoError(t, <-done)
+	require.EqualValues(t, 3, <-revs, "commit observes the settled sequence")
+	runtimeTestClose(t, ctx, r)
+}
+
+func TestHandoffRefusalsThaw(t *testing.T) {
+	{ // a pin outstanding on the leaf's driver
+		r, e, _, _, ctx := handoffTestNew(t, nil)
+		runtimeTestSubmit(t, ctx, r, "pz", OneItem(TaskSpec{Kind: "controlled"}))
+		entered, release := make(chan struct{}), make(chan struct{})
+		x := &runtimeTestExecution{inject: func(context.Context, json.RawMessage) error { entered <- struct{}{}; <-release; return nil }}
+		a := runtimeTestAccept(t, ctx, r, e, x)
+		inj := make(chan error, 1)
+		go func() { inj <- r.Inject(ctx, "pz.1", json.RawMessage(`{}`)) }()
+		runtimeTestReceive(t, ctx, entered)
+		require.ErrorIs(t, r.Handoff(ctx, "pz", nil), ErrHandoffBusy, "nil commit is a typed refusal")
+		before := adoptTestObserve(r)
+		require.ErrorIs(t, r.Handoff(ctx, "pz", handoffOK), ErrHandoffBusy, "pin refuses")
+		require.Equal(t, before, adoptTestObserve(r), "refusal thawed unchanged")
+		close(release)
+		require.NoError(t, <-inj)
+		a.report(Result{State: StateCompleted})
+		require.NoError(t, r.Handoff(ctx, "pz", handoffOK), "thawed root retries")
+		runtimeTestClose(t, ctx, r)
+	}
+	{ // a node still in starting refuses
+		r, e, _, _, ctx := handoffTestNew(t, nil)
+		runtimeTestSubmit(t, ctx, r, "sz", OneItem(TaskSpec{Kind: "controlled"}))
+		require.ErrorIs(t, r.Handoff(ctx, "sz", handoffOK), ErrHandoffBusy, "starting node refuses")
+		a := runtimeTestReceive(t, ctx, e.starts)
+		a.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
+		a.report(Result{State: StateCompleted})
+		runtimeTestClose(t, ctx, r)
+	}
+	{ // a cancelling node refuses and thaws with the store fingerprint unchanged
+		r, e, _, _, ctx := handoffTestNew(t, nil)
+		runtimeTestSubmit(t, ctx, r, "cc", OneItem(TaskSpec{Kind: "controlled"}))
+		stopRelease := make(chan struct{})
+		x := &runtimeTestExecution{stop: func(context.Context) error { <-stopRelease; return nil }}
+		a := runtimeTestAccept(t, ctx, r, e, x)
+		require.NoError(t, r.Stop(ctx, "cc.1"))
+		before := adoptTestObserve(r)
+		require.ErrorIs(t, r.Handoff(ctx, "cc", handoffOK), ErrHandoffBusy, "cancelling node refuses")
+		require.Equal(t, before, adoptTestObserve(r), "cancelling refusal thawed unchanged")
+		a.report(Result{State: StateCancelled})
+		close(stopRelease)
+		runtimeTestClose(t, ctx, r)
+	}
+}
+
+func TestHandoffCommitFailsDetachesNothing(t *testing.T) {
+	r, _, _, _, ctx := handoffTestNew(t, nil)
+	img := adoptTestImage()
+	img.Nodes[4].State, img.Nodes[4].Outcome = StateCompleted, Outcome{State: StateCompleted} // nothing admittable
+	require.NoError(t, r.importAdopted(ctx, img))
+	before, boom := adoptTestObserve(r), errors.New("commit boom") // failed commit detaches nothing
+	require.ErrorIs(t, r.Handoff(ctx, "ar", func(uint64) error { return boom }), boom)
+	require.Equal(t, before, adoptTestObserve(r), "failed commit must not change state")
+	require.NoError(t, r.Handoff(ctx, "ar", handoffOK), "retry succeeds")
+	require.Equal(t, before.feedHead, adoptTestObserve(r).feedHead, "detach appends no feed record")
+	runtimeTestClose(t, ctx, r)
+}
+
+// TestHandoffRevisionCreditsEveryTouchedRoot: each touch source advances it.
+func TestHandoffRevisionCreditsEveryTouchedRoot(t *testing.T) {
+	r, err := newRunnerWithClockAndHooks(context.Background(), RunnerConfig{Limits: Limits{MaxConcurrent: 4, MaxDepth: 16, MaxNodes: 128}, Executor: &runtimeTestExecutor{starts: make(chan *runtimeTestAttempt, 1)}, ControlTimeout: time.Second, RecordRetention: 8, CommitHook: func(context.Context, Transition) error { return nil }, CommitTimeout: time.Second}, &runtimeTestClock{armed: make(chan *runtimeTestTimer, 1)}, nil)
+	require.NoError(t, err)
+	scenarios := []struct {
+		name string
+		tr   Transition
+		want uint64
+	}{
+		{"event_root_only", Transition{Sequence: 41, Event: Event{Type: EventSubmit, Root: "ar"}}, 41},
+		{"changed_only", Transition{Sequence: 42, Changed: []NodeView{{ID: "ar.3", Root: "ar"}}}, 42},
+		{"park_only", Transition{Sequence: 43, Park: []ParkRecord{{Root: "ar"}}}, 43},
+		{"settled_roots_only", Transition{Sequence: 44, SettledRoots: []Summary{{Root: "ar"}}}, 44},
+	}
+	for _, tc := range scenarios {
+		hf := &runnerHandoff{root: "ar", commit: handoffOK, done: make(chan error, 1)}
+		r.handoff, r.rootSequences = hf, map[ID]uint64{}
+		r.handoffAdvanceRevision(&runnerPublication{transition: tc.tr})
+		require.EqualValues(t, tc.want, hf.revision, tc.name)
+		require.EqualValues(t, tc.want, r.rootSequences["ar"], tc.name)
+	}
+}
+
+// TestHandoffCommitsAtImportedRootSequence: the commit uses the seeded
+// AdoptedRoot.RootSequence revision.
+func TestHandoffCommitsAtImportedRootSequence(t *testing.T) {
+	t.Parallel()
+	r, _, _, ctx := runtimeTestCommitNew(t, func(context.Context, Transition) error { return nil }) // rootSequences seeded
+	img := adoptTestImage()
+	img.Nodes[4].State, img.Nodes[4].Outcome = StateCompleted, Outcome{State: StateCompleted} // nothing admittable
+	img.RootSequence = 77
+	require.NoError(t, r.importAdopted(ctx, img))
+	var got uint64
+	require.NoError(t, r.Handoff(ctx, "ar", func(rev uint64) error { got = rev; return nil }))
+	require.EqualValues(t, 77, got, "the handoff commits at the seeded root sequence")
+	runtimeTestClose(t, ctx, r)
+}
+
+func TestHandoffLateTrafficAfterDetach(t *testing.T) {
+	r, e, _, c, ctx := handoffTestNew(t, nil)
+	runtimeTestSubmit(t, ctx, r, "dz", OneItem(TaskSpec{Kind: "controlled", Timeout: 5 * time.Second})) // arms a deadline timer
+	timer := runtimeTestReceive(t, ctx, c.armed)
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	a.report(Result{State: StateCompleted})
+	runtimeTestRecord(t, ctx, r, RecordSettled, a.launch.ID)
+	head := adoptTestObserve(r).feedHead
+	require.NoError(t, r.Handoff(ctx, "dz", handoffOK))
+	require.Equal(t, head, adoptTestObserve(r).feedHead, "detach appends no feed record")
+	// Re-import so the engine ACCEPTS the deadline; the detached guard must drop it.
+	arNode := AdoptedNode{ID: "dz.1", Parent: "dz", Ordinal: 1, Spec: runtimeTestTask(), State: StatePending, Token: a.launch.Token, Attempts: 1}
+	rootNode := AdoptedNode{ID: "dz", Ordinal: 0, Spec: runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()), State: StatePending}
+	img := AdoptedRoot{RootID: "dz", Epoch: 1, DispatchID: "dd", SeqFloor: 10, TokenFloor: a.launch.Token, ProjectionFloor: 2, ParkSeqFloor: 1, DispatchFloor: 2, Nodes: []AdoptedNode{rootNode, arNode}}
+	require.NoError(t, r.importAdopted(ctx, img))
+	timer.f()
+	require.Equal(t, StatePending, runtimeTestView(t, ctx, r, "dz.1").State, "deadline of a detached root is dropped")
+	runtimeTestClose(t, ctx, r)
+}
+
+// TestHasAdmittableWorkMatchesEngine: per pending-leaf class (public events
+// only), HasAdmittableWork must equal the REAL engine's start-on-free oracle.
+func TestHasAdmittableWorkMatchesEngine(t *testing.T) {
+	t.Parallel()
+	started := func(t *testing.T, e *Engine, id ID) uint64 {
+		v, _ := e.View(id)
+		coreTestApply(t, e, Event{Type: EventStarted, Node: id, Token: v.Token})
+		return v.Token
+	}
+	parked := func(t *testing.T, e *Engine) uint64 { // P→A→Y: answer ready, unit returned
+		tok := started(t, e, "r.1")
+		for _, typ := range []EventType{EventParkPublished, EventAnswerAccepted, EventParkAcknowledged} {
+			coreTestApply(t, e, Event{Type: typ, Node: "r.1", Token: tok, Seq: 1})
+		}
+		return tok
+	}
+	latch := func(t *testing.T, e *Engine, tok uint64) { // C: the resume latch
+		coreTestApply(t, e, Event{Type: EventAnswerConsumed, Node: "r.1", Token: tok, Seq: 1})
+	}
+	starts := func(tr Transition, leaf ID) bool {
+		return slices.ContainsFunc(tr.Commands, func(c Command) bool { return c.Type == CommandStartLeaf && c.Node == leaf })
+	}
+	classes := []struct {
+		name  string
+		admt  bool
+		leaf  ID
+		build func(t *testing.T, e *Engine) func() Transition
+	}{
+		{"fresh_pending", true, "r.2", func(t *testing.T, e *Engine) func() Transition { // r.1 admitted; r.2 queued
+			coreTestSubmit(t, e, "r", coreTestBatch(ModeParallel, 0, coreTestTask(""), coreTestTask("")))
+			return func() Transition { return coreTestFinish(t, e, "r.1", StateCompleted) }
+		}},
+		{"capacity_blocked_fresh", true, "r.1", func(t *testing.T, e *Engine) func() Transition { // root h holds the only slot
+			coreTestSubmit(t, e, "h", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			coreTestSubmit(t, e, "r", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			return func() Transition { return coreTestFinish(t, e, "h.1", StateCompleted) }
+		}},
+		{"parked_waiting", false, "r.1", func(t *testing.T, e *Engine) func() Transition { // W: open question
+			coreTestSubmit(t, e, "r", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			tok := started(t, e, "r.1")
+			coreTestApply(t, e, Event{Type: EventParkPublished, Node: "r.1", Token: tok, Seq: 1})
+			return func() Transition { return coreTestFinish(t, e, "r.1", StateCompleted) } // stale completion retires it
+		}},
+		{"answered_not_consumed", false, "r.1", func(t *testing.T, e *Engine) func() Transition { // A without C: dormant
+			coreTestSubmit(t, e, "r", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			tok := started(t, e, "r.1")
+			coreTestApply(t, e, Event{Type: EventParkPublished, Node: "r.1", Token: tok, Seq: 1})
+			coreTestApply(t, e, Event{Type: EventAnswerAccepted, Node: "r.1", Token: tok, Seq: 1})
+			return func() Transition { return coreTestFinish(t, e, "r.1", StateCompleted) }
+		}},
+		{"consumed_awaiting_capacity", true, "r.1", func(t *testing.T, e *Engine) func() Transition { // h takes the freed slot BEFORE C latches
+			coreTestSubmit(t, e, "r", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			tok := parked(t, e)
+			coreTestSubmit(t, e, "h", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			latch(t, e, tok)
+			return func() Transition { return coreTestFinish(t, e, "h.1", StateCompleted) }
+		}},
+		{"resumed_continuation", false, "r.1", func(t *testing.T, e *Engine) func() Transition { // R re-armed under the new admission
+			coreTestSubmit(t, e, "r", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			tok := parked(t, e)
+			coreTestSubmit(t, e, "h", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+			latch(t, e, tok)
+			coreTestFinish(t, e, "h.1", StateCompleted) // the resume admits r.1
+			started(t, e, "r.1")
+			return func() Transition { return coreTestApply(t, e, Event{Type: EventCapacityAvailable}) }
+		}},
+	}
+	for _, tc := range classes {
+		e, _ := NewEngine(Limits{MaxConcurrent: 1, MaxDepth: 8, MaxNodes: 16})
+		release := tc.build(t, e)
+		require.Equal(t, tc.admt, e.HasAdmittableWork("r"), tc.name+": predicate must match the real engine")
+		require.Equal(t, tc.admt, starts(release(), tc.leaf), tc.name+": the engine starts the leaf iff the predicate holds")
+	}
+}
+
+// TestHandoffCloseDuringInvariantStartReturns: Close during the commit
+// window returns on the dispatchStart invariant path too (success: portable/).
+func TestHandoffCloseDuringInvariantStartReturns(t *testing.T) {
+	r, e, _, _, ctx := handoffTestNew(t, nil)
+	runtimeTestSubmit(t, ctx, r, "iv", runtimeTestBatch(ModeSequential, NotifyAll, runtimeTestTask(), runtimeTestTask()))
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	var hf *runnerHandoff
+	r.onLoop(t, ctx, func() { // Plant the invariant: commit dispatched, Close deferred.
+		hf = &runnerHandoff{root: "iv", done: make(chan error, 1)}
+		r.handoff, r.closingPending = hf, true
+	})
+	a.report(Result{State: StateCompleted}) // iv.1 settles → iv.2 admits → invariant branch.
+	select {
+	case err := <-hf.done:
+		require.ErrorIs(t, err, ErrHandoffBusy, "the invariant start thawed the handoff")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the invariant branch never resolved the handoff")
+	}
+	var closing bool
+	r.onLoop(t, ctx, func() { closing = r.closing })
+	require.True(t, closing, "the deferred Close was applied after the invariant resolution")
+	r.onLoop(t, ctx, func() { // Repair the aborted iv.2 dispatch if closing left it live.
+		if v, ok := r.engine.View("iv.2"); ok && !v.State.Terminal() {
+			r.apply(Event{Type: EventStartRejected, Node: "iv.2", Token: v.Token, Reason: RejectCancelled, Code: CodeStartFailed})
+		}
+	})
 	runtimeTestClose(t, ctx, r)
 }

@@ -50,8 +50,19 @@ func (r *Runner) Submit(ctx context.Context, req SubmitRequest) (*Batch, error) 
 		}
 		return nil, err
 	}
+	if r.requestClosedRoot(req.Root) {
+		return nil, fmt.Errorf("%w: %s was handed off", ErrReleased, req.Root)
+	}
 	a := r.request(ctx, &runnerRequest{event: Event{Type: EventSubmit, Root: req.Root, Spec: items[0], Ref: req.Ref, Stamp: req.Stamp}})
 	return a.batch, a.err
+}
+
+// requestClosedRoot reports whether a root id was already handed off by a
+// completed PORT-C2 handoff; such a root can never re-enter this Runner.
+func (r *Runner) requestClosedRoot(root ID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.detached[root]
 }
 
 func (r *Runner) Add(ctx context.Context, req AddRequest) ([]ID, error) {
@@ -150,6 +161,10 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 		// dispatch, no feed record, no commit hook call.
 		return runnerAnswer{err: r.importAdoptedOnLoop(q.adopt)}
 	}
+	if q.op == runnerRequestHandoff {
+		r.beginHandoff(q)
+		return runnerAnswer{}
+	}
 	if q.op == runnerRequestClose {
 		if !r.closing {
 			r.closing = true
@@ -165,6 +180,18 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 		return r.inspectRequest(q)
 	}
 	e := q.event
+	// PORT-C2 freeze (dormant): a handing-off root admits no new attempt and
+	// accepts no stop, park event or deadline message; other roots untouched.
+	if r.handoff != nil {
+		frozen := r.handoff.root
+		switch {
+		case e.Type == EventSubmit && e.Root == frozen,
+			e.Type == EventAdd && r.handoffFrozenRoot(e.Parent) != "",
+			e.Type == EventStopRequested && r.handoffFrozenRoot(e.Node) != "",
+			isParkEvent(e.Type) && r.handoffFrozenRoot(e.Node) != "":
+			return runnerAnswer{err: fmt.Errorf("%w: %s is handing off", ErrHandoffBusy, frozen)}
+		}
+	}
 	if isParkEvent(e.Type) {
 		// PARK physical Y barrier (owner loop, before any engine mutation):
 		// a Y whose suspended driver has not returned, or whose execution
@@ -269,6 +296,9 @@ func (r *Runner) inspectRequest(q *runnerRequest) runnerAnswer {
 		return r.publishedRead(q)
 	}
 	v, err := r.lookup(q.node)
+	if r.handoff != nil && r.handoffFrozenRoot(q.node) != "" {
+		return runnerAnswer{err: fmt.Errorf("%w: %s is handing off", ErrHandoffBusy, r.handoff.root)}
+	}
 	if r.commitHook != nil && q.op == runnerRequestOutput && err == nil {
 		published := r.publishedRead(&runnerRequest{op: runnerRequestView, node: q.node})
 		if published.err != nil {
@@ -694,11 +724,21 @@ func (r *Runner) cleanupStatus() ([]DisposeFailure, bool, <-chan struct{}) {
 	r.compactHandlesLocked()
 	handles := append([]*runnerHandle(nil), r.handles...)
 	changed := r.cleanupChanged
+	// Snapshot `detached` under r.mu: it is written on the owner loop and
+	// this runs on the Close caller's goroutine (PORT-C2, no data race).
+	detached := make(map[ID]bool, len(r.detached))
+	for id := range r.detached {
+		detached[id] = true
+	}
 	r.mu.Unlock()
 	var failures []DisposeFailure
 	pending := false
 	for _, h := range handles {
 		h.mu.Lock()
+		if detached[h.root] {
+			h.mu.Unlock()
+			continue
+		}
 		if h.disposeRequired {
 			code := h.disposeCode
 			if !h.disposeDone {
@@ -718,4 +758,114 @@ func (r *Runner) cleanupStatus() ([]DisposeFailure, bool, <-chan struct{}) {
 		return failures[i].Node < failures[j].Node
 	})
 	return failures, pending, changed
+}
+
+// ---------------------------------------------------------------------------
+// PORT-C2 Runner handoff predicates and detach (dormant lane): the owner-loop
+// freeze/join checks and the detach that prunes one root from the Runner.
+// ---------------------------------------------------------------------------
+
+// handoffOwnPublicationLive reports whether a queued or in-flight durable
+// publication belongs to the root's own transitions.
+func (r *Runner) handoffOwnPublicationLive(root ID) bool {
+	if r.commitHook == nil {
+		return false
+	}
+	if r.commitBusy && r.currentPublication != nil && r.handoffPublicationTouches(r.currentPublication, root) {
+		return true
+	}
+	for _, item := range r.publicationQueue {
+		if r.handoffPublicationTouches(item, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) handoffPublicationTouches(item *runnerPublication, root ID) bool {
+	t := item.transition
+	if t.Event.Root == root {
+		return true
+	}
+	for _, v := range t.Changed {
+		if v.Root == root {
+			return true
+		}
+	}
+	for _, p := range t.Park {
+		if p.Root == root {
+			return true
+		}
+	}
+	for _, s := range t.SettledRoots {
+		if s.Root == root {
+			return true
+		}
+	}
+	return false
+}
+
+// handoffSnapshotPartial was removed (PORT-C2 decision 5): a queued
+// publication of ANOTHER root never blocks or refuses a handoff, and a
+// publication of the handed-off root itself is already awaited by
+// handoffOwnPublicationLive — a global snapshot copy in it carries no
+// uncommitted state of the handed-off root.
+
+// handoffRefusal refuses (typed error, root thawed by the caller) while a
+// pin is outstanding, a node is starting or cancelling, or any node of the
+// root could still be admitted once capacity frees — admission during the
+// handoff window would create exactly the live work the join waits for.
+func (r *Runner) handoffRefusal(root ID) error {
+	r.mu.Lock()
+	handles := append([]*runnerHandle(nil), r.handles...)
+	r.mu.Unlock()
+	for _, h := range handles {
+		if h.root != root {
+			continue
+		}
+		h.mu.Lock()
+		pins := h.pins
+		h.mu.Unlock()
+		if pins > 0 {
+			return fmt.Errorf("%w: pin outstanding on %s", ErrHandoffBusy, h.node)
+		}
+	}
+	if s, ok := r.engine.Snapshot(root); ok {
+		views := append([]NodeView{s.Node}, s.Descendants...)
+		for _, v := range views {
+			if v.State == StateStarting || v.State == StateCancelling {
+				return fmt.Errorf("%w: node %s is %s", ErrHandoffBusy, v.ID, v.State)
+			}
+		}
+	}
+	if r.engine.HasAdmittableWork(root) {
+		return fmt.Errorf("%w: %s still has admittable work", ErrHandoffBusy, root)
+	}
+	return nil
+}
+
+// handoffJoined reports whether the root's attempts and handles are quiet:
+// every remaining attempt is retired and every handle is terminated at zero
+// pins with no stop in flight.
+func (r *Runner) handoffJoined(root ID) bool {
+	for token := range r.attemptsByRoot[root] {
+		if a := r.attempts[token]; a != nil && !a.retired {
+			return false
+		}
+	}
+	r.mu.Lock()
+	handles := append([]*runnerHandle(nil), r.handles...)
+	r.mu.Unlock()
+	for _, h := range handles {
+		if h.root != root {
+			continue
+		}
+		h.mu.Lock()
+		quiet := h.terminated && h.pins == 0 && !h.stopActive
+		h.mu.Unlock()
+		if !quiet {
+			return false
+		}
+	}
+	return true
 }
