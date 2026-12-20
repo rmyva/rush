@@ -123,3 +123,21 @@ func TestContinuationPromptShapesAndRecognizer(t *testing.T) {
 	require.Equal(t, message.OriginWeb, message.OriginContinuationBase(message.OriginWeb),
 		"non-continuation origins pass through unchanged")
 }
+
+// A failing later step's own row is immediately preceded by the earlier
+// step's persisted tool-result row; a first-step row is not.
+func TestPrecededByToolResult(t *testing.T) {
+	t.Parallel()
+
+	msgs := []message.Message{
+		{ID: "u", Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "do it"}}},
+		{ID: "a1", Role: message.Assistant, Parts: []message.ContentPart{message.ToolCall{ID: "t1", Name: "bash"}}},
+		{ID: "tr", Role: message.Tool, Parts: []message.ContentPart{message.ToolResult{ToolCallID: "t1", Content: "ok"}}},
+		{ID: "a2", Role: message.Assistant, Parts: []message.ContentPart{message.Finish{Reason: message.FinishReasonError}}},
+	}
+	require.True(t, PrecededByToolResult(msgs, "a2"))
+	require.False(t, PrecededByToolResult(msgs, "a1"))
+	require.False(t, PrecededByToolResult(msgs, "tr"))
+	require.False(t, PrecededByToolResult(msgs, "missing"))
+	require.False(t, PrecededByToolResult(msgs, ""))
+}

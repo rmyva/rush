@@ -1,9 +1,12 @@
 package review
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -193,4 +196,18 @@ func TestEvidenceCommandSectionAsyncNotices(t *testing.T) {
 			require.Contains(t, b.String(), "$ go test ./... "+tc.want)
 		})
 	}
+}
+
+// A mid-turn run failure must not be labelled as a failure to start the
+// stream: RunAgentTurnRecovered wraps every runFn error, including ones
+// raised after tools already ran.
+func TestRunAgentTurnRecovered_MidTurnErrorIsProcessingFailure(t *testing.T) {
+	t.Parallel()
+	done := make(chan AgentTurnResponse, 1)
+	RunAgentTurnRecovered(t.Context(), "s1", "prompt", func(context.Context, string, string) (*fantasy.AgentResult, error) {
+		return nil, errors.New("retry error: too many requests: Rate limit reached for requests")
+	}, done)
+	resp := <-done
+	require.Error(t, resp.Err)
+	require.Equal(t, "agent processing failed: retry error: too many requests: Rate limit reached for requests", resp.Err.Error())
 }

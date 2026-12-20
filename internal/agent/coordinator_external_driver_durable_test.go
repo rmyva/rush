@@ -46,6 +46,8 @@ func newForeignDriverFx(t *testing.T, title string) *foreignDriverFx {
 	coordStore := sessionhosts.NewHostStore(f.env.conn, f.env.workingDir, os.Getpid(), "coord")
 	cli := sessionhosts.NewHostStore(f.env.conn, f.env.workingDir, os.Getpid()+1, "cli")
 	t.Cleanup(func() { _ = cli.Close(context.Background()) })
+	// A claim takes the host lock file; release it before TempDir removal.
+	t.Cleanup(func() { _ = coordStore.Close(context.Background()) })
 	f.coord.batchDriverClaimer = coordStore
 	return &foreignDriverFx{wakeDebtFixture: f, cli: cli, coordStore: coordStore}
 }

@@ -578,6 +578,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			maxRetries = 0
 		}
 	}
+	drainRetriesDisabled := agentCall.IsDrain && maxRetries > 0
 	if agentCall.IsDrain {
 		maxRetries = 0 // one attempt, see above
 	}
@@ -626,11 +627,10 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			}
 		}
 		if isRateLimitError(originalErr) {
-			// A non-quota 429 retries on its OWN budget: Retry-After when
-			// the provider sent one, else exponential, never counted
-			// against maxRetries. Explicit stream_stall_retries=0 (and a
-			// Drain) disables this wait too.
-			if maxRetries == 0 {
+			// A non-quota 429 retries on its OWN budget: Retry-After if
+			// sent, else exponential; not counted against maxRetries. Off
+			// for stream_stall_retries=0; a Drain only once tools ran.
+			if maxRetries == 0 && !(drainRetriesDisabled && c.drainRateLimitWaitAllowed(ctx, sessionID, attemptAssistantMsgID)) {
 				break
 			}
 			wait := rateLimitWaitFor(originalErr, rateLimitWaits)
@@ -676,8 +676,8 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			}
 			attempt++
 		}
-		// Fresh capture target for the next attempt (R3-1, round 6);
-		// this attempt's instance is sealed by the resolve() below.
+		// Fresh capture target for the next attempt (R3-1); sealed by resolve().
+		trackCall.DrainTurnCommitted = trackCall.IsDrain
 		armAttempt()
 		result, originalErr = run()
 		attemptAssistantMsgID = curAttempt.resolve()

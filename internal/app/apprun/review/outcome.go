@@ -64,7 +64,7 @@ func RunAgentTurnRecovered(
 	result, err := runFn(ctx, sessionID, prompt)
 	if err != nil {
 		done <- AgentTurnResponse{
-			Err: fmt.Errorf("failed to start agent processing stream: %w", usage.LocalizeResetError(err)),
+			Err: fmt.Errorf("agent processing failed: %w", usage.LocalizeResetError(err)),
 		}
 		return
 	}

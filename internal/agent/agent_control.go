@@ -748,6 +748,12 @@ func (c *coordinator) shouldRetryTurn(ctx context.Context, sessionID string, err
 	return classifyProviderError(err) != classTerminal
 }
 
+// drainRateLimitWaitAllowed: a Drain's failing step follows a tool result.
+func (c *coordinator) drainRateLimitWaitAllowed(ctx context.Context, sessionID, msgID string) bool {
+	msgs, err := c.messages.List(ctx, sessionID)
+	return err == nil && retrycls.PrecededByToolResult(msgs, msgID)
+}
+
 // shouldContinueTurn decides whether a turn that already produced partial
 // content (text/reasoning/a tool call) before failing should be resumed via
 // a CONTINUATION prompt, as opposed to a blind resend (shouldRetryTurn) or

@@ -245,3 +245,18 @@ func TurnMadeProgress(msg message.Message) bool {
 		strings.TrimSpace(msg.FullReasoningText()) != "" ||
 		len(msg.ToolCalls()) > 0
 }
+
+// PrecededByToolResult reports whether the assistant row ownRowID is
+// immediately preceded by a persisted tool-result row: the failing step is a
+// later step of a turn whose earlier step already ran tools.
+func PrecededByToolResult(msgs []message.Message, ownRowID string) bool {
+	if ownRowID == "" {
+		return false
+	}
+	for i := len(msgs) - 1; i > 0; i-- {
+		if msgs[i].ID == ownRowID {
+			return msgs[i-1].Role == message.Tool
+		}
+	}
+	return false
+}
