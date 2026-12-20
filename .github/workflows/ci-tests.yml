@@ -349,8 +349,10 @@ jobs:
   #    EXCLUDING internal/agent (covered by agent-ubuntu above) ──
   race-ubuntu:
     if: inputs.race_needed
-    # Same runaway backstop as the former build workflow's test-race.
-    timeout-minutes: 60
+    # Runaway backstop, sized for the hooks-session group: its packages run one
+    # after another and internal/session/batch/sessionbatch alone needs ~11 min
+    # on a normal runner and over 15 on a slow one (2026-12-20).
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -407,12 +409,13 @@ jobs:
               with open(os.path.join(outdir, "r-catchall.txt"), "w") as f:
                   f.write("\n".join(left) + "\n")
           PY
-      # the former build workflow test-race's exact flags: -race -short -failfast -timeout 15m.
+      # the former build workflow test-race's flags: -race -short -failfast -timeout 15m;
+      # the hooks-session group gets 30m per package (see timeout-minutes above).
       - name: go test -race -short -failfast (internal/agent/tools/hooks, internal/session)
         shell: bash
         run: |
           f="$GROUP_DIR/r-hooks-session.txt"; [ -s "$f" ] || exit 0
-          go test -race -short -failfast -timeout 15m $(cat "$f")
+          go test -race -short -failfast -timeout 30m $(cat "$f")
       - name: go test -race -short -failfast (internal/kit/tasktree, cmd/tasklab, internal/kit/sync/csync)
         shell: bash
         run: |
