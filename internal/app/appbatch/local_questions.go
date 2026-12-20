@@ -226,12 +226,32 @@ func effectiveLocalDeadline(expiresAt, hardDeadline int64, hardValid bool) int64
 }
 
 // BatchOwnerAnswerReceipt is the exact-answer receipt as served: the store's
-// own accepted_at, accepted_revision and replay classification. It never
-// claims delivery.
+// own accepted_at, accepted_revision and replay classification, plus the
+// deterministic answer ref and the consumption receipt read after the accept
+// (delivery is never claimed from the accept alone).
 type BatchOwnerAnswerReceipt struct {
 	AcceptedAt       int64
 	AcceptedRevision int64
 	Replayed         bool
+	Ref              string
+	Delivered        bool
+	ConsumedRevision int64
+}
+
+// answerRefDomain separates the answer ref hash from every other use of the
+// question identity.
+const answerRefDomain = "rush.batch.answer.ref.v1"
+
+// BatchOwnerAnswerRef is the deterministic opaque reference of one accepted
+// answer: SHA-256 over the question identity (root, node, token, sequence)
+// and the accepted revision, domain-separated and truncated to 128 bits of
+// lowercase hex. It is URL-safe, reveals nothing the caller did not already
+// know (the input identity and accepted_revision are both on the wire), and
+// needs no table: the answer row's own columns reproduce it.
+func BatchOwnerAnswerRef(rootID, nodeID string, token, sequence, acceptedRevision int64) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%d", answerRefDomain, rootID, nodeID, token, sequence, acceptedRevision)
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // BatchOwnerAnswerExact is the ONE owner-scoped exact answer behind the App:
@@ -239,8 +259,10 @@ type BatchOwnerAnswerReceipt struct {
 // parameters, never from request bodies. It resolves the child session and
 // the marker depth from the persisted state exactly like the offline answer
 // command, then runs the store's exact writer (BatchAcceptChildAnswerExact).
-// Typed refusals surface the resume and sessionbatch sentinels; any other
-// error is a store fault, never a receipt.
+// The receipt carries the deterministic answer ref and the consumption
+// receipt read after the accept: delivered is true only when the answer row's
+// consumed_message_id exists. Typed refusals surface the resume and
+// sessionbatch sentinels; any other error is a store fault, never a receipt.
 func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
 	if conn == nil || owner == "" {
 		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: %w", resume.ErrValidation)
@@ -298,9 +320,21 @@ func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nod
 	if err != nil {
 		return BatchOwnerAnswerReceipt{}, err
 	}
-	return BatchOwnerAnswerReceipt{
+	out := BatchOwnerAnswerReceipt{
 		AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision, Replayed: receipt.Replayed,
-	}, nil
+	}
+	out.Ref = BatchOwnerAnswerRef(rootID, nodeID, token, sequence, out.AcceptedRevision)
+	answerRow, err := db.New(conn).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+		RootID: rootID, NodeID: nodeID, LogicalToken: token, QuestionSeq: sequence,
+	})
+	if err != nil {
+		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: receipt lookup: %w", err)
+	}
+	if answerRow.ConsumedMessageID.Valid {
+		out.Delivered = true
+		out.ConsumedRevision = answerRow.ConsumedRevision.Int64
+	}
+	return out, nil
 }
 
 // batchOwnerMarkerDepth derives the marker depth from the PERSISTED canonical
@@ -355,6 +389,101 @@ func batchOwnerMarkerDepth(ctx context.Context, conn *sql.DB, owner string, ref 
 		return unavailable(errors.New("no persisted question marker"))
 	}
 	return depth, nil
+}
+
+// BatchOwnerAnswerStatus is the truthful status of one accepted exact answer.
+// State is one of delivered, accepted, expired, stopped, stale or unknown;
+// Delivered is true ONLY when the answer's consumption receipt
+// (batch_answers.consumed_message_id) exists. The store has no consumed_at
+// column; ConsumedRevision is the consume work-event revision already stored
+// beside the receipt.
+type BatchOwnerAnswerStatus struct {
+	State            string
+	Delivered        bool
+	ConsumedRevision int64
+}
+
+// ReadOwnerAnswerStatus resolves one answer ref for a root the owner session
+// owns and reports its state from the store. A foreign or missing root and an
+// unknown/foreign ref are the same resume.ErrUnknownQuestion (404) with no
+// existence oracle; a store fault is an error. The ref is matched against the
+// answer rows of exactly this root and node, never another question's.
+func ReadOwnerAnswerStatus(ctx context.Context, conn *sql.DB, owner, rootID, nodeID, ref string) (BatchOwnerAnswerStatus, error) {
+	if conn == nil || owner == "" {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: %w", resume.ErrValidation)
+	}
+	var rootOwner string
+	err := conn.QueryRowContext(ctx,
+		`SELECT owner_session_id FROM batch_nodes WHERE node_id = ? AND root_id = ?`, rootID, rootID).Scan(&rootOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: unknown batch root: %w", resume.ErrUnknownQuestion)
+	}
+	if err != nil {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: root lookup: %w", err)
+	}
+	if rootOwner != owner {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: unknown batch root: %w", resume.ErrUnknownQuestion)
+	}
+	rows, err := conn.QueryContext(ctx,
+		`SELECT logical_token, question_seq, accepted_revision, consumed_message_id, consumed_revision
+		 FROM batch_answers WHERE root_id = ? AND node_id = ?`, rootID, nodeID)
+	if err != nil {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: answer lookup: %w", err)
+	}
+	defer rows.Close()
+	var token, sequence int64
+	var consumedMessage sql.NullString
+	var consumedRevision sql.NullInt64
+	matched := false
+	for rows.Next() {
+		var rowToken, rowSequence, acceptedRevision int64
+		var rowConsumedMessage sql.NullString
+		var rowConsumedRevision sql.NullInt64
+		if err := rows.Scan(&rowToken, &rowSequence, &acceptedRevision, &rowConsumedMessage, &rowConsumedRevision); err != nil {
+			return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: answer scan: %w", err)
+		}
+		if BatchOwnerAnswerRef(rootID, nodeID, rowToken, rowSequence, acceptedRevision) != ref {
+			continue
+		}
+		if matched {
+			return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: duplicate ref: %w", resume.ErrConflict)
+		}
+		matched = true
+		token, sequence = rowToken, rowSequence
+		consumedMessage, consumedRevision = rowConsumedMessage, rowConsumedRevision
+	}
+	if err := rows.Err(); err != nil {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: answer rows: %w", err)
+	}
+	if !matched {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: unknown answer ref: %w", resume.ErrUnknownQuestion)
+	}
+	if consumedMessage.Valid {
+		return BatchOwnerAnswerStatus{State: "delivered", Delivered: true, ConsumedRevision: consumedRevision.Int64}, nil
+	}
+	question, err := db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: rootID, NodeID: nodeID, LogicalToken: token, QuestionSeq: sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return BatchOwnerAnswerStatus{State: "unknown"}, nil
+	}
+	if err != nil {
+		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: question lookup: %w", err)
+	}
+	switch {
+	case question.DispositionReason == "stop_requested" || question.Phase == resume.PhaseCancelled:
+		return BatchOwnerAnswerStatus{State: "stopped"}, nil
+	case question.DispositionReason == "question_expired" || question.DispositionReason == "hard_deadline_exceeded" || question.Phase == resume.PhaseExpired:
+		return BatchOwnerAnswerStatus{State: "expired"}, nil
+	case question.DispositionReason == "resume_unavailable":
+		return BatchOwnerAnswerStatus{State: "stale"}, nil
+	case question.Phase == resume.PhaseAnswered:
+		return BatchOwnerAnswerStatus{State: "accepted"}, nil
+	case question.Phase == resume.PhaseWaiting || question.Phase == resume.PhaseAborted || question.Phase == resume.PhaseConsumed:
+		return BatchOwnerAnswerStatus{State: "stale"}, nil
+	default:
+		return BatchOwnerAnswerStatus{State: "unknown"}, nil
+	}
 }
 
 // ---- PORT-F local drive ----------------------------------------------------

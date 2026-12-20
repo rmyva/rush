@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -298,6 +299,12 @@ func TestAPIBatchExactQuestionsDormantByDefault(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, f.do(t, token, http.MethodPost,
 		"/batches/"+accepted.RootID+"/nodes/any/answer-exact",
 		map[string]any{"token": "1", "sequence": "1", "route_revision": "1", "text": "x"}).Status)
+	// The delivery-status read and the wait query are dormant with the route.
+	require.Equal(t, http.StatusNotFound, f.do(t, token, http.MethodGet,
+		"/batches/"+accepted.RootID+"/nodes/any/answer-exact/deadbeef", nil).Status)
+	require.Equal(t, http.StatusNotFound, f.do(t, token, http.MethodPost,
+		"/batches/"+accepted.RootID+"/nodes/any/answer-exact?wait=5",
+		map[string]any{"token": "1", "sequence": "1", "route_revision": "1", "text": "x"}).Status)
 
 	defaultDoc := f.openAPIDocument(t, "q-openapi-a")
 	// The MCP application owner is process-wide: release this App before the
@@ -313,10 +320,12 @@ func TestAPIBatchExactQuestionsDormantByDefault(t *testing.T) {
 	require.NotEmpty(t, paths)
 	require.NotContains(t, paths, "/batches/{root}/questions")
 	require.NotContains(t, paths, "/batches/{root}/nodes/{node}/answer-exact")
+	require.NotContains(t, paths, "/batches/{root}/nodes/{node}/answer-exact/{ref}")
 	encoded, err := json.Marshal(defaultDoc)
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "listBatchQuestions")
 	require.NotContains(t, string(encoded), "answerBatchQuestionExact")
+	require.NotContains(t, string(encoded), "getBatchAnswerExact")
 }
 
 // TestAPIBatchExactQuestionsRoute drives the opt-in exact-questions route on
@@ -438,11 +447,13 @@ func TestAPIBatchExactQuestionsRoute(t *testing.T) {
 
 // exactAnswerReceipt is the wire receipt of the answer-exact route.
 type exactAnswerReceipt struct {
-	Accepted         bool  `json:"accepted"`
-	Delivered        bool  `json:"delivered"`
-	Replayed         bool  `json:"replayed"`
-	AcceptedAt       int64 `json:"accepted_at"`
-	AcceptedRevision int64 `json:"accepted_revision"`
+	Accepted         bool   `json:"accepted"`
+	Delivered        bool   `json:"delivered"`
+	Replayed         bool   `json:"replayed"`
+	AcceptedAt       int64  `json:"accepted_at"`
+	AcceptedRevision int64  `json:"accepted_revision"`
+	ConsumedRevision int64  `json:"consumed_revision"`
+	Ref              string `json:"ref"`
 }
 
 func decodeExactReceipt(t *testing.T, resp batchResponse, status int) exactAnswerReceipt {
@@ -606,4 +617,99 @@ func TestAPIBatchAnswerExactRoute(t *testing.T) {
 	close(release)
 	f.waitBatchDone(t, owner, accepted.RootID)
 	f.waitBatchDone(t, owner, acceptedB.RootID)
+}
+
+// TestAPIBatchAnswerExactRefAndDeliveryStatus drives the accept ref and the
+// status read: accepted before the consumption receipt exists, delivered only
+// after it; a consumed replay is delivered with replayed; foreign, unknown and
+// missing-root refs are the same 404; the node view carries the exact trio.
+func TestAPIBatchAnswerExactRefAndDeliveryStatus(t *testing.T) {
+	release := make(chan struct{})
+	f := newBatchFixtureWith(t, gatedIdleProvider(release), nil, appPkg.WithBatchExactQuestions())
+	owner := f.token(t, "s-owner", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	stranger := f.token(t, "s-stranger", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	accepted := f.do(t, owner, http.MethodPost, "/tasks", map[string]any{"prompt": "gate"}).accepted(t)
+	ownerSession := serviceSessionID(token2ID(t, f, owner))
+	leaf := f.seedExactQuestionRouted(t, ownerSession, accepted.RootID, "session", ownerSession, true)
+	defer func() {
+		f.dropSeededQuestion(t, context.Background(), ownerSession, accepted.RootID)
+		close(release)
+		f.waitBatchDone(t, owner, accepted.RootID)
+	}()
+	path := "/batches/" + accepted.RootID + "/nodes/" + leaf.NodeID + "/answer-exact"
+	body := exactAnswerBody(leaf.Token, 1, 1, "8080")
+
+	// The REST node view carries the exact identity trio and actionable.
+	nodeResp := f.do(t, owner, http.MethodGet, "/batches/"+accepted.RootID+"/nodes/"+leaf.NodeID, nil)
+	require.Equal(t, http.StatusOK, nodeResp.Status, string(nodeResp.Body))
+	var node struct {
+		AwaitingAnswer bool   `json:"awaiting_answer"`
+		Token          string `json:"token"`
+		Sequence       string `json:"sequence"`
+		RouteRevision  string `json:"route_revision"`
+		Actionable     bool   `json:"actionable"`
+	}
+	require.NoError(t, json.Unmarshal(nodeResp.Body, &node))
+	require.True(t, node.AwaitingAnswer)
+	require.Equal(t, "1", node.Token)
+	require.Equal(t, "1", node.Sequence)
+	require.Equal(t, "1", node.RouteRevision)
+	require.True(t, node.Actionable)
+
+	first := decodeExactReceipt(t, f.do(t, owner, http.MethodPost, path, body), http.StatusAccepted)
+	require.Len(t, first.Ref, 32, "the accept response carries the deterministic ref")
+	require.False(t, first.Delivered)
+	statusPath := path + "/" + first.Ref
+	var status struct {
+		State            string `json:"state"`
+		Delivered        bool   `json:"delivered"`
+		ConsumedRevision int64  `json:"consumed_revision"`
+	}
+	decodeStatus := func(resp batchResponse) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, resp.Status, string(resp.Body))
+		require.NoError(t, json.Unmarshal(resp.Body, &status))
+	}
+	decodeStatus(f.do(t, owner, http.MethodGet, statusPath, nil))
+	require.Equal(t, "accepted", status.State)
+	require.False(t, status.Delivered)
+
+	replay := decodeExactReceipt(t, f.do(t, owner, http.MethodPost, path, body), http.StatusOK)
+	require.True(t, replay.Replayed)
+	require.False(t, replay.Delivered, "a replay without a consumption receipt is not delivered")
+	require.Equal(t, first.Ref, replay.Ref)
+
+	f.consumeExactAnswer(t, ownerSession, accepted.RootID, leaf.NodeID, leaf.ChildSessionID.String, leaf.Token)
+	decodeStatus(f.do(t, owner, http.MethodGet, statusPath, nil))
+	require.Equal(t, "delivered", status.State)
+	require.True(t, status.Delivered)
+	require.Greater(t, status.ConsumedRevision, int64(0))
+	consumedReplay := decodeExactReceipt(t, f.do(t, owner, http.MethodPost, path, body), http.StatusOK)
+	require.True(t, consumedReplay.Replayed)
+	require.True(t, consumedReplay.Delivered)
+	require.Equal(t, first.Ref, consumedReplay.Ref)
+
+	// The production client round trips the accept ref and the status read.
+	client := f.apiClient(t, owner)
+	gotStatus, err := client.GetBatchAnswerExact(clientContext(t), accepted.RootID, leaf.NodeID, first.Ref)
+	require.NoError(t, err)
+	require.Equal(t, "delivered", gotStatus.State)
+	require.True(t, gotStatus.Delivered)
+	gotReceipt, err := client.AnswerBatchQuestionExact(clientContext(t), accepted.RootID, leaf.NodeID,
+		apiclient.BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080")
+	require.NoError(t, err)
+	require.True(t, gotReceipt.Replayed)
+	require.True(t, gotReceipt.Delivered)
+	require.Equal(t, first.Ref, gotReceipt.Ref)
+
+	// A foreign token, an unknown ref and a missing root are the same 404.
+	foreign := f.do(t, stranger, http.MethodGet, statusPath, nil)
+	unknown := f.do(t, owner, http.MethodGet, path+"/00000000000000000000000000000000", nil)
+	missing := f.do(t, owner, http.MethodGet, "/batches/no-such-root/nodes/no-such-node/answer-exact/"+first.Ref, nil)
+	require.Equal(t, http.StatusNotFound, foreign.Status)
+	require.Equal(t, missing.Status, foreign.Status)
+	require.Equal(t, missing.Body, foreign.Body)
+	require.Equal(t, missing.Body, unknown.Body)
+	_, err = f.apiClient(t, stranger).GetBatchAnswerExact(clientContext(t), accepted.RootID, leaf.NodeID, first.Ref)
+	require.True(t, apiclient.IsNotFound(err), "%v", err)
 }

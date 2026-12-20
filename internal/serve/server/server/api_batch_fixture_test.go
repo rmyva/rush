@@ -21,8 +21,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -355,4 +357,115 @@ func TestAPIBatchOpenAPIAcceptedStatuses(t *testing.T) {
 	// node is still live when its stop request is queued.
 	nodeStopped := f.do(t, token, http.MethodPost, "/batches/"+taskRoot+"/nodes/"+held.ID+"/stop", nil)
 	require.Equal(t, declared("/batches/{root}/nodes/{node}/stop", "post", "stopBatchNode"), strconv.Itoa(nodeStopped.Status), string(nodeStopped.Body))
+}
+
+// rawResponse is one asynchronous API response for tests that drive a wait.
+type rawResponse struct {
+	resp batchResponse
+	err  error
+}
+
+// doRaw sends one API request without failing the test from a goroutine.
+func (f *batchFixture) doRaw(ctx context.Context, token, method, path, body string) (batchResponse, error) {
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, f.base+"/api/v1"+path, reader)
+	if err != nil {
+		return batchResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return batchResponse{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return batchResponse{}, err
+	}
+	return batchResponse{Status: resp.StatusCode, Header: resp.Header, Body: raw}, nil
+}
+
+// goRaw starts one request and delivers its response on the returned channel.
+func (f *batchFixture) goRaw(ctx context.Context, token, method, path, body string) <-chan rawResponse {
+	out := make(chan rawResponse, 1)
+	go func() {
+		resp, err := f.doRaw(ctx, token, method, path, body)
+		out <- rawResponse{resp: resp, err: err}
+	}()
+	return out
+}
+
+// exactAnswerBody builds one exact-answer request body.
+func exactAnswerBody(token, sequence, revision int64, text string) string {
+	return fmt.Sprintf(`{"token":"%d","sequence":"%d","route_revision":"%d","text":%q}`, token, sequence, revision, text)
+}
+
+// answerWaitSeams drives the answer-status wait without wall-clock time.
+type answerWaitSeams struct {
+	mu     sync.Mutex
+	now    time.Time
+	ticks  chan time.Time
+	parked chan struct{}
+}
+
+func controlAnswerWait(t *testing.T, service *apiBatchService) *answerWaitSeams {
+	t.Helper()
+	seams := &answerWaitSeams{now: time.Unix(1000, 0), ticks: make(chan time.Time, 8), parked: make(chan struct{}, 8)}
+	service.AnswerWaitNow = func() time.Time {
+		seams.mu.Lock()
+		defer seams.mu.Unlock()
+		return seams.now
+	}
+	service.AnswerWaitTick = func() <-chan time.Time {
+		select {
+		case seams.parked <- struct{}{}:
+		default:
+		}
+		return seams.ticks
+	}
+	t.Cleanup(func() {
+		service.AnswerWaitNow = nil
+		service.AnswerWaitTick = nil
+	})
+	return seams
+}
+
+func (s *answerWaitSeams) setNow(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = now
+}
+
+// consumeExactAnswer records the real C consumption receipt for one answered
+// question through the exact-frame store writer.
+func (f *batchFixture) consumeExactAnswer(t *testing.T, owner, root, node, child string, token int64) {
+	t.Helper()
+	fac, err := f.app.BatchCLIStore()
+	require.NoError(t, err)
+	_, consumed, err := fac.Store.BatchConsumeChildAnswer(t.Context(), f.app.Messages, owner, child,
+		resume.QuestionRef{RootID: root, NodeID: node, Token: token, Sequence: 1}, 1,
+		message.CreateMessageParams{Role: message.Tool})
+	require.NoError(t, err)
+	require.True(t, consumed)
+}
+
+// dropSeededQuestion removes the durable question rows and notice seeded by
+// seedExactQuestionRouted so the engine's shutdown drain stays clean.
+func (f *batchFixture) dropSeededQuestion(t *testing.T, ctx context.Context, owner string, roots ...string) {
+	t.Helper()
+	conn := f.app.DB()
+	for _, root := range roots {
+		_, err := conn.ExecContext(ctx, `DELETE FROM batch_questions WHERE root_id = ?`, root)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, `DELETE FROM batch_question_routes WHERE root_id = ?`, root)
+		require.NoError(t, err)
+	}
+	_, err := conn.ExecContext(ctx, `DELETE FROM session_notices WHERE owner = ? AND kind = 'child_question'`, owner)
+	require.NoError(t, err)
 }

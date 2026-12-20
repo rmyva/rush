@@ -39,6 +39,13 @@ type APIBatchNode struct {
 	// AwaitingAnswer is set while the node's child holds an unanswered question.
 	AwaitingAnswer bool   `json:"awaiting_answer,omitempty"`
 	Question       string `json:"question,omitempty"`
+	// Exact question identity, present only when the App opted into the
+	// exact-questions chain and the owner session was reached by the
+	// question. Additive: absent on legacy responses.
+	Token         string `json:"token,omitempty"`
+	Sequence      string `json:"sequence,omitempty"`
+	RouteRevision string `json:"route_revision,omitempty"`
+	Actionable    bool   `json:"actionable,omitempty"`
 	// Author logic controls, read from the root's durable logic image
 	// (batch_logic_definitions via ReadBatchLogicImage). Present only on
 	// task nodes that actually carry author logic: a no-logic node omits
@@ -108,6 +115,10 @@ func apiBatchNodeDTO(node db.BatchNode, view apiBatchView) APIBatchNode {
 	}
 	if question, held := view.Held[node.NodeID]; held && !batchStateDone(node.State) {
 		dto.AwaitingAnswer, dto.Question = true, question
+		if exact, ok := view.HeldExact[node.NodeID]; ok {
+			dto.Token, dto.Sequence, dto.RouteRevision = exact.Token, exact.Sequence, exact.RouteRevision
+			dto.Actionable = exact.Actionable
+		}
 	}
 	if node.Kind == "task" {
 		if node.TaskPayload.Valid {

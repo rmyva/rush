@@ -7,14 +7,25 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+)
+
+const (
+	// batchAnswerWaitCap bounds the optional answer-status wait in seconds.
+	batchAnswerWaitCap = 30
+	// batchAnswerWaitPoll is the fallback store poll interval of the wait.
+	batchAnswerWaitPoll = 100 * time.Millisecond
 )
 
 // listBatchQuestionsRoute is the dormant opt-in route declaration appended to
@@ -109,6 +120,7 @@ func (s *APIBatchService) SubmitWithPrincipalForTest(ctx context.Context, princi
 func answerBatchQuestionExactRoute(a *appPkg.App) api.APIRoute {
 	root := api.APIParam{Name: "root", In: "path", Required: true, Description: "Batch root ID"}
 	node := api.APIParam{Name: "node", In: "path", Required: true, Description: "Node ID"}
+	wait := api.APIParam{Name: "wait", In: "query", Description: "Wait up to 30 seconds for the consumption receipt; 0 or omitted returns immediately"}
 	return api.APIRoute{
 		Method:  http.MethodPost,
 		Pattern: "/batches/{root}/nodes/{node}/answer-exact",
@@ -118,8 +130,8 @@ func answerBatchQuestionExactRoute(a *appPkg.App) api.APIRoute {
 		// exact served answer.
 		OperationID:         "answerBatchQuestionExact",
 		Handler:             retainAPIBatchService(a).answerExactHandler(),
-		Params:              []api.APIParam{root, node},
-		ResponseDescription: "Exact answer receipt; never a delivery claim",
+		Params:              []api.APIParam{root, node, wait},
+		ResponseDescription: "Exact answer receipt with its delivery-status ref; delivered only from the consumption receipt",
 	}
 }
 
@@ -135,16 +147,23 @@ type apiBatchAnswerExactRequest struct {
 // apiBatchAnswerExactResponse is the receipt on the wire. First accept is a
 // 202; an identical authorized retry is a 200 with replayed=true.
 type apiBatchAnswerExactResponse struct {
-	Accepted         bool  `json:"accepted"`
-	Delivered        bool  `json:"delivered"`
-	Replayed         bool  `json:"replayed"`
-	AcceptedAt       int64 `json:"accepted_at"`
-	AcceptedRevision int64 `json:"accepted_revision"`
+	Accepted         bool   `json:"accepted"`
+	Delivered        bool   `json:"delivered"`
+	Replayed         bool   `json:"replayed"`
+	AcceptedAt       int64  `json:"accepted_at"`
+	AcceptedRevision int64  `json:"accepted_revision"`
+	ConsumedRevision int64  `json:"consumed_revision,omitempty"`
+	Ref              string `json:"ref"`
 }
 
 func (s *APIBatchService) answerExactHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		principal, _ := PrincipalFrom(r.Context())
+		wait, waitErr := parseAnswerWait(r)
+		if waitErr != nil {
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid wait", "", nil)
+			return
+		}
 		raw, err := apiBatchBody(r)
 		if err != nil {
 			var maxBytesError *http.MaxBytesError
@@ -187,13 +206,36 @@ func (s *APIBatchService) answerExactHandler() http.HandlerFunc {
 			answerExactFailure(w, r, err)
 			return
 		}
-		status := http.StatusAccepted
-		if receipt.Replayed {
-			status = http.StatusOK
+		status := appbatch.BatchOwnerAnswerStatus{State: "accepted", Delivered: receipt.Delivered, ConsumedRevision: receipt.ConsumedRevision}
+		if status.Delivered {
+			status.State = "delivered"
 		}
-		WriteAPIResponse(w, r, status, apiBatchAnswerExactResponse{
-			Accepted: true, Delivered: false, Replayed: receipt.Replayed,
+		if wait > 0 && !status.Delivered {
+			waited, waitErr := s.waitAnswerStatus(r.Context(), principal.TokenID, r.PathValue("root"), r.PathValue("node"), receipt.Ref, status, wait)
+			if waitErr != nil {
+				if r.Context().Err() != nil {
+					return
+				}
+				answerExactFailure(w, r, waitErr)
+				return
+			}
+			status = waited
+		}
+		code := http.StatusAccepted
+		if receipt.Replayed {
+			code = http.StatusOK
+		}
+		if wait > 0 {
+			if status.Delivered {
+				code = http.StatusOK
+			} else {
+				code = http.StatusAccepted
+			}
+		}
+		WriteAPIResponse(w, r, code, apiBatchAnswerExactResponse{
+			Accepted: true, Delivered: status.Delivered, Replayed: receipt.Replayed,
 			AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision,
+			ConsumedRevision: status.ConsumedRevision, Ref: receipt.Ref,
 		})
 	}
 }
@@ -242,4 +284,160 @@ func answerExactFailure(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		apiBatchFailure(w, r, fmtUnavailable(err))
 	}
+}
+
+// answerStatusRoute is the dormant opt-in delivery-status read: the opaque ref
+// an exact accept returned, resolved by the store's consumption receipt.
+func answerStatusRoute(a *appPkg.App) api.APIRoute {
+	root := api.APIParam{Name: "root", In: "path", Required: true, Description: "Batch root ID"}
+	node := api.APIParam{Name: "node", In: "path", Required: true, Description: "Node ID"}
+	ref := api.APIParam{Name: "ref", In: "path", Required: true, Description: "Accepted answer reference"}
+	return api.APIRoute{
+		Method:  http.MethodGet,
+		Pattern: "/batches/{root}/nodes/{node}/answer-exact/{ref}",
+		Scope:   "read",
+		Summary: "Get exact answer delivery status",
+		// OperationID getBatchAnswerExact: the OpenAPI identity of the
+		// delivery status read.
+		OperationID:         "getBatchAnswerExact",
+		Handler:             retainAPIBatchService(a).answerStatusHandler(),
+		Params:              []api.APIParam{root, node, ref},
+		ResponseDescription: "Answer status from the store's consumption receipt",
+	}
+}
+
+// apiBatchAnswerStatusResponse is the status read body: delivered is true only
+// when the answer's consumption receipt exists.
+type apiBatchAnswerStatusResponse struct {
+	State            string `json:"state"`
+	Delivered        bool   `json:"delivered"`
+	ConsumedRevision int64  `json:"consumed_revision,omitempty"`
+}
+
+// parseAnswerWait parses the optional wait query: integer seconds, default 0,
+// capped at batchAnswerWaitCap. A negative, empty, fractional or repeated
+// value is a 400-class error.
+func parseAnswerWait(r *http.Request) (time.Duration, error) {
+	values, present := r.URL.Query()["wait"]
+	if !present {
+		return 0, nil
+	}
+	if len(values) != 1 {
+		return 0, errors.New("wait must be a single integer")
+	}
+	raw := values[0]
+	if raw == "" {
+		return 0, errors.New("wait must be an integer")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, errors.New("wait must be a non-negative integer")
+		}
+	}
+	seconds, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || seconds > batchAnswerWaitCap {
+		seconds = batchAnswerWaitCap
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// answerStatusHandler serves GET /batches/{root}/nodes/{node}/answer-exact/{ref}.
+func (s *APIBatchService) answerStatusHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		principal, _ := PrincipalFrom(r.Context())
+		status, err := s.answerStatus(r.Context(), principal.TokenID, r.PathValue("root"), r.PathValue("node"), r.PathValue("ref"))
+		if err != nil {
+			answerExactFailure(w, r, err)
+			return
+		}
+		WriteAPIResponse(w, r, http.StatusOK, apiBatchAnswerStatusResponse{
+			State: status.State, Delivered: status.Delivered, ConsumedRevision: status.ConsumedRevision,
+		})
+	}
+}
+
+// answerStatus reads one accepted answer's status for the token's own root.
+// The owner is always the token's hidden service session; a foreign root is
+// errBatchNotFound and a foreign/unknown ref is the same 404 via the App.
+func (s *APIBatchService) answerStatus(ctx context.Context, tokenID, root, node, ref string) (appbatch.BatchOwnerAnswerStatus, error) {
+	if s.app == nil || !s.app.BatchOwnerRuntime() || !s.app.BatchExactQuestions() {
+		return appbatch.BatchOwnerAnswerStatus{}, errBatchUnavailable
+	}
+	fac, err := s.app.BatchCLIStore()
+	if err != nil {
+		return appbatch.BatchOwnerAnswerStatus{}, err
+	}
+	owner := ServiceSessionID(tokenID)
+	if _, err := fac.Store.Read(ctx, owner, root); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return appbatch.BatchOwnerAnswerStatus{}, errBatchNotFound
+		}
+		return appbatch.BatchOwnerAnswerStatus{}, fmtUnavailable(err)
+	}
+	return s.app.BatchOwnerAnswerStatus(ctx, owner, root, node, ref)
+}
+
+// waitAnswerStatus waits for the consumption receipt without holding a store
+// transaction: an in-process message event wakes it on the same host, and a
+// bounded store poll covers a root consumed by another host after a handoff
+// (no cross-process notification seam exists). The cap comes from the
+// injected clock; the client's context cancels only the wait.
+func (s *APIBatchService) waitAnswerStatus(ctx context.Context, tokenID, root, node, ref string, status appbatch.BatchOwnerAnswerStatus, wait time.Duration) (appbatch.BatchOwnerAnswerStatus, error) {
+	now := s.answerWaitNow()
+	deadline := now.Add(wait)
+	var events <-chan pubsub.Event[message.Message]
+	if s.app != nil && s.app.Messages != nil {
+		events = s.app.Messages.Subscribe(ctx)
+	}
+	for {
+		if status.Delivered {
+			return status, nil
+		}
+		if !now.Before(deadline) {
+			return status, nil
+		}
+		var tick <-chan time.Time
+		var timer *time.Timer
+		if s.AnswerWaitTick != nil {
+			tick = s.AnswerWaitTick()
+		} else {
+			timer = time.NewTimer(s.answerWaitPoll())
+			tick = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return status, ctx.Err()
+		case _, ok := <-events:
+			if !ok {
+				events = nil
+			}
+		case <-tick:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		next, err := s.answerStatus(ctx, tokenID, root, node, ref)
+		if err != nil {
+			return status, err
+		}
+		status = next
+		now = s.answerWaitNow()
+	}
+}
+
+func (s *APIBatchService) answerWaitNow() time.Time {
+	if s.AnswerWaitNow != nil {
+		return s.AnswerWaitNow()
+	}
+	return time.Now()
+}
+
+func (s *APIBatchService) answerWaitPoll() time.Duration {
+	if s.AnswerWaitPoll > 0 {
+		return s.AnswerWaitPoll
+	}
+	return batchAnswerWaitPoll
 }

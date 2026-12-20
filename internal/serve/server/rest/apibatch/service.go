@@ -15,6 +15,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
@@ -56,6 +57,15 @@ type APIBatchService struct {
 	wg        sync.WaitGroup
 	OutputTTL time.Duration
 	refs      int
+	// AnswerWaitPoll is the fallback poll interval of the answer-status
+	// wait; zero selects batchAnswerWaitPoll. An in-process message event
+	// wakes the wait sooner on the same host.
+	AnswerWaitPoll time.Duration
+	// AnswerWaitTick, when non-nil, replaces the fallback poll timer (tests
+	// drive the wait without sleeping).
+	AnswerWaitTick func() <-chan time.Time
+	// AnswerWaitNow, when non-nil, replaces time.Now for the wait cap.
+	AnswerWaitNow func() time.Time
 
 	Mu       sync.Mutex
 	Locks    map[string]*sync.Mutex
@@ -404,6 +414,9 @@ type apiBatchView struct {
 	Outputs map[string]apiBatchOutput
 	// Held maps a node id to the unanswered question of its child.
 	Held map[string]string
+	// HeldExact maps a node id to the exact-question projection when the App
+	// opted into the exact-questions chain; nil otherwise.
+	HeldExact map[string]appbatch.LocalQuestion
 	// Logic maps a node id to its durable author-logic definition row; nil
 	// when the root carries no logic, which keeps legacy responses
 	// byte-identical.
@@ -472,6 +485,14 @@ func (s *APIBatchService) read(ctx context.Context, tokenID, root string) (apiBa
 				continue
 			}
 			view.Held[question.Node] = question.Question
+		}
+	}
+	if s.app.BatchExactQuestions() {
+		if exact, _, exactErr := s.app.BatchOwnerQuestions(ctx, owner, root); exactErr == nil {
+			view.HeldExact = make(map[string]appbatch.LocalQuestion, len(exact))
+			for _, question := range exact {
+				view.HeldExact[question.NodeID] = question
+			}
 		}
 	}
 	return view, nil
@@ -774,11 +795,14 @@ func (s *APIBatchService) questionAnswered(question session.BatchAPIHeldQuestion
 // the composer's route builder calls it (design §3 S6). The dormant
 // exact-questions route is appended only when the App opted into it via
 // app.WithBatchExactQuestions; otherwise the table is exactly today's eight.
+// The dormant exact-question routes (list, answer, status) are appended only
+// with the option.
 func WiredRoutes(a *appPkg.App) []APIRoute {
 	routes := retainAPIBatchService(a).apiBatchRoutes()
 	if a.BatchExactQuestions() {
 		routes = append(routes, listBatchQuestionsRoute(a))
 		routes = append(routes, answerBatchQuestionExactRoute(a))
+		routes = append(routes, answerStatusRoute(a))
 	}
 	return routes
 }

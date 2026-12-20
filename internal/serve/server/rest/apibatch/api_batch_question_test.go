@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
@@ -78,11 +80,11 @@ func TestWiredRoutesExactQuestionsFlag(t *testing.T) {
 		routes := WiredRoutes(wiredQuestionApp(t, false))
 		assertDefaultBatchRoutes(t, routes, api.BatchRouteDeclarations())
 	})
-	t.Run("on appends exactly listBatchQuestions and answerBatchQuestionExact", func(t *testing.T) {
+	t.Run("on appends listBatchQuestions, answerBatchQuestionExact and getBatchAnswerExact", func(t *testing.T) {
 		t.Parallel()
 		routes := WiredRoutes(wiredQuestionApp(t, true))
 		want := api.BatchRouteDeclarations()
-		require.Len(t, routes, len(want)+2)
+		require.Len(t, routes, len(want)+3)
 		assertDefaultBatchRoutes(t, routes[:len(want)], want)
 		extra := routes[len(want)]
 		require.Equal(t, "listBatchQuestions", extra.OperationID)
@@ -96,6 +98,12 @@ func TestWiredRoutesExactQuestionsFlag(t *testing.T) {
 		require.Equal(t, http.MethodPost, answer.Method)
 		require.Equal(t, "/batches/{root}/nodes/{node}/answer-exact", answer.Pattern)
 		require.NotNil(t, answer.Handler)
+		status := routes[len(want)+2]
+		require.Equal(t, "getBatchAnswerExact", status.OperationID)
+		require.Equal(t, "read", status.Scope)
+		require.Equal(t, http.MethodGet, status.Method)
+		require.Equal(t, "/batches/{root}/nodes/{node}/answer-exact/{ref}", status.Pattern)
+		require.NotNil(t, status.Handler)
 	})
 }
 
@@ -134,4 +142,30 @@ func TestBatchQuestionWireJSONMatchesLocalQuestion(t *testing.T) {
 var localQuestionJSONKeys = []string{
 	"root_id", "node_id", "token", "sequence", "route_revision", "kind",
 	"question_text", "options", "deadline", "phase", "actionable", "read_only",
+}
+
+func TestParseAnswerWait(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		query string
+		want  time.Duration
+		ok    bool
+	}{
+		{"", 0, true},
+		{"?wait=0", 0, true},
+		{"?wait=5", 5 * time.Second, true},
+		{"?wait=999", 30 * time.Second, true},
+		{"?wait=-1", 0, false},
+		{"?wait=abc", 0, false},
+		{"?wait=1.5", 0, false},
+		{"?wait=", 0, false},
+		{"?wait=1&wait=2", 0, false},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/batches/r/nodes/n/answer-exact"+tc.query, nil)
+		got, err := parseAnswerWait(req)
+		require.Equal(t, tc.ok, err == nil, tc.query)
+		if tc.ok {
+			require.Equal(t, tc.want, got, tc.query)
+		}
+	}
 }

@@ -607,3 +607,55 @@ func TestAnswerBatchQuestionExactMethodDecodeAndErrors(t *testing.T) {
 		t.Fatalf("not-found err=%v exit=%d", err, ExitCodeFor(err))
 	}
 }
+
+func TestAnswerBatchQuestionExactWaitOption(t *testing.T) {
+	requests := 0
+	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		assertAPIRequest(t, r, "POST", "/batches/root-fixed/nodes/node-fixed/answer-exact", "wait=5",
+			`{"token":"1","sequence":"1","route_revision":"1","text":"8080"}`)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"accepted":true,"delivered":true,"replayed":false,"accepted_at":42,"accepted_revision":7,"consumed_revision":9,"ref":"ref-1"}`)
+	}))
+	receipt, err := c.AnswerBatchQuestionExact(apiMethodsContext(t), "root-fixed", "node-fixed",
+		BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080", WithBatchAnswerWait(5))
+	if err != nil {
+		t.Fatalf("wait receipt: %v", err)
+	}
+	if !receipt.Delivered || receipt.Ref != "ref-1" || receipt.ConsumedRevision != 9 {
+		t.Fatalf("receipt=%+v", receipt)
+	}
+	if requests != 1 {
+		t.Fatalf("requests=%d want 1", requests)
+	}
+	if _, err := c.AnswerBatchQuestionExact(apiMethodsContext(t), "root-fixed", "node-fixed",
+		BatchAnswerExactRef{Token: "1", Sequence: "1", RouteRevision: "1"}, "8080", WithBatchAnswerWait(-1)); err == nil {
+		t.Fatal("negative wait must be refused")
+	}
+	if requests != 1 {
+		t.Fatalf("negative wait sent a request: %d", requests)
+	}
+}
+
+func TestGetBatchAnswerExactMethodDecodeAndErrors(t *testing.T) {
+	c, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertAPIRequest(t, r, "GET", "/batches/root-fixed/nodes/node-fixed/answer-exact/abc123", "", "")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"state":"delivered","delivered":true,"consumed_revision":9}`)
+	}))
+	status, err := c.GetBatchAnswerExact(apiMethodsContext(t), "root-fixed", "node-fixed", "abc123")
+	if err != nil {
+		t.Fatalf("GetBatchAnswerExact: %v", err)
+	}
+	if status.State != "delivered" || !status.Delivered || status.ConsumedRevision != 9 {
+		t.Fatalf("status=%+v", status)
+	}
+	notFound, _ := apiMethodsClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"title":"Not Found","detail":"batch not found"}`)
+	}))
+	if _, err := notFound.GetBatchAnswerExact(apiMethodsContext(t), "other", "node-fixed", "abc123"); err == nil || !IsNotFound(err) || ExitCodeFor(err) != ExitCodeNotFound {
+		t.Fatalf("not-found err=%v exit=%d", err, ExitCodeFor(err))
+	}
+}

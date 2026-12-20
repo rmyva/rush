@@ -670,3 +670,102 @@ func TestReadOwnerRootQuestionsScopeAndFault(t *testing.T) {
 	require.Error(t, err, "an unreadable row is an error, not a list")
 	require.Nil(t, broken)
 }
+
+func TestBatchOwnerAnswerRefDeterministicAndOpaque(t *testing.T) {
+	t.Parallel()
+	ref := BatchOwnerAnswerRef("root-1", "node-1", 7, 2, 9)
+	require.Len(t, ref, 32)
+	require.Equal(t, ref, BatchOwnerAnswerRef("root-1", "node-1", 7, 2, 9), "the ref is deterministic")
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		require.True(t, (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "URL-safe lowercase hex")
+	}
+	require.NotContains(t, ref, "root-1")
+	require.NotContains(t, ref, "node-1")
+	for name, other := range map[string]string{
+		"root":     BatchOwnerAnswerRef("root-2", "node-1", 7, 2, 9),
+		"node":     BatchOwnerAnswerRef("root-1", "node-2", 7, 2, 9),
+		"token":    BatchOwnerAnswerRef("root-1", "node-1", 8, 2, 9),
+		"sequence": BatchOwnerAnswerRef("root-1", "node-1", 7, 3, 9),
+		"revision": BatchOwnerAnswerRef("root-1", "node-1", 7, 2, 10),
+	} {
+		require.NotEqual(t, ref, other, name)
+	}
+}
+
+func TestReadOwnerAnswerStatusLifecycleAndIsolation(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedOwnerChain(t, ctx, conn)
+	ref := publishQuestion(t, ctx, conn, "root1", "call-1", "Which port?", nil, 0)
+	receipt, err := resume.Accept(ctx, conn, resume.AnswerInput{
+		Ref: ref, Text: "8080", ActorSessionID: "owner", ActorKind: "session",
+		RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: 200,
+	})
+	require.NoError(t, err)
+	answerRef := BatchOwnerAnswerRef(root, ref.NodeID, ref.Token, ref.Sequence, receipt.AcceptedRevision)
+
+	status, err := ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref.NodeID, answerRef)
+	require.NoError(t, err)
+	require.Equal(t, "accepted", status.State)
+	require.False(t, status.Delivered)
+	require.Zero(t, status.ConsumedRevision)
+
+	// A second question on another node, answered but not consumed.
+	seedChild(t, ctx, conn, "n2")
+	ref2 := publishQuestion(t, ctx, conn, "n2", "call-2", "Deploy?", nil, 0)
+	receipt2, err := resume.Accept(ctx, conn, resume.AnswerInput{
+		Ref: ref2, Text: "yes", ActorSessionID: "owner", ActorKind: "session",
+		RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: 201,
+	})
+	require.NoError(t, err)
+	answerRef2 := BatchOwnerAnswerRef(root, ref2.NodeID, ref2.Token, ref2.Sequence, receipt2.AcceptedRevision)
+
+	// Consume the FIRST answer only: its status is delivered with the store's
+	// consuming revision; the second stays accepted.
+	_, err = db.New(conn).CreateMessage(ctx, db.CreateMessageParams{
+		ID: "tool-result-1", SessionID: "child", Role: "tool",
+		Parts: `[{"type":"tool_result","data":{"tool_call_id":"call-1","content":"8080"}}]`,
+	})
+	require.NoError(t, err)
+	_, err = resume.Consume(ctx, conn, ref, "tool-result-1", 5)
+	require.NoError(t, err)
+	status, err = ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref.NodeID, answerRef)
+	require.NoError(t, err)
+	require.Equal(t, "delivered", status.State)
+	require.True(t, status.Delivered)
+	require.Equal(t, int64(5), status.ConsumedRevision)
+	other, err := ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref2.NodeID, answerRef2)
+	require.NoError(t, err)
+	require.Equal(t, "accepted", other.State, "another question's receipt is never read")
+	require.False(t, other.Delivered)
+
+	// Foreign owner, foreign ref and unknown ref are the same typed unknown.
+	for _, tc := range []struct {
+		name, owner string
+		node, ref   string
+	}{
+		{"foreign-owner", "stranger", ref.NodeID, answerRef},
+		{"unknown-ref", "owner", ref.NodeID, "00000000000000000000000000000000"},
+		{"foreign-node", "owner", "no-such-node", answerRef},
+	} {
+		_, err := ReadOwnerAnswerStatus(ctx, conn, tc.owner, root, tc.node, tc.ref)
+		require.ErrorIs(t, err, resume.ErrUnknownQuestion, tc.name)
+	}
+
+	// The store's phases classify the non-delivered states.
+	_, err = conn.ExecContext(ctx, `UPDATE batch_questions SET phase='expired', disposition_reason='question_expired' WHERE root_id=? AND node_id=?`, root, ref2.NodeID)
+	require.NoError(t, err)
+	status, err = ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref2.NodeID, answerRef2)
+	require.NoError(t, err)
+	require.Equal(t, "expired", status.State)
+	_, err = conn.ExecContext(ctx, `UPDATE batch_questions SET phase='cancelled', disposition_reason='stop_requested' WHERE root_id=? AND node_id=?`, root, ref2.NodeID)
+	require.NoError(t, err)
+	status, err = ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref2.NodeID, answerRef2)
+	require.NoError(t, err)
+	require.Equal(t, "stopped", status.State)
+	_, err = conn.ExecContext(ctx, `UPDATE batch_questions SET phase='answered', disposition_reason='resume_unavailable' WHERE root_id=? AND node_id=?`, root, ref2.NodeID)
+	require.NoError(t, err)
+	status, err = ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref2.NodeID, answerRef2)
+	require.NoError(t, err)
+	require.Equal(t, "stale", status.State)
+}

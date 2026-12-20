@@ -383,7 +383,9 @@ func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]
 // BatchOwnerAnswerExact accepts one exact served answer for a root the owner
 // session owns (appbatch.BatchOwnerAnswerExact). The owner is a parameter,
 // never read from a request body, and the actor is the owner session itself;
-// the answer never claims delivery. Typed refusals surface the resume and
+// the receipt carries the deterministic answer ref and the consumption
+// receipt read after the accept (delivered is true only when the answer row's
+// consumed_message_id exists). Typed refusals surface the resume and
 // sessionbatch sentinels (unknown or foreign root, stale revision, different
 // bytes, not live, read-only hop); any other error is a store fault and is
 // never a receipt.
@@ -392,6 +394,21 @@ func (app *App) BatchOwnerAnswerExact(ctx context.Context, owner, root, node str
 		return appbatch.BatchOwnerAnswerReceipt{}, errors.New("appbatch: exact answer: no database handle")
 	}
 	return appbatch.BatchOwnerAnswerExact(ctx, app.DB(), owner, root, node, token, sequence, routeRevision, text)
+}
+
+// BatchOwnerAnswerStatus reports the truthful state of one accepted exact
+// answer (appbatch.ReadOwnerAnswerStatus) for a root the owner session owns.
+// The owner is a parameter, never read from a request body; an unknown or
+// foreign ref and a foreign root are the same resume.ErrUnknownQuestion.
+func (app *App) BatchOwnerAnswerStatus(ctx context.Context, owner, root, node, ref string) (appbatch.BatchOwnerAnswerStatus, error) {
+	conn := app.readDB
+	if conn == nil && app.DB != nil {
+		conn = app.DB()
+	}
+	if conn == nil {
+		return appbatch.BatchOwnerAnswerStatus{}, errors.New("appbatch: exact answer status: no database handle")
+	}
+	return appbatch.ReadOwnerAnswerStatus(ctx, conn, owner, root, node, ref)
 }
 
 func (app *App) findOrphanPartial(ctx context.Context, sessionID string) *RecoveredPartial {

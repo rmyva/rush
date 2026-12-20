@@ -31,6 +31,12 @@ type BatchNode struct {
 	OutputExpired  bool    `json:"output_expired,omitempty"`
 	AwaitingAnswer bool    `json:"awaiting_answer,omitempty"`
 	Question       string  `json:"question,omitempty"`
+	// Exact question identity, present only when the server opted into the
+	// exact-questions chain and the question reached this owner; additive.
+	Token         string `json:"token,omitempty"`
+	Sequence      string `json:"sequence,omitempty"`
+	RouteRevision string `json:"route_revision,omitempty"`
+	Actionable    bool   `json:"actionable,omitempty"`
 	// Author logic controls, present only on task nodes that carry author
 	// logic. `id` above is the physical engine node id; ItemID is the
 	// author-declared sibling name.
