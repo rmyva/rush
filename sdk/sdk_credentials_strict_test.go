@@ -13,6 +13,7 @@ package sdk_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/sdk"
 	"github.com/stretchr/testify/require"
 )
@@ -511,4 +515,185 @@ func TestRunWithCredentialsWorkerAndReviewerOptionalStayIsolated(t *testing.T) {
 		"the tenant's provider must serve the turn and its title generation")
 	require.Equal(t, 0, h.operator.totalRequests(),
 		"absent worker/reviewer roles must not send anything to the operator's provider")
+}
+
+// ---- SDK batch-question surface (SDK-Q-1) shared fixture ----
+
+// seededBatchQuestion mirrors the ref the seeded question was published
+// under (sequence resolved from the store after the exact publish).
+type seededBatchQuestion struct {
+	RootID        string
+	NodeID        string
+	Token         int64
+	Sequence      int64
+	RouteRevision int64
+}
+
+// qNullText is the fixtures' null-string helper.
+func qNullText(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
+
+// openQuestionSeedConn opens a second real SQLite connection on a client
+// work directory's data directory, AFTER sdk.Open migrated it.
+func openQuestionSeedConn(t *testing.T, workDir string) *sql.DB {
+	t.Helper()
+	conn, err := db.Connect(context.Background(), filepath.Join(workDir, ".rush"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	return conn
+}
+
+// seedBatchQuestion seeds owner/child sessions, a live batch root and task
+// node, and publishes one exact question routed to the owner SESSION — all
+// through the real store primitives (db store + sessionbatch BatchPublishQuestion),
+// never raw SQL.
+func seedBatchQuestion(t *testing.T, conn *sql.DB, root, node, owner, child, callID, text string, options []string) seededBatchQuestion {
+	t.Helper()
+	ctx := context.Background()
+	q := db.New(conn)
+	for _, id := range []string{owner, child} {
+		_, err := q.CreateSession(ctx, db.CreateSessionParams{ID: id, Title: id})
+		require.NoError(t, err)
+	}
+	_, err := q.ReserveBatchNode(ctx, db.ReserveBatchNodeParams{
+		NodeID: root, RootID: root, OwnerSessionID: owner, HostID: "host-1", RunnerID: "runner-1",
+		Ordinal: 0, Kind: "batch", ToolCallID: qNullText("call-" + root), InputHash: qNullText("hash-" + root),
+		OriginCli: 1, Mode: qNullText("parallel"), Notify: qNullText("all"), State: "running",
+		ControlState: "none", RootSequence: 1, ProjectionSequence: 1, Token: 1,
+		ChildSessionID: qNullText(child), CreatedAt: 1, UpdatedAt: 1,
+	})
+	require.NoError(t, err)
+	_, err = q.ReserveBatchNode(ctx, db.ReserveBatchNodeParams{
+		NodeID: node, RootID: root, OwnerSessionID: owner, HostID: "host-1", RunnerID: "runner-1",
+		ParentID: qNullText(root), Ordinal: 1, Kind: "batch", OriginCli: 1, Mode: qNullText("parallel"),
+		Notify: qNullText("all"), State: "running", ControlState: "none", Token: 1,
+		ChildSessionID: qNullText(child), CreatedAt: 1, UpdatedAt: 1,
+	})
+	require.NoError(t, err)
+	parts := `[{"type":"tool_call","data":{"id":"` + callID +
+		`","name":"question","input":"{}","provider_executed":false,"finished":true}}]`
+	_, err = q.CreateMessage(ctx, db.CreateMessageParams{
+		ID: "assistant-" + callID, SessionID: child, Role: "assistant", Parts: parts,
+	})
+	require.NoError(t, err)
+	_, err = q.CreateMessage(ctx, db.CreateMessageParams{
+		ID: "tool-result-" + callID, SessionID: child, Role: "tool",
+		Parts: `[{"type":"tool_result","data":{"tool_call_id":"` + callID +
+			`","name":"question","content":"","data":"","mime_type":"","metadata":"","is_error":false}}]`,
+	})
+	require.NoError(t, err)
+	ask := resume.Ask{
+		RootID: root, NodeID: node, OwnerSessionID: owner, Token: 1, AttemptOrdinal: 1,
+		ChildSessionID: child, AssistantMessageID: "assistant-" + callID, ToolCallID: callID,
+		CallPosition: 0, QuestionText: text, Options: options, RouteRevision: 1,
+		RoutePrincipalKind: "session", RoutePrincipalID: owner, RouteReason: "initial",
+		EndpointKind: resume.EndpointParentBatch, CreatedAt: time.Now().Unix(),
+	}
+	marker := fmt.Sprintf("[batch-question node=%s token=1 sequence=1 depth=1 child=%s]\n", node, child)
+	body := marker + "SUB-AGENT QUESTION: " + text + "\nAnswer with inject_agent."
+	require.NoError(t, sessionbatch.NewBatchStore(conn).BatchPublishQuestion(ctx, owner, node, 1, marker, body, ask))
+	// The park image the exact accept reads (same store primitive the
+	// production publish path uses).
+	require.NoError(t, db.New(conn).InsertBatchParkImagesTx(ctx, owner, root, 1, []db.BatchParkImageRow{{
+		NodeID: node, Token: 1, Seq: 1, Kind: "park_published",
+		State:              db.BatchParkImageState{Phase: resume.PhaseWaiting, QuestionToken: 1, Charged: true},
+		ProjectionSequence: 1,
+	}}))
+	return seededBatchQuestion{RootID: root, NodeID: node, Token: 1, Sequence: 1, RouteRevision: 1}
+}
+
+// batchQuestionScope builds the only accepted scope kind.
+func batchQuestionScope(id string) sdk.BatchQuestionScope {
+	scope, err := sdk.NewBatchQuestionScope(sdk.BatchQuestionScopeSession, id)
+	if err != nil {
+		panic(err)
+	}
+	return scope
+}
+
+// TestBatchQuestionScopePerTenantStrict: one Client, two tenants. Scope A
+// lists and answers only A's question; scope B sees nothing of A's root
+// and is refused on A's question without disclosure.
+func TestBatchQuestionScopePerTenantStrict(t *testing.T) {
+	isolateGlobalConfig(t)
+	workDir := evalTempDir(t)
+	client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	conn := openQuestionSeedConn(t, workDir)
+
+	a := seedBatchQuestion(t, conn, "bq-root-a", "bq-node-a", "tenant-a", "child-a", "call-a",
+		"Which port for A?", []string{"8080", "9090"})
+	b := seedBatchQuestion(t, conn, "bq-root-b", "bq-node-b", "tenant-b", "child-b", "call-b",
+		"Which port for B?", nil)
+	scopeA := batchQuestionScope("tenant-a")
+	scopeB := batchQuestionScope("tenant-b")
+
+	// Scope A lists exactly its own question with whitelisted fields.
+	qs, truncated, err := client.ListBatchQuestions(context.Background(), scopeA, a.RootID)
+	require.NoError(t, err)
+	require.False(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, "Which port for A?", qs[0].QuestionText)
+	require.Equal(t, a.RootID, qs[0].RootID)
+	require.Equal(t, a.NodeID, qs[0].NodeID)
+	require.Equal(t, "1", qs[0].Token)
+	require.Equal(t, "1", qs[0].Sequence)
+	require.Equal(t, "1", qs[0].RouteRevision)
+	require.Equal(t, "waiting_for_answer", qs[0].Phase)
+	require.Equal(t, []string{"8080", "9090"}, qs[0].Options)
+	require.True(t, qs[0].Actionable)
+	require.False(t, qs[0].ReadOnly)
+
+	// Scope B sees nothing of A's root: the same empty not-found as a
+	// missing root, never A's question.
+	foreign, _, err := client.ListBatchQuestions(context.Background(), scopeB, a.RootID)
+	require.NoError(t, err)
+	require.Empty(t, foreign)
+	missing, _, err := client.ListBatchQuestions(context.Background(), scopeB, "bq-root-missing")
+	require.NoError(t, err)
+	require.Empty(t, missing)
+
+	// Scope A answers its own question exactly; the receipt never claims
+	// delivery.
+	receipt, err := client.AnswerBatchQuestion(context.Background(), scopeA, sdk.BatchQuestionRef{
+		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
+	}, "8080")
+	require.NoError(t, err)
+	require.False(t, receipt.Replayed)
+	require.Positive(t, receipt.AcceptedRevision)
+	require.Positive(t, receipt.AcceptedAt)
+
+	// Scope B is refused on A's question with the same not-found as a
+	// missing question — A's question is not disclosed.
+	_, err = client.AnswerBatchQuestion(context.Background(), scopeB, sdk.BatchQuestionRef{
+		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
+	}, "9090")
+	require.ErrorIs(t, err, sdk.ErrBatchQuestionNotFound)
+
+	// Scope B still lists and answers its own question afterwards.
+	own, _, err := client.ListBatchQuestions(context.Background(), scopeB, b.RootID)
+	require.NoError(t, err)
+	require.Len(t, own, 1)
+	_, err = client.AnswerBatchQuestion(context.Background(), scopeB, sdk.BatchQuestionRef{
+		RootID: b.RootID, NodeID: b.NodeID, Token: b.Token, Sequence: b.Sequence, RouteRevision: b.RouteRevision,
+	}, "7070")
+	require.NoError(t, err)
+
+	// The scope constructor: only kind "session" is accepted; other kinds
+	// are a typed reserved error; the zero scope is rejected before any
+	// store read.
+	_, err = sdk.NewBatchQuestionScope("human", "someone")
+	require.ErrorIs(t, err, sdk.ErrBatchQuestionScopeKindReserved)
+	_, err = sdk.NewBatchQuestionScope("token", "tok-1")
+	require.ErrorIs(t, err, sdk.ErrBatchQuestionScopeKindReserved)
+	_, err = sdk.NewBatchQuestionScope(sdk.BatchQuestionScopeSession, "")
+	require.Error(t, err)
+	// The zero-scope refusals are the SDK's own, before any store read —
+	// not a store fault surfaced afterwards.
+	_, _, err = client.ListBatchQuestions(context.Background(), sdk.BatchQuestionScope{}, a.RootID)
+	require.ErrorContains(t, err, "empty scope")
+	require.NotErrorIs(t, err, sdk.ErrBatchQuestionStoreUnavailable)
+	_, err = client.AnswerBatchQuestion(context.Background(), sdk.BatchQuestionScope{}, sdk.BatchQuestionRef{}, "x")
+	require.ErrorContains(t, err, "empty scope")
+	require.NotErrorIs(t, err, sdk.ErrBatchQuestionStoreUnavailable)
 }

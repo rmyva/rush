@@ -467,3 +467,162 @@ func (c *Client) Session(ctx context.Context, sessionID string) (Session, error)
 	defer c.release()
 	return c.app.Sessions.Get(ctx, sessionID)
 }
+
+// BatchQuestionScopeSession is the only scope kind the batch-question
+// surface accepts in this preview: the id is an owner session id.
+const BatchQuestionScopeSession = "session"
+
+// BatchQuestionScope is an opaque value naming who may list and answer a
+// batch's questions. It is built ONLY by NewBatchQuestionScope; the zero
+// value carries no authority and every method rejects it before any store
+// read. Trust model: the HOST supplies the scope — the SDK never derives
+// one from the OS user, a root id, a node id or a session id (decision 10
+// of docs/plans/2026-12-19-resume-port-and-q-decisions.md). Scope rule:
+// only kind "session" (the owner session id) is accepted in this preview;
+// every other kind is refused with ErrBatchQuestionScopeKindReserved and
+// is documented as reserved for a later increment. PREVIEW: this type and
+// its constructor may change until the enabling step.
+type BatchQuestionScope struct {
+	kind string
+	id   string
+}
+
+// NewBatchQuestionScope validates and wraps an explicit batch-question
+// scope. Only kind BatchQuestionScopeSession with a non-empty id is
+// accepted; any other kind returns ErrBatchQuestionScopeKindReserved (the
+// kind vocabulary of the underlying route model is wider, but the SDK
+// surface intentionally serves only the owner-session scope now). Trust
+// model: whoever holds the session id can list and answer that session's
+// batch questions, as with the other session-bound SDK calls; the host
+// decides who may hold it. PREVIEW: may change until the enabling step.
+func NewBatchQuestionScope(kind, id string) (BatchQuestionScope, error) {
+	if kind != BatchQuestionScopeSession {
+		return BatchQuestionScope{}, fmt.Errorf("sdk: batch question scope kind %q: %w (only %q is accepted; other kinds are reserved)", kind, ErrBatchQuestionScopeKindReserved, BatchQuestionScopeSession)
+	}
+	if id == "" {
+		return BatchQuestionScope{}, errors.New("sdk: batch question scope: empty session id")
+	}
+	return BatchQuestionScope{kind: kind, id: id}, nil
+}
+
+// IsZero reports a scope that was never built by NewBatchQuestionScope;
+// both question methods reject it before any store read. PREVIEW: may
+// change until the enabling step.
+func (s BatchQuestionScope) IsZero() bool { return s.kind == "" || s.id == "" }
+
+// BatchQuestion is the whitelisted projection of one persisted batch
+// question: root, node, token, sequence, route revision, phase, question
+// text, options, deadline (0 is unbounded), actionable (this scope is the
+// current assignee and the question still waits) and read only (a reached
+// prior hop). No database row and no answer bytes are ever exposed.
+// Token/Sequence/RouteRevision are canonical decimal strings. PREVIEW:
+// may change until the enabling step. Trust model: each value is only
+// ever returned for a root whose persisted route reached the caller's
+// scope.
+type BatchQuestion struct {
+	RootID        string
+	NodeID        string
+	Token         string
+	Sequence      string
+	RouteRevision string
+	Phase         string
+	QuestionText  string
+	Options       []string
+	Deadline      int64
+	Actionable    bool
+	ReadOnly      bool
+}
+
+// BatchQuestionRef names one exact question: root, node, incarnation
+// token, question sequence and the caller's observed route revision (the
+// fence). The host copies the values out of a BatchQuestion, whose token,
+// sequence and route revision are decimal strings: parse them to int64.
+// Trust model and scope rule: the ref grants nothing by itself; the answer
+// is accepted only for a root the host's scope owns. PREVIEW: may change
+// until the enabling step.
+type BatchQuestionRef struct {
+	RootID        string
+	NodeID        string
+	Token         int64
+	Sequence      int64
+	RouteRevision int64
+}
+
+// BatchQuestionAnswerReceipt is the exact-answer receipt: the store's own
+// accepted_at, accepted_revision and replay classification. It NEVER
+// claims delivery: accepted means stored, not delivered to the waiting
+// agent. Trust model: it is returned only to the scope that owns the root.
+// PREVIEW: may change until the enabling step.
+type BatchQuestionAnswerReceipt struct {
+	AcceptedAt       int64
+	AcceptedRevision int64
+	Replayed         bool
+}
+
+// ListBatchQuestions returns the exact questions of one root that the
+// scope was actually reached by (actionable when the scope is the current
+// assignee, read only for a prior hop), plus a truncated flag reporting an
+// overflow beyond the internal per-root cap. Trust model: the scope is
+// host-supplied (see BatchQuestionScope); the SDK derives no identity of
+// its own. Scope rule: a root the scope does not own and a missing root
+// are the SAME not-found — an empty list — and never disclose the other's
+// questions; an unreadable store is an error (wrapping
+// ErrBatchQuestionStoreUnavailable), never an empty list. The caller's
+// ctx bounds only the store call; the method neither requests nor obeys
+// the batch's own cancellation. PREVIEW: may change until the enabling
+// step. Returns ErrClientClosed once Close has started.
+func (c *Client) ListBatchQuestions(ctx context.Context, scope BatchQuestionScope, rootID string) ([]BatchQuestion, bool, error) {
+	if !c.admit() {
+		return nil, false, ErrClientClosed
+	}
+	defer c.release()
+	if scope.IsZero() {
+		return nil, false, errors.New("sdk: list batch questions: empty scope")
+	}
+	qs, truncated, err := c.app.BatchOwnerQuestions(ctx, scope.id, rootID)
+	if err != nil {
+		return nil, false, classifyBatchQuestionListError(err)
+	}
+	out := make([]BatchQuestion, 0, len(qs))
+	for _, q := range qs {
+		out = append(out, BatchQuestion{
+			RootID: q.RootID, NodeID: q.NodeID, Token: q.Token, Sequence: q.Sequence,
+			RouteRevision: q.RouteRevision, Phase: q.Phase, QuestionText: q.QuestionText,
+			Options: q.Options, Deadline: q.Deadline, Actionable: q.Actionable, ReadOnly: q.ReadOnly,
+		})
+	}
+	return out, truncated, nil
+}
+
+// AnswerBatchQuestion accepts one exact served answer for the question the
+// ref names, using text byte-identically as the accepted answer bytes.
+// Trust model: the scope is host-supplied (see BatchQuestionScope); the
+// SDK derives no identity of its own. Scope rule: a question of a root the
+// scope does not own is refused exactly like a missing question (the same
+// ErrBatchQuestionNotFound), never disclosing the other scope's state.
+// Typed refusals: ErrBatchQuestionNotFound, ErrBatchQuestionStaleQuestion
+// / ErrBatchQuestionRouteStale (wrong revision), ErrBatchQuestionConflict
+// (different bytes for the same reference), ErrBatchQuestionNotWaiting,
+// ErrBatchQuestionReadOnlyHop and ErrBatchQuestionValidation; any other
+// error wraps ErrBatchQuestionStoreUnavailable and is never a receipt.
+// The receipt never claims delivery. The caller's ctx bounds only the
+// store call — cancelled before the commit, nothing is written; cancelled
+// after it, the receipt is returned — and the method neither requests nor
+// obeys the batch's own cancellation. PREVIEW: may change until the
+// enabling step. Returns ErrClientClosed once Close has started.
+func (c *Client) AnswerBatchQuestion(ctx context.Context, scope BatchQuestionScope, ref BatchQuestionRef, text string) (BatchQuestionAnswerReceipt, error) {
+	if !c.admit() {
+		return BatchQuestionAnswerReceipt{}, ErrClientClosed
+	}
+	defer c.release()
+	if scope.IsZero() {
+		return BatchQuestionAnswerReceipt{}, errors.New("sdk: answer batch question: empty scope")
+	}
+	receipt, err := c.app.BatchOwnerAnswerExact(ctx, scope.id, ref.RootID, ref.NodeID, ref.Token, ref.Sequence, ref.RouteRevision, text)
+	if err != nil {
+		return BatchQuestionAnswerReceipt{}, classifyBatchQuestionAnswerError(err)
+	}
+	return BatchQuestionAnswerReceipt{
+		AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision, Replayed: receipt.Replayed,
+	}, nil
+}

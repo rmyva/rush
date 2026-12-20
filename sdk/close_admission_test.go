@@ -28,6 +28,7 @@ package sdk
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,7 +45,9 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -704,4 +707,154 @@ func TestRacingReadsAndClosesNeverTouchReleasedResources(t *testing.T) {
 	r2 := <-closeRes2
 	require.False(t, r1.Forced)
 	require.Equal(t, r1, r2, "concurrent Closes must return the same cached result")
+}
+
+// gatedDBFunc parks a batch-question call BETWEEN its admission and the
+// store call by wrapping the App's exported DB handle func — the exact
+// seam ListBatchQuestions/AnswerBatchQuestion go through.
+type gatedDBFunc struct {
+	inner func() *sql.DB
+	seq   *seqRecorder
+	gate  *admissionGate
+	kind  string
+}
+
+func (g *gatedDBFunc) DB() *sql.DB {
+	g.seq.record(g.kind + ":entered")
+	g.gate.signalEntered()
+	<-g.gate.release
+	g.seq.record(g.kind + ":delegating")
+	return g.inner()
+}
+
+// TestCloseWaitsForAdmittedQuestionsBeforeShutdown is the batch-question
+// counterpart of the drain matrix: each new method is parked at a gate
+// between admission and the store call; Close waits for it; teardown
+// starts only after the call returned. A call arriving after Close has
+// started is refused with ErrClientClosed.
+func TestCloseWaitsForAdmittedQuestionsBeforeShutdown(t *testing.T) {
+	provider := newMarkerProvider(t, "ADMISSION_DRAIN_QUESTIONS_OK")
+	scope, err := NewBatchQuestionScope(BatchQuestionScopeSession, "admission-owner")
+	require.NoError(t, err)
+	ref := BatchQuestionRef{RootID: "root", NodeID: "node", Token: 1, Sequence: 1, RouteRevision: 1}
+
+	t.Run("ListBatchQuestions", func(t *testing.T) {
+		client, seq := newDrainTestClient(t, provider.URL)
+		gate := newAdmissionGate()
+		client.app.DB = (&gatedDBFunc{inner: client.app.DB, seq: seq, gate: gate, kind: "questions-list"}).DB
+
+		listDone := make(chan error, 1)
+		go func() {
+			_, _, err := client.ListBatchQuestions(context.Background(), scope, "root")
+			listDone <- err
+		}()
+		gate.waitEntered()
+
+		closeDone := make(chan CloseResult, 1)
+		go func() { closeDone <- client.Close() }()
+
+		gate.open()
+		require.NoError(t, <-listDone, "an unknown root in an empty store lists empty, not an error")
+		res := <-closeDone
+		require.False(t, res.Forced)
+		require.Empty(t, res.CleanupErrors)
+		require.Greater(t, seq.indexOf("shutdown:CancelAll"), seq.indexOf("questions-list:delegating"),
+			"the shutdown must start only after the admitted list call returned")
+	})
+
+	t.Run("AnswerBatchQuestion", func(t *testing.T) {
+		client, seq := newDrainTestClient(t, provider.URL)
+		gate := newAdmissionGate()
+		client.app.DB = (&gatedDBFunc{inner: client.app.DB, seq: seq, gate: gate, kind: "questions-answer"}).DB
+
+		answerDone := make(chan error, 1)
+		go func() {
+			_, err := client.AnswerBatchQuestion(context.Background(), scope, ref, "42")
+			answerDone <- err
+		}()
+		gate.waitEntered()
+
+		closeDone := make(chan CloseResult, 1)
+		go func() { closeDone <- client.Close() }()
+
+		gate.open()
+		require.ErrorIs(t, <-answerDone, ErrBatchQuestionNotFound,
+			"an admitted answer against an empty store is the typed not-found, served from the live store")
+		res := <-closeDone
+		require.False(t, res.Forced)
+		require.Empty(t, res.CleanupErrors)
+		require.Greater(t, seq.indexOf("shutdown:CancelAll"), seq.indexOf("questions-answer:delegating"),
+			"the shutdown must start only after the admitted answer call returned")
+	})
+
+	t.Run("RefusedAfterCloseStarted", func(t *testing.T) {
+		client := newAdmissionTestClient(t, provider.URL)
+		res := client.Close()
+		require.False(t, res.Forced)
+		_, _, err := client.ListBatchQuestions(context.Background(), scope, "root")
+		require.ErrorIs(t, err, ErrClientClosed)
+		_, err = client.AnswerBatchQuestion(context.Background(), scope, ref, "42")
+		require.ErrorIs(t, err, ErrClientClosed)
+	})
+}
+
+// TestListBatchQuestionsStoreFaultIsError pins the fault rule: an
+// unreadable store is an error wrapping ErrBatchQuestionStoreUnavailable,
+// never an empty list (and never a not-found). The DB handle here is a
+// real connection that has already been released, so every query fails.
+// TestClassifyBatchQuestionErrors pins the typed classes of the exact-answer
+// and list refusals: they follow the served route's 403, 409, 404 and 400
+// split, and only an unknown error is a store fault.
+func TestClassifyBatchQuestionErrors(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   error
+		want error
+	}{
+		{"not original actor", resume.ErrNotOriginalActor, ErrBatchQuestionReadOnlyHop},
+		{"route not reached", resume.ErrRouteNotReached, ErrBatchQuestionReadOnlyHop},
+		{"route unauthorized", resume.ErrRouteUnauthorized, ErrBatchQuestionReadOnlyHop},
+		{"expired", resume.ErrExpired, ErrBatchQuestionExpired},
+		{"stop requested", resume.ErrStopRequested, ErrBatchQuestionStopRequested},
+		{"stale revision", resume.ErrRouteStale, ErrBatchQuestionRouteStale},
+		{"conflict", resume.ErrConflict, ErrBatchQuestionConflict},
+		{"not waiting", resume.ErrNotWaiting, ErrBatchQuestionNotWaiting},
+		{"unknown question", resume.ErrUnknownQuestion, ErrBatchQuestionNotFound},
+		{"validation", resume.ErrValidation, ErrBatchQuestionValidation},
+		{"store fault", errors.New("disk I/O error"), ErrBatchQuestionStoreUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := classifyBatchQuestionAnswerError(fmt.Errorf("wrapped: %w", tc.in))
+			require.ErrorIs(t, got, tc.want)
+			if !errors.Is(tc.want, ErrBatchQuestionStoreUnavailable) {
+				require.NotErrorIs(t, got, ErrBatchQuestionStoreUnavailable, "a typed refusal is not a store fault")
+			}
+		})
+	}
+	listValidation := classifyBatchQuestionListError(resume.ErrValidation)
+	require.ErrorIs(t, listValidation, ErrBatchQuestionValidation)
+	require.NotErrorIs(t, listValidation, ErrBatchQuestionStoreUnavailable)
+	require.ErrorIs(t, classifyBatchQuestionListError(errors.New("boom")), ErrBatchQuestionStoreUnavailable)
+}
+
+func TestListBatchQuestionsStoreFaultIsError(t *testing.T) {
+	provider := newMarkerProvider(t, "QUESTIONS_STORE_FAULT_OK")
+	client := newAdmissionTestClient(t, provider.URL)
+	isolationTmp := t.TempDir()
+	broken, err := db.Connect(context.Background(), isolationTmp)
+	require.NoError(t, err)
+	require.NoError(t, db.ReleaseConn(broken))
+	client.app.DB = func() *sql.DB { return broken }
+	scope, err := NewBatchQuestionScope(BatchQuestionScopeSession, "fault-owner")
+	require.NoError(t, err)
+	qs, truncated, err := client.ListBatchQuestions(context.Background(), scope, "fault-root")
+	require.ErrorIs(t, err, ErrBatchQuestionStoreUnavailable)
+	require.Nil(t, qs)
+	require.False(t, truncated)
+	_, err = client.AnswerBatchQuestion(context.Background(), scope,
+		BatchQuestionRef{RootID: "fault-root", NodeID: "n", Token: 1, Sequence: 1, RouteRevision: 1}, "x")
+	require.ErrorIs(t, err, ErrBatchQuestionStoreUnavailable)
 }

@@ -1,6 +1,13 @@
 package sdk
 
-import "github.com/PHPCraftdream/rush/internal/agent"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+)
 
 // ErrDiskProviderUnavailable is the stable re-export of the sentinel
 // returned when batch work requires a process-bound disk binding that is no
@@ -10,3 +17,77 @@ import "github.com/PHPCraftdream/rush/internal/agent"
 // only compile errors.Is against the sdk aliases. It never falls back to
 // OS disk. Kept in its own file because sdk/sdk.go is capped at 1000 lines.
 var ErrDiskProviderUnavailable = agent.ErrDiskProviderUnavailable
+
+// Batch-question sentinels (ListBatchQuestions / AnswerBatchQuestion
+// preview). The two sdk-native ones carry no internal alias; the rest are
+// stable re-exports of the resume/sessionbatch sentinels the exact-answer
+// path surfaces — an external consumer can only compile errors.Is against
+// these sdk aliases. PREVIEW: may change until the enabling step.
+var (
+	// ErrBatchQuestionScopeKindReserved: a BatchQuestionScope kind other
+	// than the accepted "session" was requested; other kinds are reserved.
+	ErrBatchQuestionScopeKindReserved = errors.New("sdk: batch question scope kind is reserved")
+	// ErrBatchQuestionStoreUnavailable: a store read/write faulted; it is
+	// never an empty list and never a receipt.
+	ErrBatchQuestionStoreUnavailable = errors.New("sdk: batch question store unavailable")
+	// ErrBatchQuestionNotFound: unknown root or question — the same
+	// not-found a foreign (not-owned) root produces, without disclosure.
+	ErrBatchQuestionNotFound = resume.ErrUnknownQuestion
+	// ErrBatchQuestionStaleQuestion: another sequence or token of the node's
+	// question — the ref names a superseded question.
+	ErrBatchQuestionStaleQuestion = sessionbatch.ErrBatchChildAnswerStaleQuestion
+	// ErrBatchQuestionRouteStale: the ref's route revision does not match
+	// the question's current route revision.
+	ErrBatchQuestionRouteStale = resume.ErrRouteStale
+	// ErrBatchQuestionConflict: different bytes were already accepted for
+	// the same question reference.
+	ErrBatchQuestionConflict = resume.ErrConflict
+	// ErrBatchQuestionNotWaiting: the question is no longer waiting for an
+	// answer.
+	ErrBatchQuestionNotWaiting = resume.ErrNotWaiting
+	// ErrBatchQuestionReadOnlyHop: the scope is a reached prior hop that is
+	// no longer the current assignee and may not answer.
+	ErrBatchQuestionReadOnlyHop = resume.ErrRouteUnauthorized
+	// ErrBatchQuestionValidation: malformed ref, root id or answer text.
+	ErrBatchQuestionValidation = resume.ErrValidation
+	// ErrBatchQuestionExpired: the question's deadline passed.
+	ErrBatchQuestionExpired = resume.ErrExpired
+	// ErrBatchQuestionStopRequested: a stop was requested for the question's
+	// subtree; the question no longer takes an answer.
+	ErrBatchQuestionStopRequested = resume.ErrStopRequested
+)
+
+// batchQuestionRefusals are the typed, pass-through refusals of the exact
+// answer path (the served route's 404, 409 and 400 classes); anything else
+// is a store fault.
+var batchQuestionRefusals = []error{
+	ErrBatchQuestionNotFound, ErrBatchQuestionStaleQuestion, ErrBatchQuestionRouteStale,
+	ErrBatchQuestionConflict, ErrBatchQuestionNotWaiting, ErrBatchQuestionReadOnlyHop,
+	ErrBatchQuestionValidation, ErrBatchQuestionExpired, ErrBatchQuestionStopRequested,
+}
+
+// classifyBatchQuestionAnswerError maps the exact-answer refusals onto the
+// typed SDK sentinels the way the served route maps them onto 403 (the
+// scope is not the question's current assignee), 409 and 404; any other
+// error is a store fault and is never a receipt.
+func classifyBatchQuestionAnswerError(err error) error {
+	if errors.Is(err, resume.ErrNotOriginalActor) || errors.Is(err, resume.ErrRouteNotReached) {
+		return fmt.Errorf("sdk: answer batch question: %w: %w", ErrBatchQuestionReadOnlyHop, err)
+	}
+	for _, refusal := range batchQuestionRefusals {
+		if errors.Is(err, refusal) {
+			return err
+		}
+	}
+	return fmt.Errorf("sdk: answer batch question: %w", errors.Join(ErrBatchQuestionStoreUnavailable, err))
+}
+
+// classifyBatchQuestionListError keeps a malformed root id a validation
+// refusal and reports every other read failure as a store fault, never as an
+// empty list.
+func classifyBatchQuestionListError(err error) error {
+	if errors.Is(err, resume.ErrValidation) {
+		return fmt.Errorf("sdk: list batch questions: %w", err)
+	}
+	return fmt.Errorf("sdk: list batch questions: %w", errors.Join(ErrBatchQuestionStoreUnavailable, err))
+}

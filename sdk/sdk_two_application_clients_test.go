@@ -173,3 +173,64 @@ func TestTwoApplicationClientsCoexistWithIndependentMCPRegistries(t *testing.T) 
 		return !ok || state.State != internalmcp.StateConnected
 	}, 300*time.Millisecond, 20*time.Millisecond, "client B's Close must not disturb client A's MCP session")
 }
+
+// TestTwoApplicationClientsBatchQuestionIsolation (SDK-Q-1): two
+// application-mode Clients on ONE data directory. Client B, holding its
+// own scope, sees nothing of A's seeded question; after A is closed, a
+// reopened Client with A's scope lists A's question, replays A's exact
+// answer, and a DIFFERENT byte sequence for the same reference is a typed
+// conflict. Seeding uses the real store primitives on a second
+// connection — never raw SQL.
+func TestTwoApplicationClientsBatchQuestionIsolation(t *testing.T) {
+	isolateGlobalConfig(t)
+	workDir := evalTempDir(t)
+	clientA, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	clientB, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientB.Close() })
+	conn := openQuestionSeedConn(t, workDir)
+
+	a := seedBatchQuestion(t, conn, "two-app-bq-root", "two-app-bq-node", "owner-a", "child-a",
+		"call-two-app", "Which HOST?", []string{"h1"})
+	scopeA := batchQuestionScope("owner-a")
+	scopeB := batchQuestionScope("owner-b")
+
+	// Client B with its own scope sees nothing of A's root or question.
+	foreign, _, err := clientB.ListBatchQuestions(context.Background(), scopeB, a.RootID)
+	require.NoError(t, err)
+	require.Empty(t, foreign)
+	_, err = clientB.AnswerBatchQuestion(context.Background(), scopeB, sdk.BatchQuestionRef{
+		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
+	}, "h2")
+	require.ErrorIs(t, err, sdk.ErrBatchQuestionNotFound)
+
+	// Client A answers exactly once.
+	first, err := clientA.AnswerBatchQuestion(context.Background(), scopeA, sdk.BatchQuestionRef{
+		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
+	}, "h1")
+	require.NoError(t, err)
+	require.False(t, first.Replayed)
+	closeResult := clientA.Close()
+	require.False(t, closeResult.Forced)
+	require.Empty(t, closeResult.CleanupErrors)
+
+	// A reopened Client with A's scope lists A's question and replays the
+	// exact same bytes; different bytes for the same reference are a typed
+	// conflict.
+	clientC, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientC.Close() })
+	replayList, _, err := clientC.ListBatchQuestions(context.Background(), scopeA, a.RootID)
+	require.NoError(t, err)
+	require.Len(t, replayList, 1)
+	replay, err := clientC.AnswerBatchQuestion(context.Background(), scopeA, sdk.BatchQuestionRef{
+		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
+	}, "h1")
+	require.NoError(t, err)
+	require.True(t, replay.Replayed, "byte-identical replay of the accepted answer must be classified as replayed")
+	_, err = clientC.AnswerBatchQuestion(context.Background(), scopeA, sdk.BatchQuestionRef{
+		RootID: a.RootID, NodeID: a.NodeID, Token: a.Token, Sequence: a.Sequence, RouteRevision: a.RouteRevision,
+	}, "DIFFERENT")
+	require.ErrorIs(t, err, sdk.ErrBatchQuestionConflict)
+}

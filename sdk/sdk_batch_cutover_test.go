@@ -722,3 +722,56 @@ func TestSDKScriptedModelBatchLogicFalseBranch(t *testing.T) {
 	_, err = os.Stat(filepath.Join(workDir, "scoped", "sdk-logic-skip.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist, "the false-branch leaf must be skipped, not executed")
 }
+
+// TestBatchQuestionCallerContextBounds (SDK-Q-1): the caller's context
+// bounds ONLY the store call. A context cancelled before the answer's
+// commit writes nothing — the question stays waiting and no answer row
+// exists — and a cancelled ListBatchQuestions leaves the batch tree
+// non-terminal. Neither method requests or observes the batch's own
+// cancellation.
+func TestBatchQuestionCallerContextBounds(t *testing.T) {
+	isolateGlobalConfig(t)
+	workDir := evalTempDir(t)
+	client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	conn := openQuestionSeedConn(t, workDir)
+	seeded := seedBatchQuestion(t, conn, "cutover-bq-root", "cutover-bq-node", "owner-cut",
+		"child-cut", "call-cutover", "Which PATH?", nil)
+	scope := batchQuestionScope("owner-cut")
+	ref := sdk.BatchQuestionRef{
+		RootID: seeded.RootID, NodeID: seeded.NodeID, Token: seeded.Token,
+		Sequence: seeded.Sequence, RouteRevision: seeded.RouteRevision,
+	}
+
+	// Cancelled BEFORE the commit: the answer errors, the question stays
+	// waiting_for_answer, and no answer row exists.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = client.AnswerBatchQuestion(cancelledCtx, scope, ref, "too-late")
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+	waiting, _, err := client.ListBatchQuestions(context.Background(), scope, seeded.RootID)
+	require.NoError(t, err)
+	require.Len(t, waiting, 1)
+	require.Equal(t, "waiting_for_answer", waiting[0].Phase)
+	_, err = db.New(conn).GetBatchAnswer(context.Background(), db.GetBatchAnswerParams{
+		RootID: seeded.RootID, NodeID: seeded.NodeID, LogicalToken: seeded.Token, QuestionSeq: seeded.Sequence,
+	})
+	require.ErrorIs(t, err, sql.ErrNoRows, "a cancelled-before-commit answer must write no answer row")
+
+	// A cancelled ListBatchQuestions errors but leaves the batch tree
+	// non-terminal: the root node is still live and the question still
+	// waits, both readable with a fresh context.
+	_, _, err = client.ListBatchQuestions(cancelledCtx, scope, seeded.RootID)
+	require.ErrorIs(t, err, context.Canceled)
+	rootRow, err := db.New(conn).GetBatchNode(context.Background(), db.GetBatchNodeParams{
+		RootID: seeded.RootID, NodeID: seeded.RootID, OwnerSessionID: "owner-cut",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "running", rootRow.State, "the batch tree must stay non-terminal")
+	afterList, _, err := client.ListBatchQuestions(context.Background(), scope, seeded.RootID)
+	require.NoError(t, err)
+	require.Len(t, afterList, 1)
+	require.Equal(t, "waiting_for_answer", afterList[0].Phase)
+}
