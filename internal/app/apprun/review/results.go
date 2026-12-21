@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -41,6 +42,11 @@ type RunResult struct {
 	//       peak-hours refusal (docs/peak-hours.md §6): a deliberate,
 	//       resumable pause, not a crash; the exit code stays non-zero
 	//       and final_text names the window and the RESUME AT time.
+	//   "rate_limited" (fork-only)                           — provider
+	//       non-quota 429 retry budget exhausted (or retries
+	//       disabled); retry_after_seconds carries the wait before
+	//       the next attempt and final_text names the provider and
+	//       the retry time.
 	ExitReason string `json:"exit_reason"`
 	FinalText  string `json:"final_text"`
 	// Review carries the automatic reviewer pass's verdict when one ran
@@ -132,6 +138,12 @@ type RunResult struct {
 	// before its clocks started. Additive, stable envelope field; omitted
 	// when there was no wait.
 	SlotWaitMs int64 `json:"slot_wait_ms,omitempty"`
+
+	// RetryAfterSeconds is the wait before the next attempt when
+	// ExitReason is "rate_limited": the last provider Retry-After, or
+	// the next scheduled wait when none was sent. Omitted when unknown or
+	// for every other exit reason. Additive, stable envelope field.
+	RetryAfterSeconds int64 `json:"retry_after_seconds,omitempty"`
 
 	// LastText is the newest assistant message WITH non-empty text of the
 	// TOP-LEVEL session (never a child/sub-session), read from the same
@@ -364,6 +376,22 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 			finalText = peakPauseFinalText(sessionID, peakErr)
 		}
 	}
+	// Rate-limit give-up (fork-only): a run that ended on a provider
+	// non-quota 429 after exhausting its retry budget (or with retries
+	// disabled) gets its own exit_reason, the wait before retrying and a
+	// final_text naming the provider and retry time. Only a bare/generic
+	// reason is overridden, same rule as peak_hours.
+	var rateLimitErr *retrycls.RateLimitExhaustedError
+	if errors.As(err, &rateLimitErr) && (reason == "" || reason == "error") {
+		reason = "rate_limited"
+		if strings.TrimSpace(finalText) == "" {
+			finalText = rateLimitPauseFinalText(sessionID, rateLimitErr)
+		}
+	}
+	var retryAfterSeconds int64
+	if rateLimitErr != nil && reason == "rate_limited" {
+		retryAfterSeconds = retryAfterSecondsValue(rateLimitErr.RetryAfter)
+	}
 	calls := make([]ToolCallStat, 0, len(toolCounts))
 	for name, count := range toolCounts {
 		calls = append(calls, ToolCallStat{Name: name, Count: count})
@@ -532,6 +560,8 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 		},
 		DurationMs: duration.Milliseconds(),
 
+		RetryAfterSeconds: retryAfterSeconds,
+
 		FinalTextWarnings: textWarnings,
 	}
 }
@@ -627,4 +657,115 @@ func peakPauseFinalText(sessionID string, pe *usage.PeakHoursError) string {
 	}
 	b.WriteString("; --allow-peak-hours only if a human operator explicitly asked for this run.")
 	return b.String()
+}
+
+// rateLimitPauseFinalText renders the non-empty final_text when a run stops
+// on an exhausted provider 429 retry budget: the provider, when to retry and
+// the resume command.
+func rateLimitPauseFinalText(sessionID string, re *retrycls.RateLimitExhaustedError) string {
+	provider := re.Provider
+	if provider == "" {
+		provider = "provider"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Paused: provider %s rate limit reached", provider)
+	if !re.RetryAt.IsZero() {
+		fmt.Fprintf(&b, "; retry at %s (local time, in %s)", re.RetryAt.Format("2006-01-02 15:04:05"), re.RetryAfter)
+	} else if re.RetryAfter > 0 {
+		fmt.Fprintf(&b, "; retry in %s", re.RetryAfter)
+	} else {
+		b.WriteString("; retry later")
+	}
+	b.WriteString(". Completed work is preserved.")
+	if sessionID != "" {
+		fmt.Fprintf(&b, " Resume with `rush run --session %s`", sessionID)
+	} else {
+		b.WriteString(" Resume with `rush run --session <session id>`")
+	}
+	return b.String()
+}
+
+// retryAfterSecondsValue rounds a positive wait up to whole seconds; 0 means
+// unknown (omitted on the wire).
+func retryAfterSecondsValue(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	s := int64(d / time.Second)
+	if d%time.Second != 0 {
+		s++
+	}
+	if s < 1 {
+		return 1
+	}
+	return s
+}
+
+// ApplyExitCarryOver applies the loop exit path's failure carry-over to an
+// already-built envelope: exit_reason and error from the failing turn, plus
+// for "rate_limited" the retry wait and a provider-and-retry-time note, so a
+// carried-over rate-limited exit keeps the same contract as a freshly built
+// one. An earlier good final_text is preserved; the note goes into Error (and
+// into FinalText only when FinalText is empty).
+func ApplyExitCarryOver(final *RunResult, err error, lastFailed *RunResult, reason string, runErr error) {
+	if final == nil || err == nil {
+		return
+	}
+	switch {
+	case reason != "":
+		final.ExitReason = reason
+		final.Error = err.Error()
+	case lastFailed != nil && errors.Is(err, runErr):
+		final.ExitReason = lastFailed.ExitReason
+		final.Error = lastFailed.Error
+	default:
+		return
+	}
+	if final.ExitReason != "rate_limited" {
+		return
+	}
+	var rlErr *retrycls.RateLimitExhaustedError
+	errors.As(err, &rlErr)
+	if final.RetryAfterSeconds == 0 {
+		switch {
+		case lastFailed != nil && lastFailed.RetryAfterSeconds > 0:
+			final.RetryAfterSeconds = lastFailed.RetryAfterSeconds
+		case rlErr != nil:
+			final.RetryAfterSeconds = retryAfterSecondsValue(rlErr.RetryAfter)
+		}
+	}
+	if rlErr != nil {
+		if strings.TrimSpace(final.FinalText) == "" {
+			final.FinalText = rateLimitPauseFinalText(final.SessionID, rlErr)
+		}
+		note := rateLimitPauseNote(rlErr)
+		if !strings.Contains(final.Error, note) {
+			if strings.TrimSpace(final.Error) == "" {
+				final.Error = note
+			} else {
+				final.Error += "; " + note
+			}
+		}
+		return
+	}
+	if lastFailed != nil && strings.TrimSpace(final.FinalText) == "" {
+		final.FinalText = lastFailed.FinalText
+	}
+}
+
+// rateLimitPauseNote is the compact provider-and-retry-time sentence carried
+// in Error when an earlier good answer stays as final_text.
+func rateLimitPauseNote(re *retrycls.RateLimitExhaustedError) string {
+	provider := re.Provider
+	if provider == "" {
+		provider = "provider"
+	}
+	if !re.RetryAt.IsZero() {
+		return fmt.Sprintf("provider %s rate limit reached; retry at %s (local time, in %s)",
+			provider, re.RetryAt.Format("2006-01-02 15:04:05"), re.RetryAfter)
+	}
+	if re.RetryAfter > 0 {
+		return fmt.Sprintf("provider %s rate limit reached; retry in %s", provider, re.RetryAfter)
+	}
+	return fmt.Sprintf("provider %s rate limit reached; retry later", provider)
 }

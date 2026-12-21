@@ -77,3 +77,11 @@ func TestRunHelp_JSONBulletExitCodeMentionsFailOnReview(t *testing.T) {
 	long := oneLine(NewRunCmd().Long)
 	require.Contains(t, long, `code stays the executor's unless --fail-on-review maps a "fail" verdict to code 3`)
 }
+
+func TestRunHelp_DocumentsRateLimitedExit(t *testing.T) {
+	long := oneLine(NewRunCmd().Long)
+	require.Contains(t, long, `exit_reason "rate_limited"`)
+	require.Contains(t, long, "retry_after_seconds")
+	require.Contains(t, long, "code 1")
+	require.Contains(t, long, "bounded spread")
+}

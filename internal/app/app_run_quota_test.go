@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,9 +17,11 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -610,4 +613,157 @@ func (g *guardedBuffer) String() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.b.String()
+}
+
+// TestCLIRateLimitExhaustedEnvelope: a provider 429 that ends the run
+// (here retries disabled) maps to exit_reason "rate_limited" with
+// retry_after_seconds and a final_text naming the provider and retry time.
+func TestCLIRateLimitExhaustedEnvelope(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "45")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached for requests","type":"rate_limit_exceeded","code":"rate_limit_exceeded"}}`))
+	})
+	live := h.app.Config()
+	require.NotNil(t, live.Options)
+	opts := *live.Options
+	zero := 0
+	opts.StreamStallRetries = &zero
+	live.Options = &opts
+	res, wire, err := h.run(loopCtx(t), RunOverrides{})
+	require.Error(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "rate_limited", res.ExitReason)
+	require.EqualValues(t, 45, res.RetryAfterSeconds)
+	require.Contains(t, res.FinalText, "openaicompat")
+	require.Contains(t, res.FinalText, "retry at")
+	require.Contains(t, res.Error, "Rate limit reached for requests")
+	require.Contains(t, wire, `"exit_reason":"rate_limited"`)
+	require.Contains(t, wire, `"retry_after_seconds":45`)
+	var coded interface{ ExitCode() int }
+	require.False(t, errors.As(err, &coded), "rate_limited uses the generic non-zero exit code")
+	var incomplete *RunIncompleteError
+	require.ErrorAs(t, err, &incomplete)
+	require.Equal(t, "rate_limited", incomplete.Reason)
+}
+
+// TestCLIRateLimitBudgetExhaustedEnvelope: exhausting the 429 retry budget
+// ends the run with exit_reason "rate_limited", retry_after_seconds (the
+// next scheduled wait when the provider sent none) and the generic
+// failed-run exit path.
+func TestCLIRateLimitBudgetExhaustedEnvelope(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	restoreBudget := agent.SetRateLimitBudgetForTest(0)
+	t.Cleanup(restoreBudget)
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 0.5 })
+	t.Cleanup(restoreJitter)
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached for requests","type":"rate_limit_exceeded","code":"rate_limit_exceeded"}}`))
+	})
+	res, wire, err := h.run(loopCtx(t), RunOverrides{})
+	require.Error(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "rate_limited", res.ExitReason)
+	require.EqualValues(t, 10, res.RetryAfterSeconds, "no Retry-After: the next scheduled wait (10s at center sample)")
+	require.Contains(t, res.FinalText, "openaicompat")
+	require.Contains(t, res.FinalText, "retry at")
+	require.Contains(t, res.Error, "Rate limit reached for requests")
+	require.Contains(t, wire, `"exit_reason":"rate_limited"`)
+	require.Contains(t, wire, `"retry_after_seconds":10`)
+	var coded interface{ ExitCode() int }
+	require.False(t, errors.As(err, &coded), "rate_limited uses the generic non-zero exit code")
+	var incomplete *RunIncompleteError
+	require.ErrorAs(t, err, &incomplete)
+	require.Equal(t, "rate_limited", incomplete.Reason)
+}
+
+// TestCLIRateLimitCarryOverFromDrainKeepsAnswer: a first turn that succeeds,
+// then a Drain whose first provider step answers 429 with Retry-After, ends
+// with exit_reason "rate_limited", retry_after_seconds equal to the
+// Retry-After, the earlier answer kept in final_text, and an error naming the
+// provider and the retry time.
+func TestCLIRateLimitCarryOverFromDrainKeepsAnswer(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
+	defer agent.SetDrainPacingForTest(20*time.Millisecond, 0, 0)()
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, drain bool, _ int) {
+		if drain {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached for requests","type":"rate_limit_exceeded","code":"rate_limit_exceeded"}}`))
+			return
+		}
+		loopText(w, "a", "first answer", 11, 3)
+	})
+	h.afterFirstTurn(h.seedDebt)
+	res, wire, err := h.run(loopCtx(t), RunOverrides{})
+	require.Error(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "rate_limited", res.ExitReason)
+	require.EqualValues(t, 45, res.RetryAfterSeconds)
+	require.Equal(t, "first answer", res.FinalText, "the earlier good answer stays in final_text")
+	require.Contains(t, res.Error, "openaicompat")
+	require.Contains(t, res.Error, "retry at")
+	require.EqualValues(t, 3, h.drains.Load(), "three failed Drain attempts before the debt closes")
+	require.EqualValues(t, 4, h.requests.Load(), "first turn + three Drain attempts")
+	require.Contains(t, wire, `"exit_reason":"rate_limited"`)
+	require.Contains(t, wire, `"retry_after_seconds":45`)
+}
+
+// rateLimitedReviewerHost returns result == nil plus the typed rate-limit
+// error for the reviewer turn, exercising closePhase's result-nil carry-over.
+type rateLimitedReviewerHost struct {
+	LoopHost
+	sessionID string
+	rateErr   error
+}
+
+func (h *rateLimitedReviewerHost) executeRun(ctx context.Context, req RunRequest) (*RunResult, error) {
+	if lc := req.LoopControls(); lc.ReviewerTurn {
+		if lc.OnSessionResolved != nil {
+			if err := lc.OnSessionResolved(h.sessionID); err != nil {
+				return nil, err
+			}
+		}
+		return nil, h.rateErr
+	}
+	return h.LoopHost.executeRun(ctx, req)
+}
+
+// TestClosePhaseRateLimitedReviewerNilResultCarryOver: the reviewer-pass
+// result == nil branch (legacy reviewer mode) carries a 429 retry wait from
+// the RateLimitExhaustedError onto the earlier envelope; the earlier good
+// answer stays in final_text and Error names the provider and retry time.
+func TestClosePhaseRateLimitedReviewerNilResultCarryOver(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, _ http.ResponseWriter, _ []byte, _ bool, _ int) {
+		t.Fatal("LoopHost owns the reviewer turn in this regression")
+	})
+	require.NoError(t, h.app.config.SetConfigFields(config.ScopeWorkspace, map[string]any{"options.reviewer_session_mode": "legacy"}))
+	h.app.config.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
+	rlErr := &retrycls.RateLimitExhaustedError{
+		Err:        &fantasy.ProviderError{StatusCode: http.StatusTooManyRequests, Message: "Rate limit reached for requests"},
+		Provider:   "openaicompat",
+		RetryAfter: 45 * time.Second,
+		RetryAt:    time.Now().Add(45 * time.Second),
+	}
+	host := &rateLimitedReviewerHost{LoopHost: h.app.loopHost(), sessionID: h.sessionID, rateErr: rlErr}
+	var output bytes.Buffer
+	l := &cliLoop{
+		env: h.app.runEnv(), host: host, source: driverSource(t, h.app), ctx: t.Context(),
+		sessionID: h.sessionID, output: &output, mode: RunModeJSON,
+		overrides: RunOverrides{ModelRole: config.SelectedModelTypeSmart},
+		final:     &RunResult{SessionID: h.sessionID, FinalText: "primary answer", ExitReason: "end_turn", ToolCalls: []ToolCallStat{}},
+	}
+	step := l.closePhase()
+	require.Equal(t, evCloseEnded, step.ev)
+	require.NotNil(t, step.final)
+	require.Equal(t, "rate_limited", step.final.ExitReason)
+	require.EqualValues(t, 45, step.final.RetryAfterSeconds)
+	require.Equal(t, "primary answer", step.final.FinalText, "the earlier good answer stays in final_text")
+	require.Contains(t, step.final.Error, "openaicompat")
+	require.Contains(t, step.final.Error, "retry at")
 }

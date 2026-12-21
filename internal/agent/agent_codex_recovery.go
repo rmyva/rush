@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"testing"
 	"time"
 
 	"charm.land/fantasy"
@@ -502,24 +503,25 @@ func (c *coordinator) StopWakeScheduler() { c.wakeWorker().Stop() }
 
 func (c *coordinator) WakeSchedulerNotify() { c.wakeWorker().Notify() }
 
-// ---- Coordinator rate-limit wait budget (from coordinator_retry_classify.go,
-// lane agentretry). The wait schedule (base/max) moved to
-// runtime/policy/retrycls; only budget consumption stays at the root.
-// Rate-limit (429 non-quota) wait budget for the coordinator retry loop.
-
-var errRateLimitBudgetExhausted = errors.New("coordinator: rate limit retry budget exhausted")
-
-// Budget consumption for waitRateLimit stays at the root; the wait schedule
-// (base/max) moved to retrycls (guarded SetRateLimitScheduleForTest).
+// Coordinator rate-limit wait budget (429 non-quota); the wait schedule
+// lives in runtime/policy/retrycls.
 var (
-	rateLimitBudget   = 30 * time.Minute
-	rateLimitWaitTick = 500 * time.Millisecond
+	errRateLimitBudgetExhausted = errors.New("coordinator: rate limit retry budget exhausted")
+	rateLimitBudget             = 30 * time.Minute
+	rateLimitWaitTick           = 500 * time.Millisecond
 )
 
-// waitRateLimit sleeps out wait in tick-sized steps, returning early on ctx
-// cancellation. While live tree work exists the budget does not consume;
-// once it stops, remaining budget below rateLimitBudget is all that's left,
-// and exhausting it fails with errRateLimitBudgetExhausted.
+// SetRateLimitBudgetForTest overrides the rate-limit wait budget for tests.
+func SetRateLimitBudgetForTest(d time.Duration) (restore func()) {
+	if !testing.Testing() {
+		panic("SetRateLimitBudgetForTest called outside a test binary")
+	}
+	old := rateLimitBudget
+	rateLimitBudget = d
+	return func() { rateLimitBudget = old }
+}
+
+// waitRateLimit sleeps out wait in steps, consuming rateLimitBudget.
 func (c *coordinator) waitRateLimit(ctx context.Context, sessionID string, wait time.Duration, spent *time.Duration) error {
 	remaining := wait
 	for remaining > 0 {
@@ -862,4 +864,16 @@ func (c *coordinator) hasLiveTreeWork(sessionID string) bool {
 		return false
 	}
 	return own > 0 || descendants > 0
+}
+
+// recordRetryAfter remembers any explicit provider Retry-After.
+func recordRetryAfter(err error, last *time.Duration) {
+	if d, ok := retrycls.RetryAfter(err); ok {
+		*last = d
+	}
+}
+
+// rateLimitExhausted wraps a terminal non-quota 429 for the envelope.
+func rateLimitExhausted(err error, provider string, priorWaits int, lastRetryAfter time.Duration) error {
+	return retrycls.NewRateLimitExhaustedError(err, provider, priorWaits, lastRetryAfter)
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,6 +30,26 @@ var (
 	rateLimitBaseWait = 10 * time.Second
 	rateLimitMaxWait  = 5 * time.Minute
 )
+
+// rateLimitJitterFraction bounds the random spread added to a wait: ±20% on
+// the exponential schedule and +0..20% on an explicit Retry-After (never
+// below the provider's value).
+const rateLimitJitterFraction = 0.2
+
+// rateLimitJitterSource returns a sample in [0,1] for the wait spread; tests
+// replace it through SetRateLimitJitterSourceForTest.
+var rateLimitJitterSource = rand.Float64
+
+// SetRateLimitJitterSourceForTest replaces the wait-spread source for tests.
+// It panics outside a test binary; the returned func restores the default.
+func SetRateLimitJitterSourceForTest(src func() float64) (restore func()) {
+	if !testing.Testing() {
+		panic("retrycls.SetRateLimitJitterSourceForTest called outside a test binary")
+	}
+	old := rateLimitJitterSource
+	rateLimitJitterSource = src
+	return func() { rateLimitJitterSource = old }
+}
 
 // RateLimitBaseWait reports the current first-wait schedule value.
 func RateLimitBaseWait() time.Duration { return rateLimitBaseWait }
@@ -153,13 +174,19 @@ func capRateLimitWait(d time.Duration) time.Duration {
 	return d
 }
 
-// RateLimitWaitFor picks the wait before the next attempt: the provider's
-// Retry-After hint if present, else exponential (10s x 3^priorWaits),
-// always capped.
+// RateLimitWaitFor picks the wait before the next attempt: an explicit
+// Retry-After is honored exactly plus a bounded spread on top, else the
+// exponential schedule (10s x 3^priorWaits) gets a bounded ±20% spread. The
+// result never exceeds rateLimitMaxWait and, for a fixed sample, stays
+// non-decreasing in priorWaits.
 func RateLimitWaitFor(err error, priorWaits int) time.Duration {
 	if wait, ok := retryAfter(err); ok {
-		return wait
+		return spreadRetryAfterWait(wait)
 	}
+	return spreadScheduleWait(scheduleWaitFor(priorWaits))
+}
+
+func scheduleWaitFor(priorWaits int) time.Duration {
 	wait := rateLimitBaseWait
 	if wait >= rateLimitMaxWait || priorWaits <= 0 {
 		return capRateLimitWait(wait)
@@ -171,6 +198,41 @@ func RateLimitWaitFor(err error, priorWaits int) time.Duration {
 		wait *= 3
 	}
 	return capRateLimitWait(wait)
+}
+
+func jitterSample() float64 {
+	r := rateLimitJitterSource()
+	if math.IsNaN(r) || r < 0 {
+		return 0
+	}
+	if r > 1 {
+		return 1
+	}
+	return r
+}
+
+func spreadScheduleWait(base time.Duration) time.Duration {
+	sample := jitterSample()
+	if sample == 0.5 {
+		return capRateLimitWait(base)
+	}
+	factor := 1 + (2*sample-1)*rateLimitJitterFraction
+	wait := time.Duration(float64(base) * factor)
+	if wait > rateLimitMaxWait {
+		return rateLimitMaxWait
+	}
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+func spreadRetryAfterWait(base time.Duration) time.Duration {
+	wait := base + time.Duration(float64(base)*rateLimitJitterFraction*jitterSample())
+	if wait > rateLimitMaxWait {
+		return rateLimitMaxWait
+	}
+	return wait
 }
 
 // ContinuationPrompt builds the follow-up prompt sent when a turn already
@@ -259,4 +321,43 @@ func PrecededByToolResult(msgs []message.Message, ownRowID string) bool {
 		}
 	}
 	return false
+}
+
+// RateLimitExhaustedError marks a run that ended on a non-quota provider
+// 429: the retry budget ran out or retries were disabled. It wraps the
+// original provider error so errors.Is/As still classify it.
+type RateLimitExhaustedError struct {
+	Err        error
+	Provider   string
+	RetryAfter time.Duration
+	RetryAt    time.Time
+}
+
+func (e *RateLimitExhaustedError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "provider rate limit retry budget exhausted"
+}
+
+func (e *RateLimitExhaustedError) Unwrap() error { return e.Err }
+
+// NewRateLimitExhaustedError builds the give-up error for err. A positive
+// lastRetryAfter is the last Retry-After the provider sent; when absent the
+// failing error's own Retry-After is used, else the next scheduled wait.
+func NewRateLimitExhaustedError(err error, provider string, priorWaits int, lastRetryAfter time.Duration) *RateLimitExhaustedError {
+	wait := lastRetryAfter
+	if wait <= 0 {
+		if d, ok := retryAfter(err); ok {
+			wait = d
+		}
+	}
+	if wait <= 0 {
+		wait = RateLimitWaitFor(err, priorWaits)
+	}
+	e := &RateLimitExhaustedError{Err: err, Provider: provider, RetryAfter: wait}
+	if wait > 0 {
+		e.RetryAt = time.Now().Add(wait)
+	}
+	return e
 }

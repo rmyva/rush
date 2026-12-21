@@ -264,6 +264,12 @@ func TestClassifyRunOutcome(t *testing.T) {
 			wantClass:    OutcomeFailed,
 		},
 		{
+			name:       "rate_limited is transient",
+			exitReason: "rate_limited",
+			errorText:  "Rate limit reached for requests",
+			wantClass:  OutcomeTransient,
+		},
+		{
 			name:       "plain error",
 			exitReason: "error",
 			errorText:  "boom",

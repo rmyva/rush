@@ -9,6 +9,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -241,6 +243,8 @@ func TestRetryAfter_Table(t *testing.T) {
 }
 
 func TestRateLimitWaitForSaturates(t *testing.T) {
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 0.5 })
+	t.Cleanup(restoreJitter)
 	restoreSaturate := retrycls.SetRateLimitScheduleForTest(4_000_000_000_000_000_000, 9_000_000_000_000_000_000)
 	t.Cleanup(restoreSaturate)
 	require.Equal(t, time.Duration(9_000_000_000_000_000_000), retrycls.RateLimitWaitFor(nil, 1))
@@ -405,4 +409,213 @@ func TestRunInternal_RateLimitZeroRetriesDisablesWait(t *testing.T) {
 		})
 	require.ErrorIs(t, err, rlErr)
 	require.Equal(t, 1, calls, "stream_stall_retries=0 must disable the rate-limit wait entirely")
+}
+
+// firstStepRateLimitModel is a fake provider model: the first failCount
+// requests fail with err (a 429) and later requests answer final text.
+type firstStepRateLimitModel struct {
+	mu        sync.Mutex
+	requests  int
+	failCount int
+	err       *fantasy.ProviderError
+}
+
+func (m *firstStepRateLimitModel) Provider() string { return "first-step-rl" }
+func (m *firstStepRateLimitModel) Model() string    { return "test-model" }
+
+func (m *firstStepRateLimitModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
+	panic("unexpected Generate")
+}
+
+func (m *firstStepRateLimitModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
+	panic("unexpected GenerateObject")
+}
+
+func (m *firstStepRateLimitModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
+	panic("unexpected StreamObject")
+}
+
+func (m *firstStepRateLimitModel) requestCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.requests
+}
+
+func (m *firstStepRateLimitModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return multiStepTextStream("title"), nil
+	}
+	m.mu.Lock()
+	m.requests++
+	n := m.requests
+	m.mu.Unlock()
+	if n <= m.failCount {
+		return nil, m.err
+	}
+	return multiStepTextStream("final answer"), nil
+}
+
+// firstStepRLFixture drives runInternal through the real sessionAgent with
+// firstStepRateLimitModel, so the first provider call is a real first step.
+type firstStepRLFixture struct {
+	coord  *coordinator
+	sessID string
+	pinned *resolvedOverrides
+	model  *firstStepRateLimitModel
+}
+
+func newFirstStepRLFixture(t *testing.T, err *fantasy.ProviderError, failCount int, name string, base, maxWait, budget time.Duration, cfgMut func(*config.Config)) *firstStepRLFixture {
+	t.Helper()
+	shrinkRateLimitVars(t, base, maxWait, budget, time.Millisecond, time.Millisecond)
+	prevRetries := agentcall.ProviderMaxRetries
+	agentcall.ProviderMaxRetries = 0
+	t.Cleanup(func() { agentcall.ProviderMaxRetries = prevRetries })
+	env := testEnv(t)
+	cfg, initErr := config.Init(env.workingDir, "", false)
+	require.NoError(t, initErr)
+	const providerID = "first-step-rl"
+	cfg.Config().Providers.Set(providerID, config.ProviderConfig{
+		ID: providerID, Type: "openai",
+		Models: []catwalk.Model{{ID: "test-model", Name: "Test Model", DefaultMaxTokens: 4096}},
+	})
+	sel := config.SelectedModel{Provider: providerID, Model: "test-model"}
+	cfg.Config().Models[config.SelectedModelTypeSmart] = sel
+	cfg.Config().Models[config.SelectedModelTypeFast] = sel
+	if cfgMut != nil {
+		cfgMut(cfg.Config())
+	}
+	model := &firstStepRateLimitModel{err: err, failCount: failCount}
+	sa := testSessionAgent(env, model, model, "test system prompt").(*sessionAgent)
+	sa.SetTimeoutOptions(false, time.Hour)
+	sa.streamWatchdogTick = time.Hour
+	coord := &coordinator{
+		cfg: cfg, sessions: env.sessions, messages: env.messages,
+		modelCache: csync.NewMap[string, cachedModelPair](),
+	}
+	coord.currentAgent = sa
+	sa.coord = coord
+	sess, sessErr := env.sessions.Create(t.Context(), name)
+	require.NoError(t, sessErr)
+	pinned, pinErr := coord.resolveSessionModels(t.Context(), sess.ID)
+	require.NoError(t, pinErr)
+	pinned.smart.Model = model
+	pinned.fast.Model = model
+	return &firstStepRLFixture{coord: coord, sessID: sess.ID, pinned: pinned, model: model}
+}
+
+func TestRunInternal_FirstStepRateLimitRetryAfterSuccess(t *testing.T) {
+	pe := &fantasy.ProviderError{
+		StatusCode:      http.StatusTooManyRequests,
+		Title:           "rate_limit_exceeded",
+		Message:         "Rate limit reached for requests",
+		ResponseHeaders: map[string]string{"Retry-After": "0.03"},
+	}
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 0.5 })
+	t.Cleanup(restoreJitter)
+	f := newFirstStepRLFixture(t, pe, 1, "first-step-retry-after", 10*time.Millisecond, 5*time.Second, time.Minute, nil)
+	start := time.Now()
+	res, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, 2, f.model.requestCount(), "the first-step 429 must be retried once")
+	require.GreaterOrEqual(t, elapsed, 30*time.Millisecond, "the retry must wait at least the Retry-After")
+	msgs, listErr := f.coord.messages.List(t.Context(), f.sessID)
+	require.NoError(t, listErr)
+	userPrompts := 0
+	finalText := ""
+	for _, m := range msgs {
+		if m.Role == message.User {
+			userPrompts++
+		}
+		if m.Role == message.Assistant && m.FinishReason() == message.FinishReasonEndTurn {
+			finalText = m.FullText()
+		}
+	}
+	require.Equal(t, 1, userPrompts, "the retry must reuse the original user message")
+	require.Equal(t, "final answer", finalText)
+}
+
+func TestRunInternal_RateLimitWaitSpreadByJitterSource(t *testing.T) {
+	const base = 200 * time.Millisecond
+	const maxWait = 2 * time.Second
+	waitFor := func(t *testing.T, sample float64, name string) time.Duration {
+		restore := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return sample })
+		defer restore()
+		f := newFirstStepRLFixture(t, rateLimit429Err(), 1, name, base, maxWait, time.Minute, nil)
+		var wait time.Duration
+		f.coord.SetRateLimitNotify(func(_ string, until time.Time, attempt int) {
+			require.Equal(t, 1, attempt)
+			wait = time.Until(until)
+		})
+		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+		require.NoError(t, err)
+		require.Equal(t, 2, f.model.requestCount())
+		return wait
+	}
+	low := waitFor(t, 0, "spread-low")
+	high := waitFor(t, 1, "spread-high")
+	require.Greater(t, low, base/2, "low source must wait near -20%%: %s", low)
+	require.Less(t, low, base, "low source must wait below the nominal base: %s", low)
+	require.Greater(t, high, base, "high source must wait above the nominal base: %s", high)
+	require.Less(t, high, 2*base, "high source must stay near +20%%: %s", high)
+	require.Greater(t, high, low, "different sources must spread the waits: low=%s high=%s", low, high)
+}
+
+func TestRunInternal_RateLimitBudgetExhaustedTypedError(t *testing.T) {
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 0.5 })
+	t.Cleanup(restoreJitter)
+	pe := rateLimit429Err()
+	f := newFirstStepRLFixture(t, pe, 1, "budget-typed", 80*time.Millisecond, 5*time.Second, 0, nil)
+	_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	require.Error(t, err)
+	var rl *retrycls.RateLimitExhaustedError
+	require.ErrorAs(t, err, &rl)
+	require.Equal(t, "first-step-rl", rl.Provider)
+	require.Equal(t, 80*time.Millisecond, rl.RetryAfter, "no Retry-After: the next scheduled wait (center sample)")
+	require.ErrorIs(t, err, pe)
+	var gotPE *fantasy.ProviderError
+	require.ErrorAs(t, err, &gotPE)
+	require.Equal(t, http.StatusTooManyRequests, gotPE.StatusCode)
+	require.Equal(t, 1, f.model.requestCount(), "budget 0 ends the loop without a second provider call")
+}
+
+func TestRunInternal_RateLimitBudgetExhaustedRetryAfter(t *testing.T) {
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 1 })
+	t.Cleanup(restoreJitter)
+	pe := &fantasy.ProviderError{
+		StatusCode:      http.StatusTooManyRequests,
+		Title:           "rate_limit_exceeded",
+		Message:         "Rate limit reached for requests",
+		ResponseHeaders: map[string]string{"Retry-After": "45"},
+	}
+	f := newFirstStepRLFixture(t, pe, 1, "budget-typed-ra", 10*time.Millisecond, 5*time.Minute, 0, nil)
+	_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	var rl *retrycls.RateLimitExhaustedError
+	require.ErrorAs(t, err, &rl)
+	require.Equal(t, 45*time.Second, rl.RetryAfter, "the provider Retry-After is reported exactly")
+	require.Equal(t, "first-step-rl", rl.Provider)
+	require.Equal(t, 1, f.model.requestCount())
+}
+
+func TestRunInternal_RateLimitRetriesOffTypedError(t *testing.T) {
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 0.5 })
+	t.Cleanup(restoreJitter)
+	pe := rateLimit429Err()
+	f := newFirstStepRLFixture(t, pe, 1, "retries-off-typed", 10*time.Millisecond, 5*time.Second, time.Minute,
+		func(cfg *config.Config) {
+			if cfg.Options == nil {
+				cfg.Options = &config.Options{}
+			}
+			zero := 0
+			cfg.Options.StreamStallRetries = &zero
+		})
+	_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	require.Error(t, err)
+	var rl *retrycls.RateLimitExhaustedError
+	require.ErrorAs(t, err, &rl)
+	require.Equal(t, "first-step-rl", rl.Provider)
+	require.Equal(t, 10*time.Millisecond, rl.RetryAfter)
+	require.ErrorIs(t, err, pe)
+	require.Equal(t, 1, f.model.requestCount())
 }

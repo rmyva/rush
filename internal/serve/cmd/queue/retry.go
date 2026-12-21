@@ -32,6 +32,9 @@ const (
 // ClassifyRunOutcome maps a failed (non-zero) child run to an outcome class
 // and, for OutcomeQuotaKnown, the instant the provider quota resets.
 func ClassifyRunOutcome(exitReason, errorText, quotaResetAt string) (OutcomeClass, time.Time) {
+	if exitReason == "rate_limited" {
+		return OutcomeTransient, time.Time{}
+	}
 	if exitReason == "provider_limit" {
 		if quotaResetAt != "" {
 			if t, err := time.Parse(time.RFC3339, quotaResetAt); err == nil {

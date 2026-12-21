@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
@@ -568,14 +569,7 @@ func (l *cliLoop) exit(err error, reason string) (*RunResult, error) {
 		}
 	}
 	if final != nil {
-		switch {
-		case err != nil && reason != "":
-			final.ExitReason = reason
-			final.Error = err.Error()
-		case err != nil && l.lastFailed != nil && errors.Is(err, l.runErr):
-			final.ExitReason = l.lastFailed.ExitReason
-			final.Error = l.lastFailed.Error
-		}
+		review.ApplyExitCarryOver(final, err, l.lastFailed, reason, l.runErr)
 	}
 	return l.finish(err)
 }
@@ -866,6 +860,10 @@ func incompleteExitReason(err error) string {
 	var stopped *toolwrap.ErrStopped
 	if errors.As(err, &stopped) {
 		return "stopped"
+	}
+	var rateLimited *retrycls.RateLimitExhaustedError
+	if errors.As(err, &rateLimited) {
+		return "rate_limited"
 	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {

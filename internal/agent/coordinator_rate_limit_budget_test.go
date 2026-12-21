@@ -52,6 +52,8 @@ func TestWaitRateLimitPausesBudgetWhileTreeWorkIsLive(t *testing.T) {
 }
 
 func TestRateLimitWaitForPrefersRetryAfter(t *testing.T) {
+	restoreJitter := retrycls.SetRateLimitJitterSourceForTest(func() float64 { return 0 })
+	t.Cleanup(restoreJitter)
 	err := &fantasy.ProviderError{StatusCode: 429, ResponseHeaders: map[string]string{"retry-after": "2"}}
 	require.Equal(t, 2*time.Second, retrycls.RateLimitWaitFor(err, 3), "Retry-After wins over the exponential schedule")
 }

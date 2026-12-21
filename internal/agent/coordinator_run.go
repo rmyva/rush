@@ -576,8 +576,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 	if agentCall.IsDrain {
 		maxRetries = 0 // one attempt, see above
 	}
-	rateLimitWaits := 0
-	var rateLimitSpent time.Duration
+	rateLimitWaits, lastRetryAfter, rateLimitSpent := 0, time.Duration(0), time.Duration(0)
 	for attempt := 1; ; {
 		// R7-1: ADMISSION OUTCOME gates retry classification, checked
 		// BEFORE any attemptEvidence consultation. A queued call never
@@ -628,6 +627,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 				break
 			}
 			wait := rateLimitWaitFor(originalErr, rateLimitWaits)
+			recordRetryAfter(originalErr, &lastRetryAfter)
 			deadline := time.Now().Add(wait)
 			slog.Warn(
 				"coordinator: provider rate limit, waiting before next attempt",
@@ -677,6 +677,9 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 		attemptAssistantMsgID = curAttempt.resolve()
 	}
 
+	if isRateLimitError(originalErr) {
+		originalErr = rateLimitExhausted(originalErr, providerCfg.ID, rateLimitWaits, lastRetryAfter)
+	}
 	return result, originalErr
 }
 

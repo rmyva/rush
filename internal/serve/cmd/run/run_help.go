@@ -246,6 +246,13 @@ bounded by --slot-wait (default 4h; a slot_wait_timeout exit names the holders),
 is not counted in --timeout.
 
 A stop refusal exits with code 75 before run setup; exit 124 is used when the process is force-killed after the timeout grace period.
+A provider 429 that exhausts its retry budget (or a run with
+stream_stall_retries=0 on a 429) exits non-zero (code 1, like other failed
+runs) with exit_reason "rate_limited", additive retry_after_seconds and a
+final_text naming the provider and retry time. 429 waits honor an explicit
+Retry-After exactly plus a bounded spread, and the exponential fallback
+(10s x3, capped 5m) adds a bounded random spread so parallel lanes do not
+wake together.
 
 Runaway protection:
   --max-cost 0.50     abort when session cost (USD) crosses the threshold
