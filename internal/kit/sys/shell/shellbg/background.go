@@ -52,9 +52,10 @@ const (
 	warnBackgroundJobsThreshold = 0.8
 	// CompletedJobRetentionMinutes is how long to keep completed jobs before auto-cleanup (8 hours)
 	CompletedJobRetentionMinutes = 8 * 60
-	// DefaultSilentStallQuietPeriod is how long a job must have no output and
-	// no process-tree CPU activity before it is terminated.
-	DefaultSilentStallQuietPeriod = 30 * time.Minute
+	// DefaultSilentStallQuietPeriod is the safe idle default: how long a job
+	// must have no output and no process-tree progress before it is
+	// terminated (10m). Override per job with WithJobIdleQuietPeriod.
+	DefaultSilentStallQuietPeriod = 10 * time.Minute
 
 	// BufferRetentionMinutes is how long a completed job keeps its buffered
 	// stdout/stderr bytes resident before Cleanup releases them (frees the
@@ -310,6 +311,10 @@ type BackgroundShell struct {
 	onDoneCount atomic.Int64            // callbacks registered but not yet delivered
 	mgr         *BackgroundShellManager // set by start; nil for a hand-built shell (no completion hold)
 	detachedAt  atomic.Int64            // Unix timestamp of the first detach from the manager (0 while attached)
+	jobQuiet    time.Duration
+	jobQuietSet bool
+	jobWall     time.Duration
+	jobWallSet  bool
 
 	// retentionMu serializes attached retention, detached callback release,
 	// callback registration/completion, and the detached transition.
@@ -318,24 +323,6 @@ type BackgroundShell struct {
 	retentionTimer       *time.Timer
 	detachedReleaseTimer *time.Timer
 	detached             bool
-}
-
-// LastOutputAt reports the most recent non-empty output time across the
-// job's stdout and stderr streams. False when neither stream ever wrote.
-func (bs *BackgroundShell) LastOutputAt() (time.Time, bool) {
-	var last time.Time
-	for _, buf := range []*boundedBuffer{bs.stdout, bs.stderr} {
-		if buf == nil {
-			continue
-		}
-		if ts, ok := buf.lastWriteAt(); ok && (last.IsZero() || ts.After(last)) {
-			last = ts
-		}
-	}
-	if last.IsZero() {
-		return time.Time{}, false
-	}
-	return last, true
 }
 
 // BackgroundShellManager manages background shell instances.
@@ -381,8 +368,10 @@ type BackgroundShellManager struct {
 	// window without racing jobs owned by parallel managers.
 	bufferRetention        time.Duration
 	SilentStallQuietPeriod time.Duration
+	WallTimeout            time.Duration
 	now                    func() time.Time
 	cpuSampler             func(int) (uint64, []int, bool)
+	progressSampler        func(int) (machinelock.TreeProgress, bool)
 	processAlive           func(int) bool
 	processRegistered      func(int)
 	outputWritten          func()
@@ -410,8 +399,10 @@ func newBackgroundShellManager() *BackgroundShellManager {
 		maxJobs:                maxJobsFromEnv(),
 		bufferRetention:        time.Duration(BufferRetentionMinutes) * time.Minute,
 		SilentStallQuietPeriod: DefaultSilentStallQuietPeriod,
+		WallTimeout:            DefaultJobWallTimeout,
 		now:                    time.Now,
 		cpuSampler:             machinelock.ProcessTreeCPUSample,
+		progressSampler:        machinelock.ProcessTreeProgressSample,
 		processAlive:           machinelock.ProcessAlive,
 	}
 }
@@ -506,6 +497,15 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 		}
 	}
 
+	quiet := m.SilentStallQuietPeriod
+	if v, ok := ctx.Value(jobIdleQuietKey{}).(time.Duration); ok {
+		quiet = v
+	}
+	wall := m.WallTimeout
+	if v, ok := ctx.Value(jobWallTimeoutKey{}).(time.Duration); ok {
+		wall = v
+	}
+
 	bgShell := &BackgroundShell{
 		ID:          id,
 		Command:     command,
@@ -522,6 +522,10 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 		stderr:      newBoundedBuffer(maxStreamBufferBytes),
 		retained:    retained,
 		done:        make(chan struct{}),
+		jobQuiet:    quiet,
+		jobQuietSet: true,
+		jobWall:     wall,
+		jobWallSet:  true,
 	}
 
 	m.shells.Set(id, bgShell)
@@ -532,6 +536,7 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 	m.activeJobs.Add(1)
 
 	go m.watchSilentStall(bgShell, bgShell.done)
+	go m.watchWallDeadline(bgShell, bgShell.done)
 	go func() {
 		completionSignaled := false
 		defer func() {
@@ -555,6 +560,9 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 				stderr = retainedWriter{bgShell.stderr, stops.output}
 			}
 		}
+		progress := jobOutputProgressFrom(ctx)
+		stdout = withOutputProgress(stdout, progress)
+		stderr = withOutputProgress(stderr, progress)
 		err := shell.ExecStream(shellCtx, command, stdout, stderr)
 
 		bgShell.exitErr = err
@@ -678,13 +686,6 @@ func (m *BackgroundShellManager) KillOwned(ctx context.Context, sessionID, id st
 		return ctx.Err()
 	}
 	return nil
-}
-
-// BackgroundShellInfo contains information about a background shell.
-type BackgroundShellInfo struct {
-	ID          string
-	Command     string
-	Description string
 }
 
 // List returns all background shell IDs.
@@ -875,16 +876,4 @@ func maxJobsFromEnv() int {
 	}
 	slog.Info("background job limit overridden", "limit", n, "default", MaxBackgroundJobs)
 	return n
-}
-
-// ReadOutput returns a bounded snapshot of the retained merged stream at the
-// cursor, waiting for growth or completion. Output state lives in
-// retainedOutput; this method guards only the handle's disposed flag.
-func (e *BackgroundExecution) ReadOutput(ctx context.Context, cursor uint64) (ExecutionOutput, error) {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.disposed {
-		return ExecutionOutput{}, ErrExecutionDisposed
-	}
-	return e.physical.output.readOutput(ctx, cursor, e.shell.IsDone, e.shell.done)
 }

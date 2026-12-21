@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -27,7 +28,11 @@ type BatchRootFact struct {
 	QuestionText              string
 	Debt                      int64
 	Tasks                     session.BatchLiveCounts
-	Unknown                   bool // this root's own read was incomplete or failed
+	StartedAt                 time.Time // root creation time
+	JobNodeID                 string    // earliest nonterminal task node under this root ("" when none)
+	JobKind                   string    // that task node's task kind
+	JobStartedAt              time.Time // that task node's start time
+	Unknown                   bool      // this root's own read was incomplete or failed
 }
 
 // BatchSessionFacts aggregates one session's root facts. Live or Unknown must
@@ -148,6 +153,7 @@ func ReduceBatchSessionFacts(ctx context.Context, reader *session.BatchLiveReade
 				ToolCallID: root.ToolCallID,
 				State:      root.State,
 				Tasks:      root.Counts,
+				StartedAt:  root.StartedAt,
 			}
 			rf.Held = BatchRootHeld(rf.State)
 			rf.Cancelling = rf.State == "cancelling"
@@ -191,6 +197,20 @@ func ReduceBatchSessionFacts(ctx context.Context, reader *session.BatchLiveReade
 								rf.QuestionText = question.Question
 							}
 						}
+					}
+				}
+			}
+			// Best-effort additive job naming: the earliest nonterminal task
+			// under this root. A failed/incomplete level read is ignored here
+			// (never turns an otherwise-known session Unknown).
+			lvl := reader.BatchLevel(ctx, session.BatchLiveRef{OwnerSessionID: rf.Owner, RootID: rf.RootID}, rf.RootID)
+			if lvl.Err == nil && lvl.Complete && !lvl.Disappeared {
+				for _, n := range lvl.Subtree {
+					if n.Kind != "task" || !BatchRootHeld(n.State) {
+						continue
+					}
+					if rf.JobNodeID == "" || (!n.StartedAt.IsZero() && (rf.JobStartedAt.IsZero() || n.StartedAt.Before(rf.JobStartedAt))) {
+						rf.JobNodeID, rf.JobKind, rf.JobStartedAt = n.NodeID, n.TaskKind, n.StartedAt
 					}
 				}
 			}

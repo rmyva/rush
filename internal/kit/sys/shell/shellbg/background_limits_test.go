@@ -3,11 +3,15 @@
 package shellbg
 
 import (
+	"os"
+	"os/exec"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -166,4 +170,182 @@ func TestMaxJobsFromEnv(t *testing.T) {
 				"a malformed value must fall back to the default, not disable the limit")
 		})
 	}
+}
+
+func silentCommandMarker() string {
+	if runtime.GOOS == "windows" {
+		return "Start-Sleep"
+	}
+	return "sleep 60"
+}
+
+// busyChildCommand burns user CPU continuously. The Windows script is
+// single-quoted so the shell interpreter passes "$true" through to PowerShell
+// literally instead of expanding it as an empty shell variable.
+func busyChildCommand() string {
+	if runtime.GOOS == "windows" {
+		return `powershell -NoProfile -Command 'while ($true) { }'`
+	}
+	// User-CPU bound: the idle classifier counts user-CPU growth, never
+	// kernel-only time, and `yes > /dev/null` spends almost all of it in write(2).
+	return "sh -c 'while :; do :; done'"
+}
+
+// TestJobWallTimeoutDefaultAndOverride proves the per-job wall-clock deadline
+// honours the manager default and an explicit per-job override (0 = off).
+func TestJobWallTimeoutDefaultAndOverride(t *testing.T) {
+	t.Run("manager default terminates silent job", func(t *testing.T) {
+		manager := newBackgroundShellManager()
+		manager.WallTimeout = 300 * time.Millisecond
+		manager.SilentStallQuietPeriod = 0
+		job, err := manager.Start(t.Context(), t.TempDir(), nil, silentChildCommand(), "")
+		require.NoError(t, err)
+		defer cleanupWatchdogJob(t, manager, job)
+
+		require.Eventually(t, job.IsDone, 15*time.Second, 50*time.Millisecond,
+			"wall-clock deadline did not terminate the silent child")
+		_, stderr, done, execErr := job.GetOutput()
+		require.True(t, done)
+		require.Contains(t, stderr, "wall-clock timeout")
+		require.Contains(t, stderr, "ran")
+		require.Contains(t, stderr, silentCommandMarker())
+		require.Error(t, execErr)
+		require.Contains(t, execErr.Error(), "wall-clock timeout")
+	})
+
+	t.Run("per-job explicit off wins over manager default", func(t *testing.T) {
+		manager := newBackgroundShellManager()
+		manager.WallTimeout = 50 * time.Millisecond
+		manager.SilentStallQuietPeriod = 0
+		ctx := WithJobWallTimeout(t.Context(), 0)
+		job, err := manager.Start(ctx, t.TempDir(), nil, silentChildCommand(), "")
+		require.NoError(t, err)
+		defer cleanupWatchdogJob(t, manager, job)
+
+		select {
+		case <-job.done:
+			t.Fatal("explicit off wall timeout was not honored")
+		case <-time.After(700 * time.Millisecond):
+		}
+	})
+}
+
+// TestJobIdleQuietPeriodOverrideAndOff proves the per-job idle quiet period
+// override, its explicit-off form, and that production progress sampling keeps
+// a busy job alive.
+func TestJobIdleQuietPeriodOverrideAndOff(t *testing.T) {
+	t.Run("explicit quiet period terminates silent job", func(t *testing.T) {
+		manager := newBackgroundShellManager()
+		manager.WallTimeout = 0
+		manager.SilentStallQuietPeriod = 0
+		ctx := WithJobIdleQuietPeriod(t.Context(), time.Second)
+		job, err := manager.Start(ctx, t.TempDir(), nil, silentChildCommand(), "")
+		require.NoError(t, err)
+		defer cleanupWatchdogJob(t, manager, job)
+
+		require.Eventually(t, job.IsDone, 20*time.Second, 50*time.Millisecond,
+			"explicit idle quiet period did not terminate the silent child")
+		_, stderr, done, execErr := job.GetOutput()
+		require.True(t, done)
+		require.Contains(t, stderr, "no output and no CPU")
+		require.Contains(t, stderr, "ran")
+		require.Contains(t, stderr, silentCommandMarker())
+		require.Error(t, execErr)
+	})
+
+	t.Run("explicit idle off wins over manager default", func(t *testing.T) {
+		manager := newBackgroundShellManager()
+		manager.WallTimeout = 0
+		manager.SilentStallQuietPeriod = 200 * time.Millisecond
+		ctx := WithJobIdleQuietPeriod(t.Context(), 0)
+		job, err := manager.Start(ctx, t.TempDir(), nil, silentChildCommand(), "")
+		require.NoError(t, err)
+		defer cleanupWatchdogJob(t, manager, job)
+
+		select {
+		case <-job.done:
+			t.Fatal("explicit off idle quiet period was not honored")
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	t.Run("progress sampler prevents idle termination of busy job", func(t *testing.T) {
+		manager := newBackgroundShellManager()
+		manager.WallTimeout = 0
+		manager.SilentStallQuietPeriod = 500 * time.Millisecond
+		job, err := manager.Start(t.Context(), t.TempDir(), nil, busyChildCommand(), "")
+		require.NoError(t, err)
+		defer cleanupWatchdogJob(t, manager, job)
+
+		select {
+		case <-job.done:
+			_, stderr, _, execErr := job.GetOutput()
+			t.Fatalf("busy child was terminated by idle watchdog (stderr=%q err=%v)", stderr, execErr)
+		case <-time.After(4 * time.Second):
+		}
+	})
+}
+
+// TestJobIdleWatchdogPrintingChildSurvives: a real child that prints every
+// ~200ms produces output activity, so the idle watchdog must not terminate it
+// even though its CPU use is near zero.
+func TestJobIdleWatchdogPrintingChildSurvives(t *testing.T) {
+	var command string
+	if _, err := exec.LookPath("python"); err == nil {
+		command = `python -u -c "import time; [(print('tick', flush=True) or time.sleep(0.2)) for _ in iter(int, 1)]"`
+	} else if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("powershell"); err == nil {
+			command = `powershell -NoProfile -Command "while ($true) { Write-Output 'tick'; Start-Sleep -Milliseconds 200 }"`
+		}
+	}
+	if command == "" {
+		t.Skip("no python or powershell available for printing job test")
+	}
+	manager := newBackgroundShellManager()
+	manager.WallTimeout = 0
+	manager.SilentStallQuietPeriod = time.Second
+	job, err := manager.Start(t.Context(), t.TempDir(), nil, command, "")
+	require.NoError(t, err)
+	defer cleanupWatchdogJob(t, manager, job)
+
+	select {
+	case <-job.done:
+		_, stderr, _, execErr := job.GetOutput()
+		t.Fatalf("printing job was terminated by idle watchdog: stderr=%q err=%v", stderr, execErr)
+	case <-time.After(3 * time.Second):
+	}
+	require.False(t, job.IsDone(), "printing job must survive the idle quiet period")
+}
+
+// TestJobIdleWatchdogPrintingChildSurvivesFlatProgress: with the progress
+// sampler stubbed to a constant sample, only the output-bytes term in
+// watchSilentStallClock can keep a real printing child alive.
+func TestJobIdleWatchdogPrintingChildSurvivesFlatProgress(t *testing.T) {
+	var command string
+	if _, err := exec.LookPath("python"); err == nil {
+		command = `python -u -c "import time; [(print('tick', flush=True) or time.sleep(0.2)) for _ in iter(int, 1)]"`
+	} else if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("powershell"); err == nil {
+			command = `powershell -NoProfile -Command "while ($true) { Write-Output 'tick'; Start-Sleep -Milliseconds 200 }"`
+		}
+	}
+	if command == "" {
+		t.Skip("no python or powershell available for printing job test")
+	}
+	flat, ok := machinelock.ProcessTreeProgressSample(os.Getpid())
+	require.True(t, ok)
+	manager := newBackgroundShellManager()
+	manager.WallTimeout = 0
+	manager.SilentStallQuietPeriod = time.Second
+	manager.progressSampler = func(int) (machinelock.TreeProgress, bool) { return flat, true }
+	job, err := manager.Start(t.Context(), t.TempDir(), nil, command, "")
+	require.NoError(t, err)
+	defer cleanupWatchdogJob(t, manager, job)
+	select {
+	case <-job.done:
+		_, stderr, _, execErr := job.GetOutput()
+		t.Fatalf("printing job was terminated by idle watchdog despite output bytes: stderr=%q err=%v", stderr, execErr)
+	case <-time.After(3500 * time.Millisecond):
+	}
+	require.False(t, job.IsDone())
 }

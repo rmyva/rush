@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 )
@@ -24,6 +25,7 @@ type ArgvHandle interface {
 type ArgvExecution struct {
 	output            Output
 	capture           func(ArgvHandle)
+	nodeID            jobbatch.ID
 	mu                sync.Mutex
 	process           ArgvHandle
 	changed, finished chan struct{}
@@ -161,7 +163,8 @@ func (e *ArgvExecution) ReadOutput(ctx context.Context, cursor uint64) (jobbatch
 			if cursor > math.MaxInt64 {
 				cursor = 0
 			}
-			return p.ReadOutput(ctx, int64(cursor))
+			chunk, err := p.ReadOutput(ctx, int64(cursor))
+			return chunk, err
 		}
 		if finished {
 			return jobbatch.OutputChunk{EOF: true}, nil
@@ -195,5 +198,6 @@ func (e *ArgvExecution) Dispose(ctx context.Context) error {
 		}
 	}
 	e.disposed = true
+	batchmeta.ForgetJobProgress(string(e.nodeID))
 	return nil
 }

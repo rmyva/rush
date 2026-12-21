@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -114,11 +115,17 @@ type DirectLeafFields struct {
 	SelectedRoleContract *session.RoleContract
 	AgentDepth           *int
 	WakeOnlySeconds      *int
+	// BackgroundJobIdleQuietSeconds: nil = not a bash/run_command leaf;
+	// 0 = idle watchdog off for this job; >0 = quiet seconds.
+	BackgroundJobIdleQuietSeconds *int
+	// BackgroundJobWallTimeoutSeconds: nil = not a bash/run_command leaf;
+	// 0 = wall watchdog off; >0 = wall seconds enforced by the leaf itself.
+	BackgroundJobWallTimeoutSeconds *int
 }
 
 // OneItemSpec builds a direct task, keeping terminate-and-wake in the engine
 // deadline and wake-only seconds in the durable payload (never a wall clock).
-func OneItemSpec(call fantasy.ToolCall, input json.RawMessage, depth int,
+func OneItemSpec(call fantasy.ToolCall, input json.RawMessage, depth int, defaultWall, defaultIdle time.Duration,
 	resolveRole func(string) (*session.RoleContract, error),
 	encodePayload func(DirectLeafFields) (json.RawMessage, error),
 	kindOverride func(string) (string, bool),
@@ -153,6 +160,25 @@ func OneItemSpec(call fantasy.ToolCall, input json.RawMessage, depth int,
 		} else {
 			fields.WakeOnlySeconds = &intent.Seconds
 		}
+	}
+	if call.Name == tools.BashToolName || call.Name == tools.RunCommandToolName {
+		// Default wall/idle limits ride the durable payload and are enforced
+		// by the leaf's own watchdog (so the summary carries the real cause).
+		// An explicit timeout intent keeps the engine deadline and zeros the
+		// leaf wall watchdog (the engine is the wall authority), while the
+		// idle default still survives: defaultIdle is 0 only when the idle
+		// default was explicitly turned off (a wall-off resolver returns
+		// (0, 0)). A zero default (explicit off) stamps 0 pointers rather
+		// than absent legacy defaults.
+		wallSeconds, idleSeconds := 0, 0
+		if intent == nil && defaultWall > 0 {
+			wallSeconds = int(defaultWall / time.Second)
+		}
+		if defaultIdle > 0 {
+			idleSeconds = int(defaultIdle / time.Second)
+		}
+		fields.BackgroundJobWallTimeoutSeconds = &wallSeconds
+		fields.BackgroundJobIdleQuietSeconds = &idleSeconds
 	}
 	raw, err := encodePayload(fields)
 	if err != nil {

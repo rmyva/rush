@@ -53,10 +53,12 @@ func coordinatorBridgeFallback(ctx context.Context) cliprovider.ToolBridge {
 				return nil, nil, err
 			}
 			return registry, func(roleContract *session.RoleContract) childagent.PinnedInvoke {
+				wall, idle := bind.coord.resolveBackgroundJobTimeouts(ctx)
 				return batchPinnedInvoke(ingress, BatchInvocation{
 					RegistryID: inv.RegistryID,
 					AgentDepth: inv.AgentDepth, AgentDepthSet: inv.AgentDepthSet,
-					Origin: "cli_bridge",
+					Origin:                      "cli_bridge",
+					BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true,
 					Policy: batchLeafPolicyContext{RegistryID: inv.RegistryID, RestrictedToolset: inv.RegistryID, RoleContract: roleContract},
 				})
 			}, nil
@@ -256,11 +258,15 @@ func newBatchWorkToolBuildForContext(ctx context.Context, bind *batchCoordinator
 		},
 		NoWindow: func() bool { return inlineWindowDisabledFor(bind) },
 		Arm: func(tool fantasy.AgentTool, leaves *toolwrap.PolicyLeafRegistry, role *session.RoleContract, template installwire.WorkToolTemplate, deferred bool) fantasy.AgentTool {
+			wall, idle := bind.coord.resolveBackgroundJobTimeouts(ctx)
 			inv := BatchInvocation{
-				RegistryID:       template.RegistryID,
-				Origin:           "coordinator",
-				Delivery:         batchDeliveryChoice{Mode: batchDeliverySync},
-				BackgroundEscape: batchEscapeNever,
+				RegistryID:                      template.RegistryID,
+				Origin:                          "coordinator",
+				Delivery:                        batchDeliveryChoice{Mode: batchDeliverySync},
+				BackgroundEscape:                batchEscapeNever,
+				BackgroundJobDefaultTimeout:     wall,
+				BackgroundJobDefaultIdleTimeout: idle,
+				BackgroundJobDefaultsSet:        true,
 				Policy: batchLeafPolicyContext{
 					RegistryID:        template.RegistryID,
 					RestrictedToolset: template.RestrictedToolset,

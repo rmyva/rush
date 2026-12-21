@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
@@ -109,4 +110,57 @@ func TestAwaitTasksTool_TopLevelStopsTurn(t *testing.T) {
 	resp := awaitResp(t, AwaitTasksResult{Mode: "any", WaitingFor: []AwaitTaskRef{{ToolName: "bash", ToolCallID: "c1"}}})
 	require.True(t, resp.StopTurn)
 	require.Contains(t, resp.Content, "Sleeping (any)")
+}
+
+func idlePtr(v int64) *int64 { return &v }
+
+func TestBatchAwaitTasksTool_ZeroFinishedListsRunningJobsWithIdleAndCancel(t *testing.T) {
+	t.Parallel()
+	tool := NewBatchAwaitTasksTool(&fakeAwaitControl{res: AwaitTasksResult{
+		Mode: "all", Blocked: true, FinishedCount: 0,
+		WaitingFor: []AwaitTaskRef{{ToolName: "bash", ToolCallID: "c1", AgeSeconds: 90, IdleSeconds: idlePtr(45), BatchRootID: "root-1", BatchNodeID: "node-2"}},
+	}})
+	input, err := json.Marshal(AwaitTasksParams{Until: "all"})
+	require.NoError(t, err)
+	resp, err := tool.Run(context.WithValue(context.Background(), SessionIDContextKey, "sess-1"), fantasy.ToolCall{ID: "call-1", Name: AwaitTasksToolName, Input: string(input)})
+	require.NoError(t, err)
+	require.Contains(t, resp.Content, "Woke: 0 task(s) finished.")
+	require.Contains(t, resp.Content, "No task finished")
+	require.Contains(t, resp.Content, "running for 90s")
+	require.Contains(t, resp.Content, "idle for 45s")
+	require.Contains(t, resp.Content, "root_id root-1 node_id node-2")
+	require.Contains(t, resp.Content, `batch_stop {"root_id":"root-1","node_id":"node-2"}`)
+}
+
+func TestBatchAwaitTasksTool_UnobservedIdleOmitted(t *testing.T) {
+	t.Parallel()
+	tool := NewBatchAwaitTasksTool(&fakeAwaitControl{res: AwaitTasksResult{
+		Mode: "all", Blocked: true, FinishedCount: 0,
+		WaitingFor: []AwaitTaskRef{
+			{ToolName: "bash", ToolCallID: "c0", AgeSeconds: 30, IdleSeconds: idlePtr(0), BatchRootID: "root-1", BatchNodeID: "zero-node"},
+			{ToolName: "bash", ToolCallID: "c1", AgeSeconds: 30, IdleSeconds: idlePtr(5), BatchRootID: "root-1", BatchNodeID: "observed-node"},
+			{ToolName: "generic", ToolCallID: "c2", AgeSeconds: 30, BatchRootID: "root-1", BatchNodeID: "unobserved-node"},
+		},
+	}})
+	input, err := json.Marshal(AwaitTasksParams{Until: "all"})
+	require.NoError(t, err)
+	resp, err := tool.Run(context.WithValue(context.Background(), SessionIDContextKey, "sess-1"), fantasy.ToolCall{ID: "call-1", Name: AwaitTasksToolName, Input: string(input)})
+	require.NoError(t, err)
+	found := map[string]bool{}
+	for _, line := range strings.Split(resp.Content, "\n") {
+		switch {
+		case strings.Contains(line, "node_id zero-node"):
+			found["zero"] = true
+			require.Contains(t, line, "idle for 0s", "an observed zero idle must render")
+		case strings.Contains(line, "node_id observed-node"):
+			found["observed"] = true
+			require.Contains(t, line, "idle for 5s")
+		case strings.Contains(line, "node_id unobserved-node"):
+			found["unobserved"] = true
+			require.NotContains(t, line, "idle for", "an unobserved leaf must omit the idle clause")
+		}
+	}
+	require.True(t, found["zero"])
+	require.True(t, found["observed"])
+	require.True(t, found["unobserved"])
 }

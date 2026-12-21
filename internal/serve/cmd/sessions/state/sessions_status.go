@@ -56,11 +56,10 @@ schedules, messages and tool calls, call-tree activity across
 sub-agent descendants, pending child-question notices, and the
 sub-session tree.
 
-If the id is not in the selected store, the known stores are searched
-(--store, repeatable, adds candidates; a store another run created with its
-own --data-dir is only reachable via --store <path>). When found elsewhere the report is
-produced from that store strictly read-only, after a
-"found in store <path>" line naming it relative to the main checkout.
+If the id is not in the selected store, the known stores are searched (--store,
+repeatable, adds candidates; a store another run created with its own --data-dir
+is only reachable via --store <path>). When found elsewhere the report comes
+read-only from that store, after a "found in store <path>" line (relative to the main checkout).
 Honesty rule: any state the evidence could not establish is reported
 as the literal value "unknown" -- never a guess. A recorded
 ended_reason is a database fact, NOT proof that a process exited, so
@@ -154,9 +153,12 @@ type sessionStatusChildren struct {
 // observed state (the why renderer's vocabulary, cancelling and
 // disappeared included), and whether it is nonterminal held work.
 type sessionStatusBatchRoot struct {
-	RootID string `json:"root_id"`
-	State  string `json:"state"`
-	Held   bool   `json:"held"`
+	RootID         string                       `json:"root_id"`
+	State          string                       `json:"state"`
+	Held           bool                         `json:"held"`
+	ToolCallID     string                       `json:"tool_call_id,omitempty"`
+	AgeSeconds     int64                        `json:"age_seconds"`
+	OutstandingJob *sessionStatusOutstandingJob `json:"outstanding_job,omitempty"`
 }
 
 // sessionStatusBatch answers "is the batch work terminal" with the same
@@ -214,8 +216,7 @@ func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
 	}
 	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
 	if sessErr != nil {
-		// Fallback: search the other known stores read-only before giving
-		// up (selected-store output stays byte-identical).
+		// Fallback: search the other stores read-only (selected-store output is unchanged).
 		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
 		if ferr != nil {
 			return ferr
@@ -353,7 +354,7 @@ func sessionsStatusSnapshotObserved(ctx context.Context, a *app.App, dataDir, se
 		batch.Terminal = true
 	}
 	for _, r := range f.Roots {
-		batch.Roots = append(batch.Roots, sessionStatusBatchRoot{RootID: r.RootID, State: r.State, Held: r.Held})
+		batch.Roots = append(batch.Roots, statusBatchRoot(r, now))
 	}
 	rep.Batch = batch
 
@@ -794,7 +795,7 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 			if r.Held {
 				state += " (held)"
 			}
-			parts = append(parts, fmt.Sprintf("root %s %s", cliout.Short(r.RootID), state))
+			parts = append(parts, batchRootPart(r, state))
 		}
 		fmt.Fprintf(w, "; %s", strings.Join(parts, ", "))
 	}

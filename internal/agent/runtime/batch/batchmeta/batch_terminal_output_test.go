@@ -231,3 +231,45 @@ func TestFormatAsyncCompletionChildSessionIDEveryBranch(t *testing.T) {
 func TestNewOutputCacheDefaultMaxEntries(t *testing.T) {
 	require.Equal(t, 1024, NewOutputCache().maxEntries)
 }
+
+func TestJobProgressTrackerLifecycleAndTTLPrune(t *testing.T) {
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t.Cleanup(func() {
+		for _, id := range []string{"progress-a", "progress-b", "progress-new", "progress-old"} {
+			ForgetJobProgress(id)
+		}
+	})
+
+	NoteJobStarted("progress-a", base)
+	NoteJobOutput("progress-a", base.Add(30*time.Second))
+	got, ok := JobProgressFor("progress-a")
+	require.True(t, ok)
+	require.Equal(t, base, got.Started)
+	require.Equal(t, base.Add(30*time.Second), got.LastOutput)
+
+	NoteJobOutput("progress-b", base.Add(time.Minute))
+	got, ok = JobProgressFor("progress-b")
+	require.True(t, ok, "output without start creates an entry started at at")
+	require.Equal(t, base.Add(time.Minute), got.Started)
+	require.Equal(t, base.Add(time.Minute), got.LastOutput)
+
+	ForgetJobProgress("progress-a")
+	_, ok = JobProgressFor("progress-a")
+	require.False(t, ok)
+
+	NoteJobStarted("progress-old", base)
+	NoteJobStarted("progress-new", base.Add(jobProgressTTL+time.Second))
+	_, ok = JobProgressFor("progress-old")
+	require.False(t, ok, "entries older than TTL are pruned on start")
+	_, ok = JobProgressFor("progress-new")
+	require.True(t, ok)
+
+	NoteJobStarted("progress-old", base)
+	NoteJobStarted("", base.Add(jobProgressTTL+time.Hour))
+	_, ok = JobProgressFor("progress-old")
+	require.True(t, ok, "empty node id is a no-op")
+	NoteJobOutput("", base)
+	ForgetJobProgress("")
+	_, ok = JobProgressFor("")
+	require.False(t, ok)
+}

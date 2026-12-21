@@ -6,11 +6,91 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 )
+
+const (
+	// DefaultJobWallTimeout is the safe wall-clock deadline for a background
+	// shell job with no explicit override (30m).
+	DefaultJobWallTimeout = 30 * time.Minute
+	// DefaultJobIdleQuietPeriod is the safe idle quiet period for a
+	// background shell job with no explicit override (10m).
+	DefaultJobIdleQuietPeriod = 10 * time.Minute
+)
+
+type (
+	jobWallTimeoutKey struct{}
+	jobIdleQuietKey   struct{}
+)
+
+// WithJobWallTimeout overrides the wall-clock deadline for background shells
+// started with ctx. Zero or negative disables the wall deadline for those jobs.
+func WithJobWallTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, jobWallTimeoutKey{}, timeout)
+}
+
+// WithJobIdleQuietPeriod overrides the silent-stall quiet period for
+// background shells started with ctx. Zero or negative disables it.
+func WithJobIdleQuietPeriod(ctx context.Context, quiet time.Duration) context.Context {
+	return context.WithValue(ctx, jobIdleQuietKey{}, quiet)
+}
+
+type jobOutputProgressKey struct{}
+
+// WithJobOutputProgress installs a per-job callback invoked when the
+// background shell captures non-empty stdout/stderr bytes.
+func WithJobOutputProgress(ctx context.Context, fn func(time.Time)) context.Context {
+	return context.WithValue(ctx, jobOutputProgressKey{}, fn)
+}
+
+func jobOutputProgressFrom(ctx context.Context) func(time.Time) {
+	fn, _ := ctx.Value(jobOutputProgressKey{}).(func(time.Time))
+	return fn
+}
+
+type progressWriter struct {
+	inner  io.Writer
+	notify func(time.Time)
+}
+
+func (w progressWriter) Write(p []byte) (int, error) {
+	n, err := w.inner.Write(p)
+	if n > 0 && w.notify != nil {
+		w.notify(time.Now())
+	}
+	return n, err
+}
+
+func withOutputProgress(w io.Writer, notify func(time.Time)) io.Writer {
+	if notify == nil {
+		return w
+	}
+	return progressWriter{inner: w, notify: notify}
+}
+
+// LastOutputAt reports the most recent non-empty output time across the
+// job's stdout and stderr streams. False when neither stream ever wrote.
+func (bs *BackgroundShell) LastOutputAt() (time.Time, bool) {
+	var last time.Time
+	for _, buf := range []*boundedBuffer{bs.stdout, bs.stderr} {
+		if buf == nil {
+			continue
+		}
+		if ts, ok := buf.lastWriteAt(); ok && (last.IsZero() || ts.After(last)) {
+			last = ts
+		}
+	}
+	if last.IsZero() {
+		return time.Time{}, false
+	}
+	return last, true
+}
 
 func (bs *BackgroundShell) resultError() error {
 	if reason, ok := bs.stallReason.Load().(string); ok && reason != "" {
@@ -368,9 +448,36 @@ func silentStallReason(quiet time.Duration) string {
 	return fmt.Sprintf("terminated: no output and no CPU for %s; the command may be waiting for input on stdin", quiet)
 }
 
+func truncateReasonCommand(command string) string {
+	const maxLen = 160
+	if len(command) <= maxLen {
+		return command
+	}
+	return command[:maxLen] + "..."
+}
+
+func stallReasonWithContext(base string, bs *BackgroundShell, now time.Time) string {
+	if bs == nil || bs.Command == "" {
+		return base
+	}
+	elapsed := time.Duration(0)
+	if !bs.StartTime.IsZero() && !now.IsZero() {
+		elapsed = now.Sub(bs.StartTime)
+	}
+	return fmt.Sprintf("%s; command %q ran %s", base, truncateReasonCommand(bs.Command), elapsed.Round(time.Second))
+}
+
+func wallTimeoutReason(command string, wall, elapsed time.Duration) string {
+	return fmt.Sprintf("terminated: background job wall-clock timeout after %s; command %q ran %s",
+		wall, truncateReasonCommand(command), elapsed.Round(time.Second))
+}
+
 func (m *BackgroundShellManager) watchSilentStall(bs *BackgroundShell, done <-chan struct{}) {
 	quiet := m.SilentStallQuietPeriod
-	if quiet <= 0 || m.cpuSampler == nil || m.now == nil {
+	if bs.jobQuietSet {
+		quiet = bs.jobQuiet
+	}
+	if quiet <= 0 || (m.progressSampler == nil && m.cpuSampler == nil) || m.now == nil {
 		return
 	}
 	m.watchSilentStallClock(bs, done, m.now)
@@ -378,11 +485,15 @@ func (m *BackgroundShellManager) watchSilentStall(bs *BackgroundShell, done <-ch
 
 func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done <-chan struct{}, nowFn func() time.Time) {
 	quiet := m.SilentStallQuietPeriod
-	if quiet <= 0 || m.cpuSampler == nil || nowFn == nil {
+	if bs.jobQuietSet {
+		quiet = bs.jobQuiet
+	}
+	if quiet <= 0 || (m.progressSampler == nil && m.cpuSampler == nil) || nowFn == nil {
 		return
 	}
 	lastBytes := bs.TotalWrittenBytes()
 	lastCPU := make(map[int]uint64)
+	lastProgress := make(map[int]machinelock.TreeProgress)
 	lastTreePIDs := make(map[int]map[int]struct{})
 	var quietStarted time.Time
 	ticker := time.NewTicker(watchdogPollInterval)
@@ -414,7 +525,11 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 			sampleValid := len(pids) > 0
 			newRegistration := false
 			for _, pid := range pids {
-				if _, ok := lastCPU[pid]; !ok {
+				if m.progressSampler != nil {
+					if _, ok := lastProgress[pid]; !ok {
+						newRegistration = true
+					}
+				} else if _, ok := lastCPU[pid]; !ok {
 					newRegistration = true
 				}
 			}
@@ -428,22 +543,56 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 				}
 				if !found {
 					delete(lastCPU, pid)
+					delete(lastProgress, pid)
 					delete(lastTreePIDs, pid)
 				}
 			}
-			cpuGrowth := false
+			for pid := range lastProgress {
+				found := false
+				for _, current := range pids {
+					if current == pid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					delete(lastCPU, pid)
+					delete(lastProgress, pid)
+					delete(lastTreePIDs, pid)
+				}
+			}
+			progressMade := false
 			descendantActivity := false
 			for _, pid := range pids {
-				cpuNow, treePIDs, valid := m.cpuSampler(pid)
-				if !valid || len(treePIDs) == 0 {
-					sampleValid = false
-					if m.processAlive != nil && !m.processAlive(pid) {
-						bs.processPIDs.remove(pid)
+				var treePIDs []int
+				if m.progressSampler != nil {
+					cur, valid := m.progressSampler(pid)
+					treePIDs = cur.PIDs()
+					if !valid || len(treePIDs) == 0 {
+						sampleValid = false
+						if m.processAlive != nil && !m.processAlive(pid) {
+							bs.processPIDs.remove(pid)
+						}
+						continue
 					}
-					continue
-				}
-				if previous, ok := lastCPU[pid]; ok && cpuNow > previous {
-					cpuGrowth = true
+					if previous, ok := lastProgress[pid]; ok && cur.ProgressedFrom(previous) {
+						progressMade = true
+					}
+					lastProgress[pid] = cur
+				} else {
+					cpuNow, sampledTreePIDs, valid := m.cpuSampler(pid)
+					treePIDs = sampledTreePIDs
+					if !valid || len(treePIDs) == 0 {
+						sampleValid = false
+						if m.processAlive != nil && !m.processAlive(pid) {
+							bs.processPIDs.remove(pid)
+						}
+						continue
+					}
+					if previous, ok := lastCPU[pid]; ok && cpuNow > previous {
+						progressMade = true
+					}
+					lastCPU[pid] = cpuNow
 				}
 				currentTreePIDs := make(map[int]struct{}, len(treePIDs))
 				for _, treePID := range treePIDs {
@@ -455,12 +604,12 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 					}
 				}
 				lastTreePIDs[pid] = currentTreePIDs
-				lastCPU[pid] = cpuNow
 			}
-			activity := bytesNow != lastBytes || cpuGrowth || newRegistration || descendantActivity
+			activity := bytesNow != lastBytes || progressMade || newRegistration || descendantActivity
 			lastBytes = bytesNow
 			if !sampleValid {
 				clear(lastCPU)
+				clear(lastProgress)
 				clear(lastTreePIDs)
 				quietStarted = time.Time{}
 				return
@@ -472,7 +621,7 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 				quietStarted = now
 			}
 			if now.Sub(quietStarted) >= quiet {
-				bs.stallReason.Store(silentStallReason(quiet))
+				bs.stallReason.Store(stallReasonWithContext(silentStallReason(quiet), bs, now))
 				terminate = true
 			}
 		}()
@@ -487,4 +636,48 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 			m.tickProcessed()
 		}
 	}
+}
+
+func (m *BackgroundShellManager) watchWallDeadline(bs *BackgroundShell, done <-chan struct{}) {
+	if bs == nil || !bs.jobWallSet || bs.jobWall <= 0 {
+		return
+	}
+	wall := bs.jobWall
+	timer := time.NewTimer(wall)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-bs.ctx.Done():
+		return
+	case <-timer.C:
+	}
+	if existing, ok := bs.stallReason.Load().(string); ok && existing != "" {
+		return // idle watchdog already recorded the real cause
+	}
+	elapsed := wall
+	if !bs.StartTime.IsZero() {
+		elapsed = time.Since(bs.StartTime)
+	}
+	bs.stallReason.Store(wallTimeoutReason(bs.Command, wall, elapsed))
+	bs.cancel()
+}
+
+// BackgroundShellInfo contains information about a background shell.
+type BackgroundShellInfo struct {
+	ID          string
+	Command     string
+	Description string
+}
+
+// ReadOutput returns a bounded snapshot of the retained merged stream at the
+// cursor, waiting for growth or completion. Output state lives in
+// retainedOutput; this method guards only the handle's disposed flag.
+func (e *BackgroundExecution) ReadOutput(ctx context.Context, cursor uint64) (ExecutionOutput, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.disposed {
+		return ExecutionOutput{}, ErrExecutionDisposed
+	}
+	return e.physical.output.readOutput(ctx, cursor, e.shell.IsDone, e.shell.done)
 }

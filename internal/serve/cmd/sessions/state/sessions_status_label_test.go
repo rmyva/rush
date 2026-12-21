@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -441,4 +442,139 @@ func TestSessionStatusLabel_DriverDeadAnnotatesLiveWork(t *testing.T) {
 	require.Equal(t, "running (driver dead)", sesskit.SessionStatusLabel(between, ""))
 	live := sessionfacts.ActivityVerdict{Kind: sessionfacts.ActivityDelegating}
 	require.Equal(t, "delegating", sesskit.SessionStatusLabel(live, ""))
+}
+
+// TestSessionStatusBatchRootJobTextAndJSON: a batch root names its tool call,
+// age and earliest outstanding job in text and additive JSON fields.
+func TestSessionStatusBatchRootJobTextAndJSON(t *testing.T) {
+	t.Parallel()
+	rep := sessionStatusReport{
+		SessionID: "s",
+		Batch: sessionStatusBatch{Terminal: false, Roots: []sessionStatusBatchRoot{{
+			RootID: "root-12345678", State: "running", Held: true,
+			ToolCallID: "call-bash-9", AgeSeconds: 7200,
+			OutstandingJob: &sessionStatusOutstandingJob{NodeID: "node-abc12345", Kind: "bash", AgeSeconds: 7100},
+		}}},
+		Sources: []string{"batch_nodes"},
+	}
+	var buf bytes.Buffer
+	renderSessionsStatusReport(&buf, rep)
+	out := buf.String()
+	require.Contains(t, out, "root "+cliout.Short("root-12345678")+" running (held)")
+	require.Contains(t, out, "job "+cliout.Short("call-bash-9"))
+	require.Contains(t, out, "age "+sesskit.FormatDurationShort(2*time.Hour))
+	require.Contains(t, out, "outstanding "+cliout.Short("node-abc12345")+" (bash) age "+sesskit.FormatDurationShort(7100*time.Second))
+
+	data, err := json.Marshal(rep)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(data, &got))
+	roots := got["batch"].(map[string]any)["roots"].([]any)
+	require.Len(t, roots, 1)
+	root := roots[0].(map[string]any)
+	require.Equal(t, "call-bash-9", root["tool_call_id"])
+	require.Equal(t, float64(7200), root["age_seconds"])
+	job, ok := root["outstanding_job"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "node-abc12345", job["node_id"])
+	require.Equal(t, "bash", job["kind"])
+	require.Equal(t, float64(7100), job["age_seconds"])
+
+	plain, err := json.Marshal(sessionStatusBatchRoot{RootID: "r", State: "done"})
+	require.NoError(t, err)
+	require.NotContains(t, string(plain), "outstanding_job")
+	require.NotContains(t, string(plain), "tool_call_id")
+}
+
+// TestSessionsStatus_OutstandingJobNamedWithAge: a live batch root names its
+// tool call and earliest nonterminal task node, each with age.
+func TestSessionsStatus_OutstandingJobNamedWithAge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, _, _, _, dataDir := cmdtest.NewWhyDescendantTestApp(t)
+	parent, err := a.Sessions.Create(ctx, "status-job-parent")
+	require.NoError(t, err)
+	child, err := a.Sessions.CreateTaskSession(ctx, "status-job-child", parent.ID, "worker")
+	require.NoError(t, err)
+	rootID, childNodeID := cmdtest.SeedCmdBatchDelegation(t, a.DB(), parent.ID, "status-job-host", "status-job-1", child.ID)
+	conn := a.DB()
+	_, err = conn.ExecContext(ctx, "UPDATE batch_nodes SET created_at = created_at - 3600 WHERE owner_session_id = ? AND root_id = ?", parent.ID, rootID)
+	require.NoError(t, err)
+
+	rep, err := sessionsStatusSnapshot(ctx, a, dataDir, parent.ID, time.Now())
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(rep.Batch.Roots), 1)
+	var found *sessionStatusBatchRoot
+	for i := range rep.Batch.Roots {
+		if rep.Batch.Roots[i].RootID == rootID {
+			found = &rep.Batch.Roots[i]
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, "status-job-1", found.ToolCallID)
+	require.GreaterOrEqual(t, found.AgeSeconds, int64(3500))
+	require.NotNil(t, found.OutstandingJob)
+	require.Equal(t, childNodeID, found.OutstandingJob.NodeID)
+	require.Equal(t, "agent", found.OutstandingJob.Kind)
+	require.GreaterOrEqual(t, found.OutstandingJob.AgeSeconds, int64(3500))
+
+	var buf bytes.Buffer
+	renderSessionsStatusReport(&buf, rep)
+	out := buf.String()
+	require.Contains(t, out, "job "+cliout.Short("status-job-1"))
+	require.Contains(t, out, "outstanding "+cliout.Short(childNodeID)+" (agent) age ")
+	data, err := json.Marshal(rep)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"outstanding_job"`)
+}
+
+// TestSessionsStatus_WorkerOwnedOutstandingJobNamedWithAge: a live batch root
+// owned by a worker (task) session is named under the worker's own snapshot,
+// never under its parent's.
+func TestSessionsStatus_WorkerOwnedOutstandingJobNamedWithAge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, _, _, _, dataDir := cmdtest.NewWhyDescendantTestApp(t)
+	parent, err := a.Sessions.Create(ctx, "status-worker-job-parent")
+	require.NoError(t, err)
+	worker, err := a.Sessions.CreateTaskSession(ctx, "status-worker-job", parent.ID, "worker")
+	require.NoError(t, err)
+	rootID, nodeID := cmdtest.SeedCmdBatchDelegation(t, a.DB(), worker.ID, "worker-job-host", "worker-job-1", "")
+	conn := a.DB()
+	_, err = conn.ExecContext(ctx, "UPDATE batch_nodes SET created_at = created_at - 3600 WHERE owner_session_id = ? AND root_id = ?", worker.ID, rootID)
+	require.NoError(t, err)
+
+	rep, err := sessionsStatusSnapshot(ctx, a, dataDir, worker.ID, time.Now())
+	require.NoError(t, err)
+	var found *sessionStatusBatchRoot
+	for i := range rep.Batch.Roots {
+		if rep.Batch.Roots[i].RootID == rootID {
+			found = &rep.Batch.Roots[i]
+			break
+		}
+	}
+	require.NotNil(t, found)
+	require.Equal(t, "worker-job-1", found.ToolCallID)
+	require.GreaterOrEqual(t, found.AgeSeconds, int64(3500))
+	require.NotNil(t, found.OutstandingJob)
+	require.Equal(t, nodeID, found.OutstandingJob.NodeID)
+	require.Equal(t, "agent", found.OutstandingJob.Kind)
+	require.GreaterOrEqual(t, found.OutstandingJob.AgeSeconds, int64(3500))
+
+	var buf bytes.Buffer
+	renderSessionsStatusReport(&buf, rep)
+	out := buf.String()
+	require.Contains(t, out, "job "+cliout.Short("worker-job-1"))
+	require.Contains(t, out, "outstanding "+cliout.Short(nodeID)+" (agent) age ")
+	data, err := json.Marshal(rep)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"outstanding_job"`)
+
+	parentRep, err := sessionsStatusSnapshot(ctx, a, dataDir, parent.ID, time.Now())
+	require.NoError(t, err)
+	for i := range parentRep.Batch.Roots {
+		require.NotEqual(t, rootID, parentRep.Batch.Roots[i].RootID,
+			"worker-owned batch root must not appear under the parent session")
+	}
 }

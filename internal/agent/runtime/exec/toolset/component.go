@@ -355,6 +355,73 @@ func (p *Component) ApplyNoRealWorkspaceToolFloor(cfg *config.Config, agent conf
 	return ApplyNoRealWorkspaceToolFloor(p.host, cfg, agent, disk)
 }
 
+var (
+	defaultBackgroundJobWall = shellbg.DefaultJobWallTimeout
+	defaultBackgroundJobIdle = shellbg.DefaultJobIdleQuietPeriod
+)
+
+// resolveBackgroundJobLimits mirrors coordinator.resolveBackgroundJobTimeouts.
+// Wall: CallOptions (<0 = explicit off, >0 = wall override), else config
+// BackgroundJobDefaultTimeoutSeconds (<=0 = explicit off, >0 = seconds), else
+// the safe default wall (30m); an explicit wall OFF disables BOTH limits.
+// Idle: config BackgroundJobIdleTimeoutSeconds (nil = default idle 10m;
+// <=0 = off; >0 = seconds), ELSE the safe default idle 10m; a positive wall
+// override does NOT disable the idle default. Explicit wall off => idle 0.
+func resolveBackgroundJobLimits(ctx context.Context, cfg *config.Config) (wall, idle time.Duration) {
+	var callWall time.Duration
+	if opts := agentcall.CallOptionsFrom(ctx); opts != nil {
+		if opts.BackgroundJobDefaultTimeout < 0 {
+			return 0, 0
+		}
+		if opts.BackgroundJobDefaultTimeout > 0 {
+			callWall = opts.BackgroundJobDefaultTimeout
+		}
+	}
+	var wallCfg, idleCfg *int
+	if cfg != nil && cfg.Options != nil {
+		wallCfg, idleCfg = cfg.Options.BackgroundJobDefaultTimeoutSeconds, cfg.Options.BackgroundJobIdleTimeoutSeconds
+	}
+	wall = callWall
+	if wall == 0 {
+		if wallCfg != nil {
+			if *wallCfg > 0 {
+				wall = time.Duration(*wallCfg) * time.Second
+			} else {
+				return 0, 0 // explicit wall off disables both limits
+			}
+		} else {
+			wall = defaultBackgroundJobWall
+		}
+	}
+	idle = defaultBackgroundJobIdle
+	if idleCfg != nil {
+		if *idleCfg > 0 {
+			idle = time.Duration(*idleCfg) * time.Second
+		} else {
+			idle = 0
+		}
+	}
+	return wall, idle
+}
+
+type backgroundJobLimitsTool struct {
+	fantasy.AgentTool
+	cfg  *config.Config
+	wall time.Duration
+	idle time.Duration
+}
+
+func (t backgroundJobLimitsTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if _, ok := tools.BackgroundJobLimitsFrom(ctx); ok {
+		return t.AgentTool.Run(ctx, call)
+	}
+	wall, idle := t.wall, t.idle
+	if agentcall.CallOptionsFrom(ctx) != nil {
+		wall, idle = resolveBackgroundJobLimits(ctx, t.cfg)
+	}
+	return t.AgentTool.Run(tools.WithBackgroundJobLimits(ctx, wall, idle), call)
+}
+
 // BuildTools builds the tool slice for agent. cfg is the pinned
 // *config.Config the caller captured for this whole buildAgent call (task
 // #576/P1-3). Moved from toolsComponent.buildTools; for the full MCP
@@ -518,10 +585,15 @@ func (p *Component) BuildPolicyTools(ctx context.Context, cfg *config.Config, ag
 		}
 	}
 
+	bashWall, bashIdle := resolveBackgroundJobLimits(ctx, cfg)
+	bashTool := backgroundJobLimitsTool{
+		AgentTool: tools.NewBashTool(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), attribution, modelID, onBgDone, backgroundManager),
+		cfg:       cfg, wall: bashWall, idle: bashIdle,
+	}
 	allTools = append(
 		allTools,
 		tools.NewAskQuestionTool(),
-		tools.NewBashTool(p.host.Permissions(), p.host.ConfigStore().WorkingDir(), attribution, modelID, onBgDone, backgroundManager),
+		bashTool,
 		tools.NewRushInfoTool(p.host.ConfigStore(), p.host.Skills().All, p.host.Skills().Active, p.host.Skills().Tracker),
 		tools.NewInspectAgentTool(p.host.AgentControl()),
 		tools.NewInjectAgentTool(p.host.AgentControl()),

@@ -1,7 +1,10 @@
 package shell
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -116,5 +119,32 @@ func TestCrossPlatformExecution(t *testing.T) {
 	// The output should contain "hello" regardless of platform
 	if !strings.Contains(strings.ToLower(stdout), "hello") {
 		t.Errorf("Echo output should contain 'hello', got: %q", stdout)
+	}
+}
+
+func TestRunHeredocStdinReachesNativeChild(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python not installed")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	command := "python - <<'EOF'\nprint(\"HEREDOC:script-ran\")\nEOF\n"
+	var out, errOut bytes.Buffer
+	err := Run(ctx, RunOptions{
+		Cwd:     t.TempDir(),
+		Env:     os.Environ(),
+		Command: command,
+		Stdout:  &out,
+		Stderr:  &errOut,
+	})
+	if err != nil {
+		t.Fatalf("shell.Run error: %v (ctxErr=%v); stdout=%q stderr=%q", err, ctx.Err(), out.String(), errOut.String())
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("heredoc command did not return before context timeout: %v; stdout=%q stderr=%q", ctx.Err(), out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "HEREDOC:script-ran") {
+		t.Fatalf("heredoc script did not run: stdout=%q stderr=%q", out.String(), errOut.String())
 	}
 }

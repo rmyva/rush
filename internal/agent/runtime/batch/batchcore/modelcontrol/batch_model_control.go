@@ -4,14 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
+
+var batchOutputReadWait = 2 * time.Second
 
 type Store interface {
 	Read(context.Context, string, string) (sessionbatch.BatchSnapshot, error)
@@ -177,10 +181,16 @@ func (c *Access) Output(ctx context.Context, caller, root, node string, cursor u
 	if s.Root.RootID != root || s.Root.HostID != c.host || s.Root.Kind != "batch" || !batchModelNodeInSnapshot(s.Nodes, node, "task", root) {
 		return nil, errors.New("batch_output owner/runtime or descendant mismatch")
 	}
-	chunk, err := c.runner.Output(ctx, jobbatch.ID(node), cursor)
+	readCtx, readCancel := context.WithTimeout(ctx, batchOutputReadWait)
+	chunk, err := c.runner.Output(readCtx, jobbatch.ID(node), cursor)
+	waitTimedOut := err != nil && ctx.Err() == nil && readCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded)
+	readCancel()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if waitTimedOut {
+			return c.runningBatchOutput(ctx, s.Root.OwnerSessionID, root, node, cursor), nil
 		}
 		if !errors.Is(err, jobbatch.ErrReleased) {
 			return nil, err
@@ -192,6 +202,115 @@ func (c *Access) Output(ctx context.Context, caller, root, node string, cursor u
 		return expiredBatchOutput(cursor), nil
 	}
 	return LiveOutput(chunk), nil
+}
+
+func ageSeconds(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	seconds := int64(time.Since(t).Seconds())
+	if seconds < 0 {
+		return 0
+	}
+	return seconds
+}
+
+func nodeIdleSeconds(nodeID string, startedAt time.Time) (int64, bool) {
+	progress, ok := batchmeta.JobProgressFor(nodeID)
+	if !ok {
+		return 0, false
+	}
+	ref := progress.Started
+	if ref.IsZero() {
+		ref = startedAt
+	}
+	if !progress.LastOutput.IsZero() {
+		ref = progress.LastOutput
+	}
+	if ref.IsZero() {
+		return 0, false
+	}
+	s := int64(time.Since(ref).Seconds())
+	if s < 0 {
+		s = 0
+	}
+	return s, true
+}
+
+func (c *Access) runningBatchOutput(ctx context.Context, owner, root, node string, cursor uint64) map[string]any {
+	jobs := []map[string]any{}
+	nodeTerminal := false
+	if c.live != nil {
+		lvl := c.live.BatchLevel(ctx, sessionbatchread.BatchLiveRef{OwnerSessionID: owner, RootID: root}, root)
+		if lvl.Complete && !lvl.Disappeared {
+			for _, n := range lvl.Subtree {
+				if n.NodeID == node && sessionbatchread.BatchReadTerminal(n.State) {
+					nodeTerminal = true
+				}
+				if n.Kind != "task" || sessionbatchread.BatchReadTerminal(n.State) {
+					continue
+				}
+				job := map[string]any{
+					"node_id":     n.NodeID,
+					"kind":        n.TaskKind,
+					"state":       n.State,
+					"age_seconds": ageSeconds(n.StartedAt),
+				}
+				if idle, ok := nodeIdleSeconds(n.NodeID, n.StartedAt); ok {
+					job["idle_seconds"] = idle
+				}
+				jobs = append(jobs, job)
+			}
+		}
+	}
+	hasNode := false
+	for _, job := range jobs {
+		if job["node_id"] == node {
+			hasNode = true
+			break
+		}
+	}
+	if !hasNode && !nodeTerminal {
+		fallback := map[string]any{
+			"node_id": node, "kind": "", "state": "running",
+			"age_seconds": int64(0),
+		}
+		if progress, ok := batchmeta.JobProgressFor(node); ok {
+			fallback["age_seconds"] = ageSeconds(progress.Started)
+		}
+		if idle, ok := nodeIdleSeconds(node, time.Time{}); ok {
+			fallback["idle_seconds"] = idle
+		}
+		jobs = append(jobs, fallback)
+	}
+	var age, idle int64
+	hasIdle := false
+	for _, job := range jobs {
+		if job["node_id"] == node {
+			age, _ = job["age_seconds"].(int64)
+			if v, ok := job["idle_seconds"]; ok {
+				idle, _ = v.(int64)
+				hasIdle = true
+			}
+			break
+		}
+	}
+	cancel := map[string]any{"tool": "batch_stop", "root_id": root, "node_id": node}
+	out := map[string]any{
+		"output_status": "running",
+		"root_id":       root, "node_id": node, "cursor": cursor,
+		"data": "", "eof": false, "truncated": false,
+		"age_seconds":  age,
+		"running_jobs": jobs,
+		"cancel":       cancel,
+	}
+	if hasIdle {
+		out["idle_seconds"] = idle
+		out["message"] = fmt.Sprintf("batch job %s is still running (age %ds, idle %ds, no new output within %s). Cancel it with batch_stop {\"root_id\":%q,\"node_id\":%q}; call batch_output again with cursor %d to keep waiting.", node, age, idle, batchOutputReadWait, root, node, cursor)
+	} else {
+		out["message"] = fmt.Sprintf("batch job %s is still running (age %ds, no new output within %s). Cancel it with batch_stop {\"root_id\":%q,\"node_id\":%q}; call batch_output again with cursor %d to keep waiting.", node, age, batchOutputReadWait, root, node, cursor)
+	}
+	return out
 }
 
 func LiveOutput(chunk jobbatch.OutputChunk) any {

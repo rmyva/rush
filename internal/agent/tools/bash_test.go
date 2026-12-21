@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -668,4 +669,112 @@ func TestBashToolLockWrapWritesInRequestedCheckout(t *testing.T) {
 	runBashTool(t, tool, ctx, BashParams{Command: command, WorkingDir: checkout})
 	require.NoDirExists(t, filepath.Join(callerDir, "marker"), "unwrapped command must not write in the caller directory")
 	require.DirExists(t, filepath.Join(checkout, "marker"), "unwrapped command must write in the requested checkout")
+}
+
+func TestBashToolHeredocStdinDeliveredForegroundAndBackground(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python not installed")
+	}
+	workingDir := t.TempDir()
+	tool := newBashToolForTest(workingDir)
+	command := "python - <<'EOF'\nprint(\"HEREDOC:script-ran\")\nEOF\n"
+	const marker = "HEREDOC:script-ran"
+
+	fgCtx, fgCancel := context.WithTimeout(context.WithValue(context.Background(), SessionIDContextKey, "heredoc-session"), 20*time.Second)
+	defer fgCancel()
+	resp := runBashTool(t, tool, fgCtx, BashParams{
+		Description:         "heredoc foreground",
+		Command:             command,
+		RunInBackground:     false,
+		AutoBackgroundAfter: 30,
+	})
+	require.NoError(t, fgCtx.Err(), "foreground heredoc command did not return before 20s timeout")
+	require.False(t, resp.IsError, "foreground response error: %s", resp.Content)
+	require.Contains(t, resp.Content, marker, "foreground heredoc script did not run")
+
+	bgCtx, bgCancel := context.WithTimeout(context.WithValue(context.Background(), SessionIDContextKey, "heredoc-session"), 20*time.Second)
+	defer bgCancel()
+	bgResp := runBashTool(t, tool, bgCtx, BashParams{
+		Description:     "heredoc background",
+		Command:         command,
+		RunInBackground: true,
+	})
+	require.False(t, bgResp.IsError, "background response error: %s", bgResp.Content)
+
+	var meta BashResponseMetadata
+	require.NoError(t, json.Unmarshal([]byte(bgResp.Metadata), &meta))
+	shellID := meta.ShellID
+	if firstLine, _, _ := strings.Cut(bgResp.Content, "\n"); strings.HasPrefix(firstLine, "Background shell started with ID: ") {
+		shellID = strings.TrimSpace(strings.TrimPrefix(firstLine, "Background shell started with ID: "))
+	}
+	if shellID == "" {
+		// The background path waits up to 1s for fast failures; a fast
+		// successful command returns its output directly.
+		require.Contains(t, bgResp.Content, marker, "background heredoc script did not run")
+		return
+	}
+
+	bgShell, ok := testBackgroundManager.Get(shellID)
+	require.True(t, ok, "background shell %q not found in manager", shellID)
+	t.Cleanup(func() {
+		killCtx, killCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer killCancel()
+		_ = testBackgroundManager.Kill(killCtx, shellID)
+	})
+	require.Eventually(t, func() bool {
+		stdout, _, done, _ := bgShell.GetOutput()
+		return done && strings.Contains(stdout, marker)
+	}, 20*time.Second, 20*time.Millisecond,
+		"background heredoc command did not finish with marker within 20s")
+}
+
+func bashSilentJobCommand(t *testing.T) (command, needle string) {
+	t.Helper()
+	if _, err := exec.LookPath("python"); err == nil {
+		return `python -c "import time; time.sleep(30)"`, "time.sleep(30)"
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("powershell"); err == nil {
+			return `powershell -NoProfile -Command "Start-Sleep -Seconds 30"`, "Start-Sleep -Seconds 30"
+		}
+	}
+	t.Skip("no python or powershell available for silent job test")
+	return "", ""
+}
+
+func TestBashToolBackgroundJobLimitsTerminateSilentJob(t *testing.T) {
+	command, needle := bashSilentJobCommand(t)
+	for _, tc := range []struct {
+		name       string
+		wall, idle time.Duration
+		want       string
+	}{
+		// The explicit background branch waits up to 1s for fast failures,
+		// so the wall limit must exceed that window to return as background.
+		{name: "wall", wall: 1500 * time.Millisecond, want: "wall-clock timeout"},
+		{name: "idle", idle: time.Second, want: "no output and no CPU"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := shellbg.NewBackgroundShellManager()
+			t.Cleanup(func() { manager.Close(context.Background()) })
+			tool := NewBashTool(&mockBashPermissionService{}, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
+			ctx := context.WithValue(context.Background(), SessionIDContextKey, "job-limits-session")
+			ctx = WithBackgroundJobLimits(ctx, tc.wall, tc.idle)
+			resp := runBashTool(t, tool, ctx, BashParams{Description: "silent job", RunInBackground: true, Command: command})
+			require.False(t, resp.IsError, "background response error: %s", resp.Content)
+			require.Contains(t, resp.Content, "Background shell started")
+			var meta BashResponseMetadata
+			require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
+			bgShell, ok := manager.Get(meta.ShellID)
+			require.True(t, ok, "background shell %q not found in manager", meta.ShellID)
+			require.Eventually(t, bgShell.IsDone, 10*time.Second, 20*time.Millisecond,
+				"watchdog did not terminate the silent job")
+			_, stderr, done, execErr := bgShell.GetOutput()
+			require.True(t, done)
+			require.Error(t, execErr)
+			require.Contains(t, stderr, tc.want)
+			require.Contains(t, stderr, "ran")
+			require.Contains(t, stderr, needle)
+		})
+	}
 }

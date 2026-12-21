@@ -201,3 +201,67 @@ func OutputRoot(id jobbatch.ID) jobbatch.ID {
 	root, _, _ := strings.Cut(string(id), ".")
 	return jobbatch.ID(root)
 }
+
+// JobProgressTimes is one running leaf's observed start and last-output times.
+type JobProgressTimes struct {
+	Started, LastOutput time.Time
+}
+
+var jobProgressTracker = struct {
+	sync.Mutex
+	m map[string]JobProgressTimes
+}{m: make(map[string]JobProgressTimes)}
+
+const jobProgressTTL = 24 * time.Hour
+
+// NoteJobStarted records a running leaf's start time (prunes entries older than TTL).
+func NoteJobStarted(nodeID string, at time.Time) {
+	if nodeID == "" {
+		return
+	}
+	jobProgressTracker.Lock()
+	defer jobProgressTracker.Unlock()
+	cutoff := at.Add(-jobProgressTTL)
+	for id, entry := range jobProgressTracker.m {
+		if entry.Started.Before(cutoff) {
+			delete(jobProgressTracker.m, id)
+		}
+	}
+	jobProgressTracker.m[nodeID] = JobProgressTimes{Started: at}
+}
+
+// NoteJobOutput records observed output for a tracked leaf (creates an entry started at at if absent).
+func NoteJobOutput(nodeID string, at time.Time) {
+	if nodeID == "" {
+		return
+	}
+	jobProgressTracker.Lock()
+	defer jobProgressTracker.Unlock()
+	entry, ok := jobProgressTracker.m[nodeID]
+	if !ok {
+		entry = JobProgressTimes{Started: at}
+	}
+	entry.LastOutput = at
+	jobProgressTracker.m[nodeID] = entry
+}
+
+// JobProgressFor returns the tracked times for nodeID.
+func JobProgressFor(nodeID string) (JobProgressTimes, bool) {
+	if nodeID == "" {
+		return JobProgressTimes{}, false
+	}
+	jobProgressTracker.Lock()
+	defer jobProgressTracker.Unlock()
+	entry, ok := jobProgressTracker.m[nodeID]
+	return entry, ok
+}
+
+// ForgetJobProgress drops a finished/disposed leaf's entry.
+func ForgetJobProgress(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	jobProgressTracker.Lock()
+	defer jobProgressTracker.Unlock()
+	delete(jobProgressTracker.m, nodeID)
+}

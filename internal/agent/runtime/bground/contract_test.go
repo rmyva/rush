@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -375,4 +376,32 @@ func TestCallResultRecorderIDsIsACopyAndConfirmedRejectsEmpty(t *testing.T) {
 	r.RecordConfirmed("")
 	require.Equal(t, "a", r.Resolve())
 	require.Len(t, r.IDs(), 1)
+}
+
+func TestAwaitIdleSecondsUsesTrackerAndClamps(t *testing.T) {
+	now := time.Now()
+	batchmeta.NoteJobStarted("idle-tracked", now.Add(-100*time.Second))
+	batchmeta.NoteJobOutput("idle-tracked", now.Add(-10*time.Second))
+	batchmeta.NoteJobStarted("idle-silent", now.Add(-50*time.Second))
+	batchmeta.NoteJobStarted("idle-future", now.Add(time.Hour))
+	t.Cleanup(func() {
+		batchmeta.ForgetJobProgress("idle-tracked")
+		batchmeta.ForgetJobProgress("idle-silent")
+		batchmeta.ForgetJobProgress("idle-future")
+	})
+	if got, ok := awaitIdleSeconds("idle-tracked", now.Add(-100*time.Second)); !ok || got < 8 || got > 20 {
+		t.Fatalf("tracked idle = %d, %v, want ok and ~10", got, ok)
+	}
+	if got, ok := awaitIdleSeconds("idle-silent", now.Add(-50*time.Second)); !ok || got < 49 || got > 60 {
+		t.Fatalf("silent tracked idle = %d, %v, want ok and ~50", got, ok)
+	}
+	if got, ok := awaitIdleSeconds("idle-untracked", now.Add(-50*time.Second)); ok || got != 0 {
+		t.Fatalf("untracked idle = %d, %v, want unobserved (no age fallback)", got, ok)
+	}
+	if got, ok := awaitIdleSeconds("idle-zero", time.Time{}); ok || got != 0 {
+		t.Fatalf("zero started idle = %d, %v, want unobserved", got, ok)
+	}
+	if got, ok := awaitIdleSeconds("idle-future", now.Add(time.Hour)); !ok || got != 0 {
+		t.Fatalf("future started idle = %d, %v, want ok and clamped 0", got, ok)
+	}
 }

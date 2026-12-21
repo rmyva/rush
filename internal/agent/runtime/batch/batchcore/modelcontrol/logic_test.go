@@ -14,17 +14,21 @@ package modelcontrol
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -704,4 +708,117 @@ func TestBuildSpecStampsResumableRootOnly(t *testing.T) {
 		strings.Replace(string(falseBytes), `"notify":"all",`, `"notify":"all","resumable":true,`, 1),
 		string(trueBytes),
 		"true must differ from the omitted baseline by exactly the inserted declaration")
+}
+
+type runningOutputLiveReader struct {
+	result sessionbatchread.BatchLevelResult
+}
+
+func (l runningOutputLiveReader) BatchLevel(context.Context, sessionbatchread.BatchLiveRef, string) sessionbatchread.BatchLevelResult {
+	return l.result
+}
+
+type runningOutputBlockRunner struct{}
+
+func (runningOutputBlockRunner) Snapshot(context.Context, jobbatch.ID) (jobbatch.BatchView, error) {
+	return jobbatch.BatchView{}, nil
+}
+
+func (runningOutputBlockRunner) Output(ctx context.Context, _ jobbatch.ID, _ uint64) (jobbatch.OutputChunk, error) {
+	<-ctx.Done()
+	return jobbatch.OutputChunk{}, ctx.Err()
+}
+
+func (runningOutputBlockRunner) Stop(context.Context, jobbatch.ID) error { return nil }
+
+func TestAccessOutputRunningStatusListsJobsAgeIdleAndCancel(t *testing.T) {
+	old := batchOutputReadWait
+	batchOutputReadWait = 40 * time.Millisecond
+	t.Cleanup(func() { batchOutputReadWait = old })
+
+	now := time.Now()
+	batchmeta.NoteJobStarted("n1", now.Add(-120*time.Second))
+	batchmeta.NoteJobOutput("n1", now.Add(-10*time.Second))
+	batchmeta.NoteJobStarted("n2", now.Add(-60*time.Second))
+	t.Cleanup(func() {
+		batchmeta.ForgetJobProgress("n1")
+		batchmeta.ForgetJobProgress("n2")
+		batchmeta.ForgetJobProgress("n3")
+	})
+
+	root := db.BatchNode{RootID: "root", Kind: "batch", OwnerSessionID: "caller", HostID: "host"}
+	store := modelOutputStore{snapshot: sessionbatch.BatchSnapshot{
+		Root: root,
+		Nodes: []db.BatchNode{
+			root,
+			{NodeID: "n1", RootID: "root", Kind: "task", ParentID: sql.NullString{String: "root", Valid: true}},
+			{NodeID: "n2", RootID: "root", Kind: "task", ParentID: sql.NullString{String: "root", Valid: true}},
+			{NodeID: "n3", RootID: "root", Kind: "task", ParentID: sql.NullString{String: "root", Valid: true}},
+		},
+	}}
+	live := runningOutputLiveReader{result: sessionbatchread.BatchLevelResult{
+		Complete: true,
+		Node:     sessionbatchread.BatchLiveNode{NodeID: "root", Kind: "batch"},
+		Subtree: []sessionbatchread.BatchLiveNode{
+			{NodeID: "n1", Kind: "task", TaskKind: "bash", State: "running", StartedAt: now.Add(-120 * time.Second)},
+			{NodeID: "n2", Kind: "task", TaskKind: "run_command", State: "running", StartedAt: now.Add(-60 * time.Second)},
+			{NodeID: "n3", Kind: "task", TaskKind: "generic", State: "running", StartedAt: now.Add(-30 * time.Second)},
+		},
+	}}
+	access := NewAccess(store, live, modelOutputSessions{}, runningOutputBlockRunner{}, nil, "host", "runner")
+	start := time.Now()
+	got, err := access.Output(context.Background(), "caller", "root", "n1", 0)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 5*time.Second, "bounded read must return promptly")
+
+	out, ok := got.(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "running", out["output_status"])
+	jobs, ok := out["running_jobs"].([]map[string]any)
+	require.True(t, ok)
+	require.Len(t, jobs, 3)
+	byID := map[string]map[string]any{}
+	for _, job := range jobs {
+		id, _ := job["node_id"].(string)
+		byID[id] = job
+	}
+	n1, n2, n3 := byID["n1"], byID["n2"], byID["n3"]
+	require.NotNil(t, n1)
+	require.NotNil(t, n2)
+	require.NotNil(t, n3)
+	require.Equal(t, "bash", n1["kind"])
+	require.Equal(t, "running", n1["state"])
+	require.GreaterOrEqual(t, n1["age_seconds"].(int64), int64(100))
+	n1Idle := n1["idle_seconds"].(int64)
+	require.GreaterOrEqual(t, n1Idle, int64(5))
+	require.LessOrEqual(t, n1Idle, int64(20))
+	require.Equal(t, "run_command", n2["kind"])
+	require.GreaterOrEqual(t, n2["age_seconds"].(int64), int64(50))
+	require.GreaterOrEqual(t, n2["idle_seconds"].(int64), int64(40))
+	require.Equal(t, "generic", n3["kind"])
+	require.GreaterOrEqual(t, n3["age_seconds"].(int64), int64(20))
+	if _, hasIdle := n3["idle_seconds"]; hasIdle {
+		t.Fatal("unobserved leaf n3 must omit idle_seconds from running_jobs")
+	}
+	require.GreaterOrEqual(t, out["age_seconds"].(int64), int64(100))
+	outIdle := out["idle_seconds"].(int64)
+	require.GreaterOrEqual(t, outIdle, int64(5))
+	require.LessOrEqual(t, outIdle, int64(20))
+
+	cancel, ok := out["cancel"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "batch_stop", cancel["tool"])
+	require.Equal(t, "root", cancel["root_id"])
+	require.Equal(t, "n1", cancel["node_id"])
+	require.Contains(t, out["message"], "batch_stop")
+
+	got3, err := access.Output(context.Background(), "caller", "root", "n3", 0)
+	require.NoError(t, err)
+	out3, ok := got3.(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "running", out3["output_status"])
+	if _, hasIdle := out3["idle_seconds"]; hasIdle {
+		t.Fatal("unobserved leaf n3 must omit top-level idle_seconds")
+	}
+	require.NotContains(t, out3["message"], "idle")
 }

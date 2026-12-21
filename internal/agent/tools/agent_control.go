@@ -452,6 +452,7 @@ type AwaitTaskRef struct {
 	ToolCallID     string `json:"tool_call_id"`
 	ChildSessionID string `json:"child_session_id,omitempty"`
 	AgeSeconds     int64  `json:"age_seconds"`
+	IdleSeconds    *int64 `json:"idle_seconds,omitempty"`
 	BatchRootID    string `json:"batch_root_id,omitempty"`
 	BatchNodeID    string `json:"batch_node_id,omitempty"`
 }
@@ -494,6 +495,9 @@ func newAwaitTasksTool(control AwaitControl, description string, showBatchIDs bo
 		if res.Blocked {
 			lines := make([]string, 0, len(res.WaitingFor)+4)
 			lines = append(lines, fmt.Sprintf("Woke: %d task(s) finished.", res.FinishedCount))
+			if showBatchIDs && hasAwaitBatchRoot(res.WaitingFor) && res.FinishedCount == 0 {
+				lines = append(lines, fmt.Sprintf("No task finished; %d job(s) still running.", len(res.WaitingFor)))
+			}
 			if res.TimedOut {
 				lines = append(lines, "The max_wait_seconds deadline elapsed before the work finished.")
 			}
@@ -518,12 +522,17 @@ func newAwaitTasksTool(control AwaitControl, description string, showBatchIDs bo
 			lines = append(lines, "Note: "+strings.TrimSpace(params.Note))
 		}
 		for _, ref := range res.WaitingFor {
-			entry := fmt.Sprintf("- %s (tool_call_id %s, running for %ds)", ref.ToolName, ref.ToolCallID, ref.AgeSeconds)
+			entry := fmt.Sprintf("- %s (tool_call_id %s, running for %ds", ref.ToolName, ref.ToolCallID, ref.AgeSeconds)
+			if showBatchIDs && ref.BatchRootID != "" && ref.IdleSeconds != nil {
+				entry += fmt.Sprintf(", idle for %ds", *ref.IdleSeconds)
+			}
+			entry += ")"
 			if ref.ChildSessionID != "" {
 				entry += fmt.Sprintf(", child session %s", ref.ChildSessionID)
 			}
 			if showBatchIDs && ref.BatchRootID != "" {
 				entry += fmt.Sprintf(", batch root_id %s node_id %s", ref.BatchRootID, ref.BatchNodeID)
+				entry += fmt.Sprintf("; cancel with batch_stop {\"root_id\":%q,\"node_id\":%q}", ref.BatchRootID, ref.BatchNodeID)
 			}
 			lines = append(lines, entry)
 		}
@@ -550,12 +559,17 @@ func hasAwaitBatchRoot(refs []AwaitTaskRef) bool {
 }
 
 func renderAwaitRef(ref AwaitTaskRef, showBatch, showChild bool) string {
-	entry := fmt.Sprintf("- %s (tool_call_id %s, running for %ds)", ref.ToolName, ref.ToolCallID, ref.AgeSeconds)
+	entry := fmt.Sprintf("- %s (tool_call_id %s, running for %ds", ref.ToolName, ref.ToolCallID, ref.AgeSeconds)
+	if ref.IdleSeconds != nil {
+		entry += fmt.Sprintf(", idle for %ds", *ref.IdleSeconds)
+	}
+	entry += ")"
 	if showChild && ref.ChildSessionID != "" {
 		entry += fmt.Sprintf(", child session %s", ref.ChildSessionID)
 	}
 	if showBatch && ref.BatchRootID != "" {
 		entry += fmt.Sprintf(", batch root_id %s node_id %s", ref.BatchRootID, ref.BatchNodeID)
+		entry += fmt.Sprintf("; cancel with batch_stop {\"root_id\":%q,\"node_id\":%q}", ref.BatchRootID, ref.BatchNodeID)
 	}
 	return entry
 }

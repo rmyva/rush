@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
@@ -21,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -412,7 +414,8 @@ func (r *batchRuntime) submit(ctx context.Context, runner batchcore.RunnerHandle
 }
 
 func batchOneItemSpec(inv BatchInvocation, call fantasy.ToolCall, input json.RawMessage) (jobbatch.Spec, error) {
-	return batchcore.OneItemSpec(call, input, inv.AgentDepth, func(role string) (*session.RoleContract, error) {
+	wall, idle := jobTimeoutDefaultsForInvocation(inv)
+	return batchcore.OneItemSpec(call, input, inv.AgentDepth, wall, idle, func(role string) (*session.RoleContract, error) {
 		cfg, err := configForBatchInvocation(inv)
 		if err != nil {
 			return nil, err
@@ -423,7 +426,8 @@ func batchOneItemSpec(inv BatchInvocation, call fantasy.ToolCall, input json.Raw
 			Tool: call.Name, ToolCallID: call.ID, SessionID: inv.SessionID,
 			Input: input, RegistryID: inv.RegistryID, Policy: &inv.Policy,
 			QuestionRoute: inv.QuestionRoute, SelectedRoleContract: fields.SelectedRoleContract,
-			AgentDepth: fields.AgentDepth,
+			AgentDepth: fields.AgentDepth, BackgroundJobIdleQuietSeconds: fields.BackgroundJobIdleQuietSeconds,
+			BackgroundJobWallTimeoutSeconds: fields.BackgroundJobWallTimeoutSeconds,
 		}
 		if fields.WakeOnlySeconds != nil {
 			payload.Timeout = &batchLeafTimeoutSpec{Kind: batchinst.TimeoutWakeOnly, Seconds: *fields.WakeOnlySeconds}
@@ -549,6 +553,10 @@ type BatchInvocation struct {
 	QuestionRoute bool `json:"-"`
 	// roleConfig carries the admission config snapshot for model controls.
 	roleConfig *config.Config
+	// Resolved default background-job timeouts (0 = off).
+	BackgroundJobDefaultTimeout     time.Duration `json:"-"`
+	BackgroundJobDefaultIdleTimeout time.Duration `json:"-"`
+	BackgroundJobDefaultsSet        bool          `json:"-"`
 }
 
 // batchCallIdentity returns the live-attach key of an invocation: the owner
@@ -675,7 +683,19 @@ func batchLeafRunContext(base context.Context, p batchLeafPayload) context.Conte
 			policy.WithRole = func(ctx context.Context) context.Context { return toolwrap.WithRoleToolContract(ctx, q.RoleContract) }
 		}
 	}
-	return batchdispatch.LeafRunContext(base, p.SessionID, p.AgentDepth, WithAgentDepth, policy, p.DiskProvider)
+	ctx := batchdispatch.LeafRunContext(base, p.SessionID, p.AgentDepth, WithAgentDepth, policy, p.DiskProvider)
+	if p.BackgroundJobWallTimeoutSeconds != nil || p.BackgroundJobIdleQuietSeconds != nil {
+		wall := shellbg.DefaultJobWallTimeout
+		if p.BackgroundJobWallTimeoutSeconds != nil {
+			wall = time.Duration(*p.BackgroundJobWallTimeoutSeconds) * time.Second
+		}
+		idle := shellbg.DefaultJobIdleQuietPeriod
+		if p.BackgroundJobIdleQuietSeconds != nil {
+			idle = time.Duration(*p.BackgroundJobIdleQuietSeconds) * time.Second
+		}
+		ctx = tools.WithBackgroundJobLimits(ctx, wall, idle)
+	}
+	return ctx
 }
 
 func WithAdmittedBatchRoleContracts(ctx context.Context) context.Context {

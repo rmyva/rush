@@ -209,6 +209,16 @@ func buildModelBatchLeaf(it modelcontrol.Item, callPath string, leafCap int, inv
 			}
 		}
 	}
+	if it.Tool == tools.BashToolName || it.Tool == tools.RunCommandToolName {
+		// Explicit item/tool-input timeouts zero the leaf wall watchdog; idle survives.
+		wall, idle := jobTimeoutDefaultsForInvocation(inv)
+		wallSeconds := 0
+		if it.Timeout == "" && intent == nil && wall > 0 {
+			wallSeconds = int(wall / time.Second)
+		}
+		idleSeconds := max(int(idle/time.Second), 0)
+		leafPayload.BackgroundJobWallTimeoutSeconds, leafPayload.BackgroundJobIdleQuietSeconds = &wallSeconds, &idleSeconds
+	}
 	payload, e := json.Marshal(leafPayload)
 	if e != nil {
 		return nil, e

@@ -299,39 +299,6 @@ func delegationMembership(ev DelegationEvidence) (bool, []string) {
 	return len(missing) == 0, missing
 }
 
-func knownInputWait(in DelegationActivityInput) string {
-	if in.WaitDetail != "" {
-		return in.WaitDetail
-	}
-	switch in.WaitKind {
-	case "":
-		return ""
-	case "answer":
-		return "waiting for answer"
-	case "tasks", "job", "job_join":
-		return "waiting for async task"
-	case "schedule", "wake":
-		return "waiting for scheduled wake"
-	case "retry":
-		return "waiting for a retry"
-	case "dependency":
-		return "waiting for dependency"
-	case "cancellation", "cancelling":
-		return "waiting for cancellation"
-	default:
-		return "waiting for " + in.WaitKind
-	}
-}
-
-func outstandingToolWaitAny(analyses []delegationWorkerAnalysis) string {
-	for i := range analyses {
-		if reason := outstandingToolWait(&analyses[i]); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
-
 func workerPartsKnown(analyses []delegationWorkerAnalysis) bool {
 	for i := range analyses {
 		if hasEvidenceUnknown(analyses[i].worker.Unknown, EvidenceUnknownParts) {

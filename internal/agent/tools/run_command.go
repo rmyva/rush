@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -259,12 +260,14 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			cmd := platform.Command(commandCtx, params.Program, params.Args...)
 			cmd.Dir = execDir
 			buf := newRunCommandOutputBuffer(0)
+			buf.onWrite = BackgroundJobOutputFrom(ctx)
 			cmd.Stdout = buf
 			cmd.Stderr = buf
 			// Tree-kill on ctx cancellation (batch_stop, terminate_and_wake
 			// timeout -- task #1023 §3), not just the direct process.
 			regularopen.ConfigureRunCommandProcess(cmd)
 			execErr := cmd.Start()
+			watchdogReason := ""
 			if execErr == nil {
 				if leaf == nil {
 					// Registers buf via the context sink WHILE the process
@@ -276,7 +279,20 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					}
 					execErr = cmd.Wait()
 				} else {
+					var wd *argvJobWatchdog
+					if limits, ok := BackgroundJobLimitsFrom(ctx); ok && (limits.WallTimeout > 0 || limits.IdleQuiet > 0) {
+						command := strings.TrimSpace(params.Program + " " + strings.Join(params.Args, " "))
+						wd = startArgvJobWatchdog(cmd, buf, command, limits.WallTimeout, limits.IdleQuiet)
+					}
 					execErr = runArgvLeaf(ctx, leaf, cmd, buf)
+					if wd != nil {
+						if reason := wd.Stop(); reason != "" {
+							watchdogReason = reason
+							if execErr == nil {
+								execErr = errors.New(reason)
+							}
+						}
+					}
 				}
 			}
 			endTime := time.Now()
@@ -300,6 +316,9 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					text := truncateOutput(buf.String())
 					if text == "" {
 						text = execErr.Error()
+					}
+					if watchdogReason != "" {
+						text += "\n" + watchdogReason
 					}
 					metadata.Output = text
 					return fantasy.WithResponseMetadata(fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -329,6 +348,9 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					if clampNotice != "" {
 						text = clampNotice + text
 					}
+					if watchdogReason != "" {
+						text += "\n" + watchdogReason
+					}
 					metadata.Output = text
 					return fantasy.WithResponseMetadata(fantasy.NewTextErrorResponse(text), metadata), nil
 				}
@@ -345,6 +367,148 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			return fantasy.WithResponseMetadata(fantasy.NewTextResponse(text), metadata), nil
 		},
 	)
+}
+
+// argvProgressSampler samples process-tree progress for the argv idle watchdog.
+var argvProgressSampler = machinelock.ProcessTreeProgressSample
+
+type argvJobWatchdog struct {
+	pid      int
+	done     chan struct{}
+	exited   chan struct{}
+	stopOnce sync.Once
+	mu       sync.Mutex
+	reason   string
+}
+
+func startArgvJobWatchdog(cmd *exec.Cmd, buf *runCommandOutputBuffer, command string, wall, idle time.Duration) *argvJobWatchdog {
+	w := &argvJobWatchdog{pid: cmd.Process.Pid, done: make(chan struct{}), exited: make(chan struct{})}
+	kill := func() {
+		if cmd.Cancel != nil {
+			_ = cmd.Cancel()
+			return
+		}
+		_ = cmd.Process.Kill()
+	}
+	started := time.Now()
+	go func() {
+		defer close(w.exited)
+		watchArgvJob(w, buf, command, started, wall, idle, kill)
+	}()
+	return w
+}
+
+func (w *argvJobWatchdog) record(reason string) {
+	w.mu.Lock()
+	if w.reason == "" {
+		w.reason = reason
+	}
+	w.mu.Unlock()
+}
+
+// Stop ends the watchdog, waits for its goroutine exit, forgets the process
+// tree and returns the recorded stall reason (empty when it never fired).
+func (w *argvJobWatchdog) Stop() string {
+	w.stopOnce.Do(func() {
+		close(w.done)
+		<-w.exited
+		machinelock.ForgetProcessTree([]int{w.pid})
+	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reason
+}
+
+func watchArgvJob(w *argvJobWatchdog, buf *runCommandOutputBuffer, command string, started time.Time, wall, idle time.Duration, kill func()) {
+	var wallC <-chan time.Time
+	if wall > 0 {
+		timer := time.NewTimer(wall)
+		defer timer.Stop()
+		wallC = timer.C
+	}
+	var ticks <-chan time.Time
+	if idle > 0 {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
+	lastBytes := buf.totalWritten()
+	var prev machinelock.TreeProgress
+	havePrev := false
+	var lastTree []int
+	var quietStarted time.Time
+	fire := func(reason string) {
+		w.record(reason)
+		kill()
+	}
+	for {
+		select {
+		case <-w.done:
+			return
+		case <-wallC:
+			elapsed := time.Since(started)
+			fire(fmt.Sprintf("terminated: background job wall-clock timeout after %s; command %q ran %s",
+				wall, truncateReason(command), elapsed.Round(time.Second)))
+			return
+		case <-ticks:
+			now := time.Now()
+			bytesNow := buf.totalWritten()
+			cur, valid := argvProgressSampler(w.pid)
+			pids := cur.PIDs()
+			if !valid || len(pids) == 0 {
+				prev = machinelock.TreeProgress{}
+				havePrev = false
+				lastTree = nil
+				quietStarted = time.Time{}
+				lastBytes = bytesNow
+				continue
+			}
+			activity := bytesNow != lastBytes || !havePrev || !samePIDs(lastTree, pids)
+			if havePrev && cur.ProgressedFrom(prev) {
+				activity = true
+			}
+			lastBytes = bytesNow
+			prev = cur
+			havePrev = true
+			lastTree = pids
+			if activity {
+				quietStarted = time.Time{}
+			}
+			if quietStarted.IsZero() {
+				quietStarted = now
+			}
+			if now.Sub(quietStarted) >= idle {
+				elapsed := now.Sub(started)
+				fire(fmt.Sprintf("terminated: no output and no CPU for %s; the command may be waiting for input on stdin; command %q ran %s",
+					idle, truncateReason(command), elapsed.Round(time.Second)))
+				return
+			}
+		}
+	}
+}
+
+func samePIDs(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[int]struct{}, len(a))
+	for _, pid := range a {
+		seen[pid] = struct{}{}
+	}
+	for _, pid := range b {
+		if _, ok := seen[pid]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func truncateReason(command string) string {
+	const maxLen = 160
+	if len(command) <= maxLen {
+		return command
+	}
+	return command[:maxLen] + "..."
 }
 
 // ArgvLeaf opts a guarded run_command call into retained process ownership.
@@ -602,6 +766,7 @@ type runCommandOutputBuffer struct {
 	// lastWriteNS is the nanosecond Unix timestamp of the last non-empty
 	// Write (0 = never written).
 	lastWriteNS atomic.Int64
+	onWrite     func(time.Time)
 }
 
 func newRunCommandOutputBuffer(maxBytes int) *runCommandOutputBuffer {
@@ -611,23 +776,35 @@ func newRunCommandOutputBuffer(maxBytes int) *runCommandOutputBuffer {
 	return &runCommandOutputBuffer{maxBytes: maxBytes}
 }
 
+func (b *runCommandOutputBuffer) totalWritten() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.total
+}
+
 // Write implements io.Writer. Always reports len(p) bytes written (matching
 // io.Writer semantics) even once bytes start being dropped from the front.
 func (b *runCommandOutputBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.total += int64(len(p))
 	// Record the last-output time only for real output; empty writes don't count.
+	notify := false
 	if len(p) > 0 {
 		b.lastWriteNS.Store(time.Now().UnixNano())
 		if b.changed != nil {
 			close(b.changed)
 			b.changed = make(chan struct{})
 		}
+		notify = b.onWrite != nil
 	}
 	b.data = append(b.data, p...)
 	if excess := len(b.data) - b.maxBytes; excess > 0 {
 		b.data = b.data[excess:]
+	}
+	onWrite := b.onWrite
+	b.mu.Unlock()
+	if notify {
+		onWrite(time.Now())
 	}
 	return len(p), nil
 }

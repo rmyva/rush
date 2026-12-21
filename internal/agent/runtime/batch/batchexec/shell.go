@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -25,6 +26,7 @@ type ShellHandle interface {
 type ShellExecution struct {
 	output    Output
 	capture   func(jobbatch.OutputReader)
+	nodeID    jobbatch.ID
 	mu        sync.RWMutex
 	calls     sync.RWMutex
 	handle    ShellHandle
@@ -174,5 +176,6 @@ func (e *ShellExecution) Dispose(ctx context.Context) error {
 	}
 	e.disposed = true
 	e.handle = nil
+	batchmeta.ForgetJobProgress(string(e.nodeID))
 	return nil
 }

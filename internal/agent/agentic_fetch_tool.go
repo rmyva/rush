@@ -34,6 +34,8 @@ import (
 
 type privateFetchIngressKey struct{}
 
+type privateFetchCoordinatorKey struct{}
+
 // privateFetchIngressTool is the root compatibility alias over the moved
 // private fetch ingress shell
 // (internal/agent/runtime/policy/toolwrap/ingress.go); the ingress
@@ -133,9 +135,14 @@ func armPrivateFetchIngress(ctx context.Context, built toolwrap.PolicyToolBuild,
 		}
 		return built
 	}
+	coord, _ := ctx.Value(privateFetchCoordinatorKey{}).(*coordinator)
+	wall, idle := coord.resolveBackgroundJobTimeouts(ctx)
 	tpl := BatchInvocation{
-		RegistryID: registryID,
-		Origin:     "agentic_fetch",
+		RegistryID:                      registryID,
+		Origin:                          "agentic_fetch",
+		BackgroundJobDefaultTimeout:     wall,
+		BackgroundJobDefaultIdleTimeout: idle,
+		BackgroundJobDefaultsSet:        true,
 		// R12-H2a (P1-3): the restricted toolset is the REAL toolset
 		// fingerprint of the pinned build (the executor's hasToolset checks
 		// the comma-joined leaf names), not the registry ID — a
@@ -327,7 +334,7 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				scope = newBuildResourceScope()
 				defer scope.Close()
 			}
-			fetchBuild := buildPrivateFetchTools(childCtx, fetchTools, toolwrap.RestrictedRunAuthorizer(c.permissions), scope)
+			fetchBuild := buildPrivateFetchTools(context.WithValue(childCtx, privateFetchCoordinatorKey{}, c), fetchTools, toolwrap.RestrictedRunAuthorizer(c.permissions), scope)
 
 			// Sub-agent tools run without hook interception. The top-level
 			// `agentic_fetch` call itself is already wrapped from the coder's
@@ -803,4 +810,68 @@ func (a pendingInjectPort) CreatePendingInject(ctx context.Context, inject cores
 
 func (a pendingInjectPort) ReconcileInterruptInjectEnqueue(ctx context.Context, pi coresession.PendingInject, idempotencyKey string) error {
 	return a.c.sessions.ReconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
+}
+
+// Safe default background-job wall/idle timeouts (vars so tests can shrink
+// them). Wall 30m is the safety deadline for a genuinely long job (matches the
+// prior --stall-timeout default and gives builds/tests room); idle 10m (no
+// output AND no process-tree CPU/IO progress) catches a hung-quiet job ~3x
+// sooner without idle-killing a job that prints or makes progress.
+var (
+	defaultBackgroundJobTimeout     = 30 * time.Minute
+	defaultBackgroundJobIdleTimeout = 10 * time.Minute
+)
+
+// resolveBackgroundJobTimeouts returns the effective default wall/idle
+// deadlines. Wall: CallOptions (<0 = explicit off, >0 = wall override), else
+// config BackgroundJobDefaultTimeoutSeconds (<=0 = explicit off, >0 =
+// seconds), else the safe default wall (30m); an explicit wall OFF disables
+// BOTH limits. Idle: config BackgroundJobIdleTimeoutSeconds (nil = default
+// idle 10m; <=0 = off; >0 = seconds), ELSE the safe default idle 10m; a
+// positive wall override (CallOptions/config/per-call) does NOT disable the
+// idle default. Explicit wall off => idle 0; nil coordinator is safe.
+func (c *coordinator) resolveBackgroundJobTimeouts(ctx context.Context) (wall, idle time.Duration) {
+	if opts := callOptionsFrom(ctx); opts != nil {
+		if opts.BackgroundJobDefaultTimeout < 0 {
+			return 0, 0
+		}
+		wall = opts.BackgroundJobDefaultTimeout
+	}
+	var wallCfg, idleCfg *int
+	if c != nil && c.cfg != nil {
+		if opts := c.cfg.Config().Options; opts != nil {
+			wallCfg, idleCfg = opts.BackgroundJobDefaultTimeoutSeconds, opts.BackgroundJobIdleTimeoutSeconds
+		}
+	}
+	if wall == 0 {
+		if wallCfg == nil {
+			wall = defaultBackgroundJobTimeout
+		} else if *wallCfg > 0 {
+			wall = time.Duration(*wallCfg) * time.Second
+		} else {
+			return 0, 0 // explicit wall off disables both limits
+		}
+	}
+	idle = defaultBackgroundJobIdleTimeout
+	if idleCfg != nil {
+		idle = 0
+		if *idleCfg > 0 {
+			idle = time.Duration(*idleCfg) * time.Second
+		}
+	}
+	return wall, idle
+}
+
+func (c *coordinator) resolveBackgroundJobDefaultTimeout(ctx context.Context) time.Duration {
+	wall, _ := c.resolveBackgroundJobTimeouts(ctx)
+	return wall
+}
+
+// jobTimeoutDefaultsForInvocation falls back to package defaults for fixtures
+// that never stamped resolved timeouts.
+func jobTimeoutDefaultsForInvocation(inv BatchInvocation) (wall, idle time.Duration) {
+	if inv.BackgroundJobDefaultsSet {
+		return inv.BackgroundJobDefaultTimeout, inv.BackgroundJobDefaultIdleTimeout
+	}
+	return defaultBackgroundJobTimeout, defaultBackgroundJobIdleTimeout
 }

@@ -282,6 +282,7 @@ func processProgressSample(pid int) (progressSample, bool) {
 		userCPU:   sample.user,
 		kernelCPU: sample.kernel,
 		childKey:  treeChildKey(sample.pids),
+		childPIDs: sample.pids,
 	}, true
 }
 

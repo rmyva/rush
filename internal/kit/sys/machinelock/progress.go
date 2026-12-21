@@ -49,3 +49,27 @@ func progressBetween(prev, cur progressSample) bool {
 	}
 	return cur.userCPU > prev.userCPU
 }
+
+// TreeProgress is one progress observation of a process tree for idle
+// supervision: the same classifier the machine lock's --on-stuck idle
+// deadline uses (I/O movement, tree membership change, or user-CPU growth;
+// kernel-only CPU growth is not progress).
+type TreeProgress struct{ sample progressSample }
+
+// ProcessTreeProgressSample samples the process tree rooted at pid with the
+// production lock-progress sampler. ok=false when the tree cannot be sampled.
+func ProcessTreeProgressSample(pid int) (TreeProgress, bool) {
+	s, ok := processProgressSample(pid)
+	if !ok {
+		return TreeProgress{}, false
+	}
+	return TreeProgress{sample: s}, true
+}
+
+// PIDs returns the sampled process-tree member PIDs.
+func (p TreeProgress) PIDs() []int { return p.sample.childPIDs }
+
+// ProgressedFrom reports whether p shows real progress since prev.
+func (p TreeProgress) ProgressedFrom(prev TreeProgress) bool {
+	return progressBetween(prev.sample, p.sample)
+}

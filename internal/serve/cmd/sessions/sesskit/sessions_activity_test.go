@@ -12,6 +12,7 @@ import (
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -274,4 +275,16 @@ func TestComputeCallTreeActivityBatch_MatchesPerRootCalls(t *testing.T) {
 
 	_, ok := batch[rootC.ID]
 	require.False(t, ok, "a root with no activity anywhere in its tree must be absent from the batch map")
+}
+
+// TestWaitRetryWordingIsReactionOwedByLiveDriver: a retry wait means the live
+// driver owes a reaction, never that the session is waiting for a retry.
+func TestWaitRetryWordingIsReactionOwedByLiveDriver(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "reaction owed by the live driver", knownInputWait(DelegationActivityInput{WaitKind: "retry"}))
+	kind, _ := DelegationWait([]string{sessionfacts.WaitRetry}, false)
+	require.Equal(t, "retry", kind)
+	got := ReduceDelegationActivity(DelegationActivityInput{Evidence: DelegationEvidence{Complete: false}, Now: 10, WaitKind: kind})
+	require.Equal(t, DelegationWaiting, got.State)
+	require.Equal(t, "reaction owed by the live driver", got.Reason)
 }

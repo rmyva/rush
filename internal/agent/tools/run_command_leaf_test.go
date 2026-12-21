@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
@@ -45,6 +46,13 @@ func runArgvLeafHelper() bool {
 	case "hold":
 		fmt.Println("child-ready")
 		argvHelperHold()
+	case "tick":
+		fmt.Println("tick")
+		ticker := time.NewTicker(200 * time.Millisecond)
+		for {
+			<-ticker.C
+			fmt.Println("tick")
+		}
 	default:
 		os.Exit(2)
 	}
@@ -473,4 +481,32 @@ func TestRunCommandLeafOutputCursorsAndBlocking(t *testing.T) {
 	require.Empty(t, chunk.Data)
 	require.True(t, chunk.EOF)
 	require.NoError(t, p.Dispose(t.Context()))
+}
+
+// TestRunCommandLeafIdleWatchdogOutputKeepsFlatProgressJobAlive: with the
+// progress sampler stubbed flat, only output bytes can keep the real printing
+// argv job alive past the idle quiet period.
+func TestRunCommandLeafIdleWatchdogOutputKeepsFlatProgressJobAlive(t *testing.T) {
+	flat, ok := machinelock.ProcessTreeProgressSample(os.Getpid())
+	require.True(t, ok)
+	old := argvProgressSampler
+	argvProgressSampler = func(int) (machinelock.TreeProgress, bool) { return flat, true }
+	t.Cleanup(func() { argvProgressSampler = old })
+
+	ctx := WithBackgroundJobLimits(argvContext(), 0, time.Second)
+	p, result := startArgvTest(t, ctx, "tick")
+	deadline := time.After(3200 * time.Millisecond)
+	select {
+	case r := <-result:
+		t.Fatalf("idle watchdog terminated a printing argv job: resp=%+v err=%v", r.response, r.err)
+	case <-deadline:
+	}
+	require.NoError(t, p.Stop(t.Context()))
+	select {
+	case r := <-result:
+		require.NoError(t, r.err)
+		require.NotContains(t, r.response.Content, "no output and no CPU")
+	case <-time.After(15 * time.Second):
+		t.Fatal("Stop did not drain")
+	}
 }

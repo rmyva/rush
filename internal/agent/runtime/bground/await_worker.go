@@ -7,6 +7,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 )
@@ -36,6 +37,36 @@ func BatchAwaitNotifyModes(levels session.BatchCapturedLevels) map[session.Batch
 	return modes
 }
 
+func awaitIdleSeconds(nodeID string, startedAt time.Time) (int64, bool) {
+	progress, ok := batchmeta.JobProgressFor(nodeID)
+	if !ok {
+		return 0, false // unobserved: NEVER fall back to age
+	}
+	ref := progress.Started
+	if ref.IsZero() {
+		ref = startedAt
+	}
+	if !progress.LastOutput.IsZero() {
+		ref = progress.LastOutput
+	}
+	if ref.IsZero() {
+		return 0, false
+	}
+	seconds := int64(time.Since(ref).Seconds())
+	if seconds < 0 {
+		seconds = 0
+	}
+	return seconds, true
+}
+
+func awaitIdleField(nodeID string, startedAt time.Time) *int64 {
+	s, ok := awaitIdleSeconds(nodeID, startedAt)
+	if !ok {
+		return nil
+	}
+	return &s
+}
+
 // BatchAwaitWaitingRefs reads the top-level AwaitTasks waiting set: every
 // nonterminal "task" node under the session's captured roots. An
 // incomplete capture or level read is an error, never a partial answer.
@@ -55,7 +86,7 @@ func BatchAwaitWaitingRefs(ctx context.Context, live *session.BatchLiveReader, s
 			if node.Kind != "task" || batchflow.BatchAwaitTerminalState(node.State) {
 				continue
 			}
-			waiting = append(waiting, tools.AwaitTaskRef{ToolName: node.TaskKind, ToolCallID: level.Node.ToolCallID, AgeSeconds: int64(time.Since(node.StartedAt).Seconds()), BatchRootID: ref.RootID, BatchNodeID: node.NodeID})
+			waiting = append(waiting, tools.AwaitTaskRef{ToolName: node.TaskKind, ToolCallID: level.Node.ToolCallID, AgeSeconds: int64(time.Since(node.StartedAt).Seconds()), IdleSeconds: awaitIdleField(node.NodeID, node.StartedAt), BatchRootID: ref.RootID, BatchNodeID: node.NodeID})
 		}
 	}
 	return waiting, nil
@@ -139,7 +170,7 @@ func BatchWorkerAwait(ctx context.Context, sessionID, mode string, maxWaitSecond
 			if root.Ref == unit.Ref {
 				for _, node := range root.Children {
 					if node.Kind == "task" && !batchflow.BatchAwaitTerminalState(node.State) {
-						refs = append(refs, tools.AwaitTaskRef{ToolName: node.TaskKind, ToolCallID: unit.ToolCallID, AgeSeconds: int64(time.Since(node.StartedAt).Seconds()), BatchRootID: unit.Ref.RootID, BatchNodeID: node.NodeID})
+						refs = append(refs, tools.AwaitTaskRef{ToolName: node.TaskKind, ToolCallID: unit.ToolCallID, AgeSeconds: int64(time.Since(node.StartedAt).Seconds()), IdleSeconds: awaitIdleField(node.NodeID, node.StartedAt), BatchRootID: unit.Ref.RootID, BatchNodeID: node.NodeID})
 					}
 				}
 			}

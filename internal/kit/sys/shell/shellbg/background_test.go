@@ -2,6 +2,7 @@ package shellbg
 
 import (
 	"context"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -409,6 +410,7 @@ func configureManualWatchdog(manager *BackgroundShellManager, clock *manualWatch
 	manager.tickProcessed = func() { clock.processed <- struct{}{} }
 	manager.processAlive = func(int) bool { return true }
 	manager.cpuSampler = cpu
+	manager.progressSampler = nil
 }
 
 func TestSilentStallWatchdogSamplesMultipleRegisteredPIDs(t *testing.T) {
@@ -737,4 +739,36 @@ func cleanupWatchdogJob(t *testing.T, manager *BackgroundShellManager, job *Back
 	if err := manager.Kill(ctx, job.ID); err != nil {
 		t.Errorf("kill child: %v", err)
 	}
+}
+
+func TestSilentStallWatchdogRealQuietProcess(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python not installed")
+	}
+	manager := NewBackgroundShellManager()
+	manager.SilentStallQuietPeriod = 4 * time.Second
+	defer manager.Close(context.Background())
+
+	command := `python -c "import sys; sys.stdin.read()"`
+	job, err := manager.Start(t.Context(), t.TempDir(), nil, command, "")
+	require.NoError(t, err)
+	defer func() { cleanupWatchdogJob(t, manager, job) }()
+
+	select {
+	case <-job.done:
+		stdout, stderr, done, execErr := job.GetOutput()
+		t.Logf("stdin-reading python exited immediately (stdout=%q stderr=%q done=%v err=%v); falling back to time.sleep(60)", stdout, stderr, done, execErr)
+		command = `python -c "import time; time.sleep(60)"`
+		job, err = manager.Start(t.Context(), t.TempDir(), nil, command, "")
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Logf("using stdin-reading command: %s", command)
+	}
+
+	require.Eventually(t, job.IsDone, 30*time.Second, 20*time.Millisecond,
+		"silent-stall watchdog did not terminate real quiet process (%s) within 30s", command)
+	stdout, stderr, done, execErr := job.GetOutput()
+	t.Logf("command=%q stdout=%q stderr=%q done=%v err=%v", command, stdout, stderr, done, execErr)
+	require.True(t, done)
+	require.Contains(t, stderr, "no output and no CPU", "watchdog reason missing from stderr: %q (err=%v)", stderr, execErr)
 }

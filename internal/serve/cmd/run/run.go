@@ -241,7 +241,7 @@ var runCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("--supervision-interval: %w", err)
 		}
-		jobTimeoutDur, err := parseDurationFlexible(jobTimeoutFlag)
+		jobTimeoutDur, err := parseJobTimeoutFlag(jobTimeoutFlag)
 		if err != nil {
 			return fmt.Errorf("--job-timeout: %w", err)
 		}
@@ -500,6 +500,34 @@ var runCmd = &cobra.Command{
 	},
 }
 
+// parseJobTimeoutFlag parses --job-timeout into the per-call wall/idle
+// sentinel consumed by CallOptions.BackgroundJobDefaultTimeout:
+//   - "" = unset (no per-call override; config/safe defaults apply);
+//   - "off" (case-insensitive/trimmed) or any zero duration ("0", "0s") =
+//     explicit off sentinel -1 (disables both wall and idle defaults);
+//   - positive duration = wall override (idle default survives);
+//   - negative or otherwise invalid = error.
+func parseJobTimeoutFlag(raw string) (time.Duration, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return 0, nil
+	}
+	if trimmed == "off" {
+		return -1, nil
+	}
+	d, err := parseDurationFlexible(trimmed)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must be a positive duration, 0, 0s or off (got %q)", raw)
+	}
+	if d == 0 {
+		return -1, nil
+	}
+	return d, nil
+}
+
 // applyReportRetryOverride validates and applies the parsed CLI flag to the run options.
 func applyReportRetryOverride(cmd *cobra.Command, overrides *app.RunOverrides) error {
 	retries, err := cmd.Flags().GetInt("report-retry")
@@ -576,7 +604,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().Bool("wait-quota-reset", false, "When a hard provider quota hits and its reset instant is known and inside the run's remaining total cap, wait it out with no provider calls and continue the same session with a fixed continuation prompt, instead of exiting provider_limit.")
 		runCmd.Flags().Bool("no-supervision", false, "Disable the periodic root-session supervision check-in for this run (default on, fires after 5m of chat silence while background jobs/delegations are still open; never fires with no open work or mid-turn).")
 		runCmd.Flags().String("supervision-interval", "", "Override the supervision check-in's initial/reset silence interval (e.g. 10m, 600 — plain number = seconds). Empty = config's supervision_interval_minutes or the built-in 5m default.")
-		runCmd.Flags().String("job-timeout", "", "Default terminate_and_wake deadline for background bash/run_command jobs that pass no explicit timeout (e.g. 2m, 90s — plain number = seconds). Empty = off (config's background_job_default_timeout_seconds can also set it; a per-call timeout always wins).")
+		runCmd.Flags().String("job-timeout", "", "Default wall-clock deadline for background bash/run_command jobs that pass no explicit timeout (e.g. 2m, 90s — plain number = seconds). Empty = safe default wall 30m plus a 10m idle guard terminating a job with no output AND no process-tree CPU/IO progress; 0, 0s or off disables both limits; an explicit wall overrides the wall only and keeps the idle guard (config's background_job_default_timeout_seconds and background_job_idle_timeout_seconds can also set them; 0 or negative = off; no new flag). A per-call timeout always wins.")
 		// Fork patch (worktree delegation): run inside an isolated git
 		// worktree created/reused under the main checkout's worktrees/
 		// directory. See run_worktree.go.

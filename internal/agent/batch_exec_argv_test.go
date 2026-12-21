@@ -20,6 +20,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -49,6 +50,13 @@ func TestBatchArgvHelper(t *testing.T) {
 		os.Exit(7)
 	case "bulk":
 		fmt.Print(strings.Repeat("x", (1<<20)+123))
+	case "tick":
+		fmt.Println("tick")
+		ticker := time.NewTicker(200 * time.Millisecond)
+		for {
+			<-ticker.C
+			fmt.Println("tick")
+		}
 	case "tree", "hold":
 		if mode == "tree" {
 			self, err := os.Executable()
@@ -338,6 +346,84 @@ func TestBatchArgvStartContextIndependentAndTreeGone(t *testing.T) {
 	batchArgvNoReport(t, reports)
 }
 
+func TestBatchArgvJobLimitsTerminateAndReportReason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wall, idle int
+		want       string
+	}{
+		{name: "wall", wall: 1, want: "wall-clock timeout"},
+		{name: "idle", idle: 1, want: "no output and no CPU"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := batchArgvPayload(t, "tree")
+			wall, idle := tc.wall, tc.idle
+			p.BackgroundJobWallTimeoutSeconds = &wall
+			p.BackgroundJobIdleQuietSeconds = &idle
+			e, reports := batchArgvStart(t, batchArgvContext(t), batchArgvTool(t, true), p)
+			r := batchArgvReport(t, reports)
+			require.NotEqual(t, jobbatch.StateCompleted, r.State)
+			var resp fantasy.ToolResponse
+			require.NoError(t, json.Unmarshal(r.Details, &resp))
+			combined := r.Summary + "\n" + resp.Content
+			require.Contains(t, combined, tc.want)
+			require.Contains(t, combined, "ran")
+			require.Contains(t, combined, "--batch-argv-helper")
+			require.NoError(t, e.Dispose(t.Context()))
+		})
+	}
+}
+
+func TestBatchArgvSourceStampsOutputProgress(t *testing.T) {
+	const nodeID = jobbatch.ID("argv-source-tick")
+	t.Cleanup(func() { batchmeta.ForgetJobProgress(string(nodeID)) })
+	reports := make(chan jobbatch.Result, 1)
+	reported := make(chan struct{})
+	ex, err := (batchArgvFamily{}).Start(batchArgvContext(t), batchArgvEnv(batchArgvTool(t, true)),
+		jobbatch.Launch{ID: nodeID}, batchArgvPayload(t, "tick"), func(r jobbatch.Result) {
+			reports <- r
+			close(reported)
+		})
+	require.NoError(t, err)
+	e := ex.(*batchexec.ArgvExecution)
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = e.Stop(stopCtx)
+		stopCancel()
+		select {
+		case <-reported:
+		case <-time.After(20 * time.Second):
+			t.Error("argv execution did not drain")
+		}
+		disposeCtx, disposeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer disposeCancel()
+		_ = e.Dispose(disposeCtx)
+	})
+
+	var first batchmeta.JobProgressTimes
+	require.Eventually(t, func() bool {
+		progress, ok := batchmeta.JobProgressFor(string(nodeID))
+		if !ok || progress.Started.IsZero() || progress.LastOutput.IsZero() {
+			return false
+		}
+		first = progress
+		return true
+	}, 10*time.Second, 25*time.Millisecond, "argv leaf output never stamped LastOutput")
+	require.False(t, first.Started.IsZero())
+
+	var later batchmeta.JobProgressTimes
+	require.Eventually(t, func() bool {
+		progress, ok := batchmeta.JobProgressFor(string(nodeID))
+		if ok && progress.LastOutput.After(first.LastOutput) {
+			later = progress
+			return true
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond, "argv leaf LastOutput did not advance while ticking")
+	require.Less(t, later.LastOutput.Sub(first.LastOutput), 2*time.Second,
+		"running ticker must advance LastOutput promptly")
+}
+
 // Compatibility fixture for batch_terminal_handoff_test.go. Remove when its
 // cases use the accepted-execution constructors directly.
 type batchArgvExecution struct {
@@ -355,4 +441,22 @@ func (e *batchArgvExecution) run(ctx context.Context, tool fantasy.AgentTool, ca
 		e.Publish(e.process)
 	}
 	e.Run(ctx, tool, call, report)
+}
+
+// TestBatchArgvJobWritingOutputSurvivesIdleQuiet: a retained argv job that
+// writes output every 200ms must not be killed by a 1s idle watchdog.
+func TestBatchArgvJobWritingOutputSurvivesIdleQuiet(t *testing.T) {
+	payload := batchArgvPayload(t, "tick")
+	idle, zero := 1, 0
+	payload.BackgroundJobIdleQuietSeconds = &idle
+	payload.BackgroundJobWallTimeoutSeconds = &zero
+	e, reports := batchArgvStart(t, batchArgvContext(t), batchArgvTool(t, true), payload)
+	select {
+	case r := <-reports:
+		t.Fatalf("idle watchdog terminated a printing argv job: %+v", r)
+	case <-time.After(3 * time.Second):
+	}
+	require.NoError(t, e.Stop(t.Context()))
+	r := batchArgvReport(t, reports)
+	require.NotEqual(t, jobbatch.StateCompleted, r.State)
 }

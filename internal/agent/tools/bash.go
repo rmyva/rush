@@ -260,7 +260,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				startTime := time.Now()
 				bgManager.Cleanup()
 				// Use background context so it continues after tool returns
-				bgShell, err := startBashShell(bgManager, sessionID, execWorkingDir, params)
+				bgShell, err := startBashShell(ctx, bgManager, sessionID, execWorkingDir, params)
 				if err != nil {
 					// Start's only failure mode today is the MaxBackgroundJobs
 					// cap (internal/shell/background.go). That cap is session
@@ -338,7 +338,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				}
 			}
 			bgManager.Cleanup()
-			bgShell, err := startBashShell(bgManager, sessionID, execWorkingDir, params)
+			bgShell, err := startBashShell(ctx, bgManager, sessionID, execWorkingDir, params)
 			if err != nil {
 				// Same MaxBackgroundJobs cap as the explicit-background
 				// branch above, here hit by a plain foreground command: the
@@ -437,15 +437,15 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 }
 
 // startBashShell is the legacy detached launch, after guards and permission.
-func startBashShell(manager *shellbg.BackgroundShellManager, sessionID, workingDir string, params BashParams) (*shellbg.BackgroundShell, error) {
-	return manager.StartOwned(context.Background(), sessionID, workingDir, blockFuncs(), params.Command, params.Description)
+func startBashShell(ctx context.Context, manager *shellbg.BackgroundShellManager, sessionID, workingDir string, params BashParams) (*shellbg.BackgroundShell, error) {
+	return manager.StartOwned(applyBackgroundJobLimits(context.WithoutCancel(ctx)), sessionID, workingDir, blockFuncs(), params.Command, params.Description)
 }
 
 // startRetainedBashShell is an inert lifetime seam for a future policy-approved
 // caller. It does not perform policy checks or activate batch ingress. The
 // caller must use the same guards and permission boundary as NewBashTool.
 func startRetainedBashShell(ctx context.Context, manager *shellbg.BackgroundShellManager, sessionID, workingDir string, params BashParams) (*shellbg.BackgroundExecution, error) {
-	return manager.StartRetainedOwned(ctx, sessionID, workingDir, blockFuncs(), params.Command, params.Description)
+	return manager.StartRetainedOwned(applyBackgroundJobLimits(ctx), sessionID, workingDir, blockFuncs(), params.Command, params.Description)
 }
 
 func isSecurityBlockError(err error) bool {
@@ -544,6 +544,48 @@ type ShellLeaf struct {
 // WithShellLeaf marks a policy-leaf Run, not a raw launch or policy bypass.
 func WithShellLeaf(ctx context.Context, leaf ShellLeaf) context.Context {
 	return context.WithValue(ctx, shellLeafKey{}, leaf)
+}
+
+// BackgroundJobLimits are the resolved per-call wall/idle defaults for a
+// background bash/run_command job (0 = explicitly off).
+type BackgroundJobLimits struct {
+	WallTimeout time.Duration
+	IdleQuiet   time.Duration
+}
+
+type backgroundJobLimitsKey struct{}
+
+// WithBackgroundJobLimits attaches per-call background job wall/idle limits.
+func WithBackgroundJobLimits(ctx context.Context, wall, idle time.Duration) context.Context {
+	return context.WithValue(ctx, backgroundJobLimitsKey{}, BackgroundJobLimits{WallTimeout: wall, IdleQuiet: idle})
+}
+
+// BackgroundJobLimitsFrom returns the limits attached to ctx, if any.
+func BackgroundJobLimitsFrom(ctx context.Context) (BackgroundJobLimits, bool) {
+	l, ok := ctx.Value(backgroundJobLimitsKey{}).(BackgroundJobLimits)
+	return l, ok
+}
+
+type backgroundJobOutputKey struct{}
+
+// WithBackgroundJobOutput installs a callback invoked on captured non-empty
+// output bytes for a retained leaf (used by run_command's argv capture).
+func WithBackgroundJobOutput(ctx context.Context, fn func(time.Time)) context.Context {
+	return context.WithValue(ctx, backgroundJobOutputKey{}, fn)
+}
+
+// BackgroundJobOutputFrom returns the output callback attached to ctx, if any.
+func BackgroundJobOutputFrom(ctx context.Context) func(time.Time) {
+	fn, _ := ctx.Value(backgroundJobOutputKey{}).(func(time.Time))
+	return fn
+}
+
+func applyBackgroundJobLimits(ctx context.Context) context.Context {
+	if l, ok := BackgroundJobLimitsFrom(ctx); ok {
+		ctx = shellbg.WithJobWallTimeout(ctx, l.WallTimeout)
+		ctx = shellbg.WithJobIdleQuietPeriod(ctx, l.IdleQuiet)
+	}
+	return ctx
 }
 
 func runBashLeaf(ctx context.Context, leaf ShellLeaf, manager *shellbg.BackgroundShellManager, sessionID, workingDir string, params BashParams) (fantasy.ToolResponse, error) {

@@ -399,11 +399,18 @@ type Options struct {
 	// no-progress ticks (doubling, capped at 60 minutes) and resets to this
 	// value once a real completion happens. 0 (default) = 5 minutes.
 	SupervisionIntervalMinutes int `json:"supervision_interval_minutes,omitempty" jsonschema:"description=Minutes of chat silence before a supervision check-in while work is open. Default 5. 0 = use default.,default=0,example=10"`
-	// BackgroundJobDefaultTimeoutSeconds is the opt-in default
-	// terminate_and_wake deadline for background bash/run_command calls that
-	// pass no explicit timeout. 0 (default) = off.
-	BackgroundJobDefaultTimeoutSeconds int                  `json:"background_job_default_timeout_seconds,omitempty" jsonschema:"description=Default terminate_and_wake deadline in seconds for background bash/run_command calls that pass no explicit timeout. A per-call timeout always wins. Default 0 = off (opt-in).,default=0,example=120"`
-	Finalization                       *FinalizationOptions `json:"finalization,omitempty" jsonschema:"description=Agent finalization (batch agents): hold the final answer until children finish\\, reaction debts settle\\, there is no cancellation and no open mutations. Default: false."`
+	// BackgroundJobDefaultTimeoutSeconds is the safe default wall-clock
+	// deadline for background bash/run_command jobs that pass no explicit
+	// timeout. nil (omitted) = safe default 1800s (30m); 0 or negative = off.
+	// Explicit per-call wall settings keep the idle guard unless the idle
+	// config turns it off; an explicit wall OFF disables both limits.
+	BackgroundJobDefaultTimeoutSeconds *int `json:"background_job_default_timeout_seconds,omitempty" jsonschema:"description=Default wall-clock deadline in seconds for background bash/run_command calls that pass no explicit timeout. Omitted = 1800 (30m) safe default; 0 or negative = off; a per-call timeout always wins and keeps the idle guard unless background_job_idle_timeout_seconds turns it off.,default=1800,example=120"`
+	// BackgroundJobIdleTimeoutSeconds is the default idle-stall quiet period in
+	// seconds for background bash/run_command jobs: no output and no
+	// process-tree CPU/IO progress for this long terminates the job. nil
+	// (omitted) = 600 (10m) safe default; 0 or negative = off.
+	BackgroundJobIdleTimeoutSeconds *int                 `json:"background_job_idle_timeout_seconds,omitempty" jsonschema:"description=Default idle-stall quiet period in seconds for background bash/run_command jobs (no output and no process-tree progress). Omitted = 600 (10m) safe default; 0 or negative = off. Explicit wall settings keep this guard unless it is turned off here.,default=600,example=300"`
+	Finalization                    *FinalizationOptions `json:"finalization,omitempty" jsonschema:"description=Agent finalization (batch agents): hold the final answer until children finish\\, reaction debts settle\\, there is no cancellation and no open mutations. Default: false."`
 	// NoRealWorkspace marks a config whose session has no real host
 	// working directory (sdk.ModeLibrary with an empty Options.WorkingDir:
 	// an ephemeral, in-memory session). It is the single authoritative

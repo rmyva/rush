@@ -656,6 +656,7 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 		}
 		return toolwrap.PolicyToolBuild{}, err
 	}
+	wall, idle := h.coordinator.resolveBackgroundJobTimeouts(ctx)
 	var built toolwrap.PolicyToolBuild
 	if shared {
 		built = toolwrap.NewPolicyToolBuildForContext(buildCtx, filteredTools)
@@ -675,7 +676,7 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 			if !batchWorkTarget(name) {
 				continue
 			}
-			inv := BatchInvocation{Origin: "coordinator", Delivery: batchFamilyDelivery(name), BackgroundEscape: batchEscapeNever, WaiterRank: 0, Policy: batchLeafPolicyContext{RestrictedToolset: fingerprint, RoleContract: agentcall.CloneRoleContractForCall(roleContract)}}
+			inv := BatchInvocation{Origin: "coordinator", Delivery: batchFamilyDelivery(name), BackgroundEscape: batchEscapeNever, WaiterRank: 0, BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true, Policy: batchLeafPolicyContext{RestrictedToolset: fingerprint, RoleContract: agentcall.CloneRoleContractForCall(roleContract)}}
 			if name == tools.BashToolName {
 				if inlineWindowDisabledFor(bind) {
 					inv.Delivery = batchDeliveryChoice{Mode: batchDeliveryDetached}
@@ -712,13 +713,16 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 				return failBuildScope(err)
 			}
 			inv := BatchInvocation{
-				RegistryID:       built.RegistryID,
-				Origin:           "coordinator",
-				Delivery:         batchDeliveryChoice{Mode: batchDeliveryDetached},
-				BackgroundEscape: batchEscapeNever,
-				WorkerStopScope:  isSubAgent,
-				roleConfig:       cfg,
-				Policy:           batchLeafPolicyContext{RegistryID: built.RegistryID, RestrictedToolset: installwire.ToolsetFingerprint(built.Tools), RoleContract: agentcall.CloneRoleContractForCall(roleContract)},
+				RegistryID:                      built.RegistryID,
+				Origin:                          "coordinator",
+				Delivery:                        batchDeliveryChoice{Mode: batchDeliveryDetached},
+				BackgroundEscape:                batchEscapeNever,
+				WorkerStopScope:                 isSubAgent,
+				roleConfig:                      cfg,
+				BackgroundJobDefaultTimeout:     wall,
+				BackgroundJobDefaultIdleTimeout: idle,
+				BackgroundJobDefaultsSet:        true,
+				Policy:                          batchLeafPolicyContext{RegistryID: built.RegistryID, RestrictedToolset: installwire.ToolsetFingerprint(built.Tools), RoleContract: agentcall.CloneRoleContractForCall(roleContract)},
 			}
 			inv.SessionID, inv.MessageID = tools.GetSessionFromContext(ctx), tools.GetMessageFromContext(ctx)
 			inv.AgentDepth, inv.AgentDepthSet = DefaultAgentDepth, true

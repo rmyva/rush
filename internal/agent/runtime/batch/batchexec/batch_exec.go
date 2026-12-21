@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
@@ -16,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/google/uuid"
@@ -58,6 +60,14 @@ type LeafPayload struct {
 	// scanner reads this JSON shape from batch_nodes.task_payload; the json
 	// tags are a cross-package contract, do not rename them.
 	Timeout *LeafTimeoutSpec `json:"timeout,omitempty"`
+	// BackgroundJobIdleQuietSeconds is the durable per-job idle-stall quiet
+	// period in seconds for batch bash/run_command leaves (0 = off; absent =
+	// legacy manager default).
+	BackgroundJobIdleQuietSeconds *int `json:"background_job_idle_quiet_seconds,omitempty"`
+	// BackgroundJobWallTimeoutSeconds is the durable per-job wall-clock
+	// deadline seconds for batch bash/run_command leaves (0 = off; absent =
+	// legacy shellbg/argv manager defaults).
+	BackgroundJobWallTimeoutSeconds *int `json:"background_job_wall_timeout_seconds,omitempty"`
 	// AgentDepth is the trusted parent budget remaining for an agent leaf.
 	AgentDepth *int `json:"agent_depth,omitempty"`
 	// DiskProvider is the in-process resolution of Policy.DiskBindingID,
@@ -309,6 +319,8 @@ func (ArgvFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p L
 	}
 	e := NewRetainedArgv(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
 	runCtx = e.WithArgvHandle(runCtx)
+	batchmeta.NoteJobStarted(string(l.ID), time.Now())
+	runCtx = tools.WithBackgroundJobOutput(runCtx, func(at time.Time) { batchmeta.NoteJobOutput(string(l.ID), at) })
 	go e.Run(runCtx, leaf, fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}, report)
 	return e, nil
 }
@@ -321,7 +333,9 @@ func NewRetainedArgv(cancel context.CancelFunc, cache OutputStore, id, root jobb
 			_ = cache.Capture(id, root, ArgvOutputReader{p}, batchmeta.OutputCursorArgvRestart)
 		}
 	}
-	return NewArgv(cancel, output, capture)
+	e := NewArgv(cancel, output, capture)
+	e.nodeID = id
+	return e
 }
 
 type ShellFamily struct{}
@@ -357,6 +371,8 @@ func (ShellFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p 
 	}
 	e := NewRetainedShell(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
 	runCtx = e.WithShellHandle(runCtx)
+	batchmeta.NoteJobStarted(string(l.ID), time.Now())
+	runCtx = shellbg.WithJobOutputProgress(runCtx, func(at time.Time) { batchmeta.NoteJobOutput(string(l.ID), at) })
 	go e.Run(runCtx, leaf, fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}, report)
 	return e, nil
 }
@@ -369,7 +385,9 @@ func NewRetainedShell(cancel context.CancelFunc, cache OutputStore, id, root job
 			_ = cache.Capture(id, root, reader, batchmeta.OutputCursorClamp)
 		}
 	}
-	return NewShell(cancel, output, capture)
+	e := NewShell(cancel, output, capture)
+	e.nodeID = id
+	return e
 }
 
 // ExecutionOutput builds the leaf Output over the host output-cache port;

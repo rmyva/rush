@@ -121,3 +121,33 @@ func TestParseDurationFlexible_Invalid(t *testing.T) {
 	_, err := parseDurationFlexible("not-a-duration")
 	assert.Error(t, err)
 }
+
+func TestParseJobTimeoutFlag(t *testing.T) {
+	cases := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"", 0},
+		{"0", -1},
+		{"0s", -1},
+		{"off", -1},
+		{"OFF", -1},
+		{" off ", -1},
+		{"2m", 2 * time.Minute},
+		{"90", 90 * time.Second},
+	}
+	for _, c := range cases {
+		got, err := parseJobTimeoutFlag(c.in)
+		require.NoErrorf(t, err, "input %q", c.in)
+		assert.Equalf(t, c.want, got, "input %q", c.in)
+	}
+	for _, bad := range []string{"-1m", "bogus"} {
+		_, err := parseJobTimeoutFlag(bad)
+		require.Errorf(t, err, "input %q must error", bad)
+	}
+
+	flag := NewRunCmd().Flags().Lookup("job-timeout")
+	require.NotNil(t, flag, "--job-timeout flag must exist")
+	assert.Contains(t, flag.Usage, "background_job_idle_timeout_seconds",
+		"help must document the idle config key")
+}

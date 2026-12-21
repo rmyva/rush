@@ -30,6 +30,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 	"github.com/PHPCraftdream/rush/internal/store/history"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeLanguageModel satisfies fantasy.LanguageModel with inert stubs so the
@@ -395,4 +396,108 @@ func toolNames(ts []fantasy.AgentTool) []string {
 		out = append(out, tool.Info().Name)
 	}
 	return out
+}
+
+func TestResolveBackgroundJobLimitsPrecedence(t *testing.T) {
+	sixty, zero := 60, 0
+	idle300, idle0, idleNeg := 300, 0, -5
+	sevenTwo := 7200
+	cfg60 := &config.Config{Options: &config.Options{BackgroundJobDefaultTimeoutSeconds: &sixty}}
+	cfgOff := &config.Config{Options: &config.Options{BackgroundJobDefaultTimeoutSeconds: &zero}}
+	cfgWallIdle := &config.Config{Options: &config.Options{
+		BackgroundJobDefaultTimeoutSeconds: &sevenTwo, BackgroundJobIdleTimeoutSeconds: &idle300,
+	}}
+	cfgIdleZero := &config.Config{Options: &config.Options{BackgroundJobIdleTimeoutSeconds: &idle0}}
+	cfgIdleNeg := &config.Config{Options: &config.Options{BackgroundJobIdleTimeoutSeconds: &idleNeg}}
+	cfgWallOutIdle0 := &config.Config{Options: &config.Options{
+		BackgroundJobDefaultTimeoutSeconds: &sevenTwo, BackgroundJobIdleTimeoutSeconds: &idle0,
+	}}
+	cfgWallOutIdle300 := &config.Config{Options: &config.Options{
+		BackgroundJobDefaultTimeoutSeconds: &sevenTwo, BackgroundJobIdleTimeoutSeconds: &idle300,
+	}}
+
+	wall, idle := resolveBackgroundJobLimits(context.Background(), nil)
+	require.Equal(t, shellbg.DefaultJobWallTimeout, wall)
+	require.Equal(t, shellbg.DefaultJobIdleQuietPeriod, idle)
+
+	wall, idle = resolveBackgroundJobLimits(context.Background(), cfg60)
+	require.Equal(t, 60*time.Second, wall)
+	require.Equal(t, shellbg.DefaultJobIdleQuietPeriod, idle, "wall override keeps the idle default")
+
+	wall, idle = resolveBackgroundJobLimits(context.Background(), cfgOff)
+	require.Zero(t, wall)
+	require.Zero(t, idle, "config wall off disables both limits")
+
+	ctx7 := agentcall.WithCallOptions(context.Background(), &agentcall.CallOptions{BackgroundJobDefaultTimeout: 7 * time.Second})
+	wall, idle = resolveBackgroundJobLimits(ctx7, cfgOff)
+	require.Equal(t, 7*time.Second, wall)
+	require.Equal(t, shellbg.DefaultJobIdleQuietPeriod, idle, "positive CallOptions over wall-off keeps idle default")
+
+	ctxOff := agentcall.WithCallOptions(context.Background(), &agentcall.CallOptions{BackgroundJobDefaultTimeout: -1})
+	wall, idle = resolveBackgroundJobLimits(ctxOff, cfg60)
+	require.Zero(t, wall)
+	require.Zero(t, idle, "explicit off wins over config")
+
+	wall, idle = resolveBackgroundJobLimits(ctx7, nil)
+	require.Equal(t, 7*time.Second, wall)
+	require.Equal(t, shellbg.DefaultJobIdleQuietPeriod, idle)
+
+	wall, idle = resolveBackgroundJobLimits(context.Background(), cfgWallIdle)
+	require.Equal(t, 2*time.Hour, wall)
+	require.Equal(t, 300*time.Second, idle)
+
+	for _, cfg := range []*config.Config{cfgIdleZero, cfgIdleNeg} {
+		wall, idle = resolveBackgroundJobLimits(context.Background(), cfg)
+		require.Equal(t, shellbg.DefaultJobWallTimeout, wall)
+		require.Zero(t, idle, "config idle <= 0 turns the idle guard off")
+	}
+
+	wall, idle = resolveBackgroundJobLimits(ctx7, cfgWallOutIdle0)
+	require.Equal(t, 7*time.Second, wall)
+	require.Zero(t, idle, "positive CallOptions keeps config idle off")
+
+	wall, idle = resolveBackgroundJobLimits(ctx7, cfgWallOutIdle300)
+	require.Equal(t, 7*time.Second, wall)
+	require.Equal(t, 300*time.Second, idle, "positive CallOptions keeps configured idle")
+}
+
+type limitsProbeTool struct {
+	got tools.BackgroundJobLimits
+	ok  bool
+}
+
+func (f *limitsProbeTool) Info() fantasy.ToolInfo { return fantasy.ToolInfo{Name: "limits_probe"} }
+
+func (f *limitsProbeTool) Run(ctx context.Context, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	f.got, f.ok = tools.BackgroundJobLimitsFrom(ctx)
+	return fantasy.NewTextResponse("ok"), nil
+}
+
+func (f *limitsProbeTool) ProviderOptions() fantasy.ProviderOptions   { return nil }
+func (f *limitsProbeTool) SetProviderOptions(fantasy.ProviderOptions) {}
+
+func TestBackgroundJobLimitsToolInjectsContext(t *testing.T) {
+	probe := &limitsProbeTool{}
+	wrapped := backgroundJobLimitsTool{
+		AgentTool: probe,
+		wall:      9 * time.Second,
+		idle:      3 * time.Second,
+	}
+
+	_, err := wrapped.Run(context.Background(), fantasy.ToolCall{Name: "limits_probe"})
+	require.NoError(t, err)
+	require.True(t, probe.ok)
+	require.Equal(t, tools.BackgroundJobLimits{WallTimeout: 9 * time.Second, IdleQuiet: 3 * time.Second}, probe.got)
+
+	preset := tools.WithBackgroundJobLimits(context.Background(), 4*time.Second, time.Second)
+	_, err = wrapped.Run(preset, fantasy.ToolCall{Name: "limits_probe"})
+	require.NoError(t, err)
+	require.True(t, probe.ok)
+	require.Equal(t, tools.BackgroundJobLimits{WallTimeout: 4 * time.Second, IdleQuiet: time.Second}, probe.got)
+
+	ctx5 := agentcall.WithCallOptions(context.Background(), &agentcall.CallOptions{BackgroundJobDefaultTimeout: 5 * time.Second})
+	_, err = wrapped.Run(ctx5, fantasy.ToolCall{Name: "limits_probe"})
+	require.NoError(t, err)
+	require.True(t, probe.ok)
+	require.Equal(t, tools.BackgroundJobLimits{WallTimeout: 5 * time.Second, IdleQuiet: shellbg.DefaultJobIdleQuietPeriod}, probe.got)
 }

@@ -162,11 +162,16 @@ type CallOptions struct {
 	// the built-in 5-minute default".
 	SupervisionInterval time.Duration
 
-	// BackgroundJobDefaultTimeout is the opt-in default terminate_and_wake
-	// deadline for background bash/run_command calls that pass no explicit
-	// timeout (`rush run --job-timeout`, config's
-	// background_job_default_timeout_seconds). Zero means "off — no default
-	// deadline"; the per-call timeout{} parameter always wins.
+	// BackgroundJobDefaultTimeout is the per-call default wall-clock
+	// terminate_and_wake override for background bash/run_command calls
+	// (`rush run --job-timeout`, config's
+	// background_job_default_timeout_seconds). Zero means no per-call
+	// override: the resolved config/safe defaults apply (30m wall + 10m
+	// idle). A positive duration overrides the wall default while the idle
+	// default stays, unless the config's
+	// background_job_idle_timeout_seconds turns idle off. A negative value
+	// (-1 from `--job-timeout 0|0s|off`) disables both the wall and idle
+	// defaults. The per-call timeout{} parameter always wins.
 	BackgroundJobDefaultTimeout time.Duration
 
 	// FailIfSessionBusy rejects this run instead of queueing it when the
