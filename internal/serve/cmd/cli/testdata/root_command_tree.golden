@@ -335,6 +335,11 @@ queue add|--prompt-file||string|
 queue add|--role||string|
 queue add|--session||string|
 queue add|--timeout||duration|0s
+queue add|--verify-env||stringArray|[]
+queue add|--verify-lock||string|verify
+queue add|--verify-rounds||int|3
+queue add|--verify-timeout||duration|0s
+queue add|--verify||string|
 queue add|--worktree||string|
 queue add|add
 queue clear|--status||string|
@@ -404,6 +409,11 @@ run|--timeout-extends-on-progress||bool|false
 run|--timeout-hard-cap||string|0
 run|--timeout||string|0
 run|--verbose|v|bool|false
+run|--verify-env||stringArray|[]
+run|--verify-lock||string|verify
+run|--verify-rounds||int|3
+run|--verify-timeout||string|20m0s
+run|--verify||string|
 run|--wait-quota-reset||bool|false
 run|--worktree||string|
 run|run [prompt...]

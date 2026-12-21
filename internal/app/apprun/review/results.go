@@ -128,10 +128,24 @@ type RunResult struct {
 	DeletedFilesTruncated bool `json:"deleted_files_truncated,omitempty"`
 	DeletedFilesTotal     int  `json:"deleted_files_total,omitempty"`
 
+	// Verify lists the `rush run --verify` rounds: one entry per round
+	// (round number, exit code, output tail, duration). Nil (omitted on
+	// the wire) when --verify was not passed — the envelope is then
+	// byte-identical to a run without it. Additive, stable envelope field.
+	Verify []VerifyRound `json:"verify,omitempty"`
+
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`
 	// loop drops it for a turn another turn superseded as the answer.
 	FinalTextWarnings []string `json:"-"`
+}
+
+// VerifyRound is one `rush run --verify` round in the envelope.
+type VerifyRound struct {
+	Round      int    `json:"round"`
+	RC         int    `json:"rc"`
+	Tail       string `json:"tail"`
+	DurationMS int64  `json:"duration_ms"`
 }
 
 // FinishedWork preserves durable results without consuming their pending notices.

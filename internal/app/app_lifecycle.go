@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -684,4 +686,129 @@ func (app *App) Shutdown() {
 // appbatch.InstallAgentFinalizationWiring over FinalizationHost.
 func (app *App) installAgentFinalizationWiring() error {
 	return appbatch.InstallAgentFinalizationWiring(app.finalizationHost())
+}
+
+// attachVerifyRounds re-attaches the accumulated verify rounds to a freshly
+// produced turn result: every turn replaces l.final, so without this only
+// the last round would survive into the envelope (fork patch (verify)).
+// The rounds are copied into the new slice, never aliased, so a later turn
+// cannot mutate them.
+func (l *cliLoop) attachVerifyRounds(result *RunResult) {
+	if result == nil || len(l.verifyRoundsAll) == 0 || result.Verify != nil {
+		return
+	}
+	result.Verify = append(result.Verify, l.verifyRoundsAll...)
+}
+
+// verifyCloseStep is the `rush run --verify` hook of the close phase: it
+// runs BEFORE the reviewer pass, only when the agent's turn ended cleanly.
+// A passing round (or a skipped pass) returns (_, true) and the close phase
+// proceeds unchanged. A failing round with fix budget left sets the
+// continuation triple to the fix prompt and returns evVerifyFix: the FSM
+// loops through phaseFirst (the fix turn on the SAME session) and comes
+// back here for the next round. The last failing round exits with the
+// additive exit_reason=verify_failed and a non-zero exit through the
+// loop's ordinary exit path.
+func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
+	cfg := l.overrides.Verify
+	if cfg == nil || l.verifyRoundsRun > cfg.Rounds || l.reviewerDone ||
+		l.runErr != nil || l.final == nil || !l.verifyEligible {
+		// A ctx that died before the loop even got here (between turns, or
+		// while the fix turn ran) still ends the run canceled/timeout — never
+		// as a clean exit through the close phase below.
+		if cfg != nil && l.final != nil && l.ctx.Err() != nil {
+			return l.verifyCanceledExit(l.sessionUsage(), nil)
+		}
+		return cliStepResult{}, true
+	}
+	// Clean end-of-turn only (the reviewerCandidate/reviewerDue family);
+	// never after question, error, cancel, quota or timeout; never for a
+	// reviewer-only role. There is no plan mode in this fork to gate on.
+	switch l.final.ExitReason {
+	case "", "stop", "end_turn", "tool_use":
+	default:
+		return cliStepResult{}, true
+	}
+	if !apprun.VerifyRoleEligible(l.overrides.ModelRole) {
+		return cliStepResult{}, true
+	}
+	usageBefore := l.sessionUsage()
+	round, verifyErr := apprun.RunVerifyRound(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
+	// A cancelled or deadline-expired run NEVER looks successful: the
+	// classification is checked before any other handling, including a
+	// lock error (a cancelled lock wait is a cancellation, not a failure).
+	if res, ended := l.verifyCanceledExit(usageBefore, &round); ended {
+		return res, false
+	}
+	if verifyErr != nil {
+		// Fail-closed: the lock could not be acquired within the wait (or
+		// another setup error hit) — the run ends verify_failed with the
+		// reason in the verify entry, never as a survived warning.
+		round.Tail = verifyErr.Error()
+		l.recordVerifyRound(round)
+		verifyFail := fmt.Errorf("verify command failed after %d round(s): %s: lock: %v", l.verifyRoundsRun, cfg.Command, verifyErr)
+		final, exitErr := l.exit(verifyFail, "verify_failed")
+		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
+	}
+	l.recordVerifyRound(round)
+	// An operator stop recorded between rounds is honored before the
+	// outcome decision — including before a passing round returns success.
+	if stopErr := l.stopError(); stopErr != nil {
+		final, exitErr := l.exitPrecheck(stopErr)
+		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
+	}
+	if round.RC == 0 {
+		return cliStepResult{}, true
+	}
+	if l.verifyRoundsRun <= cfg.Rounds {
+		// A fix turn remains: the tail goes back into the SAME session
+		// as a new agent turn, then the loop verifies again.
+		l.prompt, l.continueSessionID, l.useLast = apprun.VerifyFixPrompt(*cfg, round), l.sessionID, false
+		return cliStepResult{ev: evVerifyFix}, false
+	}
+	verifyFail := fmt.Errorf("verify command failed after %d round(s): %s", l.verifyRoundsRun, cfg.Command)
+	if l.final != nil {
+		l.final.ExitReason = "verify_failed"
+		l.final.Error = verifyFail.Error()
+	}
+	final, exitErr := l.exit(verifyFail, "verify_failed")
+	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
+}
+
+// verifyCanceledExit classifies a run ctx that ended during the verify step:
+// an owned deadline (InstallRunDeadline's WithTimeoutCause) routes through
+// the SAME classifyRunTimeout a between-turns --timeout hit uses, so the
+// message and exit_reason=timeout match exactly; a Ctrl-C / parent cancel
+// exits canceled like a cancel between turns (turnCanceled's envelope-less
+// branch: the round's usage deltas are kept). The partial round (RC -1), if
+// one came back, stays in the envelope; a success is never invented. Returns
+// ended=false when the ctx is still alive.
+func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, round *apprun.VerifyRound) (cliStepResult, bool) {
+	ctxErr := l.ctx.Err()
+	if ctxErr == nil {
+		return cliStepResult{}, false
+	}
+	if round != nil {
+		l.recordVerifyRound(*round)
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, l.resumeRole())
+		l.final = final
+		final, exitErr := l.exit(timeoutErr, "timeout")
+		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
+	}
+	l.tot.addSince(usageBefore, l.sessionUsage())
+	final, exitErr := l.exitCanceled()
+	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
+}
+
+// recordVerifyRound keeps a round (a completed one or the interrupted
+// partial) in the loop's accumulated list and the current envelope: every
+// turn replaces l.final, and attachVerifyRounds carries the list forward.
+func (l *cliLoop) recordVerifyRound(round apprun.VerifyRound) {
+	l.verifyRoundsRun++
+	l.verifyRoundsAll = append(l.verifyRoundsAll, round)
+	if l.final != nil {
+		l.final.Verify = append(l.final.Verify, round)
+	}
 }

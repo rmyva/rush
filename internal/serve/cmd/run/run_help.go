@@ -298,6 +298,21 @@ Lifecycle hooks:
                       Env vars set: RUSH_SESSION_ID, RUSH_EXIT_REASON,
                       RUSH_COST_USD, RUSH_TOKENS, RUSH_DURATION_SEC.
 
+== Verification ==
+Flags: --verify, --verify-rounds, --verify-lock, --verify-env, --verify-timeout
+
+  --verify "cmd"      run this shell command after the agent's turn ends
+                      cleanly (before the reviewer pass), under the machine
+                      lock --verify-lock names (default verify). Exit 0
+                      continues; a failing round feeds the output tail back
+                      to the SAME session as a fix turn, then verifies
+                      again, up to --verify-rounds fix rounds (default 3;
+                      0 = verify once). The last failing round exits with
+                      exit_reason=verify_failed and a non-zero code. The
+                      harness runs the command — the agent never does.
+                      Each round is bounded by --verify-timeout (default
+                      20m); --verify-env adds KEY=VAL entries.
+
 == Git-worktree isolation ==
 Flags: --worktree, --base, --branch; also "rush worktree list" / "rush worktree remove"
 Serialize heavy builds with ` + "`" + `rush lock run` + "`" + ` — do not write wrapper scripts.

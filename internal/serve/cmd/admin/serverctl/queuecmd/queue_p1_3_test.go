@@ -279,6 +279,14 @@ func TestQueueRunCmdRun_UpdateStatusFailure_SurfacesError(t *testing.T) {
 			return nil, fmt.Errorf("sabotage open failed: %w", sabErr)
 		}
 		defer sabotage.Close()
+		// One connection with a busy timeout: under machine load the app's
+		// own writer can briefly hold the lock and a bare DROP would fail
+		// with SQLITE_BUSY instead of waiting for it.
+		sabotage.SetMaxOpenConns(1)
+		if _, sabErr = sabotage.ExecContext(context.Background(), "PRAGMA busy_timeout = 15000"); sabErr != nil {
+			t.Errorf("sabotage busy_timeout failed: %v", sabErr)
+			return nil, fmt.Errorf("sabotage pragma failed: %w", sabErr)
+		}
 		if _, sabErr = sabotage.ExecContext(context.Background(), "DROP TABLE queue_tasks"); sabErr != nil {
 			t.Errorf("sabotage connection must succeed in dropping queue_tasks for this test to be meaningful: %v", sabErr)
 			return nil, fmt.Errorf("sabotage DROP TABLE queue_tasks failed: %w", sabErr)

@@ -2,6 +2,7 @@ package queuecmd
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
 
 	"github.com/stretchr/testify/require"
 )
@@ -127,4 +129,136 @@ func TestQueueRunCmdRun_ForwardsDataDirToSpawnedChild(t *testing.T) {
 	require.True(t, found, "spawned child argv must include --data-dir: %v", capturedArgs)
 
 	waitForSQLiteHandleRelease(t, explicitDataDir)
+}
+
+// TestQueueRunCmdRun_ForwardsVerifyFlagsToSpawnedChild covers the fork patch
+// (verify): the --verify* flags accepted by `queue add` are stored on the
+// queue_tasks row and are appended verbatim to the spawned rush run argv in
+// the same order they were given (--verify, --verify-rounds 0, --verify-lock,
+// the two --verify-env pairs, --verify-timeout). An explicit --verify-rounds
+// 0 must survive (it is a meaningful "verify once, no fix turn").
+func TestQueueRunCmdRun_ForwardsVerifyFlagsToSpawnedChild(t *testing.T) {
+	root := NewQueueCmd()
+	queueAddCmd := queueChild(t, root, "add")
+	queueRunCmd := queueChild(t, root, "run")
+	tmp := isolateConfigEnvForTests(t)
+
+	origCwd, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(origCwd) })
+	projectDir := filepath.Join(tmp, "project")
+	require.NoError(t, os.MkdirAll(projectDir, 0o755))
+	dataDir := filepath.Join(tmp, "parent-datadir")
+
+	ensureRootFlagStandIns(queueRunCmd, dataDir)
+	if f := queueRunCmd.Flags().Lookup("cwd"); f == nil {
+		queueRunCmd.Flags().StringP("cwd", "c", "", "")
+	}
+	require.NoError(t, queueRunCmd.Flags().Set("cwd", projectDir))
+	t.Cleanup(func() { _ = queueRunCmd.Flags().Set("cwd", "") })
+	require.NoError(t, queueRunCmd.Flags().Set("concurrent", "1"))
+	require.NoError(t, queueRunCmd.Flags().Set("stop-on-fail", "false"))
+	require.NoError(t, queueRunCmd.Flags().Set("max-tasks", "0"))
+	queueRunCmd.SetContext(context.Background())
+
+	ensureRootFlagStandIns(queueAddCmd, dataDir)
+	if f := queueAddCmd.Flags().Lookup("cwd"); f == nil {
+		queueAddCmd.Flags().StringP("cwd", "c", "", "")
+	}
+	require.NoError(t, queueAddCmd.Flags().Set("cwd", projectDir))
+	t.Cleanup(func() { _ = queueAddCmd.Flags().Set("cwd", "") })
+	require.NoError(t, queueAddCmd.Flags().Set("verify", "go test ./..."))
+	require.NoError(t, queueAddCmd.Flags().Set("verify-rounds", "0"))
+	require.NoError(t, queueAddCmd.Flags().Set("verify-lock", "w406-verify"))
+	require.NoError(t, queueAddCmd.Flags().Set("verify-env", "GOFLAGS=-count=1"))
+	require.NoError(t, queueAddCmd.Flags().Set("verify-env", "WV_PROBE=1"))
+	require.NoError(t, queueAddCmd.Flags().Set("verify-timeout", "5m"))
+	queueAddCmd.SetContext(context.Background())
+
+	// Queue the task via `queue add`'s own RunE (stdin prompt).
+	oldStdin := os.Stdin
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	_, err = w.WriteString("verify forwarding task")
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	os.Stdin = r
+	addErr := queueAddCmd.RunE(queueAddCmd, nil)
+	os.Stdin = oldStdin
+	require.NoError(t, r.Close())
+	require.NoError(t, addErr)
+
+	var mu sync.Mutex
+	var capturedArgs []string
+	queueTaskExecOverride = func(args []string, cwd, prompt string) ([]byte, error) {
+		mu.Lock()
+		capturedArgs = append([]string(nil), args...)
+		mu.Unlock()
+		out, _ := json.Marshal(map[string]any{"exit_reason": "done"})
+		return out, nil
+	}
+	t.Cleanup(func() { queueTaskExecOverride = nil })
+
+	stderr := cmdtest.CaptureStderr(t, func() {
+		runErr := queueRunCmd.RunE(queueRunCmd, nil)
+		require.NoError(t, runErr)
+	})
+	require.Contains(t, stderr, "processed 1 task(s)")
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The verbatim, ordered tail of the spawned argv.
+	want := []string{
+		"--verify", "go test ./...",
+		"--verify-rounds", "0",
+		"--verify-lock", "w406-verify",
+		"--verify-env", "GOFLAGS=-count=1",
+		"--verify-env", "WV_PROBE=1",
+		"--verify-timeout", "5m0s",
+	}
+	// Order: the verify block appears contiguously at the argv tail.
+	require.Equal(t, want, capturedArgs[len(capturedArgs)-len(want):],
+		"verify flags must be forwarded verbatim, in order, at the argv tail: %v", capturedArgs)
+
+	waitForSQLiteHandleRelease(t, dataDir)
+}
+
+// TestQueueTaskVerifyPersistenceRoundTrip checks the typed verify fields on
+// the row (fork patch (verify)): AddTask stores them, Get returns them, the
+// explicit --verify-rounds 0 survives as a non-NULL 0, and VerifyEnvPairs
+// splits the stored newline-joined pairs back apart.
+func TestQueueTaskVerifyPersistenceRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	q := queue.NewService(db)
+	id, err := q.AddTask(ctx, queue.Task{
+		Prompt:        "verify task",
+		VerifyCommand: "go test ./...",
+		VerifyRounds:  sql.NullInt64{Int64: 0, Valid: true},
+		VerifyLock:    "w406-verify",
+		VerifyEnv:     "GOFLAGS=-count=1\nWV_PROBE=1",
+		VerifyTimeout: "5m0s",
+	})
+	require.NoError(t, err)
+	stored, err := q.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "go test ./...", stored.VerifyCommand)
+	require.True(t, stored.VerifyRounds.Valid)
+	require.Equal(t, int64(0), stored.VerifyRounds.Int64, "an explicit --verify-rounds 0 must survive")
+	require.Equal(t, "w406-verify", stored.VerifyLock)
+	require.Equal(t, "GOFLAGS=-count=1\nWV_PROBE=1", stored.VerifyEnv)
+	require.Equal(t, []string{"GOFLAGS=-count=1", "WV_PROBE=1"}, stored.VerifyEnvPairs())
+	require.Equal(t, "5m0s", stored.VerifyTimeout)
+
+	// A task without --verify keeps every verify field zero-valued and
+	// forwards nothing.
+	plain, err := q.AddTask(ctx, queue.Task{Prompt: "plain task"})
+	require.NoError(t, err)
+	storedPlain, err := q.Get(ctx, plain)
+	require.NoError(t, err)
+	require.Empty(t, storedPlain.VerifyCommand)
+	require.False(t, storedPlain.VerifyRounds.Valid)
+	require.Equal(t, []string{"run"}, appendVerifyTaskArgs([]string{"run"}, storedPlain),
+		"a task without --verify forwards no verify flags")
 }

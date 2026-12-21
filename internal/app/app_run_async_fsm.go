@@ -264,6 +264,7 @@ const (
 	evScopeStop    // `sessions cancel` or a crossed cap while waiting
 	evScopeWaitErr // the DB stayed unreadable past the limit, or the ctx died while waiting
 	evQuotaResumed // the quota wait ended at the reset instant: phaseFirst runs the continuation turn
+	evVerifyFix    // the verify round failed: phaseFirst runs the fix turn on the same session
 	// phaseDrain outcomes.
 	evDrainContinues // the outcome does not end the run
 	evDrainGaveUp    // the refusal/setup streak exceeded its budget
@@ -319,6 +320,10 @@ func transition(phase cliPhase, ev cliEvent) cliPhase {
 		switch ev {
 		case evCloseAgain:
 			return phaseDecide
+		case evVerifyFix:
+			// A failing verify round asks for a fix turn: phaseFirst runs it
+			// on the same session; the loop returns to phaseClose afterwards.
+			return phaseFirst
 		case evCloseEnded:
 			return phaseExit
 		}
@@ -708,6 +713,11 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 		l.lastBuffered = &bytes.Buffer{}
 	}
 	if l.final != nil {
+		// Fork patch (verify): the exit envelope always carries the
+		// accumulated verify rounds — on every exit path, including the ones
+		// that rebuild l.final from a result the per-turn hook never saw
+		// (a reviewer-failure exit). Idempotent when the rounds are present.
+		l.attachVerifyRounds(l.final)
 		l.applyTotals(l.final)
 		if l.reportRecoveryTried && !l.recoveredReport {
 			l.final.Recovered = false

@@ -108,10 +108,24 @@ var runCmd = &cobra.Command{
 			worktreeSlug, _   = cmd.Flags().GetString("worktree")
 			worktreeBase, _   = cmd.Flags().GetString("base")
 			worktreeBranch, _ = cmd.Flags().GetString("branch")
+			// Fork patch (verify): --verify runs the command after the
+			// agent's turn ends cleanly; a failing round feeds its tail
+			// back as a fix turn. See apprun.VerifyConfig.
+			verifyCommand, _  = cmd.Flags().GetString("verify")
+			verifyRounds, _   = cmd.Flags().GetInt("verify-rounds")
+			verifyLock, _     = cmd.Flags().GetString("verify-lock")
+			verifyEnvPairs, _ = cmd.Flags().GetStringArray("verify-env")
+			verifyTimeout, _  = cmd.Flags().GetString("verify-timeout")
 		)
 
 		if maxAgentDepth < 0 || maxAgentDepth > 32 {
 			return fmt.Errorf("--max-agent-depth: must be between 0 and 32")
+		}
+		verifyCfg, err := resolveVerifyFlags(apprun.VerifyConfig{
+			Command: verifyCommand, Rounds: verifyRounds, Lock: verifyLock, Env: verifyEnvPairs,
+		}, verifyTimeout)
+		if err != nil {
+			return err
 		}
 		modelOverrides, err := runModelOverrides(cmd)
 		if err != nil {
@@ -414,6 +428,7 @@ var runCmd = &cobra.Command{
 			SupervisionInterval:         supervisionIntervalDur,   // Fork patch: supervision interval override
 			BackgroundJobDefaultTimeout: jobTimeoutDur,            // Fork patch: default background-job deadline
 			Origin:                      message.OriginCLI,        // Fork patch: entry-channel origin
+			Verify:                      verifyCfg,                // Fork patch (verify)
 		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
@@ -536,6 +551,12 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().Bool("isolated-store", false, "With --worktree: use an isolated session store under <main>/.rush/agent-dbs/<session>/.rush unless --data-dir is explicitly set.")
 		runCmd.Flags().String("base", "", "With --worktree: the ref the worktree's branch is created from (default: options.worktree.default_base, or the main checkout's HEAD when unset). An unresolvable options.worktree.default_base refuses the run instead of falling back; when the base used lags or is not contained in its locally known upstream, a stderr warning names how far and the fix (no network). Ignored when the branch already exists. Requires --worktree.")
 		runCmd.Flags().String("branch", "", "With --worktree: the branch the worktree uses, created when missing (default: the slug). Required to match when reusing a worktree that sits on a different branch. Requires --worktree.")
+		// Fork patch (verify): the harness, not the agent, runs the check.
+		runCmd.Flags().String("verify", "", "After the agent's turn ends cleanly, run this shell command in the run's working directory under the machine lock --verify-lock names (exit 0 = verified). On failure the output tail is fed back to the SAME session as a fix turn, then verified again, up to --verify-rounds fix rounds. The last failing round sets exit_reason=verify_failed and a non-zero exit. Example: rush run --role smart --verify \"go test ./...\" \"implement X\"")
+		runCmd.Flags().Int("verify-rounds", apprun.DefaultVerifyRounds, "Fix-turn budget for --verify: how many failing rounds get a fix turn before the run exits verify_failed. Default 3; 0 verifies once with no fix turn.")
+		runCmd.Flags().String("verify-lock", apprun.DefaultVerifyLock, "Machine-wide lock name serializing --verify rounds (same namespace as `rush lock run <name>`). Default: verify.")
+		runCmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for the --verify command (repeatable). Example: --verify-env GOFLAGS=-count=1")
+		runCmd.Flags().String("verify-timeout", apprun.DefaultVerifyTimeout.String(), "Per-round wall-clock deadline for the --verify command (e.g. 5m, 300 — plain number = seconds). A timed-out round counts as failing. Default 20m.")
 		runCmd.MarkFlagsMutuallyExclusive("session", "continue")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
 		runCmd.MarkFlagsMutuallyExclusive("stream", "json")

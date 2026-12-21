@@ -78,6 +78,10 @@ type RunOverrides struct {
 	// deadline for background bash/run_command jobs that pass no explicit
 	// timeout (`rush run --job-timeout`). Zero = off.
 	BackgroundJobDefaultTimeout time.Duration
+	// Verify, when non-nil, arms `rush run --verify`: after the agent's
+	// turn ends cleanly the harness runs cfg.Command under the named
+	// machine lock, and a failing round feeds its tail back as a fix turn.
+	Verify *VerifyConfig
 	// AggregationMode controls how sub-agent fan-out output reaches
 	// the orchestrator. "" / "summary" = upstream default (parent
 	// composes a wrap-up, sub-agent details live in the DB only).

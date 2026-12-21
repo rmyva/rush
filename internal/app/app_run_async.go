@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
@@ -108,7 +109,10 @@ type cliLoop struct {
 	// changedFiles is the pre-run working-tree snapshot for the
 	// changed_files envelope fields. Captured once at loop construction so
 	// the mid-run recapture of reviewBasis cannot overwrite it.
-	changedFiles review.ChangedFilesBaseline
+	changedFiles    review.ChangedFilesBaseline
+	verifyRoundsRun int // `rush run --verify` state; see verifyCloseStep (app_lifecycle.go)
+	verifyEligible  bool
+	verifyRoundsAll []review.VerifyRound // every round across fix turns (each turn replaces l.final); re-attached by attachVerifyRounds
 
 	// firstSubmitted: the user's own turn was launched (every setup step that
 	// can fail before it had passed). A failure before that ends the run.
@@ -242,6 +246,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		prompt: prompt, continueSessionID: continueSessionID, useLast: useLast,
 		started: started, sessionID: continueSessionID, lastBuffered: &bytes.Buffer{},
 		reportRetryRemaining: max(overrides.ReportRetries, 0),
+		verifyEligible:       strings.TrimSpace(prompt) != "",
 		reviewBasis:          captureReviewBasis(env, ctx, overrides.ModelRole, prompt, started),
 		changedFiles:         review.CaptureChangedFilesBaseline(ctx, env.Config.WorkingDir(), nil),
 	}
@@ -310,6 +315,7 @@ func (l *cliLoop) runTurn(first bool) (*RunResult, *bytes.Buffer, error) {
 	if cliLoopTurnDoneSeam != nil {
 		cliLoopTurnDoneSeam()
 	}
+	l.attachVerifyRounds(result)
 	return result, buffered, err
 }
 
@@ -394,6 +400,9 @@ func (l *cliLoop) runReviewerTurn() (*RunResult, *bytes.Buffer, error) {
 // the run keeps its answer (R6C-4), and a cancelled run keeps its last
 // completed answer.
 func (l *cliLoop) closePhase() cliStepResult {
+	if res, stop := l.verifyCloseStep(); !stop {
+		return res
+	}
 	if !l.reviewerDue() {
 		final, err := l.exit(l.runErr, "")
 		return cliStepResult{ev: evCloseEnded, final: final, err: err}
