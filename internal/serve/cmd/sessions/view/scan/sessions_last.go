@@ -11,6 +11,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	sessobs "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	sessview "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/view"
 	"github.com/spf13/cobra"
 )
@@ -22,7 +23,14 @@ var sessionsLastCmd = &cobra.Command{
 Useful for quickly checking what an agent produced.
 
 Use --n to control how many messages to show (default 10).
-Use --format ndjson for machine-readable output.`,
+Use --format ndjson for machine-readable output.
+
+If the id is not in the selected store, the known stores are searched
+(--store, repeatable, adds candidates; a store another run created with its
+own --data-dir is only reachable via --store <path>). When found elsewhere the messages
+are read from that store strictly read-only, after a
+"found in store <path>" line naming it relative to the main checkout
+(on stderr for --format ndjson, so the stream stays machine-readable).`,
 	Example: `
 # Show last 10 messages
 rush sessions last myid-123
@@ -45,6 +53,7 @@ func NewSessionsLastCmd() *cobra.Command {
 		sessionsLastCmd.Flags().IntP("n", "n", 10, "Number of messages to show")
 		sessionsLastCmd.Flags().String("format", "text", "Output format: text or ndjson")
 		sessionsLastCmd.Flags().Bool("with-subagents", false, "After the parent messages, render each sub-agent delegation's transcript as a demarcated block")
+		sessionsLastCmd.Flags().StringSlice("store", nil, "Additional store data directory to search when the id is not in the selected store (repeatable)")
 	})
 	return cmdkit.DeepFreshCmd(sessionsLastCmd)
 }
@@ -67,9 +76,29 @@ func sessionsLastCmdRun(cmd *cobra.Command, args []string) error {
 	// the next call passed args[0] (which may be a short hash). On a
 	// short-hash invocation that meant Messages.List got the hash, no
 	// match, empty output. Use the resolved ID.
-	sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
-	if err != nil {
-		return err
+	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
+	if sessErr != nil {
+		// Fallback: search the other known stores read-only before giving
+		// up (found-in-selected-store behavior is untouched and its output
+		// stays byte-identical).
+		cwd, cwdErr := cmdkit.ResolveCwd(cmd)
+		if cwdErr != nil {
+			return cwdErr
+		}
+		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
+		if ferr != nil {
+			return ferr
+		}
+		if hit == nil {
+			return sessobs.NotFoundAcrossStores(args[0], sessErr, probes)
+		}
+		defer hit.Observer.Close()
+		out := os.Stdout
+		if format == "ndjson" {
+			out = os.Stderr
+		}
+		fmt.Fprintln(out, "found in store", hit.Label)
+		a, sess = hit.Observer.App, hit.Session
 	}
 
 	messages, err := a.Messages.List(cmd.Context(), sess.ID)

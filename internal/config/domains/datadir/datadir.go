@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -623,3 +624,167 @@ func ProjectSkillSubdirsLen() int { return len(projectSkillSubdirs) }
 // GlobalSkillsDirsForHome forwards globalSkillsDirs(homeDir), the
 // homeDir-injected form used by the staying-root discovery test.
 func GlobalSkillsDirsForHome(homeDir string) []string { return globalSkillsDirs(homeDir) }
+
+// --- Cross-store session enumeration (additive, strictly read-only) ---
+//
+// DiscoverStoreCandidates supports `sessions list --all-stores`: it names
+// every known session store location without opening, locking, migrating
+// or creating anything. Discovery is filesystem + config only; there is no
+// data-dir registry. A missing directory is skipped, duplicates are removed
+// by canonical path, and nothing is ever written.
+
+// StoreCandidate is one discovered session-store data directory.
+type StoreCandidate struct {
+	// Path is the absolute, cleaned data directory.
+	Path string
+	// Label is stable and human-scannable: relative (slash-separated) to
+	// mainRoot when the path sits under it, otherwise the path as given.
+	Label string
+	// Worktree is the worktree slug the store maps to (an agent-dbs slug,
+	// or a worktree-listed path match); empty when unmapped.
+	Worktree string
+	// Branch is the git branch of the mapped worktree when known.
+	Branch string
+}
+
+// WorktreeRef describes one entry of `git worktree list` for discovery.
+// The caller (serve side) owns the git probe; this package stays free of
+// serve imports.
+type WorktreeRef struct {
+	// Path is the worktree checkout root (absolute).
+	Path string
+	// Slug is the rush worktree slug; empty when the checkout is not a
+	// rush-managed worktree.
+	Slug string
+	// Branch is the short branch name; empty when detached.
+	Branch string
+	// Session is the session id known to run in this worktree, when known;
+	// an --isolated-store agent-dbs directory is named by the session id,
+	// not the slug, so discovery matches it by Session first.
+	Session string
+}
+
+// DiscoverStoreCandidates enumerates read-only session-store candidates:
+//
+//   - the caller's already-resolved selected data directory (the caller
+//     resolves --data-dir / options.data_directory / the workspace default
+//     through config.ResolveDataDirectory; this package imports no config
+//     resolution of its own);
+//   - every <mainRoot>/.rush/agent-dbs/<name>/.rush directory that exists
+//     (the `run --worktree --isolated-store` stores; <name> is the session
+//     id, matched against WorktreeRef.Session first and WorktreeRef.Slug
+//     second);
+//   - <wt>/.rush and <wt>/.rush/dev for every given worktree, when present;
+//   - every non-empty entry of extra (the caller's --store values).
+//
+// Candidates that do not exist are skipped, duplicates collapse by
+// canonical path, and the result is sorted by Label for deterministic
+// output. Nothing is created, locked, or probed beyond os.Stat/ReadDir.
+func DiscoverStoreCandidates(mainRoot, selected string, worktrees []WorktreeRef, extra []string) ([]StoreCandidate, error) {
+	if mainRoot == "" {
+		mainRoot = selected
+	}
+	var cands []StoreCandidate
+
+	// (a) the selected data directory, already resolved by the caller.
+	if selected != "" {
+		cands = append(cands, StoreCandidate{Path: selected, Label: StoreCandidateLabel(mainRoot, selected)})
+	}
+
+	// (b) isolated agent-dbs stores under the main checkout.
+	agentRoot := filepath.Join(mainRoot, cfgmodel.DefaultDataDirectory, "agent-dbs")
+	if entries, err := os.ReadDir(agentRoot); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			p := filepath.Join(agentRoot, e.Name(), cfgmodel.DefaultDataDirectory)
+			name := e.Name()
+			cand := StoreCandidate{Path: p, Label: StoreCandidateLabel(mainRoot, p), Worktree: name}
+			if wt, ok := matchWorktreeByName(worktrees, name); ok {
+				if wt.Slug != "" {
+					cand.Worktree = wt.Slug
+				}
+				cand.Branch = wt.Branch
+			}
+			cands = append(cands, cand)
+		}
+	}
+
+	// (c) per-worktree data directories (present ones only).
+	for _, wt := range worktrees {
+		if wt.Path == "" {
+			continue
+		}
+		base := filepath.Join(wt.Path, cfgmodel.DefaultDataDirectory)
+		cands = append(cands, StoreCandidate{
+			Path: base, Label: StoreCandidateLabel(mainRoot, base),
+			Worktree: wt.Slug, Branch: wt.Branch,
+		})
+		dev := filepath.Join(base, "dev")
+		cands = append(cands, StoreCandidate{
+			Path: dev, Label: StoreCandidateLabel(mainRoot, dev),
+			Worktree: wt.Slug, Branch: wt.Branch,
+		})
+	}
+
+	// (d) explicit extra stores (--store).
+	for _, x := range extra {
+		if strings.TrimSpace(x) == "" {
+			continue
+		}
+		cands = append(cands, StoreCandidate{Path: x, Label: StoreCandidateLabel(mainRoot, x)})
+	}
+
+	// Dedupe by canonical absolute path; skip non-existent directories.
+	out := make([]StoreCandidate, 0, len(cands))
+	seen := make(map[string]bool, len(cands))
+	for _, c := range cands {
+		if c.Path == "" {
+			continue
+		}
+		if info, err := os.Stat(c.Path); err != nil || !info.IsDir() {
+			continue
+		}
+		key := canonicalConfigPath(c.Path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
+	return out, nil
+}
+
+// matchWorktreeByName maps an agent-dbs directory name to its worktree:
+// an explicit session-id match wins, then the worktree slug.
+func matchWorktreeByName(worktrees []WorktreeRef, name string) (WorktreeRef, bool) {
+	if name == "" {
+		return WorktreeRef{}, false
+	}
+	for _, wt := range worktrees {
+		if wt.Session != "" && wt.Session == name {
+			return wt, true
+		}
+	}
+	for _, wt := range worktrees {
+		if wt.Slug != "" && wt.Slug == name {
+			return wt, true
+		}
+	}
+	return WorktreeRef{}, false
+}
+
+// StoreCandidateLabel renders a candidate's stable label: slash-separated
+// path relative to mainRoot when the path sits under it, otherwise the
+// path as given.
+func StoreCandidateLabel(mainRoot, path string) string {
+	if mainRoot == "" || path == "" {
+		return path
+	}
+	if rel, err := filepath.Rel(mainRoot, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.ToSlash(rel)
+	}
+	return path
+}

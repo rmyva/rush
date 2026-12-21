@@ -33,7 +33,7 @@ const (
 var psCmd = &cobra.Command{
 	Use:   "ps",
 	Args:  cobra.NoArgs,
-	Short: "Show which rush processes are using which models right now",
+	Short: "Show which rush processes are using which models right now (heartbeat rows only)",
 	Long: `Read the global heartbeat directory and print one row per rush
 process: its state, the model it used last (plus +N for others), the roles
 that drove it, its session, launch dir, pid, and request/token/cost totals.
@@ -51,7 +51,11 @@ entries, a per-model summary, and the current slots. --watch redraws
 every 2 seconds until Ctrl+C.
 
 This command reads only the global heartbeat directory and the global
-settings file; it never opens the sessions DB or requires a workspace.`,
+settings file; it never opens the sessions DB or requires a workspace.
+
+SCOPE: what is listed here is the process-heartbeat rows of the global
+heartbeat directory. For a cross-store session listing use
+"rush sessions list --all-stores".`,
 	Example: `
 rush ps                    # live processes and their models
 rush ps --all              # include stopped and stale rows

@@ -12,6 +12,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -424,4 +425,56 @@ func TestExplainSessionStatus_StatFailureIsFailOpenInTurn(t *testing.T) {
 	require.NoError(t, explainWhy(a, t.TempDir(), sess.ID, &buf2))
 	require.Contains(t, buf2.String(), "status: at rest",
 		"verifiable absence (ENOENT) must say 'at rest'")
+}
+
+// --- Cross-store lookup fallback (additive) ---
+//
+// `sessions why <id>` falls back to the known stores (read-only) when the
+// id is not in the selected store, prints "found in store <relative
+// label>", and fails with the searched store labels when found nowhere.
+
+// runWhyCmdE2E runs the real production `sessions why` RunE, capturing
+// both streams AND the RunE error.
+func runWhyCmdE2E(t *testing.T, cwd, dataDir string, args ...string) (string, string, error) {
+	t.Helper()
+	cmd := NewSessionsWhyCmd(cmdkit.SetupApp)
+	ensureRootFlagStandIns(cmd, dataDir)
+	if f := cmd.Flags().Lookup("cwd"); f == nil {
+		cmd.Flags().StringP("cwd", "c", "", "")
+	}
+	require.NoError(t, cmd.Flags().Set("cwd", cwd))
+	cmd.SetContext(context.Background())
+	var stdout, stderr string
+	var runErr error
+	stdout, stderr = cmdtest.CaptureStdoutAndStderr(t, func() {
+		runErr = cmd.RunE(cmd, args)
+	})
+	return stdout, stderr, runErr
+}
+
+func TestSessionsWhyFallback_FoundInIsolatedStore(t *testing.T) {
+	mainRoot, mainData, isoData := fallbackStoresEnv(t)
+	seedStoreSessionRow(t, mainData, "sess-selected-1", "selected store row")
+	seedStoreSessionRow(t, isoData, "sess-iso-why-1", "isolated store row")
+
+	stdout, _, err := runWhyCmdE2E(t, mainRoot, mainData, "sess-iso-why-1")
+	require.NoError(t, err)
+	require.Contains(t, stdout, "found in store .rush/agent-dbs/wt-a/.rush",
+		"the found-in-store line must name the store relative to the main checkout:\n%s", stdout)
+	require.Contains(t, stdout, "status:", "the diagnostic itself must be produced from the found store")
+	require.NotContains(t, stdout, mainRoot, "no absolute store path may leak")
+}
+
+func TestSessionsWhyFallback_NotFoundNamesStores(t *testing.T) {
+	mainRoot, mainData, isoData := fallbackStoresEnv(t)
+	seedStoreSessionRow(t, mainData, "sess-selected-1", "selected store row")
+	seedStoreSessionRow(t, isoData, "sess-iso-why-1", "isolated store row")
+
+	_, _, err := runWhyCmdE2E(t, mainRoot, mainData, "sess-nowhere")
+	require.Error(t, err)
+	msg := err.Error()
+	require.Contains(t, msg, "session not found")
+	require.Contains(t, msg, ".rush/agent-dbs/wt-a/.rush")
+	require.Contains(t, msg, "searched stores")
+	require.NotContains(t, msg, mainRoot, "store labels must stay relative")
 }

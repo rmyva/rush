@@ -2,12 +2,14 @@ package sessstate
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
+	sessobs "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	"github.com/spf13/cobra"
 )
 
@@ -22,6 +24,12 @@ locks under .rush/hosts by default. A host lock is evidence about a batch
 worker process, not the owner's session lock. This command does not use the
 legacy async-job ledger and does not read external logs or orchestrator
 redirect output.
+
+If the id is not in the selected store, the known stores are searched
+(--store, repeatable, adds candidates; a store another run created with its
+own --data-dir is only reachable via --store <path>). When found elsewhere the same
+diagnostic is produced from that store strictly read-only, after a
+"found in store <path>" line naming it relative to the main checkout.
 
 The shared activity view is also used by "sessions list", "watch" and
 the web surfaces. Live work (a live run driver, an own running job, a live
@@ -76,6 +84,7 @@ rush sessions why 8a3f0c
 
 func NewSessionsWhyCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(sessionsWhyCmd)
+	cmd.Flags().StringSlice("store", nil, "Additional store data directory to search when the id is not in the selected store (repeatable)")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		return sessionsWhyCmdRun(cmd, args, setup)
 	}
@@ -89,9 +98,25 @@ func sessionsWhyCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comm
 	}
 	defer a.Shutdown()
 
-	sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
-	if err != nil {
-		return err
+	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
+	dataDir := a.Config().Options.DataDirectory
+	if sessErr != nil {
+		// Fallback: search the other known stores read-only before giving
+		// up (found-in-selected-store behavior is untouched).
+		cwd, cwdErr := cmdkit.ResolveCwd(cmd)
+		if cwdErr != nil {
+			return cwdErr
+		}
+		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
+		if ferr != nil {
+			return ferr
+		}
+		if hit == nil {
+			return sessobs.NotFoundAcrossStores(args[0], sessErr, probes)
+		}
+		defer hit.Observer.Close()
+		fmt.Fprintln(os.Stdout, "found in store", hit.Label)
+		a, sess, dataDir = hit.Observer.App, hit.Session, hit.Observer.DataDir
 	}
 
 	// explainSessionStatus's second-to-last string parameter is the root
@@ -101,8 +126,9 @@ func sessionsWhyCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comm
 	// directory instead of the raw --cwd value so `sessions why` honors
 	// --data-dir / a configured data_directory like `sessions list` /
 	// `sessions locks` / `sessions watch` do (task #233 — same
-	// cwd-hardcoding bug class as #219/#224/#231).
-	return explainSessionStatus(cmd.Context(), a, a.Config().Options.DataDirectory, sess.ID, os.Stdout)
+	// cwd-hardcoding bug class as #219/#224/#231). In the cross-store
+	// fallback above, dataDir is the found store's own data directory.
+	return explainSessionStatus(cmd.Context(), a, dataDir, sess.ID, os.Stdout)
 }
 
 // explainSessionStatus writes a terse, plain-text explanation of why the

@@ -553,3 +553,19 @@ func TestPsStaleModelCauseSlotAtStart(t *testing.T) {
 	assert.Contains(t, out, "smart:slot@start")
 	assert.NotContains(t, out, "session-override")
 }
+
+// TestPsHelp_ScopeAndCrossStorePointer pins the help-only change: `rush ps`
+// documents that it lists process-heartbeat rows from the global heartbeat
+// dir (not the sessions DB) and points operators at
+// "rush sessions list --all-stores" for a cross-store session listing.
+func TestPsHelp_ScopeAndCrossStorePointer(t *testing.T) {
+	t.Parallel()
+	help := psCmd.Long
+	require.Contains(t, help, "heartbeat", "help must state the heartbeat scope")
+	require.Contains(t, help, "sessions list --all-stores",
+		"help must point at the cross-store session listing")
+	require.NotContains(t, help, "cannot map",
+		"the unmeasured causal clause must not be asserted in the help")
+	require.NotContains(t, help, "does not appear",
+		"the help must not claim a causal reason for missing sessions")
+}

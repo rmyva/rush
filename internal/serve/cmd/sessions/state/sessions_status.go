@@ -56,6 +56,11 @@ schedules, messages and tool calls, call-tree activity across
 sub-agent descendants, pending child-question notices, and the
 sub-session tree.
 
+If the id is not in the selected store, the known stores are searched
+(--store, repeatable, adds candidates; a store another run created with its
+own --data-dir is only reachable via --store <path>). When found elsewhere the report is
+produced from that store strictly read-only, after a
+"found in store <path>" line naming it relative to the main checkout.
 Honesty rule: any state the evidence could not establish is reported
 as the literal value "unknown" -- never a guess. A recorded
 ended_reason is a database fact, NOT proof that a process exited, so
@@ -94,6 +99,7 @@ var sessionsStatusFlagsOnce sync.Once
 func NewSessionsStatusCmd() *cobra.Command {
 	sessionsStatusFlagsOnce.Do(func() {
 		sessionsStatusCmd.Flags().Bool("json", false, "Emit a single JSON object instead of text")
+		sessionsStatusCmd.Flags().StringSlice("store", nil, "Additional store data directory to search when the id is not in the selected store (repeatable)")
 	})
 	cmd := cmdkit.DeepFreshCmd(sessionsStatusCmd)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
@@ -202,16 +208,32 @@ func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
 	defer obs.Close()
 	a := obs.App
 
-	sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
+	asJSON, err := cmd.Flags().GetBool("json")
 	if err != nil {
 		return err
+	}
+	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
+	if sessErr != nil {
+		// Fallback: search the other known stores read-only before giving
+		// up (selected-store output stays byte-identical).
+		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
+		if ferr != nil {
+			return ferr
+		}
+		if hit == nil {
+			return sessobs.NotFoundAcrossStores(args[0], sessErr, probes)
+		}
+		defer hit.Observer.Close()
+		if asJSON {
+			fmt.Fprintln(os.Stderr, "found in store", hit.Label)
+		} else {
+			fmt.Fprintln(os.Stdout, "found in store", hit.Label)
+		}
+		_ = obs.Close()
+		obs, a, dataDir, sess = hit.Observer, hit.Observer.App, hit.Observer.DataDir, hit.Session
 	}
 
 	rep, err := sessionsStatusSnapshotObserved(cmd.Context(), a, dataDir, sess.ID, time.Now(), obs)
-	if err != nil {
-		return err
-	}
-	asJSON, err := cmd.Flags().GetBool("json")
 	if err != nil {
 		return err
 	}

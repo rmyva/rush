@@ -498,9 +498,14 @@ sessions kill|--wait||duration|5s
 sessions kill|kill <id>
 sessions last|--format||string|text
 sessions last|--n|n|int|10
+sessions last|--store||stringSlice|[]
 sessions last|--with-subagents||bool|false
 sessions last|last <id>
+sessions list|--all-stores||bool|false
 sessions list|--json||bool|false
+sessions list|--since||duration|0s
+sessions list|--state||stringSlice|[]
+sessions list|--store||stringSlice|[]
 sessions list|list
 sessions locks|--all||bool|false
 sessions locks|--json||bool|false
@@ -526,6 +531,7 @@ sessions show|--with-messages||bool|false
 sessions show|--with-subagents||bool|false
 sessions show|show <id>
 sessions status|--json||bool|false
+sessions status|--store||stringSlice|[]
 sessions status|status <id>
 sessions tail|--follow||bool|false
 sessions tail|--format||string|text
@@ -537,6 +543,7 @@ sessions tree|--json||bool|false
 sessions tree|tree [<root-id>]
 sessions watch|--interval||duration|1s
 sessions watch|watch [session-id]
+sessions why|--store||stringSlice|[]
 sessions why|why <id>
 sessions|sessions
 stats|stats
