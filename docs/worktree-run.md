@@ -44,6 +44,13 @@ final answer) and everything on stderr are additionally mirrored into
   both branches and suggesting `--branch`). A registered worktree whose
   branch matches is reused (`reusing worktree <path> (branch <b>)` on
   stderr); an occupied path or a detached worktree are clean errors.
+  `--fetch` (or `options.worktree.fetch: true`) fetches the resolved
+  remote base (`<remote>/<ref>`, or an explicit `refs/remotes/` prefix)
+  from its configured remote and runs `git fetch --no-tags <remote>
+  <ref>` before a NEW branch is created — never when the branch already
+  exists, never for a local ref, and it requires `--worktree`. The base
+  ref itself is unchanged and a fetch failure refuses the run instead of
+  falling back to a stale local ref.
 - **Slug rules** — must match `[a-z0-9][a-z0-9._-]*`: no uppercase, no
   leading punctuation, no separators, no `..`; Windows reserved device
   names (`con`, `prn`, `aux`, `nul`, `com1-9`, `lpt1-9`) are rejected.
@@ -55,7 +62,18 @@ final answer) and everything on stderr are additionally mirrored into
 - **Mirroring** — the run's stdout and stderr are also written to
   `<main>/.rush/stdin/<session>.{out,err}`, each capped at the last
   8 MiB, so results survive `rush worktree remove`. Shell redirection
-  keeps working exactly as before.
+  keeps working exactly as before. A run that produces no stdout writes a
+  minimal synthesized envelope for that attempt to
+  `<main>/.rush/stdin/<session>.out`
+  (`{exit_reason, exit_code, stderr_tail, session_id, synthesized: true}`;
+  reason `no_output` when no outcome was observed, `stderr_tail` keeps
+  the last 2000 bytes) and archives the previous `.out` as
+  `<session>.<UTC stamp>.out`; `rush result <session-id>` reads the newest
+  attempt by default and prints a `STALE` line when the envelope read is
+  stale or archived. `rush result <session-id> --reconstruct` rebuilds a
+  minimal read-only envelope for a session whose driver is gone
+  (`exit_reason: "unknown"`, `last_text`, `usage`, `changed_files` from
+  git status, `not_established`).
 - **Ignore warning** — if `worktrees/` is not git-ignored (`git
   check-ignore`), a warning is printed to stderr; rush never edits
   `.gitignore` itself.
@@ -126,6 +144,47 @@ is the live session id whose lock is held right now or `-`; KILL is
 the exact `rush sessions kill ...` command (carrying `--data-dir` only
 for isolated stores) or `-`; detached branches show `(detached)`.
 
+## Verifying and merging a lane
+
+- **Harness-run checks: `rush run --worktree <slug> --verify "<command>"`
+  `[--verify-rounds N] [--verify-lock <name>] [--verify-env KEY=VAL]`
+  `[--verify-timeout <duration>]`** — after the agent's turn ends cleanly
+  (before the reviewer), the harness — never the agent — runs the command
+  in the lane worktree's working directory under machine lock
+  `--verify-lock` (default `verify`, same namespace as `rush lock run`).
+  A failing round (including a round that times out at `--verify-timeout`,
+  default `20m`) feeds its output tail (last 200 lines or 16 KiB) back
+  into the SAME session as a fix turn, then verifies again, up to N fix
+  rounds (default 3; `0` verifies once with no fix turn; negative is
+  refused). The last failing round — or an unacquirable lock — exits
+  nonzero with `exit_reason: "verify_failed"`; the `--json` envelope's
+  `verify` array lists `{round, rc, tail, duration_ms}` (`rc: -1` for a
+  timeout/lock failure). A run canceled or past `--timeout` during verify
+  ends `canceled`/`timeout` with the partial round kept. Use it when the
+  lane's agent is forbidden to run builds/tests; do not add it when
+  caller policy forbids local checks (CI-only), and `--role reviewer`
+  runs are never verified.
+- **`rush worktree merge <slug> --into <branch> [--dry-run] [--ff]
+  [--message <text>] [--keep-conflicts] [--force] [--json]`** — merges the
+  lane branch into `<branch>` with the real `git merge` inside the
+  worktree holding `<branch>` (default `--no-ff`; `--ff` allows a
+  fast-forward; `--message` adds a second commit-message paragraph).
+  Refusals change nothing and exit 1: unknown slug, detached lane, dirty
+  lane or target worktree, missing or ambiguously checked-out `<branch>`,
+  or a live session lock on the lane worktree (pass `--force`). An
+  already-ancestor lane reports `already_merged` (exit 0). A real conflict
+  aborts the merge (target restored), reports files with kind `content`,
+  `add-add`, `delete-modify` or `rename`, and exits **66**; `--keep-conflicts`
+  leaves the conflicted merge in place with a `git merge --abort` hint and
+  exits 0; `--dry-run` uses `git merge-tree --write-tree` (git >= 2.38),
+  touches nothing and reports `would_merge`/`would_conflict`. The merge
+  commit is `Merge branch '<lane>' into <branch>` (+ `--message`). It never
+  pushes, never removes the lane worktree or its branch (run
+  `rush worktree remove <slug>` separately), and leaves git config
+  untouched. A run's agent cannot call it: the guard allows only narrow
+  `rush lock run ... -- <command>`, `rush lock list` and `rush result`
+  forms.
+
 ## Serializing heavy commands
 
 Use `rush lock run` for machine-wide FIFO serialization across checkouts and worktrees; lock names coordinate the same job everywhere:
@@ -138,6 +197,16 @@ rush lock run golangci-lint -- golangci-lint run
 ```
 
 A holder is diagnosed from lack of CPU/I/O progress (default 10m idle), never wall-clock age alone; snapshots are recorded and printed before action. Default handling (`--on-stuck=auto`) stops a stuck holder: graceful first, then force for known build and test tools; `--on-stuck=wait` only marks and warns without killing. `--on-stuck=release` quarantines it and advances the queue while leaving its tree running; `--on-stuck=stop` requests graceful termination, with force only via `--force-safe`. `--timeout` invokes the same stuck handling, not a kill deadline. See [README: serializing heavy commands](../README.md#serializing-heavy-commands-with-rush-lock-run).
+
+For the machine-wide run ceiling, `options.max_concurrent_runs` (global
+config; `RUSH_MAX_RUNS` environment override; both `0` = unlimited) caps
+simultaneous `rush run` processes; `rush limits show|set --max-runs N|clear`
+manage the key. `rush run --slot-wait <duration>` (default `4h`; bare
+number = minutes; `0` = no bound) bounds the FIFO wait for a slot; the
+wait is NOT charged to `--timeout` (clocks start when the slot is
+granted), a real wait is reported as `slot_wait_ms` in the `--json`
+envelope, and expiry exits code 1 with `exit_reason: "slot_wait_timeout"`
+naming the holders. No numeric ceiling is recommended.
 
 This is git-level isolation of the workspace, **not** an OS sandbox —
 see [README: Security — `rush run`

@@ -136,6 +136,23 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 			for _, contract := range []string{
 				"retain the handle and wait for that evidence",
 				// Merged-feature facts (common blocks, all targets).
+				// RUSH-DOCS-2 merged-feature facts (common blocks, all targets).
+				"--verify-rounds",
+				"verify_failed",
+				"options.max_concurrent_runs",
+				"RUSH_MAX_RUNS",
+				"slot_wait_timeout",
+				"rate_limited",
+				"retry_after_seconds",
+				"options.worktree.fetch",
+				"--reconstruct",
+				"synthesized: true",
+				"review_error",
+				"rush sessions list --all-stores",
+				"found in store <path>",
+				"background_job_default_timeout_seconds",
+				"background_job_idle_timeout_seconds",
+				"reaction owed by the live driver",
 				"a non-quota 429 on a later step of a multi-step",
 				"--wait-quota-reset",
 				"quota_reset_at",
@@ -256,6 +273,8 @@ func TestInstalledFallbackGuidanceDistinguishesContextCapacityFromQuota(t *testi
 			require.Contains(t, fallback, "--wait-quota-reset")
 			require.Contains(t, fallback, "Also not triggers:")
 			require.Contains(t, fallback, "never reroutes to another model/provider or adds `--allow-peak-hours`")
+			require.Contains(t, fallback, "retry_after_seconds")
+			require.Contains(t, fallback, `exit_reason: "rate_limited"`)
 			require.Contains(t, fallback, "Follow `/rush`'s bounded context recovery or its reported refusal; do not route around terminal recovery.")
 			require.NotContains(t, fallback, `"context window exceeded"`)
 			require.NotContains(t, fallback, `"quota exceeded"`)
@@ -329,6 +348,16 @@ func TestInstalledWrushAndWcrushRespectParentOwnershipAndCIOnly(t *testing.T) {
 	require.Contains(t, wcrush, "when CI-only execution is requested")
 	require.Contains(t, wcrush, "wrush.md's checklist")
 	require.Contains(t, wcrush, "parent commits only those changes before removing the worktree")
+	require.Contains(t, wrush, "--fetch")
+	require.Contains(t, wrush, "options.worktree.fetch")
+	require.Contains(t, wrush, "--verify")
+	require.Contains(t, wrush, "verify_failed")
+	require.Contains(t, wrush, "rush worktree merge <slug> --into <branch>")
+	require.Contains(t, wrush, "a lane's agent cannot call it")
+	require.Contains(t, wrush, "synthesized: true")
+	require.Contains(t, wcrush, "--verify-rounds")
+	require.Contains(t, wcrush, "verify_failed")
+	require.Contains(t, wcrush, "--reconstruct")
 	// Merged-feature facts: delete_files tool, envelope file lists, and
 	// reading the envelope instead of peeking at git status.
 	require.Contains(t, wcrush, "delete_files")

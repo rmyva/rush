@@ -257,9 +257,15 @@ jq -r '.error' "$out"         # error.message if non-success
 - **`--json`** — emits a single wrapper-stable envelope on stdout:
   `{session_id, exit_reason, final_text, assistant_notes, stripped_bytes,
   tool_calls, usage, duration_ms, error, warnings}` plus additive fields
-  when applicable: `review`, `review_verdict`, `changed_files`,
-  `deleted_files`, `quota_reset_at`, `resume_command`. See the
-  [envelope-fields bullets below](#envelope-fields-worth-knowing).
+  when applicable: `review`, `review_verdict`, `review_error`,
+  `changed_files`, `deleted_files`, `quota_reset_at`, `resume_command`,
+  `last_text`, `verify`, `retry_after_seconds`, `slot_wait_ms`. See the
+  [envelope-fields bullets below](#envelope-fields-worth-knowing). An
+  `exit_reason` is a model finish (`stop`, `end_turn`, `tool_use`,
+  `max_tokens`), `error`, `canceled`, `timeout`, `stalled`,
+  `invalid_json`, `awaiting_answer`, `provider_limit`, `peak_hours`,
+  `verify_failed`, `rate_limited`, `slot_wait_timeout`, `queued` or
+  `stopped`.
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -333,7 +339,7 @@ jq -r '.error' "$out"         # error.message if non-success
   Ctrl-C, caller cancellation and parent deadlines still report `canceled`. An
   inner provider/reviewer deadline while the run context is live is not a run
   timeout.
-- **`--worktree <slug>`** (+ `--base`/`--branch`) — run inside an
+- **`--worktree <slug>`** (+ `--base`/`--branch`/`--fetch`) — run inside an
   isolated git worktree under `<main>/worktrees/<slug>` instead of the
   current checkout. Creation is idempotent (an existing matching
   worktree is reused), the run's output is mirrored into
@@ -367,17 +373,66 @@ jq -r '.error' "$out"         # error.message if non-success
   is known. `quota_reset_at` is RFC3339 in the provider's own UTC
   offset (z.ai prints `+08:00`): compare instants, never clock
   readings, and never schedule from the displayed clock reading.
+- **`--verify "<command>"`** (`--verify-rounds N`, `--verify-lock <name>`,
+  `--verify-env KEY=VAL` repeatable, `--verify-timeout <duration>`) —
+  after the agent's turn ends cleanly and BEFORE the reviewer pass, the
+  harness (never the agent) runs the shell command in the run's working
+  directory under the machine lock `--verify-lock` names (default
+  `verify`, the same namespace as `rush lock run verify -- <command>`).
+  Exit 0 passes. A failing round — including a round that exceeds
+  `--verify-timeout` (default `20m`; plain number = seconds), reported as
+  `rc: -1` — feeds the output tail (last 200 lines or 16 KiB) back into
+  the SAME session as a fix turn, then verifies again, up to
+  `--verify-rounds` fix rounds (default 3; `0` verifies once with no fix
+  turn; negative is refused). The last failing round — or a lock that
+  cannot be acquired — exits nonzero (`exit_reason: "verify_failed"`).
+  The `--json` envelope's additive `verify` array lists every round as
+  `{round, rc, tail, duration_ms}`. A run canceled or past `--timeout`
+  during verify ends `canceled` or `timeout` with the partial round kept.
+  Use it when the lane's agent is forbidden to run builds/tests (the
+  harness runs them); do NOT use it when caller policy forbids local
+  checks (CI-only), and `--role reviewer` runs are never verified.
+  `--verify-env` entries must be `KEY=VAL`.
+- **`--slot-wait <duration>`** — bounds how long `rush run` waits for a
+  machine-wide run slot when `options.max_concurrent_runs` (or
+  `RUSH_MAX_RUNS`) sets a ceiling (default `4h`; a bare number is minutes;
+  `0` = no bound; empty/negative/invalid is an error). The wait is NOT
+  counted in `--timeout`: the run's clocks start when the slot is
+  granted. A real wait is reported as the additive `slot_wait_ms`
+  envelope field; expiry exits with code 1, `exit_reason:
+  "slot_wait_timeout"`, and an error naming the holders (JSON mode writes
+  that envelope to stdout). See [Machine-wide run
+  ceiling](#machine-wide-run-ceiling).
+- **`--job-timeout <duration>`** — safe defaults for background `bash` and
+  `run_command` jobs that pass no explicit timeout: wall `30m` and idle
+  `10m` (terminates a job with no output AND no process-tree CPU/IO
+  progress). Empty = the safe defaults; `0`, `0s` or `off` = both off; a
+  positive duration overrides the wall only and keeps the idle guard; a
+  per-call timeout always wins. Config keys
+  `background_job_default_timeout_seconds` (default 1800) and
+  `background_job_idle_timeout_seconds` (default 600) also set them; `0`
+  or negative = off. See [Reading a quiet lane](#reading-a-quiet-lane).
 
-**Short transient 429s are waited out inside the run.** A non-quota
-429 / `too many requests` on a later step of a multi-step turn (the
-failing step directly follows a persisted tool result) is waited out in
-place and the turn continues: honoring `Retry-After` when the provider
-sends one, else exponential waits starting at 10s capped at 5m per
-wait, within a 30-minute total wait budget (the budget does not consume
-while live tree work exists). The mid-turn wrapper text is `agent
-processing failed`. A first step without tool results, a hard quota,
-and explicit `options.stream_stall_retries: 0` fail fast. A short
-transient limit is not a reason to stop or restart a lane.
+**Short transient 429s are waited out inside the run; an exhausted budget
+ends `rate_limited`.** A non-quota 429 / `too many requests` on a later
+step of a multi-step turn (the failing step directly follows a persisted
+tool result) is waited out in place and the turn continues: honoring an
+explicit `Retry-After` when the provider sends one (capped at 5m) plus a
+bounded random +0..20% spread, otherwise exponential waits starting at
+10s (10s x3^n, capped at 5m per wait) with a bounded ±20% spread, so
+parallel lanes do not wake together. The total wait budget is 30 minutes
+and does not consume while live tree work exists. A first step without
+tool results, a hard quota, and explicit `options.stream_stall_retries:
+0` fail fast. When the retry budget is exhausted (or retries are off) the
+run exits with code 1, `exit_reason: "rate_limited"`, additive
+`retry_after_seconds` (the next wait, rounded up to whole seconds), and a
+`final_text`/`error` naming the provider and the retry time (`Paused:
+provider <id> rate limit reached; retry at <local date-time> (local time,
+in <duration>)...` or `retry in <duration>` / `retry later`); completed
+work is preserved and `rush run --role <role> --session <id>` resumes.
+The queue treats `rate_limited` as transient (`waiting_retry`), never a
+terminal failure. A short transient limit is not a reason to stop or
+restart a lane.
 
 #### <a id="worktree-delegation-worktree"></a>Worktree delegation (`--worktree`)
 
@@ -402,9 +457,13 @@ The redirection above is optional: stdout (the `--json` envelope, or
 the terse final answer) and everything on stderr are ALSO mirrored
 into `<main>/.rush/stdin/<session>.{out,err}` (each capped at the last
 8 MiB), so results survive `rush worktree remove`. A run that produced
-no stdout leaves the previous latest `<session>.out` in place (only the
-captured stderr tail is refreshed into `<session>.err`); archived
-envelopes remain readable via `rush result <session-id> --history`.
+no stdout writes a minimal synthesized envelope for THAT attempt to
+`<session>.out` — `{exit_reason, exit_code, stderr_tail, session_id,
+synthesized: true}` (reason `no_output` when no outcome was observed;
+`stderr_tail` keeps the last 2000 bytes) — and archives the previous
+`.out` as `<session>.<UTC stamp>.out`, so `rush result` no longer shows
+the previous attempt by accident. Archived envelopes remain readable via
+`rush result <session-id> --history`.
 
 - **Slug rules & containment** — the slug must match
   `[a-z0-9][a-z0-9._-]*`: no uppercase, no leading punctuation, no
@@ -421,6 +480,12 @@ envelopes remain readable via `rush result <session-id> --history`.
   the option and the ref — never a silent fallback to HEAD. An existing
   local branch ignores both and is checked out instead of created
   (`--base` then only prints an ignore note when explicitly passed).
+  `--fetch` (or `options.worktree.fetch: true`) fetches the resolved
+  remote base (`<remote>/<ref>` shape) from its configured remote as
+  `git fetch --no-tags <remote> <ref>` before creating a NEW branch —
+  never when the branch exists, never for a local ref; it requires
+  `--worktree`; a fetch failure refuses the run instead of falling back
+  to a stale ref; the base ref is unchanged.
   After creating a branch, ONE stderr warning line is printed when the
   base is not contained in its locally known upstream or lags it,
   naming how far and the fix (`--base <upstream>` or set
@@ -489,6 +554,31 @@ envelopes remain readable via `rush result <session-id> --history`.
   while AV/indexers hold the directory and, if a process still holds
   it, honestly reports what remains on disk instead of claiming
   success. Works from any checkout of the repo.
+- **`rush worktree merge <slug> --into <branch>`** (`[--dry-run] [--ff]
+  [--message <text>] [--keep-conflicts] [--force] [--json]`) — merges the
+  lane worktree's branch into `<branch>` by running the real `git merge`
+  inside the worktree that has `<branch>` checked out (default `--no-ff`;
+  `--ff` allows a fast-forward; `--message` adds a second paragraph to
+  the commit message). Refusals change nothing and exit 1: unknown slug,
+  detached lane, uncommitted/untracked changes in the lane worktree or
+  the target worktree, a missing `<branch>` or one not checked out in
+  exactly one worktree, or a live session lock held for the lane worktree
+  (pass `--force` to merge anyway). If the lane branch is already an
+  ancestor of `<branch>`, it reports `already_merged` and exits 0. A real
+  conflict aborts the merge (target worktree restored), reports the
+  conflicting files with their kind (`content`, `add-add`,
+  `delete-modify`, `rename`) and exits **66** — a code no other
+  `rush worktree` subcommand uses; `--keep-conflicts` leaves the
+  conflicted merge in place with a `git merge --abort` undo hint and
+  exits 0. `--dry-run` computes the same files and conflicts with `git
+  merge-tree --write-tree` (git >= 2.38) and touches nothing, printing
+  `would_merge`/`would_conflict`. The report (`merged` with merge commit
+  and files, `conflict`/`would_conflict`, `already_merged`) is printed as
+  text or as one JSON object with `--json`. It never pushes, never
+  removes the lane worktree or its branch (use `rush worktree remove`),
+  and leaves git config untouched. A run's agent cannot call it: the
+  agent guard allows only narrow `rush lock run ... -- <command>`, `rush
+  lock list` and `rush result` forms.
 
 #### Serializing heavy commands with `rush lock run`
 
@@ -505,9 +595,65 @@ Waiters enter a FIFO queue. Rush records the holder (PID, command line, start ti
 
 Options: `--wait` bounds queue waiting (default 120m); `--idle` sets the no-progress diagnostic period (default 10m); `--timeout` adds an optional upper bound (default disabled); `--on-stuck=auto|wait|release|stop` selects handling; `--force-safe` permits force termination after graceful stop fails. Bare numeric durations are minutes (`90` means `90m`).
 
+<a id="machine-wide-run-ceiling"></a>**Machine-wide run ceiling.**
+`options.max_concurrent_runs` (global-only config key; `0`, the default,
+= unlimited) or the `RUSH_MAX_RUNS` environment variable (overrides the
+config; must be a non-negative integer, invalid is an error) caps how
+many `rush run` processes run at once on the machine. Extra runs wait in
+FIFO order for a slot; while waiting, stderr reports every 60 seconds
+naming the holders, oldest age, queue position and limit. `rush limits
+show`, `rush limits set --max-runs N` and `rush limits clear` read, set
+and clear the global key (`N` must be non-negative; `0` = unlimited).
+`rush run --slot-wait <duration>` (default `4h`; bare number = minutes;
+`0` = no bound; empty/negative/invalid is an error) bounds the wait. The
+wait is not counted in `--timeout`: the run's clocks start when the slot
+is granted. A real wait appears as the additive `slot_wait_ms` envelope
+field; expiry exits with code 1, `exit_reason: "slot_wait_timeout"`, an
+error naming the holders, and (in `--json` mode) that envelope on stdout.
+No numeric ceiling is recommended — size it to what the machine's shared
+memory allows.
+
 For safe retry, require physical process exit and no live or unknown batch scope; inspect current roots/nodes rather than relying on session-only `why`/`watch` or `end_turn`. Resume in the original checkout with the original role and session. `rush sessions compact` has two meanings: without a session argument it runs SQLite `VACUUM`; with a session ID it summarizes that session's model history.
 
 `rush sessions status <id> [--json]` answers all of this in one read-only, machine-readable snapshot: process liveness (a real OS probe, not a recorded fact), phase, seconds since real activity (sub-agent tree included), live children, and whether the session's batch work is terminal. It combines what `why`, `locks`, `last` and `watch` each show partially. Its honesty rule: anything the evidence cannot establish is the literal value `"unknown"` instead of a guess, and a recorded `ended_reason` is never treated as proof that a process exited. Field reference and guarantees: [sessions status](docs/sessions-status.md).
+
+**Cross-store visibility (`sessions list --all-stores`, `sessions
+status|last|why`, `rush ps`).** `rush sessions list --all-stores` prints
+ONE table across the discovered stores, ordered by last activity (newest
+first), with columns SESSION / WORKTREE / BRANCH / STATE / LAST ACTIVITY
+/ ELAPSED / STORE; `--json` emits one NDJSON object per row with fields
+`session`, `worktree`, `branch`, `state`, `last_activity`,
+`elapsed_seconds`, `store`. It discovers the configured/selected data
+directory, every `<main>/.rush/agent-dbs/<slug>/.rush` isolated store and
+every rush worktree's `.rush` / `.rush/dev` data directory that exists on
+disk. A store another run created with its own `--data-dir` is NOT
+discovered — pass `--store <path>` (repeatable; a `--data-dir` given to
+this command is searched as the selected store). Every store is opened
+strictly read-only (nothing created, locked or written); a store that
+cannot be read becomes one `unreadable: <reason>` row and never aborts
+the listing. STATE is `running`, `waiting` (a live heartbeat reports a
+future rate-limit deadline), `finished` (optionally `finished (exit
+<reason>)`) or `unreadable: <reason>`. `--since <duration>` omits rows
+whose last activity is older; `--state` (repeatable) filters by the
+classified state (`running`, `waiting`, `finished`, `unreadable`).
+`rush sessions status <id>`, `rush sessions last <id>` and `rush sessions
+why <id>` also search the other known stores (`--store <path>` adds
+candidates) and print `found in store <path>` (relative to the main
+checkout; on stderr for `last --format ndjson` and `status --json`)
+before reporting from that store read-only.
+
+`rush ps` is the process view, not a session list: it reads only the
+global heartbeat directory and global settings (never the sessions DB,
+never requires a workspace) and prints one row per rush process — state,
+the model it used last (+N for others), roles that drove it, session,
+launch dir, pid, and request/token/cost totals, including hidden
+consumers (title/summary/keepalive/fetch/ping) with an indented
+per-purpose split under rows that used more than one purpose. By default
+it shows live rows plus rows stopped within the last 10 minutes; `--all`
+also shows stopped and stale rows, `--model <substr>` filters, `--json`
+emits entries plus a per-model summary and the current slots, and
+`--watch` redraws every 2 seconds (not combinable with `--json`). Use
+`rush sessions list --all-stores` for the cross-store session listing.
 
 For a diagnosis rather than a verdict, the snapshot commands are available
 individually: `rush sessions why <id>` prints a combined session/batch
@@ -535,6 +681,32 @@ the batch-only runtime. See
 native replacements and how stale names behave in `AllowedTools`,
 `permissions.allowed_tools` and `options.disabled_tools`.
 
+#### <a id="reading-a-quiet-lane"></a>Reading a quiet lane (background jobs and delegations)
+
+- Background `bash` and `run_command` jobs that pass no explicit timeout
+  get safe defaults: wall-clock `30m` and idle `10m` (no output AND no
+  process-tree CPU/IO progress). `--job-timeout <duration>` on `rush run`
+  overrides: empty = the safe defaults, `0`/`0s`/`off` = both off, a
+  positive wall keeps the idle guard; a per-call timeout always wins.
+  Config keys `background_job_default_timeout_seconds` (default 1800) and
+  `background_job_idle_timeout_seconds` (default 600) also set them; `0`
+  or negative = off.
+- When a background job finishes, the model is woken with its id, command,
+  exit code and elapsed time (`Background job <id> (<command>) finished:
+  exit <code>, ran <elapsed>.`); a terminated job adds the reason
+  (`terminated: background job wall-clock timeout after ...; command ...
+  ran ...` or `terminated: no output and no CPU for ...; the command may
+  be waiting for input on stdin; command ... ran ...`).
+- `await_tasks` lists running jobs with age and idle and the cancel
+  action (`batch_stop {"root_id": ..., "node_id": ...}`), and a
+  zero-finished wake says `No task finished; N job(s) still running.`;
+  `batch_output` on a running job returns `output_status: "running"`,
+  `running_jobs` (with `age_seconds`/`idle_seconds`) and `cancel`.
+- `rush sessions status <id>` names the outstanding job and its age (in
+  the batch line: `outstanding <node> (<kind>) age ...`); a delegation
+  wait reading `reaction owed by the live driver` is the live driver's
+  owed reaction turn, NOT a provider retry.
+
 #### Envelope fields worth knowing
 
 - `stripped_bytes` — how many bytes were removed from `final_text` by
@@ -556,6 +728,23 @@ native replacements and how stale names behave in `AllowedTools`,
 - `resume_command` — present for `timeout` and `provider_limit` (hard
   provider quota); preserves
   the run's role and session ID. Timeout `error` identifies the limit/source.
+- `verify` — present only when `--verify` was passed: one entry per
+  harness-run verify round, `{round, rc, tail, duration_ms}`; a round
+  that timed out or could not acquire the lock has `rc: -1`. A run whose
+  last verify round fails exits nonzero with `exit_reason:
+  "verify_failed"`.
+- `retry_after_seconds` — present with `exit_reason: "rate_limited"`:
+  the wait before the next attempt, rounded up to whole seconds (the last
+  provider `Retry-After`, or the next scheduled wait when none was sent).
+- `slot_wait_ms` — how long the run waited for a machine-wide run slot
+  before its clocks started; omitted when there was no real wait.
+- `last_text` — the newest non-empty top-level assistant text (capped at
+  4000 runes with a truncation marker), emitted only when `final_text` is
+  empty (a timeout, kill or turn that ended on a tool call before the
+  model composed a reply).
+- `review_error` — why the reviewer pass failed to produce a verdict
+  (e.g. `reviewer pass failed: ...`); `review_verdict` is then `"error"`,
+  which is not a verdict.
 - `quota_reset_at` — RFC3339 instant of the provider quota reset, in
   the provider's own UTC offset (z.ai prints `+08:00`). Compare
   instants (time values), never clock readings; never schedule from the
@@ -603,6 +792,11 @@ native replacements and how stale names behave in `AllowedTools`,
   of partial assistant text — model run was interrupted"*. The text
   may be incomplete but is usually the bulk of what the model produced
   before the kill.
+- `synthesized` (mirror envelope only) — an empty-stdout `rush run
+  --worktree` attempt writes `{exit_reason, exit_code, stderr_tail,
+  session_id, synthesized: true}` to `<main>/.rush/stdin/<session>.out`
+  (see [Worktree delegation](#worktree-delegation-worktree)); `rush
+  result` renders it with a `synthesized: true` note and the stderr tail.
 
 #### Pausing mid-turn: `ask_question` and orchestrator mode
 
@@ -632,7 +826,7 @@ worker-context-sized chunks instead of implementing inline — one file
 or logical change per delegation, with enough standalone context since
 the worker doesn't see the parent conversation.
 
-**Reviewer auto-pass:** when a `reviewer` model is configured and a `--role smart` run finishes cleanly, Rush runs one read-only reviewer pass in an isolated child session by default. The executor's answer remains `final_text`; the reviewer's conclusion is added in the `review` field and its parsed first line in `review_verdict`. The verdict is advisory and does not change the run's exit code. Runs that failed, were canceled, timed out, or queued are returned unchanged; an explicit `--role reviewer` invocation is never extended. Set `options.reviewer_session_mode` to `legacy` to restore in-session review.
+**Reviewer auto-pass:** when a `reviewer` model is configured and a `--role smart` run finishes cleanly, Rush runs one read-only reviewer pass in an isolated child session by default. The executor's answer remains `final_text`; the reviewer's conclusion is added in the `review` field and its parsed first line in `review_verdict`. The verdict is advisory and does not change the run's exit code. Runs that failed, were canceled, timed out, or queued are returned unchanged; an explicit `--role reviewer` invocation is never extended. Set `options.reviewer_session_mode` to `legacy` to restore in-session review. When the configured reviewer `max_tokens` exceeds the model's catalog maximum output, Rush clamps it to that maximum and prints one stderr warning at run start (`rush run: reviewer output limit reduced from <configured> to <limit> (the <provider>/<model> catalog maximum output)`). A failed reviewer turn keeps the executor's answer and exit code and sets `review_verdict: "error"` (not a verdict), `review_error` and a warning.
 
 A worker sub-agent can itself call `ask_question` and pause. That does
 **not** end the orchestrator's turn — it surfaces as a normal,
@@ -688,9 +882,20 @@ details: [docs/result-command.md](docs/result-command.md).
 
 The argument is a session id — looked up as
 `<main-checkout>/.rush/stdin/<id>.out` via `git rev-parse --git-common-dir`,
-so id lookup also works from inside a linked git worktree (it resolves the
-file `rush run --worktree` writes) — or a direct path to an envelope file (a
-path that exists always wins). Five legacy modes:
+so id lookup also works from inside a linked git worktree — or a direct
+path to an envelope file (a path that exists always wins).
+
+By default `rush result` renders the envelope of the LAST run of that
+session: the latest `<id>.out`. When the file read is a timestamped
+archive, or predates the newest archive stamp (a newer run started but
+never wrote a latest envelope), text mode prints a `STALE` line and JSON
+mode prints it to stderr (`--field stale` reports `true`; `--json` stays
+byte-exact passthrough). Limitation (hard kill): archive stamps exist only
+when a later attempt finishes, so when the newest run was killed before it
+could finish the previous envelope is reported fresh even though a newer
+run started. An empty-stdout `rush run --worktree` attempt now writes its
+own synthesized envelope (`synthesized: true`) and archives the previous
+`.out`, so the previous attempt is not reported by accident.
 
 ```
 rush result s1-review                    # human-readable text
@@ -698,10 +903,23 @@ rush result s1-review --history          # timestamped archived runs
 rush result s1-review --review           # verdict + review only
 rush result s1-review --field final_text # raw final_text for scripting
 rush result s1-review --json | jq .exit_reason
+rush result s1-review --reconstruct      # rebuild after the driver is gone
 rush result /abs/path/envelope.out       # explicit file
 ```
 
-The separate opt-in strict capture check is not a sixth legacy mode: use `rush result <full-session-id> --check-capture <attempt.out> [--json]` for an invocation-owned capture. It never falls back to the mirror; `freshness=unverified` means matching bytes do not prove latest invocation.
+`--reconstruct <session-id>` is explicit-flag only and reads only (the
+session store without migrations plus the session worktree's git status):
+it rebuilds a minimal envelope — `reconstructed: true`, `exit_reason:
+"unknown"`, `last_text` (capped at 4000 characters), `usage:
+{total_tokens, cost_usd}`, `changed_files` from `git status` and a
+`not_established` list of every fact the driver took with it — for a
+session whose driver is gone (e.g. after a crash, timeout or kill). It
+writes nothing anywhere.
+
+The strict invocation-owned capture check remains available as an
+explicit flag: `rush result <full-session-id> --check-capture <attempt.out>
+[--json]`. It never falls back to the mirror and always reports freshness
+as unverified.
 
 `--json` writes the stored bytes exactly (no re-marshalling); `--field`
 prints string values raw (no quotes) and other types as JSON;
@@ -740,7 +958,7 @@ envelope is byte-identical either way. Without the flag nothing changes.
 | Code | Meaning |
 | --- | --- |
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with `--fail-on-review`) |
-| 1 | generic run error |
+| 1 | generic run error (also `rate_limited`, `verify_failed`, `slot_wait_timeout`, `provider_limit`) |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded") |
 | 124 | timeout hard backstop force-kill |
 
@@ -843,8 +1061,11 @@ tail-reading `.err` files.
 - **`rush queue add`** — reads the prompt from stdin or `--prompt-file`;
   flags `--session`, `--role`, `--max-cost`, `--max-tokens`,
   `--timeout`, `--prompt-file`, `--worktree <slug>`, `--base <ref>`,
-  `--branch <name>`. `--base`/`--branch` require `--worktree`; the
-  worktree slug is validated. Base/branch/worktree are forwarded
+  `--branch <name>`, `--fetch`, `--verify`, `--verify-rounds`,
+  `--verify-lock`, `--verify-env`, `--verify-timeout`. `--base`/`--branch`/`--fetch`
+  require `--worktree`; the
+  worktree slug is validated. `--fetch` and the `--verify*` flags are
+  forwarded verbatim to the spawned `rush run`. Base/branch/worktree are forwarded
   verbatim to the spawned `rush run --worktree/--base/--branch`; the
   session defaults to the worktree slug (else the task id). One active
   task per worktree slug per workspace — a second active task is
@@ -855,8 +1076,9 @@ tail-reading `.err` files.
   the maximum number of concurrently spawned lockstep `rush run`
   children and is never exceeded across retries/waits. `--retries N`
   (default 2; 0 disables) retries only a child that exits on a
-  transient provider failure (`exit_reason: "error"`, no
-  `quota_reset_at`, error text contains `too many requests`): it
+  transient provider failure (`exit_reason: "rate_limited"`, or
+  `exit_reason: "error"` with no `quota_reset_at` and error text
+  containing `too many requests`): it
   becomes `waiting_retry` after bounded backoff (5s doubling, capped at
   300s) and is later re-claimed continuing the SAME session prompt-less
   (built-in continuation prompt); retries exhausted -> failed. A hard
@@ -881,9 +1103,10 @@ tail-reading `.err` files.
   `Due:` line. `rush queue rm <task-id>` removes only
   pending/done/failed/cancelled tasks (running left);
   `rush queue clear [--status]`.
-- **Rate limit vs quota on the queue** — a lane that dies on a rate
-  limit (after the in-run wait budget or a non-waited 429) becomes
-  `waiting_retry` on the queue — do not restart it manually; a hard
+- **Rate limit vs quota on the queue** — a lane that exits
+  `rate_limited` (after the in-run wait budget is exhausted, or with
+  retries off) is transient on the queue and becomes `waiting_retry` —
+  do not restart it manually; a hard
   quota with a known reset becomes `waiting_quota` and pauses all
   dispatch until that instant. A lane run by the queue is never passed
   `--wait-quota-reset`; the queue owns the quota pause.
@@ -1115,10 +1338,11 @@ four slots. Missing keys are a no-op.
   message, strictly read-only — `path`, `prune`)
 - `rush ps` — which rush processes are using which models right now
 - `rush stop <duration>` — pause new Rush work temporarily (`--status` / `--lift`)
+- `rush limits show|set|clear` — machine-wide run ceiling (see [Machine-wide run ceiling](#machine-wide-run-ceiling))
 - `rush tokens create|list|show|revoke` — API bearer tokens (see [Remote API](#remote-api))
 - `rush lock` / `rush unlock` — settings protection (see [Protecting settings](#protecting-settings);
   `rush lock run <name> -- <cmd>` is the separate machine-wide command lock described above)
-- `rush worktree list|remove` — manage run worktrees (see [Worktree delegation](#worktree-delegation-worktree))
+- `rush worktree list|remove|merge|exec` — manage run worktrees (see [Worktree delegation](#worktree-delegation-worktree))
 - `rush cli-refresh` — del-then-init refresh for Claude/Codex/Gemini/Grok/Qwen only (see bootstrap section above)
 - Install/update: Rush itself has **no self-update command** — install via `npm install -g @phpcraftdream/rush` or build from source (see [Installation](#installation)); after updating the binary, refresh delegation integrations with the `*-init` commands or `rush cli-refresh`. Provider/model catalog data updates separately via `rush providers update <id>|--all` and `rush update-providers` (see [Provider management](#provider-management) below).
 - `rush verify guards [path]` — check a worktree against repository guard rules

@@ -27,12 +27,16 @@ package install_test
 //     standalone CLI; `rush lock` non-interactive use needs `--yes`.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/app"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
 
 	"github.com/spf13/cobra"
@@ -150,13 +154,48 @@ func TestSkillSourcesPinCurrentCLISurface(t *testing.T) {
 	require.Contains(t, rushBody, "never bypass, unlock, or work around it; ask the user")
 	require.Contains(t, rushBody, "`rush lock <password>` protects settings (non-interactive use needs `--yes`) and `rush unlock <password>` removes it",
 		"non-interactive settings lock requires --yes")
-	// Stale-result warning (run_worktree.go finish keeps the prior .out when
-	// this run's stdout is empty; checked capture is invocation-owned evidence).
-	require.Contains(t, rushBody, "--check-capture <attempt.out>", "strict capture mode must be documented")
-	require.Contains(t, rushBody, "freshness is unverified", "capture bytes do not prove latest invocation")
-	require.Contains(t, rushBody,
-		"does not replace the session's `.out` when this run's stdout is empty, so `rush result` may show the previous envelope",
-		"--worktree runs with empty stdout keep the previous envelope in place")
+	// Worktree result envelope: an empty-stdout --worktree attempt now
+	// writes its own synthesized envelope (run_worktree.go finishWithExit)
+	// and archives the prior .out, so the old previous-envelope warning and
+	// the --check-capture ceremony are gone from the playbook.
+	require.NotContains(t, rushBody, "does not replace the session's `.out` when this run's stdout is empty",
+		"empty-stdout --worktree runs must not be described as leaving the previous envelope")
+	require.NotContains(t, rushBody, "may show the previous envelope",
+		"the stale previous-envelope warning is obsolete")
+	require.Contains(t, rushBody, "synthesized: true", "the synthesized worktree envelope fields must be documented")
+	require.Contains(t, rushBody, "--reconstruct", "--reconstruct must be documented")
+	require.Contains(t, rushBody, "rebuilds a minimal read-only envelope", "reconstruction output must be described")
+	// Harness-run --verify (apprun/verify.go; app_lifecycle.go verifyCloseStep).
+	require.Contains(t, rushBody, "the HARNESS, never the agent, runs the command after the agent's turn ends cleanly and BEFORE the reviewer pass",
+		"--verify must say the harness runs it before the reviewer")
+	require.Contains(t, rushBody, "verify: [{round, rc, tail, duration_ms}]", "the verify envelope array must be pinned")
+	require.Contains(t, rushBody, `exit_reason: "verify_failed"`, "verify_failed must be documented")
+	require.Contains(t, rushBody, "A run canceled or past `--timeout` during verify ends `canceled` or `timeout` with the partial round kept",
+		"cancel/timeout during verify must be documented")
+	// Machine-wide run ceiling (run_limits.go; settings/limits.go).
+	require.Contains(t, rushBody, "options.max_concurrent_runs", "the run ceiling config key must be named")
+	require.Contains(t, rushBody, "RUSH_MAX_RUNS", "the env override must be named")
+	require.Contains(t, rushBody, "The wait is NOT charged to `--timeout`", "the slot wait must not count toward --timeout")
+	require.Contains(t, rushBody, "slot_wait_ms", "the slot wait envelope field must be named")
+	require.Contains(t, rushBody, `exit_reason: "slot_wait_timeout"`, "slot_wait_timeout must be documented")
+	// 429 spread + rate_limited exit (retry_classify.go; review/results.go).
+	require.Contains(t, rushBody, `exit_reason: "rate_limited"`, "rate_limited must be documented")
+	require.Contains(t, rushBody, "retry_after_seconds", "retry_after_seconds must be documented")
+	require.Contains(t, rushBody, "bounded ±20% spread", "429 wait spread must be documented")
+	// Guard forms and reviewer limits (shpolicy/command_policy_rushforms.go; apprun/gates.go).
+	require.Contains(t, rushBody, "Only narrow forms pass the guard", "the agent's permitted rush subcommand forms must be documented")
+	require.Contains(t, rushBody, "`--reconstruct` is NOT accepted", "the guard does not accept --reconstruct")
+	require.Contains(t, rushBody, "`review_error: \"reviewer pass failed: ...\"`", "review_error must be documented")
+	require.Contains(t, rushBody, "reviewer output limit reduced", "the reviewer max_tokens warning must be documented")
+	// Cross-store visibility (sessions/view/scan/sessions_list.go; diag/ps.go).
+	require.Contains(t, rushBody, "rush sessions list --all-stores", "the cross-store listing must be documented")
+	require.Contains(t, rushBody, "found in store <path>", "the cross-store found line must be documented")
+	require.Contains(t, rushBody, "`rush ps` lists live process-heartbeat rows only", "the ps scope must be documented")
+	// Background jobs (default_job_timeout_test.go; shellbg; batch_model_control.go).
+	require.Contains(t, rushBody, "background_job_default_timeout_seconds", "the job wall config key must be documented")
+	require.Contains(t, rushBody, "background_job_idle_timeout_seconds", "the job idle config key must be documented")
+	require.Contains(t, rushBody, "reaction owed by the live driver", "the delegation wait wording must be pinned")
+	require.Contains(t, rushBody, "`No task finished; N job(s) still running.`", "the zero-finished await wake must be pinned")
 }
 
 func loadSkillBody(t *testing.T, name string) (string, error) {
@@ -452,6 +491,39 @@ func TestPlaybookAndReadmePinNewFeatureFacts(t *testing.T) {
 		"Continue from where you stopped. Do not redo finished work.",
 		"exit code 0 for all three",
 		"No numeric concurrent ceiling",
+		"--verify-rounds",
+		"--verify-lock",
+		"--verify-env",
+		"--verify-timeout",
+		"verify_failed",
+		"verify: [{round, rc, tail, duration_ms}]",
+		"options.max_concurrent_runs",
+		"RUSH_MAX_RUNS",
+		"rush limits show",
+		"rush limits set --max-runs",
+		"rush limits clear",
+		"--slot-wait",
+		"slot_wait_ms",
+		"slot_wait_timeout",
+		"rate_limited",
+		"retry_after_seconds",
+		"exit_reason: \"rate_limited\"",
+		"--fetch",
+		"options.worktree.fetch: true",
+		"rush worktree merge <slug> --into <branch>",
+		"a run's agent cannot call it",
+		"rush sessions list --all-stores",
+		"unreadable: <reason>",
+		"found in store <path>",
+		"rush ps",
+		"--job-timeout",
+		"background_job_default_timeout_seconds",
+		"background_job_idle_timeout_seconds",
+		"reaction owed by the live driver",
+		"--reconstruct",
+		"synthesized: true",
+		"review_error",
+		"Only narrow forms pass the guard",
 	} {
 		require.Contains(t, playbook, s, "combined playbook bodies must pin %q", s)
 	}
@@ -475,6 +547,39 @@ func TestPlaybookAndReadmePinNewFeatureFacts(t *testing.T) {
 		"CHANGES REQUESTED",
 		"Continue from where you stopped. Do not redo finished work.",
 		"No numeric concurrent ceiling",
+		"--verify",
+		"--verify-rounds",
+		"--verify-lock",
+		"--verify-env",
+		"--verify-timeout",
+		"verify_failed",
+		"round, rc, tail, duration_ms",
+		"options.max_concurrent_runs",
+		"RUSH_MAX_RUNS",
+		"rush limits show",
+		"rush limits set --max-runs",
+		"rush limits clear",
+		"--slot-wait",
+		"slot_wait_ms",
+		"slot_wait_timeout",
+		"rate_limited",
+		"retry_after_seconds",
+		"exit_reason: \"rate_limited\"",
+		"--fetch",
+		"options.worktree.fetch: true",
+		"rush worktree merge <slug> --into <branch>",
+		"exits **66**",
+		"rush sessions list --all-stores",
+		"unreadable: <reason>",
+		"found in store <path>",
+		"rush ps",
+		"--job-timeout",
+		"background_job_default_timeout_seconds",
+		"background_job_idle_timeout_seconds",
+		"reaction owed by the live driver",
+		"--reconstruct",
+		"synthesized: true",
+		"review_error",
 	} {
 		require.Contains(t, readme, s, "README.md must pin %q", s)
 	}
@@ -486,6 +591,21 @@ func TestPlaybookAndReadmePinNewFeatureFacts(t *testing.T) {
 		"SLUG / BRANCH / SESSION / KILL / PATH",
 		"126",
 		"127",
+		"--fetch",
+		"options.worktree.fetch",
+		"rush worktree merge <slug> --into <branch>",
+		"exits **66**",
+		"never pushes",
+		"agent cannot call it",
+		"synthesized: true",
+		"--reconstruct",
+		"--verify",
+		"verify_failed",
+		"options.max_concurrent_runs",
+		"RUSH_MAX_RUNS",
+		"--slot-wait",
+		"slot_wait_ms",
+		"slot_wait_timeout",
 	} {
 		require.Contains(t, worktreeRun, s, "docs/worktree-run.md must pin %q", s)
 	}
@@ -588,6 +708,158 @@ func TestPlaybookAndReadmePinNewFeatureFacts(t *testing.T) {
 	} {
 		findCommand(t, root, path)
 	}
+
+	// Stale sentences removed by this sweep must not come back.
+	require.NotContains(t, playbook, "does not replace the session's `.out`",
+		"old empty-stdout previous-envelope claim must stay removed")
+	require.NotContains(t, readme, "leaves the previous latest `<session>.out` in place",
+		"old mirror claim must stay removed")
+	require.NotContains(t, worktreeRun, "leaves the previous latest `<session>.out` in place",
+		"old mirror claim must stay removed")
+	require.NotContains(t, playbook, "loop with `sleep`", "never tell the operator to sleep-loop")
+	require.NotContains(t, readme, "loop with `sleep`", "never tell the operator to sleep-loop")
+
+	// RUSH-DOCS-2 flags pinned against the real command tree.
+	for _, f := range []string{"verify", "verify-rounds", "verify-lock", "verify-env", "verify-timeout", "fetch", "job-timeout", "slot-wait"} {
+		requireCommandFlags(t, root, []string{"run"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"run"}, "verify", "verify_failed")
+	requireCommandFlags(t, root, []string{"run"}, "verify-rounds", "Default 3")
+	requireCommandFlags(t, root, []string{"run"}, "verify-lock", "Default: verify")
+	requireCommandFlags(t, root, []string{"run"}, "verify-timeout", "Default 20m")
+	requireCommandFlags(t, root, []string{"run"}, "verify-env", "KEY=VAL")
+	requireCommandFlags(t, root, []string{"run"}, "fetch", "Never fetches when the branch already exists")
+	requireCommandFlags(t, root, []string{"run"}, "fetch", "Requires --worktree")
+	requireCommandFlags(t, root, []string{"run"}, "slot-wait", "NOT counted in --timeout")
+	requireCommandFlags(t, root, []string{"run"}, "job-timeout", "30m")
+	requireCommandFlags(t, root, []string{"run"}, "job-timeout", "10m")
+	runCmdForDefaults := findCommand(t, root, []string{"run"})
+	for flagName, want := range map[string]string{
+		"verify-lock": "verify", "verify-rounds": "3", "verify-timeout": "20m0s", "slot-wait": "4h", "job-timeout": "",
+	} {
+		fl := runCmdForDefaults.Flags().Lookup(flagName)
+		require.NotNil(t, fl, "run flag --%s missing", flagName)
+		require.Equal(t, want, fl.DefValue, "run --%s default", flagName)
+	}
+	for _, seg := range []string{"show", "set", "clear"} {
+		findCommand(t, root, []string{"limits", seg})
+	}
+	requireCommandFlags(t, root, []string{"limits", "set"}, "max-runs", "simultaneous rush run processes")
+	findCommand(t, root, []string{"worktree", "merge"})
+	requireCommandFlags(t, root, []string{"worktree", "merge"}, "into", "Target branch")
+	for _, f := range []string{"dry-run", "ff", "message", "keep-conflicts", "force", "json"} {
+		requireCommandFlags(t, root, []string{"worktree", "merge"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"result"}, "reconstruct", "Rebuild a minimal envelope")
+	for _, f := range []string{"all-stores", "store", "since", "state"} {
+		requireCommandFlags(t, root, []string{"sessions", "list"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"sessions", "list"}, "all-stores", "every discovered store")
+	for _, path := range [][]string{{"sessions", "status"}, {"sessions", "last"}, {"sessions", "why"}} {
+		requireCommandFlags(t, root, path, "store", "")
+	}
+	requireCommandFlags(t, root, []string{"queue", "add"}, "fetch", "rush run --fetch")
+	for _, f := range []string{"verify", "verify-rounds", "verify-lock", "verify-env", "verify-timeout"} {
+		requireCommandFlags(t, root, []string{"queue", "add"}, f, "")
+	}
+}
+
+// TestConfigKeysNamedInDocsExistInConfigModel pins the config keys the
+// playbook and README name against the real config model JSON tags
+// (internal/config/model/config_mcp.go) by decoding a document that uses
+// exactly those keys.
+func TestConfigKeysNamedInDocsExistInConfigModel(t *testing.T) {
+	t.Parallel()
+	raw := `{
+		"options": {
+			"max_concurrent_runs": 3,
+			"worktree": {"default_base": "origin/main", "fetch": true},
+			"background_job_default_timeout_seconds": 1800,
+			"background_job_idle_timeout_seconds": 600
+		}
+	}`
+	var cfg cfgmodel.Config
+	require.NoError(t, json.Unmarshal([]byte(raw), &cfg))
+	require.NotNil(t, cfg.Options)
+	require.Equal(t, 3, cfg.Options.MaxConcurrentRuns)
+	require.NotNil(t, cfg.Options.Worktree)
+	require.Equal(t, "origin/main", cfg.Options.Worktree.DefaultBase)
+	require.True(t, cfg.Options.Worktree.Fetch)
+	require.NotNil(t, cfg.Options.BackgroundJobDefaultTimeoutSeconds)
+	require.Equal(t, 1800, *cfg.Options.BackgroundJobDefaultTimeoutSeconds)
+	require.NotNil(t, cfg.Options.BackgroundJobIdleTimeoutSeconds)
+	require.Equal(t, 600, *cfg.Options.BackgroundJobIdleTimeoutSeconds)
+}
+
+// TestEnvelopeFieldsNamedInDocsExistInRunResult pins every envelope field
+// name the playbook and README use against app.RunResult's JSON tags.
+func TestEnvelopeFieldsNamedInDocsExistInRunResult(t *testing.T) {
+	t.Parallel()
+	resultType := reflect.TypeOf(app.RunResult{})
+	tags := jsonTagSet(resultType)
+	for _, field := range []string{
+		"exit_reason", "final_text", "error", "warnings", "review", "review_verdict", "review_error",
+		"changed_files", "deleted_files", "last_text", "verify", "retry_after_seconds", "slot_wait_ms",
+		"quota_reset_at", "resume_command",
+	} {
+		_, ok := tags[field]
+		require.True(t, ok, "envelope field %q is named in the docs but missing from app.RunResult", field)
+	}
+	verifyField, ok := resultType.FieldByName("Verify")
+	require.True(t, ok, "app.RunResult has no Verify field")
+	verifyTags := jsonTagSet(verifyField.Type)
+	for _, field := range []string{"round", "rc", "tail", "duration_ms"} {
+		_, ok := verifyTags[field]
+		require.True(t, ok, "verify entry field %q missing from the VerifyRound struct", field)
+	}
+}
+
+// jsonTagSet collects the JSON tag names of every struct reachable from rt.
+func jsonTagSet(rt reflect.Type) map[string]struct{} {
+	tags, seen := map[string]struct{}{}, map[reflect.Type]bool{}
+	var walk func(reflect.Type)
+	walk = func(rt reflect.Type) {
+		for rt.Kind() == reflect.Pointer || rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array || rt.Kind() == reflect.Map {
+			rt = rt.Elem()
+		}
+		if rt.Kind() != reflect.Struct || seen[rt] {
+			return
+		}
+		seen[rt] = true
+		for i := 0; i < rt.NumField(); i++ {
+			if name, _, _ := strings.Cut(rt.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
+				tags[name] = struct{}{}
+			}
+			walk(rt.Field(i).Type)
+		}
+	}
+	walk(rt)
+	return tags
+}
+
+// TestDocsNameOnlyRealConfigKeysAndEnvelopeFields scans EVERY mention of the
+// new-feature name families in the playbook and docs, so a misspelling fails
+// even when another mention spells the name right.
+func TestDocsNameOnlyRealConfigKeysAndEnvelopeFields(t *testing.T) {
+	t.Parallel()
+	options := jsonTagSet(reflect.TypeOf(cfgmodel.Options{}))
+	envelope := jsonTagSet(reflect.TypeOf(app.RunResult{}))
+	envelope["slot_wait_timeout"] = struct{}{} // an exit_reason value, not a field
+	docs := []string{
+		loadRawSkillBody(t, "claude_slash_command"), loadRawSkillBody(t, "claude_crush_fallback_command"),
+		loadRawSkillBody(t, "claude_wrush_command"), loadRawSkillBody(t, "claude_wcrush_command"),
+		normalizedDoc(t, filepath.Join("..", "..", "..", "..", "..", "README.md")), normalizedDoc(t, filepath.Join("..", "..", "..", "..", "..", "docs", "worktree-run.md")),
+	}
+	check := func(pattern string, known map[string]struct{}, what string) {
+		for _, doc := range docs {
+			for _, name := range regexp.MustCompile(pattern).FindAllString(doc, -1) {
+				_, ok := known[name]
+				require.True(t, ok, "docs name %s %q, which does not exist in the real model", what, name)
+			}
+		}
+	}
+	check(`\b(?:background_job|max_concurrent)_[a-z_]+`, options, "config key")
+	check(`\b(?:slot_wait|retry_after)_[a-z_]+`, envelope, "envelope field")
 }
 
 func findCommand(t *testing.T, root *cobra.Command, path []string) *cobra.Command {

@@ -371,6 +371,10 @@ func TestClaudeInit_CreatesWrushCommand(t *testing.T) {
 	assert.Contains(t, got, "dedicated git worktree—even for solo, trivial, or self-performed work")
 	assert.Contains(t, got, "git worktree add -b <task-slug>")
 	assert.Contains(t, got, "Commit the transferred changes in the primary branch")
+	assert.Contains(t, got, "--fetch")
+	assert.Contains(t, got, "--verify-rounds")
+	assert.Contains(t, got, "verify_failed")
+	assert.Contains(t, got, "rush worktree merge <slug> --into <branch>")
 }
 
 func TestClaudeInit_WrushCommandOverwritesWithSentinel(t *testing.T) {
@@ -425,6 +429,9 @@ func TestClaudeInit_CreatesWcrushCommand(t *testing.T) {
 	assert.Contains(t, got, "commits only those changes before removing the worktree")
 	assert.Contains(t, got, "read the `wrush.md` file in this")
 	assert.NotContains(t, got, "NAME PROVISIONAL")
+	assert.Contains(t, got, "--verify-rounds")
+	assert.Contains(t, got, "verify_failed")
+	assert.Contains(t, got, "--reconstruct")
 }
 
 func TestClaudeInit_WcrushCommandOverwritesWithSentinel(t *testing.T) {

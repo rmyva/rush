@@ -10,7 +10,7 @@ description: Delegate this task to a rush sub-agent that must work only inside a
 
 ### Phase 1 — write and static checks, in parallel
 
-The sub-agent writes production code and tests. It follows the caller's verification policy: do not run local checks when CI-only execution is requested, report CI-only status, and list exact CI commands for the parent; otherwise run only explicitly authorized checks. No execution is implicitly authorized by `/wcrush`.
+The sub-agent writes production code and tests. It follows the caller's verification policy: do not run local checks when CI-only execution is requested, report CI-only status, and list exact CI commands for the parent; otherwise run only explicitly authorized checks. No execution is implicitly authorized by `/wcrush`. When the lane's agent is forbidden to run builds/tests but local checks are allowed, launch it with `rush run --role smart --worktree <slug> --verify "<command>" [--verify-rounds N] [--verify-lock <name>] [--verify-env KEY=VAL] [--verify-timeout <duration>]`: the HARNESS, never the agent, runs the command after the agent's clean turn (before the reviewer) under the machine lock `verify` and feeds a failing tail back into the SAME session as a fix turn, up to N fix rounds; the last failing round exits nonzero with `exit_reason: "verify_failed"` and the `--json` envelope's `verify` array lists each round (`round`, `rc`, `tail`, `duration_ms`). Do not add `--verify` when the caller's policy forbids local checks (CI-only), and note `--role reviewer` runs are never verified.
 
 Hand over code without claiming execution checks that were not authorized or run. State clearly what was and was not verified, and list the tests written with the failure scenarios they are intended to catch. Where caller policy is CI-only, provide the exact CI commands for the parent without claiming execution or adding revert-check requirements.
 
@@ -21,13 +21,13 @@ The agent's final assistant message must state what verification policy applied 
 1. Tests written and the failure scenario each is intended to catch.
 2. What checks were run, or the exact CI commands required by the caller's policy (not run locally when CI-only).
 3. Any known limitations or assumptions.
-4. Deletion inside the phase-1 worktree used the `delete_files` tool (all-or-nothing, journaled in the envelope's `deleted_files`; never shell `rm`), and the phase-1 `--json` envelope's `changed_files`/`deleted_files` lists report what the handover actually touched — the parent reads them instead of `git status` peeking.
+4. Deletion inside the phase-1 worktree used the `delete_files` tool (all-or-nothing, journaled in the envelope's `deleted_files`; never shell `rm`), and the phase-1 `--json` envelope's `changed_files`/`deleted_files` lists report what the handover actually touched — the parent reads them instead of `git status` peeking. When the launch used `--verify`, the envelope's `verify` array reports the harness-run rounds (round/rc/tail) and a failing final round is `verify_failed`.
 
 Without this, phase 2 must reverse-engineer the intent.
 
 ### Phase 2 — with orchestrator permission, same session
 
-Resume the **same** session from the worktree that created it, only after the original physical `rush run` process has exited and all owned batch work is terminal. A session belongs to its creating checkout, so run this command with the worktree as the current directory; do not resume it from the primary checkout. A child paused on a question is not an exited top-level run; use `/rush`'s legacy-child or held-batch-question route as appropriate. This phase is only for verification the caller authorizes; it does not override CI-only policy.
+Resume the **same** session from the worktree that created it, only after the original physical `rush run` process has exited and all owned batch work is terminal. A session belongs to its creating checkout, so run this command with the worktree as the current directory; do not resume it from the primary checkout. A child paused on a question is not an exited top-level run; use `/rush`'s legacy-child or held-batch-question route as appropriate. A lane whose driver exited on a timeout or kill without writing an envelope can be inspected with `rush result <same id> --reconstruct` (read-only minimal envelope: `exit_reason: "unknown"`, `last_text`, `usage`, `changed_files` from the worktree's git status, `not_established`) before resuming. This phase is only for verification the caller authorizes; it does not override CI-only policy.
 
 ```
 rush run --role smart --session <same id> "<permission and what to run>"
