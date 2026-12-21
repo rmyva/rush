@@ -769,8 +769,14 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// decided which phase's result is the run's single final answer.
 	loop.FlushTerseOutput()
 	if trackChanges {
-		changes.AttachTo(ctx, result)
-		review.AttachDeletedFiles(ctx, result, env.Sessions(), env.Messages(), sess.ID, runStart)
+		// Report-only facts on a fresh, bounded, DETACHED context (see the
+		// app_run_async_fsm.go finish site): the run ctx may already be
+		// expired/canceled here.
+		reportCtx, reportCancel := review.DetachedReportContext(ctx)
+		defer reportCancel()
+		changes.AttachTo(reportCtx, result)
+		review.AttachDeletedFiles(reportCtx, result, env.Sessions(), env.Messages(), sess.ID, runStart)
+		review.AttachLastText(reportCtx, result, env.Messages(), sess.ID, runStart)
 	}
 	return result, resultErr
 }

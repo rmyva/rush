@@ -6,6 +6,8 @@ package run
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
@@ -149,7 +152,13 @@ func prepareRunWorktree(
 // finish stops the mirror, archives prior output when new stdout exists,
 // replaces latest stdout and stderr with this run's captured tails, and restores
 // the previous working directory.
-func (w *runWorktree) finish() {
+func (w *runWorktree) finish() { w.finishWithExit(runWorktreeExit{}) }
+
+// finishWithExit is finish() with the process outcome observed at the RunE
+// return site (see runWorktreeExitFromResult). On the empty-stdout branch it
+// synthesizes a minimal envelope for THIS attempt so `rush result` never
+// reports the previous attempt's envelope (B2).
+func (w *runWorktree) finishWithExit(exit runWorktreeExit) {
 	outTail, errTail, mirrorErr := w.mirror.Stop()
 	if mirrorErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: stream mirror: %v\n", mirrorErr)
@@ -159,28 +168,129 @@ func (w *runWorktree) finish() {
 		if err := writeRunWorktreeOutput(dir, w.sessionID, outTail, errTail, w.startedAt); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: flushing mirrored run output: %v\n", err)
 		}
-	} else if err := preserveRunWorktreeStderr(dir, w.sessionID, errTail, w.startedAt); err != nil {
+	} else if err := preserveRunWorktreeStderr(dir, w.sessionID, errTail, w.startedAt, exit); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: flushing mirrored run stderr: %v\n", err)
 	}
 	_ = os.Chdir(w.prevCwd)
 }
 
-func preserveRunWorktreeStderr(dir, sessionID string, errTail []byte, startedAt time.Time) error {
+// runWorktreeExit is what the finish site knows about the run process's
+// outcome. codeKnown=false (e.g. an early failure before the run produced a
+// result) yields exit_code 0 — 0 here means "unknown / not observed" — and
+// an empty reason falls back to exit_reason "no_output" in the envelope.
+type runWorktreeExit struct {
+	reason    string
+	code      int
+	codeKnown bool
+}
+
+// runWorktreeExitFromResult maps the RunE return site's (result, error) to
+// the exit info for the synthesized envelope. A non-nil error wins: typed
+// exit-coder errors (StopError, ReviewFailError, exec exit errors) carry
+// their real exit code, any other error exits 1. Otherwise the run
+// result's ExitReason ("end_turn", "stopped", ...) is used with code 0.
+func runWorktreeExitFromResult(res *app.RunResult, runErr error) runWorktreeExit {
+	if runErr != nil {
+		var coder interface{ ExitCode() int }
+		if errors.As(runErr, &coder) {
+			return runWorktreeExit{reason: "error", code: coder.ExitCode(), codeKnown: true}
+		}
+		return runWorktreeExit{reason: "error", code: 1, codeKnown: true}
+	}
+	if res != nil {
+		return runWorktreeExit{reason: res.ExitReason, code: 0, codeKnown: true}
+	}
+	return runWorktreeExit{}
+}
+
+// runWorktreeSynthTailCapBytes caps the stderr_tail field of a synthesized
+// envelope (last bytes kept).
+const runWorktreeSynthTailCapBytes = 2000
+
+// runWorktreeEnvelope is the minimal result record written to
+// <session>.out when a --worktree attempt exits with empty stdout.
+type runWorktreeEnvelope struct {
+	ExitReason  string `json:"exit_reason"`
+	ExitCode    int    `json:"exit_code"`
+	StderrTail  string `json:"stderr_tail"`
+	SessionID   string `json:"session_id"`
+	Synthesized bool   `json:"synthesized"`
+}
+
+func newRunWorktreeSynthesizedEnvelope(sessionID string, errTail []byte, exit runWorktreeExit) runWorktreeEnvelope {
+	tail := string(errTail)
+	if len(tail) > runWorktreeSynthTailCapBytes {
+		tail = tail[len(tail)-runWorktreeSynthTailCapBytes:]
+	}
+	reason := exit.reason
+	if reason == "" {
+		reason = "no_output"
+	}
+	code := 0
+	if exit.codeKnown {
+		code = exit.code
+	}
+	return runWorktreeEnvelope{
+		ExitReason:  reason,
+		ExitCode:    code,
+		StderrTail:  tail,
+		SessionID:   sessionID,
+		Synthesized: true,
+	}
+}
+
+func preserveRunWorktreeStderr(dir, sessionID string, errTail []byte, startedAt time.Time, exit runWorktreeExit) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
+	stamp := startedAt.UTC().Format("20060102T150405.000000000Z")
 	latest := filepath.Join(dir, sessionID+".err")
 	old, err := os.ReadFile(latest)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read previous mirrored stderr: %w", err)
 	}
 	if err == nil {
-		archive := filepath.Join(dir, sessionID+"."+startedAt.UTC().Format("20060102T150405.000000000Z")+".err")
+		archive := filepath.Join(dir, sessionID+"."+stamp+".err")
 		if err := writeRunWorktreeCopy(archive, old); err != nil {
 			return fmt.Errorf("archive previous mirrored stderr: %w", err)
 		}
 	}
-	return replaceRunWorktreeFile(latest, errTail)
+	// Replace stderr first: if the envelope synthesis below fails (warned
+	// by the caller), this run's stderr is still preserved as before.
+	if err := replaceRunWorktreeFile(latest, errTail); err != nil {
+		return fmt.Errorf("write mirrored stderr: %w", err)
+	}
+	// Synthesize a minimal envelope for THIS attempt (stdout was empty),
+	// archiving the previous attempt's real envelope exactly like
+	// writeRunWorktreeOutput does.
+	if err := archiveRunWorktreeLatest(dir, sessionID, "out", stamp); err != nil {
+		return err
+	}
+	env, err := json.Marshal(newRunWorktreeSynthesizedEnvelope(sessionID, errTail, exit))
+	if err != nil {
+		return fmt.Errorf("marshal synthesized stdout envelope: %w", err)
+	}
+	if err := replaceRunWorktreeFile(filepath.Join(dir, sessionID+".out"), env); err != nil {
+		return fmt.Errorf("write synthesized stdout envelope: %w", err)
+	}
+	return nil
+}
+
+// archiveRunWorktreeLatest moves <sessionID>.<ext> to the timestamped
+// archive name when it exists.
+func archiveRunWorktreeLatest(dir, sessionID, ext, stamp string) error {
+	latest := filepath.Join(dir, sessionID+"."+ext)
+	old, err := os.ReadFile(latest)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read previous mirrored %s: %w", ext, err)
+	}
+	if err == nil {
+		archivePath := filepath.Join(dir, sessionID+"."+stamp+"."+ext)
+		if err := writeRunWorktreeCopy(archivePath, old); err != nil {
+			return fmt.Errorf("archive previous mirrored %s: %w", ext, err)
+		}
+	}
+	return nil
 }
 
 func writeRunWorktreeOutput(dir, sessionID string, outTail, errTail []byte, startedAt time.Time) error {
@@ -189,16 +299,8 @@ func writeRunWorktreeOutput(dir, sessionID string, outTail, errTail []byte, star
 	}
 	stamp := startedAt.UTC().Format("20060102T150405.000000000Z")
 	for _, ext := range []string{"out", "err"} {
-		latest := filepath.Join(dir, sessionID+"."+ext)
-		old, err := os.ReadFile(latest)
-		if err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("read previous mirrored %s: %w", ext, err)
-		}
-		if err == nil {
-			archivePath := filepath.Join(dir, sessionID+"."+stamp+"."+ext)
-			if err := writeRunWorktreeCopy(archivePath, old); err != nil {
-				return fmt.Errorf("archive previous mirrored %s: %w", ext, err)
-			}
+		if err := archiveRunWorktreeLatest(dir, sessionID, ext, stamp); err != nil {
+			return err
 		}
 	}
 	if err := replaceRunWorktreeFile(filepath.Join(dir, sessionID+".out"), outTail); err != nil {

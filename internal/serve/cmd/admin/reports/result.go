@@ -1,7 +1,9 @@
 // Fork-only file: the `rush result` command. Prints a run's result
 // envelope (see app.RunResult) as readable text, raw JSON, the review
-// section, or a single field. Pure file reads: no database, session
-// store or network, nothing written to disk.
+// section, or a single field. The default path is pure file reads;
+// --reconstruct additionally reads the session store (read-only) and
+// runs read-only git in the session's worktree. Nothing is ever
+// written to disk.
 
 package reports
 
@@ -37,12 +39,44 @@ archived envelopes with their exit reason and review verdict.
 
 By default the envelope is rendered as readable text: exit reason,
 error, final text, review verdict and review, warnings, brief usage
-and duration. Output is always raw UTF-8 bytes on stdout regardless of
+and duration. The default read is the NEWEST attempt: the latest
+<id>.out file; when the read envelope is an archive, or its mtime
+predates the newest archived attempt (a newer run started but never
+wrote a latest envelope), a STALE line is printed and --field stale
+reports true. Fresh envelopes print no STALE line. The line goes to
+STDOUT in text mode and to STDERR in --json mode (whose stdout stays
+byte-exact passthrough and is never annotated); the JSON key "stale"
+(present only when true) follows the same rule.
+
+Limitation (hard kill): archive stamps are written only when a later
+attempt finishes. When the newest run was killed before it could
+finish, no archive stamp exists and the previous envelope is reported
+fresh even though a newer run started. The session lock file does not
+close this gap: it records no durable run-start time (acquired_at in
+"rush sessions locks" is just the heartbeat-touched mtime) and lock
+files legitimately persist between turns and after crashes, so a lock
+file's presence does not prove a run is in flight.
+
+--reconstruct rebuilds a minimal envelope for a session whose driver
+is gone (e.g. after a crash): it reads the session store (read-only,
+no migrations) for the session row, the top-level session's newest
+assistant text (capped at 4000 chars, field last_text) and the
+session's usage totals, and the session's worktree (its recorded
+workspace_root, or <main>/worktrees/<session-id>) for git status
+changed files (added/modified/deleted/renamed). It writes nothing
+anywhere and marks the output reconstructed: true, stating plainly
+what could not be established, e.g. "exit_reason: unknown (driver
+gone)". It is explicit-flag only: reconstruction never runs
+automatically.
+
+Output is always raw UTF-8 bytes on stdout regardless of
 the Windows console code page. Exit code 0 when the envelope was read;
 non-zero when it was not found or is not valid JSON.
 
-` + "`rush result`" + ` needs no database, session store or network and writes
-nothing to disk. It pairs with ` + "`rush run --worktree`" + ` (which stores
+` + "`rush result`" + ` --history needs no database, session store or network and
+writes nothing to disk (--reconstruct reads the session store and runs
+read-only git in the session's worktree, still writing nothing). It
+pairs with ` + "`rush run --worktree`" + ` (which stores
 the latest envelope at <main>/.rush/stdin/<session>.out and archives
 previous runs there) and with
 ` + "`rush run --findings-from`" + ` (which feeds the latest envelope back into
@@ -57,6 +91,7 @@ never resumed. Checked-mode exit classifies capture readability, not run or
 review success; invalid arguments exit 2.`,
 	Example: `  rush result s1-review                    # human-readable text
   rush result s1-review --history           # timestamped archived runs
+  rush result s1-review --reconstruct       # rebuild after the driver is gone
   rush result s1-review --review             # verdict + review only
   rush result s1-review --field final_text   # raw final_text for scripting
   rush result s1-review --json | jq .exit_reason
@@ -84,6 +119,7 @@ func addResultFlags(c *cobra.Command) {
 	c.Flags().Bool("review", false, "Write only the reviewer verdict and the review text (nothing when the envelope has neither).")
 	c.Flags().String("field", "", "Write one envelope field's value; strings are written raw (no quotes), other types as JSON. Fails when the field is absent.")
 	c.Flags().Bool("history", false, "List timestamped archived envelopes for this session with exit reason and review verdict.")
+	c.Flags().Bool("reconstruct", false, "Rebuild a minimal envelope for a session whose driver is gone from the session store and the session worktree's git status (read-only; exit reason, review, warnings and duration cannot be established).")
 }
 
 func runResultCmd(cmd *cobra.Command, args []string) error {
@@ -92,14 +128,15 @@ func runResultCmd(cmd *cobra.Command, args []string) error {
 	history, _ := cmd.Flags().GetBool("history")
 	field, _ := cmd.Flags().GetString("field")
 	capture, _ := cmd.Flags().GetString("check-capture")
+	reconstruct, _ := cmd.Flags().GetBool("reconstruct")
 	if cmd.Flags().Lookup("check-capture").Changed {
-		if asReview || history || field != "" {
-			return checkedArgumentError{"--check-capture is incompatible with --review, --history and --field"}
+		if asReview || history || field != "" || reconstruct {
+			return checkedArgumentError{"--check-capture is incompatible with --review, --history, --field and --reconstruct"}
 		}
 		return runCheckedResult(cmd, args[0], capture, asJSON)
 	}
 	set := 0
-	for _, b := range []bool{asJSON, asReview, history} {
+	for _, b := range []bool{asJSON, asReview, history, reconstruct} {
 		if b {
 			set++
 		}
@@ -107,10 +144,18 @@ func runResultCmd(cmd *cobra.Command, args []string) error {
 	if field != "" {
 		set++
 	}
-	if set > 1 {
-		return fmt.Errorf("--json, --review, --history and --field are mutually exclusive")
+	// --json is allowed with --reconstruct (it selects the JSON rendering of
+	// the reconstructed envelope), but with nothing else.
+	if set > 1 && !(asJSON && reconstruct && set == 2) {
+		return fmt.Errorf("--json, --review, --history, --field and --reconstruct are mutually exclusive")
 	}
 	out := cmd.OutOrStdout()
+	if reconstruct {
+		if strings.ContainsAny(args[0], `/\\*?[]`) || args[0] == "." || args[0] == ".." {
+			return fmt.Errorf("--reconstruct requires a session id, not an envelope path")
+		}
+		return runResultReconstruct(cmd, args[0], asJSON)
+	}
 	if history {
 		if strings.ContainsAny(args[0], `/\\*?[]`) || args[0] == "." || args[0] == ".." {
 			return fmt.Errorf("--history requires a session id, not an envelope path")
@@ -125,8 +170,22 @@ func runResultCmd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Freshness: the envelope just read is stale when it is an archive or
+	// predates the newest archive stamp (see result_reconstruct.go for the
+	// mechanism). Text mode prints a STALE line; --field exposes the key
+	// "stale" (true only). --json stays byte-exact passthrough and never
+	// annotates.
+	staleInfo := resultStalenessFor(path)
+	if staleInfo.Stale {
+		m["stale"] = true
+	}
 	switch {
 	case asJSON:
+		// --json stays byte-exact passthrough: the STALE line goes to
+		// STDERR, never to stdout.
+		if staleInfo.Stale {
+			fmt.Fprintf(cmd.ErrOrStderr(), "STALE: %s\n", staleInfo.Reason)
+		}
 		// Bytes pass through unchanged: valid UTF-8 in the file stays
 		// valid UTF-8 on stdout on every platform, including Windows
 		// consoles configured with a legacy code page (cp1252 etc.).
@@ -162,7 +221,10 @@ func runResultCmd(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "%s\n", b)
 		return nil
 	default:
-		writeResultText(out, env)
+		if staleInfo.Stale {
+			fmt.Fprintf(out, "STALE: %s\n", staleInfo.Reason)
+		}
+		writeResultText(out, env, m)
 		return nil
 	}
 }
@@ -214,7 +276,7 @@ func isResultHistoryTimestamp(stamp string) bool {
 // exists between the envelope's strings and stdout, so Cyrillic and
 // any other Unicode survive on Windows regardless of the console code
 // page.
-func writeResultText(w io.Writer, env *app.RunResult) {
+func writeResultText(w io.Writer, env *app.RunResult, m map[string]any) {
 	var buf bytes.Buffer
 	if env.SessionID != "" {
 		fmt.Fprintf(&buf, "session: %s\n", env.SessionID)
@@ -252,6 +314,54 @@ func writeResultText(w io.Writer, env *app.RunResult) {
 		buf.WriteString("\nwarnings:\n")
 		for _, warn := range env.Warnings {
 			fmt.Fprintf(&buf, "- %s\n", warn)
+		}
+	}
+	// last_text: the model's last written words when final_text is empty
+	// (run timed out or ended on a tool_call before composing a reply).
+	if env.LastText != "" {
+		buf.WriteString("\nlast text:\n")
+		buf.WriteString(env.LastText)
+		if !strings.HasSuffix(env.LastText, "\n") {
+			buf.WriteString("\n")
+		}
+	}
+	// Synthesized envelope (empty-stdout --worktree attempt): the writer
+	// contract (run_worktree.go) is {exit_reason, exit_code, stderr_tail,
+	// session_id, synthesized}. Those last two fields have no app.RunResult
+	// counterpart, so they are read from the raw envelope map.
+	if m["synthesized"] == true {
+		buf.WriteString("\nsynthesized: true (no stdout; record written by the --worktree mirror writer)\n")
+		if tail, _ := m["stderr_tail"].(string); tail != "" {
+			buf.WriteString("stderr tail:\n")
+			buf.WriteString(tail)
+			if !strings.HasSuffix(tail, "\n") {
+				buf.WriteString("\n")
+			}
+		}
+	}
+	if env.ChangedFiles != nil {
+		files := *env.ChangedFiles
+		fmt.Fprintf(&buf, "\nchanged files: %d\n", len(files))
+		for i, f := range files {
+			if i >= 5 {
+				fmt.Fprintf(&buf, "- ... %d more\n", len(files)-5)
+				break
+			}
+			if f.From != "" {
+				fmt.Fprintf(&buf, "- %s %s (from %s)\n", f.Status, f.Path, f.From)
+			} else {
+				fmt.Fprintf(&buf, "- %s %s\n", f.Status, f.Path)
+			}
+		}
+	}
+	if len(env.DeletedFiles) > 0 {
+		fmt.Fprintf(&buf, "\ndeleted files: %d\n", len(env.DeletedFiles))
+		for i, p := range env.DeletedFiles {
+			if i >= 5 {
+				fmt.Fprintf(&buf, "- ... %d more\n", len(env.DeletedFiles)-5)
+				break
+			}
+			fmt.Fprintf(&buf, "- %s\n", p)
 		}
 	}
 	buf.WriteString("\n")

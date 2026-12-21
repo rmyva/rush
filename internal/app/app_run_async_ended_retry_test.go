@@ -13,15 +13,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -518,4 +522,102 @@ func TestReviewFailureKeepsPrimaryExcludesStop(t *testing.T) {
 	stop := &toolwrap.ErrStopped{Stop: stopctl.Stop{End: time.Now().Add(time.Hour), Reason: "maintenance", Scope: "global"}}
 	require.False(t, reviewFailureKeepsPrimary(t.Context(), stop))
 	require.True(t, reviewFailureKeepsPrimary(t.Context(), errors.New("provider failed")))
+}
+
+// gitRepoTempDir creates a real git repo under t.TempDir() with a local
+// identity, mimicking the review-package fixture. Returns the repo path.
+func gitRepoTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "--initial-branch=main"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		_, err := review.EvidenceGit(context.Background(), dir, args...)
+		require.NoError(t, err, "git %v", args)
+	}
+	return dir
+}
+
+// TestFinishExpiredRunCtxKeepsEnvelopeReportFacts drives the cliLoop finish
+// seam with an ALREADY EXPIRED run context: changed_files, deleted_files and
+// last_text are report-only facts, so the expired run ctx must not cost the
+// envelope any of them (nor leave a "deleted_files omitted" warning).
+//
+// Revert-check: pointing the three finish-site attach calls back at l.ctx
+// makes the store-backed deleted_files/last_text reads fail on the expired
+// ctx, leaving the fields empty and the warning set -- this test fails.
+//
+// No t.Parallel(): the loop harness app fixture uses t.Setenv.
+func TestFinishExpiredRunCtxKeepsEnvelopeReportFacts(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, _ http.ResponseWriter, _ []byte, _ bool, _ int) {
+		t.Error("finish with an expired run ctx must not call the provider fixture")
+	})
+
+	// Real git worktree with a captured before-snapshot and one added + one
+	// modified file after it: the changed_files attach must see both.
+	repo := gitRepoTempDir(t)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644))
+	_, err := review.EvidenceGit(context.Background(), repo, "add", ".")
+	require.NoError(t, err)
+	_, err = review.EvidenceGit(context.Background(), repo, "commit", "-m", "initial")
+	require.NoError(t, err)
+	baseline := review.CaptureChangedFilesBaseline(context.Background(), repo, nil)
+	require.True(t, baseline.Before.OK)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "a.txt"), []byte("two\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "new.txt"), []byte("fresh\n"), 0o644))
+
+	// A delete_files tool result journaling one deleted path, ResultAt inside
+	// the run window, plus a last assistant text in the TOP-LEVEL session:
+	// exactly what AttachDeletedFiles / AttachLastText read back.
+	started := time.Now().Add(-time.Minute)
+	_, err = h.app.Messages.Create(context.Background(), h.sessionID, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{message.ToolResult{
+			Name: "delete_files", Metadata: `{"deleted_files":["gone.txt"]}`,
+			IsError: false, ResultAt: time.Now().Unix(),
+		}},
+	})
+	require.NoError(t, err)
+	_, err = h.app.Messages.Create(context.Background(), h.sessionID, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.TextContent{Text: "model's last written words"}},
+	})
+	require.NoError(t, err)
+
+	// Deterministically EXPIRED run ctx (zero timeout: already past its
+	// deadline, carrying the timeout cause) -- no sleeps.
+	cause := &agent.RunTimeoutCause{Duration: time.Millisecond, Source: "--timeout"}
+	runCtx, cancel := context.WithTimeoutCause(context.Background(), 0, cause)
+	defer cancel()
+	require.ErrorIs(t, runCtx.Err(), context.DeadlineExceeded)
+
+	var output bytes.Buffer
+	l := &cliLoop{
+		env: h.app.runEnv(), host: h.app.loopHost(), source: driverSource(t, h.app),
+		ctx: runCtx, sessionID: h.sessionID, output: &output, mode: RunModeJSON,
+		final:   &RunResult{SessionID: h.sessionID, ExitReason: "canceled"},
+		runErr:  context.DeadlineExceeded,
+		started: started, changedFiles: baseline, firstSubmitted: true,
+	}
+	final, err := l.finish(context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotNil(t, final)
+	require.Empty(t, final.FinalText, "the last_text attach must actually run")
+
+	require.NotNil(t, final.ChangedFiles)
+	paths := map[string]string{}
+	for _, f := range *final.ChangedFiles {
+		paths[f.Path] = f.Status
+	}
+	require.Equal(t, "modified", paths["a.txt"])
+	require.Equal(t, "added", paths["new.txt"])
+	require.Equal(t, []string{"gone.txt"}, final.DeletedFiles)
+	require.Equal(t, "model's last written words", final.LastText)
+	for _, w := range final.Warnings {
+		require.NotContains(t, w, "deleted_files omitted",
+			"an expired run ctx must not cost deleted_files its store read")
+	}
 }

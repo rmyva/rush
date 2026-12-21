@@ -292,13 +292,18 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		var wt *runWorktree
+		var wtExitRes *app.RunResult // B2: run outcome for the worktree finish site
 		if worktreeSlug != "" {
 			var err error
 			wt, err = prepareRunWorktree(ctx, cmd, worktreeSlug, worktreeBase, worktreeBranch, sessionID)
 			if err != nil {
 				return err
 			}
-			defer wt.finish()
+			// Fork patch (B2 result records): pass the observed process
+			// outcome into the worktree finish site so an empty-stdout
+			// attempt can synthesize an envelope carrying the real
+			// exit code/reason.
+			defer func() { wt.finishWithExit(runWorktreeExitFromResult(wtExitRes, runErr)) }()
 			sessionID = wt.sessionID
 		}
 
@@ -447,6 +452,7 @@ var runCmd = &cobra.Command{
 					return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
 				})
 			})
+		wtExitRes = res
 		if res != nil && res.ExitReason == "stopped" && res.Error != "" {
 			return StopError{Message: res.Error}
 		}

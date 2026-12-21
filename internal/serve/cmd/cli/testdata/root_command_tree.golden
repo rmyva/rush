@@ -365,6 +365,7 @@ result|--check-capture||string|
 result|--field||string|
 result|--history||bool|false
 result|--json||bool|false
+result|--reconstruct||bool|false
 result|--review||bool|false
 result|result <session-id|path>
 roles list|list

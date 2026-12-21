@@ -740,12 +740,20 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 		}
 	}
 	// changed_files envelope fields: attach the after-snapshot diff to the
-	// final result (no-op for a nil receiver).
-	l.changedFiles.AttachTo(l.ctx, l.final)
+	// final result (no-op for a nil receiver). The report-only facts run on
+	// a fresh, bounded, DETACHED context: the run's own ctx is typically
+	// already expired/canceled here, and an expired ctx used to cost the
+	// envelope its deleted_files (and would cost last_text) while
+	// changed_files alone survived via its internal WithoutCancel.
+	reportCtx, reportCancel := review.DetachedReportContext(l.ctx)
+	defer reportCancel()
+	l.changedFiles.AttachTo(reportCtx, l.final)
 	// The exit attach overwrites any per-turn value (AttachDeletedFiles
 	// assigns), so the CLI loop's final envelope always carries the
 	// whole-invocation, in-order list.
-	review.AttachDeletedFiles(l.ctx, l.final, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started)
+	review.AttachDeletedFiles(reportCtx, l.final, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started)
+	// last_text: only when final_text is empty (the attach itself skips).
+	review.AttachLastText(reportCtx, l.final, l.env.Messages(), l.sessionID, l.started)
 	l.clearHonouredCancel(l.final, err)
 	l.persistEndedReason(l.final, err)
 	if flushErr := flushLoopExit(l.output, l.mode, l.final, l.lastBuffered); flushErr != nil {

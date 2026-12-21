@@ -220,12 +220,13 @@ func TestResultMutualFlagHelper(t *testing.T) {
 	addResultFlags(cmd)
 	names := make(map[string]bool)
 	cmd.Flags().VisitAll(func(f *pflag.Flag) { names[f.Name] = true })
-	assert.Len(t, names, 5)
+	assert.Len(t, names, 6)
 	assert.True(t, names["check-capture"])
 	assert.True(t, names["json"])
 	assert.True(t, names["review"])
 	assert.True(t, names["field"])
 	assert.True(t, names["history"])
+	assert.True(t, names["reconstruct"])
 }
 
 // RUSH-GUARD-REVIEW defect 2: a failed reviewer pass has no verdict —

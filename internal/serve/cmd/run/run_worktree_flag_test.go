@@ -4,12 +4,17 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/app"
 
 	cmdtest "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
@@ -158,15 +163,27 @@ func TestFinishRunWorktreeOutputLifecycle(t *testing.T) {
 
 	second := start(started.Add(time.Minute), nil)
 	second.finish()
+	// B2: an empty-stdout attempt now synthesizes its own envelope instead
+	// of leaving the previous attempt's envelope in place.
 	latest, err := os.ReadFile(latestPath)
 	require.NoError(t, err)
-	require.Equal(t, firstOutput, latest)
+	var secondEnvelope map[string]any
+	require.NoError(t, json.Unmarshal(latest, &secondEnvelope))
+	require.Equal(t, "no_output", secondEnvelope["exit_reason"])
+	require.InDelta(t, 0.0, secondEnvelope["exit_code"], 0)
+	require.Empty(t, secondEnvelope["stderr_tail"])
+	require.Equal(t, "task-a", secondEnvelope["session_id"])
+	require.Equal(t, true, secondEnvelope["synthesized"])
+	secondOutput := latest
 	latestErr, err := os.ReadFile(filepath.Join(stdinDir, "task-a.err"))
 	require.NoError(t, err)
 	require.Empty(t, latestErr)
 	archives, err := filepath.Glob(filepath.Join(stdinDir, "task-a.*.out"))
 	require.NoError(t, err)
-	require.Empty(t, archives)
+	require.Len(t, archives, 1)
+	archivedSecond, err := os.ReadFile(archives[0])
+	require.NoError(t, err)
+	require.Equal(t, firstOutput, archivedSecond)
 	errArchives, err := filepath.Glob(filepath.Join(stdinDir, "task-a.*.err"))
 	require.NoError(t, err)
 	require.Len(t, errArchives, 1)
@@ -178,10 +195,13 @@ func TestFinishRunWorktreeOutputLifecycle(t *testing.T) {
 	require.Equal(t, `{"exit_reason":"error","error":"failed"}`, string(latest))
 	archives, err = filepath.Glob(filepath.Join(stdinDir, "task-a.*.out"))
 	require.NoError(t, err)
-	require.Len(t, archives, 1)
+	require.Len(t, archives, 2)
 	archived, err := os.ReadFile(archives[0])
 	require.NoError(t, err)
 	require.Equal(t, firstOutput, archived)
+	archived, err = os.ReadFile(archives[1])
+	require.NoError(t, err)
+	require.Equal(t, secondOutput, archived)
 	errArchives, err = filepath.Glob(filepath.Join(stdinDir, "task-a.*.err"))
 	require.NoError(t, err)
 	require.Len(t, errArchives, 2)
@@ -374,4 +394,133 @@ func TestRunBaseFlagHelpDocumentsOptionAndWarning(t *testing.T) {
 	require.Contains(t, usage, "main checkout's HEAD")
 	require.Contains(t, usage, "warning")
 	require.Contains(t, usage, "--worktree")
+}
+
+// runWorktreeMirrorMu serializes the tests that swap the package-global
+// os.Stdout/os.Stderr via StartStreamMirror so t.Parallel() tests stay
+// deterministic without sleeps.
+var runWorktreeMirrorMu sync.Mutex
+
+// runWorktreeMirrorAttempt starts a stream mirror, emits out/errText (if
+// non-empty), and finishes the attempt with the given exit info.
+// runWorktreeAttemptClock hands each attempt a distinct timestamp so the
+// timestamped archive names never collide across attempts in one test.
+var runWorktreeAttemptClock atomic.Int64
+
+func runWorktreeMirrorAttempt(t *testing.T, mainRoot string, out, errText []byte, exit runWorktreeExit) {
+	t.Helper()
+	runWorktreeMirrorMu.Lock()
+	defer runWorktreeMirrorMu.Unlock()
+	mirror, mirrorErr := wtree.StartStreamMirror()
+	require.NoError(t, mirrorErr)
+	if len(out) > 0 {
+		_, writeErr := os.Stdout.Write(out)
+		require.NoError(t, writeErr)
+	}
+	if len(errText) > 0 {
+		_, writeErr := os.Stderr.Write(errText)
+		require.NoError(t, writeErr)
+	}
+	w := &runWorktree{
+		sessionID: "task-a",
+		mainRoot:  mainRoot,
+		mirror:    mirror,
+		prevCwd:   mustGetwd(t),
+		startedAt: time.Date(2025, 3, 4, 5, 6, 7, int(time.Duration(runWorktreeAttemptClock.Add(1))*time.Microsecond), time.UTC),
+	}
+	w.finishWithExit(exit)
+}
+
+func runWorktreeReadLatest(t *testing.T, mainRoot, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(mainRoot, ".rush", "stdin", name))
+	require.NoError(t, err)
+	return string(data)
+}
+
+// TestRunWorktreeResultEnvelope pins the B2 contract: every --worktree
+// attempt leaves a result record for its own attempt, even with empty
+// stdout, and a real envelope is never replaced by a synthesized one.
+func TestRunWorktreeResultEnvelope(t *testing.T) {
+	t.Parallel()
+	t.Run("empty stdout synthesizes envelope and archives previous", func(t *testing.T) {
+		t.Parallel()
+		mainRoot := t.TempDir()
+		stdinDir := filepath.Join(mainRoot, ".rush", "stdin")
+		require.NoError(t, os.MkdirAll(stdinDir, 0o755))
+		prev := `{"exit_reason":"end_turn","session_id":"task-a"}`
+		require.NoError(t, os.WriteFile(filepath.Join(stdinDir, "task-a.out"), []byte(prev), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(stdinDir, "task-a.err"), []byte("old stderr"), 0o644))
+
+		runWorktreeMirrorAttempt(t, mainRoot, nil, []byte("boom line"),
+			runWorktreeExit{reason: "end_turn", code: 7, codeKnown: true})
+
+		var envelope map[string]any
+		require.NoError(t, json.Unmarshal([]byte(runWorktreeReadLatest(t, mainRoot, "task-a.out")), &envelope),
+			"synthesized envelope must be valid JSON: %s", runWorktreeReadLatest(t, mainRoot, "task-a.out"))
+		require.Equal(t, "end_turn", envelope["exit_reason"])
+		require.InDelta(t, 7.0, envelope["exit_code"], 0)
+		require.Equal(t, "boom line", envelope["stderr_tail"])
+		require.Equal(t, "task-a", envelope["session_id"])
+		require.Equal(t, true, envelope["synthesized"])
+		archives, err := filepath.Glob(filepath.Join(stdinDir, "task-a.*.out"))
+		require.NoError(t, err)
+		require.Len(t, archives, 1)
+		archived, err := os.ReadFile(archives[0])
+		require.NoError(t, err)
+		require.Equal(t, prev, string(archived), "previous envelope must be archived")
+		// .err semantics unchanged: latest replaced, previous archived.
+		require.Equal(t, "boom line", runWorktreeReadLatest(t, mainRoot, "task-a.err"))
+		errArchives, err := filepath.Glob(filepath.Join(stdinDir, "task-a.*.err"))
+		require.NoError(t, err)
+		require.Len(t, errArchives, 1)
+		archivedErr, err := os.ReadFile(errArchives[0])
+		require.NoError(t, err)
+		require.Equal(t, "old stderr", string(archivedErr))
+	})
+
+	t.Run("real envelope never replaced by synthesized", func(t *testing.T) {
+		t.Parallel()
+		mainRoot := t.TempDir()
+		// Attempt 1 prints nothing → its synthesized envelope lands in .out.
+		runWorktreeMirrorAttempt(t, mainRoot, nil, []byte("quiet stderr"), runWorktreeExit{})
+		synth := runWorktreeReadLatest(t, mainRoot, "task-a.out")
+		// Attempt 2 prints a real envelope → it must replace latest, and
+		// the synthesized one must be archived, never vice versa.
+		real := `{"exit_reason":"end_turn","result":"real output"}`
+		runWorktreeMirrorAttempt(t, mainRoot, []byte(real), []byte("first stderr"),
+			runWorktreeExit{reason: "end_turn", code: 0, codeKnown: true})
+
+		latest := runWorktreeReadLatest(t, mainRoot, "task-a.out")
+		require.Equal(t, real, latest, "a real envelope must never be overwritten by a synthesized one")
+		archives, err := filepath.Glob(filepath.Join(mainRoot, ".rush", "stdin", "task-a.*.out"))
+		require.NoError(t, err)
+		require.Len(t, archives, 1)
+		archived, err := os.ReadFile(archives[0])
+		require.NoError(t, err)
+		require.Equal(t, synth, string(archived), "the archived record is the synthesized one")
+	})
+
+	t.Run("exit info known vs unknown", func(t *testing.T) {
+		t.Parallel()
+		// Unknown outcome at the finish site: no_output / 0.
+		mainRoot := t.TempDir()
+		runWorktreeMirrorAttempt(t, mainRoot, nil, nil, runWorktreeExit{})
+		var envelope struct {
+			ExitReason string `json:"exit_reason"`
+			ExitCode   int    `json:"exit_code"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(runWorktreeReadLatest(t, mainRoot, "task-a.out")), &envelope))
+		require.Equal(t, "no_output", envelope.ExitReason)
+		require.Equal(t, 0, envelope.ExitCode)
+
+		// Mapping at the RunE return site.
+		require.Equal(t, runWorktreeExit{reason: "error", code: 75, codeKnown: true},
+			runWorktreeExitFromResult(nil, StopError{Message: "stopped"}))
+		require.Equal(t, runWorktreeExit{reason: "error", code: 1, codeKnown: true},
+			runWorktreeExitFromResult(nil, fmt.Errorf("boom")))
+		require.Equal(t, runWorktreeExit{reason: "end_turn", code: 0, codeKnown: true},
+			runWorktreeExitFromResult(&app.RunResult{ExitReason: "end_turn"}, nil))
+		require.Equal(t, runWorktreeExit{}, runWorktreeExitFromResult(nil, nil))
+	})
 }
