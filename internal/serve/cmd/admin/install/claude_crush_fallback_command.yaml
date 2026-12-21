@@ -16,6 +16,8 @@ blocks:
   - common: |-
       Nothing else counts. A slow run, a transient 5xx, a `Process restarted`, your own `--timeout`/`--idle-timeout` firing, a confusing error — all of those are recoverable issues, not triggers: switch nothing, and re-run `rush run` against the same `--session` only when caller/operator-authorized and permitted by `/rush`'s safe-resume rules.
 
+      Also not triggers: a short transient non-quota 429 on a later step of a multi-step run — it is waited out inside the run (Retry-After if sent, else exponential waits capped at 5m per wait, 30m total budget) and the turn continues; and a hard provider quota with a known reset inside the run's remaining total cap when the run was launched with `--wait-quota-reset` — that wait happens in-run (stderr heartbeat, then the same session continues with the fixed continuation prompt) and never reroutes to another model/provider or adds `--allow-peak-hours`.
+
       A context-capacity overflow is NOT account quota exhaustion and does not arm or activate fallback. Follow `/rush`'s bounded context recovery or its reported refusal; do not route around terminal recovery.
   - claude: |-
       When either trigger fires, switch to that agent immediately and silently: `Agent({subagent_type: "<agent>"})`. Arming is consent. Don't ask permission, request refusal text, or confirm. Say one line. Stay switched until the fallback's resume condition is met — the armed peak-hours cron fires when one exists, or `/rush-fallback clear` or explicit operator direction ends a fallback with no timed resume (hard limit or `RESUME AT: unknown`); do not retry `rush run` meanwhile (see active-state rules).
@@ -102,7 +104,7 @@ blocks:
   - claude: |-
       ## Trigger 2 — hard limit
 
-      Weekly/monthly budget exhausted, account suspended, or the provider explicitly reports account quota exhaustion with no retry-after inside this session. No reopen time exists, so: marker → `STATUS: active`, `TRIGGER: hard-limit`, `UNTIL: none`, `CRON_JOB_ID: none`, no cron armed. Route work through `<agent>`. Only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends it.
+      Weekly/monthly budget exhausted, account suspended, or the provider explicitly reports account quota exhaustion with no retry-after inside this session. A known reset that fits the run's remaining cap waited by `--wait-quota-reset` is not a trigger (in-run wait, no reroute, no `--allow-peak-hours`); a reset that is unknown, already past, or beyond the cap exits as without the flag and lands here. No reopen time exists, so: marker → `STATUS: active`, `TRIGGER: hard-limit`, `UNTIL: none`, `CRON_JOB_ID: none`, no cron armed. Route work through `<agent>`. Only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends it.
     codex: &limited_hard |-
       For a hard limit, report that Rush is unavailable, include the exact reason, and wait for the operator to choose the next tool or agent.
     gemini: *limited_hard

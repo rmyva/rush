@@ -135,6 +135,22 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 			body := tc.body(t, filepath.Join(temp, tc.name))
 			for _, contract := range []string{
 				"retain the handle and wait for that evidence",
+				// Merged-feature facts (common blocks, all targets).
+				"a non-quota 429 on a later step of a multi-step",
+				"--wait-quota-reset",
+				"quota_reset_at",
+				"compare instants, never clock readings",
+				"changed_files",
+				"deleted_files",
+				"delete_files",
+				"rush worktree exec <slug> -- <read-only command>",
+				"options.worktree.default_base",
+				"waiting_retry",
+				"waiting_quota",
+				"rush sessions inject --status <message-id>",
+				"Continue from where you stopped. Do not redo finished work.",
+				"exit code 0 for all three",
+				"No numeric concurrent ceiling",
 				"never infer physical process exit from `sessions why` saying `crashed`",
 				"A top-level run can exit while other independent batch roots remain",
 				"relevant owned/related batch work is terminal",
@@ -235,6 +251,11 @@ func TestInstalledFallbackGuidanceDistinguishesContextCapacityFromQuota(t *testi
 			require.NoError(t, tc.install(root))
 			fallback := readTemplateFixture(t, filepath.Join(root, tc.path))
 			require.Contains(t, fallback, "A context-capacity overflow is NOT account quota exhaustion and does not arm or activate fallback.")
+			// Merged-feature facts every target's fallback must carry: the
+			// in-run quota wait and its non-trigger phrasing.
+			require.Contains(t, fallback, "--wait-quota-reset")
+			require.Contains(t, fallback, "Also not triggers:")
+			require.Contains(t, fallback, "never reroutes to another model/provider or adds `--allow-peak-hours`")
 			require.Contains(t, fallback, "Follow `/rush`'s bounded context recovery or its reported refusal; do not route around terminal recovery.")
 			require.NotContains(t, fallback, `"context window exceeded"`)
 			require.NotContains(t, fallback, `"quota exceeded"`)
@@ -293,6 +314,13 @@ func TestInstalledWrushAndWcrushRespectParentOwnershipAndCIOnly(t *testing.T) {
 	require.Contains(t, wrush, "Commit the transferred changes in the primary branch only after reviewing the staged diff")
 	require.Contains(t, wrush, "After the merge is committed, remove the worktree")
 	require.Contains(t, wrush, "Worktree transfer, commit, and removal are not automatic cleanup requirements")
+	// Merged-feature facts: read-only inspection, default base, delete_files
+	// journaling, and the in-run quota wait.
+	require.Contains(t, wrush, "rush worktree exec <slug> -- <read-only command>")
+	require.Contains(t, wrush, "options.worktree.default_base")
+	require.Contains(t, wrush, "delete_files")
+	require.Contains(t, wrush, "deleted_files")
+	require.Contains(t, wrush, "--wait-quota-reset")
 	require.Contains(t, wcrush, "do not commit or remove the worktree unconditionally")
 	require.Contains(t, wcrush, "`/wrush`'s dedicated git worktree and no-sub-agent-commit/push rule remain in force")
 	require.Contains(t, wcrush, "The invoking parent owns transfer, commit, and cleanup")
@@ -301,6 +329,12 @@ func TestInstalledWrushAndWcrushRespectParentOwnershipAndCIOnly(t *testing.T) {
 	require.Contains(t, wcrush, "when CI-only execution is requested")
 	require.Contains(t, wcrush, "wrush.md's checklist")
 	require.Contains(t, wcrush, "parent commits only those changes before removing the worktree")
+	// Merged-feature facts: delete_files tool, envelope file lists, and
+	// reading the envelope instead of peeking at git status.
+	require.Contains(t, wcrush, "delete_files")
+	require.Contains(t, wcrush, "changed_files")
+	require.Contains(t, wcrush, "deleted_files")
+	require.Contains(t, wcrush, "instead of `git status` peeking")
 	require.NotContains(t, wcrush, "MUST run these memory-light checks")
 	require.NotContains(t, wcrush, "go build ./...")
 	require.NotContains(t, wcrush, "go vet ./...")

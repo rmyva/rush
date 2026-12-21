@@ -190,6 +190,11 @@ window boundary or a pause.
   pause.
 - `rush run --allow-peak-hours` bypasses the check for **one invocation
   only**; nothing persists it and agents must never add it themselves.
+- `rush run --wait-quota-reset` does **not** wait out a peak-hours
+  refusal — it handles only a hard provider quota
+  (`exit_reason: "provider_limit"`), never adds or implies
+  `--allow-peak-hours`, and a peak-hours refusal stays
+  `exit_reason: "peak_hours"` with the `is in peak hours (` marker.
 - Config edits made by other processes (CLI, another server) are picked up via
   the existing config store's hot reload — no restart needed.
 - There are **no paid retry loops**: a peak-hours refusal ends the attempt

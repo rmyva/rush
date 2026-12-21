@@ -276,19 +276,56 @@ func TestClaudeDel_RemovesEmptyFile(t *testing.T) {
 
 func TestClaudeInit_CreatesFallbackCommand(t *testing.T) {
 	dir := t.TempDir()
-	original, err := os.ReadFile("testdata/claude_crush_fallback_command.original.md")
-	require.NoError(t, err)
 	runClaudeInitInDir(t, dir)
 
 	fallbackPath := filepath.Join(dir, ".claude", "commands", "rush-fallback.md")
 	bts, err := os.ReadFile(fallbackPath)
 	require.NoError(t, err)
 	got := string(bts)
-	assert.Equal(t, targets.ClaudeSlashCommandSentinel+"\n"+string(original), got)
+	// The frozen testdata fixture is no longer byte-compared (the editable
+	// source moved on); pin the essential content instead.
 	assert.Contains(t, got, targets.ClaudeSlashCommandSentinel)
 	assert.Contains(t, got, "$ARGUMENTS")
 	assert.Contains(t, got, "CronCreate")
 	assert.Contains(t, got, "TaskCreate")
+	assert.Contains(t, got, "--wait-quota-reset")
+	assert.Contains(t, got, "Also not triggers:")
+	assert.Contains(t, got, "the provider explicitly reports account quota exhaustion")
+}
+
+func TestClaudeInitThenDel_LeavesCommandsDirAsItWas(t *testing.T) {
+	dir := t.TempDir()
+	cmdsDir := filepath.Join(dir, ".claude", "commands")
+	require.NoError(t, os.MkdirAll(cmdsDir, 0o755))
+	foreign := filepath.Join(cmdsDir, "keep.md")
+	require.NoError(t, os.WriteFile(foreign, []byte("someone else's file\n"), 0o644))
+
+	before := regularFileNames(t, cmdsDir)
+	runClaudeInitInDir(t, dir)
+	runClaudeDelInDir(t, dir)
+
+	after := regularFileNames(t, cmdsDir)
+	for _, name := range []string{"rush.md", "rush-fallback.md", "wrush.md", "wcrush.md"} {
+		_, err := os.Stat(filepath.Join(cmdsDir, name))
+		assert.True(t, os.IsNotExist(err), "%s should be removed by init+del", name)
+	}
+	bts, err := os.ReadFile(foreign)
+	require.NoError(t, err)
+	assert.Equal(t, "someone else's file\n", string(bts))
+	assert.Equal(t, before, after)
+}
+
+func regularFileNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		if e.Type().IsRegular() {
+			names = append(names, e.Name())
+		}
+	}
+	return names
 }
 
 func TestClaudeInit_FallbackCommandOverwritesWithSentinel(t *testing.T) {

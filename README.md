@@ -248,10 +248,18 @@ jq -r '.error' "$out"         # error.message if non-success
   default to the expensive model either way.
 - **`--session <id>`** — get-or-create. Pass the same id again to
   continue, or a new id to start fresh. Works as a stable key for CI
-  matrices and orchestrator wrappers.
+  matrices and orchestrator wrappers. `rush run --session <existing id>`
+  with **no prompt text** (no args, no stdin) continues that existing
+  session prompt-less with the fixed continuation prompt `Continue from
+  where you stopped. Do not redo finished work.` — no hand-made
+  continuation prompt or continuation file needed. An unknown or absent
+  session id with no prompt still fails, and `--role` is required.
 - **`--json`** — emits a single wrapper-stable envelope on stdout:
   `{session_id, exit_reason, final_text, assistant_notes, stripped_bytes,
-  tool_calls, usage, duration_ms, error, warnings}`.
+  tool_calls, usage, duration_ms, error, warnings}` plus additive fields
+  when applicable: `review`, `review_verdict`, `changed_files`,
+  `deleted_files`, `quota_reset_at`, `resume_command`. See the
+  [envelope-fields bullets below](#envelope-fields-worth-knowing).
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -330,11 +338,46 @@ jq -r '.error' "$out"         # error.message if non-success
   current checkout. Creation is idempotent (an existing matching
   worktree is reused), the run's output is mirrored into
   `<main>/.rush/stdin/<session>.{out,err}` so results survive
-  `rush worktree remove`, and `rush worktree list|remove` manage the
-  worktrees. Incompatible with `--cwd`; `--data-dir` is accepted (see
-  the flag-conflicts note below). See
+  `rush worktree remove`, and `rush worktree list|remove|exec` manage
+  the worktrees. Default base for a new branch: explicit `--base` wins,
+  else the config option `options.worktree.default_base` (global,
+  project and workspace layers, local refs only), else the main
+  checkout's HEAD; an unresolvable `options.worktree.default_base`
+  refuses the run naming the option and ref. `--branch` names the
+  branch (default `<slug>`); the session defaults to the slug when
+  `--session` is omitted. Incompatible with `--cwd`; `--data-dir` is
+  accepted (see the flag-conflicts note below). See
   [Worktree delegation](#worktree-delegation-worktree) below and
   [docs/worktree-run.md](docs/worktree-run.md).
+- **`--wait-quota-reset`** — when a hard provider quota hits and its
+  reset instant is known, and reset + 20s fits inside the run's
+  remaining total cap, wait prompt-less with no provider calls
+  (stderr heartbeat includes local `quota until HH:MM`; stop/cancel is
+  still checked every step) and then continue the SAME session with the
+  fixed continuation prompt `Continue from where you stopped. Do not
+  redo finished work.` A second quota in the same run may wait again
+  inside the run's total cap. The wait never reroutes to another model
+  or provider and never adds `--allow-peak-hours`; a peak-hours refusal
+  (`exit_reason: "peak_hours"`) is separate and is NOT waited by this
+  flag. When the reset is unknown, already past, or does not fit inside
+  the run's remaining cap, the run exits as without the flag: exit code
+  1 with `exit_reason: "provider_limit"` (not `"error"`), an envelope
+  `error` (`Hard provider quota exhausted: ...`, `Limit resets: ...`,
+  `Resume: ...`), `resume_command`, and `quota_reset_at` when the reset
+  is known. `quota_reset_at` is RFC3339 in the provider's own UTC
+  offset (z.ai prints `+08:00`): compare instants, never clock
+  readings, and never schedule from the displayed clock reading.
+
+**Short transient 429s are waited out inside the run.** A non-quota
+429 / `too many requests` on a later step of a multi-step turn (the
+failing step directly follows a persisted tool result) is waited out in
+place and the turn continues: honoring `Retry-After` when the provider
+sends one, else exponential waits starting at 10s capped at 5m per
+wait, within a 30-minute total wait budget (the budget does not consume
+while live tree work exists). The mid-turn wrapper text is `agent
+processing failed`. A first step without tool results, a hard quota,
+and explicit `options.stream_stall_retries: 0` fail fast. A short
+transient limit is not a reason to stop or restart a lane.
 
 #### <a id="worktree-delegation-worktree"></a>Worktree delegation (`--worktree`)
 
@@ -370,14 +413,26 @@ envelopes remain readable via `rush result <session-id> --history`.
   therefore only ever be created under `<main>/worktrees/`. The main
   checkout is resolved via git, so this works when rush itself runs
   inside a linked worktree.
-- **Creation & reuse** — branch `<branch|slug>` is created from
-  `--base` (default: the main checkout's HEAD); if the branch already
-  exists locally it is checked out instead of created (then `--base`
-  is ignored with a note). Idempotent: a registered worktree whose
+- **Creation & reuse** — default base for a NEW branch: an explicit
+  `--base` wins; else the config option `options.worktree.default_base`
+  (read from global, project and workspace config layers; local refs
+  only, no network, no writes); else the main checkout's HEAD. An
+  unresolvable `options.worktree.default_base` refuses the run naming
+  the option and the ref — never a silent fallback to HEAD. An existing
+  local branch ignores both and is checked out instead of created
+  (`--base` then only prints an ignore note when explicitly passed).
+  After creating a branch, ONE stderr warning line is printed when the
+  base is not contained in its locally known upstream or lags it,
+  naming how far and the fix (`--base <upstream>` or set
+  `options.worktree.default_base=<upstream>`); local refs only, silent
+  without an upstream or when git cannot answer. `--branch <name>`
+  names the branch the worktree uses (created when missing, default
+  `<slug>`) and is required to match when reusing a registered worktree
+  that sits on another branch (clean error naming both branches and
+  suggesting `--branch`). Idempotent: a registered worktree whose
   branch matches is reused (`reusing worktree <path> (branch <b>)` on
-  stderr). A path occupied by anything else, a detached worktree, or a
-  branch mismatch (which names both branches and suggests `--branch`)
-  are clean errors.
+  stderr). A path occupied by anything else or a detached worktree are
+  clean errors.
 - **Session** — if `--session` is not given, the session id is the
   slug. Inside a linked worktree rush already resolves the data
   directory to the main checkout's shared `<main>/.rush` (production
@@ -393,14 +448,38 @@ envelopes remain readable via `rush result <session-id> --history`.
   takes precedence over that default. `--base`/`--branch` without
   `--worktree` is an error. All other run flags (`--json`, `--role`,
   `--session`, `--timeout`, ...) work unchanged.
-- **`rush worktree list`** — SLUG / BRANCH / SESSION / PATH table for
-  every registered worktree directly under `<main>/worktrees`; SESSION
-  shows the id of a session whose lock is held right now or `-`.
+- **`rush worktree exec <slug> -- <command> [args...]`** — runs ONE
+  read-only allow-listed command with cwd set to the rush-managed
+  worktree; no shell (args verbatim; `;`, `|`, `&&`, `$(...)` inert).
+  Allow-list: `git status, diff, log, show, rev-parse, ls-files,
+  describe, cat-file, rev-list, shortlog, grep`; `git branch` (no arg,
+  or `--list`/`-l` plus non-flag patterns); `git stash list`; `git
+  worktree list`; `rush result`; `rush sessions
+  status|last|why|show|watch|jobs|list`; `rush worktree list`; `ls,
+  dir, cat, type, wc, head, tail`; `find` without
+  `-exec`/`-execdir`/`-delete`/`-ok`/`-okdir`. Path-qualified programs
+  are refused; git options before the subcommand are refused (`git -C`,
+  `--git-dir`, `--work-tree`, `-c`, `--exec-path`, `--no-pager`, ...);
+  `git diff/log/show` always run with `--no-ext-diff --no-textconv` and
+  refuse `--ext-diff`/`--textconv`/`--filters`; `--output[=file]`,
+  `-O`, `--open-files-in-pager` are refused; `git blame` is not
+  allowed. Exit codes: the child's own exit code passes through; 126 =
+  refused by the allow-list before anything starts; 127 = program
+  could not start. Use it instead of a wrapper script that `cd`s into
+  a worktree to inspect it.
+- **`rush worktree list`** — SLUG / BRANCH / SESSION / KILL / PATH
+  table for every registered worktree directly under
+  `<main>/worktrees`; SESSION shows the id of a session whose lock is
+  held right now or `-`; KILL is the exact `rush sessions kill ...`
+  command (carrying `--data-dir` only for isolated stores) or `-`;
+  detached branches show `(detached)`.
 - **`rush worktree remove <slug> [--keep-branch] [--force]`** —
-  refuses while a live run holds a session lock for this worktree (the
-  slug-named session in `<main>/.rush`, or any lock in
-  `<wt>/.rush/locks`); **this refusal holds even with `--force`** —
-  stop the run first (`rush sessions kill <id>`). Refuses a dirty
+  refuses while a live run holds a session lock: the slug-named session
+  in `<main>/.rush`, the slug's isolated store
+  `<main>/.rush/agent-dbs/<slug>/.rush` when it exists, or any lock in
+  `<wt>/.rush/locks`; **this refusal holds even with `--force`** — it
+  prints the holding session id plus the exact `rush sessions kill`
+  command; stop the run first. Refuses a dirty
   worktree (uncommitted or untracked changes) without `--force`.
   Branch policy: default deletes with `git branch -d` (merged only —
   an unmerged branch is kept with a stderr notice and the command
@@ -474,8 +553,42 @@ native replacements and how stale names behave in `AllowedTools`,
   never composed a top-level reply; and `reduction-loss: final_text
   is X% of N combined sub-agent chars` when the parent over-summarised
   (re-run with `--aggregation=attach` or `concat` to recover).
-- `resume_command` — present for `timeout` and `provider_limit`; preserves
+- `resume_command` — present for `timeout` and `provider_limit` (hard
+  provider quota); preserves
   the run's role and session ID. Timeout `error` identifies the limit/source.
+- `quota_reset_at` — RFC3339 instant of the provider quota reset, in
+  the provider's own UTC offset (z.ai prints `+08:00`). Compare
+  instants (time values), never clock readings; never schedule from the
+  displayed clock reading.
+- `changed_files` — additive list of `{path, status, from}` for this
+  run; paths are slash-separated and relative to the run's working
+  directory, sorted; status is `added`, `modified`, `deleted` or
+  `renamed`. Computed from before/after git snapshots with or without a
+  reviewer (a canceled run still reports). Capped at 500 entries, then
+  `changed_files_truncated: true` and `changed_files_total: N`. When
+  the working directory is not inside a git work tree (or git is
+  unavailable) the field is omitted with one warning saying why — never
+  an empty list that looks like nothing changed.
+- `deleted_files` — journal of paths deleted through the `delete_files`
+  tool, read from the persisted tool results of the run's session and
+  every worker session below it (parent first, then children in listing
+  order); slash paths relative to the working directory; omitted when
+  empty; capped at 500 with `deleted_files_truncated`/
+  `deleted_files_total`. `changed_files` remains the superset including
+  deletions.
+- `review_verdict` — parsed from the reviewer's first `VERDICT:` /
+  `ВЕРДИКТ:` / `ПРОВЕРКА:` line (case-insensitive, markdown prefix
+  tolerated, first match wins): `PASS`/Russian pass labels -> `pass`,
+  `PASS_WITH_NOTES` -> `pass_with_notes`; `ACCEPT`/`ACCEPTED`/
+  `APPROVE`/`APPROVED` -> `pass`, or `pass_with_notes` when the same
+  line is qualified by `condition`, `with notes`, `условн` or
+  `с замечаниями`; `REQUEST CHANGES`/`CHANGES REQUESTED`/`REJECT`/
+  `REJECTED`/`REVISE` and `FAIL`/Russian fail labels -> `fail`. No
+  verdict line -> `unparsed`; a pass with no reviewer read-tool call ->
+  `unverified`; review turn failure -> `error`. `--fail-on-review`
+  maps only exactly `"fail"` to exit code 3; `pass`, `pass_with_notes`,
+  `unverified`, `unparsed` and `error` stay 0 (or the run's own error
+  code).
 - `error` — present whenever `exit_reason` is non-success. If the
   provider's Finish part had no message (some providers emit a bare
   error finish), a fallback names the most likely causes (provider
@@ -706,6 +819,81 @@ signal row to a `pending_injects` table, and the running process only
 checks it at points it already visits on every turn (next provider
 step for the merge case, a lightweight 3s ticker bound to the active
 turn for `--interrupt`) — no standing poll loop, no open port.
+
+**Checking delivery: `rush sessions inject --status`** —
+`rush sessions inject --status <message-id> [--session <id>] [--json]`
+(the session may be positional or `--session`; cannot be combined with
+`-m`, `-f` or `--interrupt`). Reports:
+
+- `pending` — persisted user message with no assistant-role row after
+  it in session order.
+- `delivered` — a provider step started after persistence (the first
+  assistant-role row after it exists; JSON reports
+  `assistant_message_id` and 1-based `turn`).
+- `unknown` — not a user message of that session.
+
+The exit code is 0 for all three statuses: read the reported status,
+not the exit code. `delivered` does not prove the model read or acted
+on the message, and can read `delivered` one step early in the
+few-millisecond window around step preparation. Use this instead of
+tail-reading `.err` files.
+
+#### Queueing lanes: rush queue
+
+- **`rush queue add`** — reads the prompt from stdin or `--prompt-file`;
+  flags `--session`, `--role`, `--max-cost`, `--max-tokens`,
+  `--timeout`, `--prompt-file`, `--worktree <slug>`, `--base <ref>`,
+  `--branch <name>`. `--base`/`--branch` require `--worktree`; the
+  worktree slug is validated. Base/branch/worktree are forwarded
+  verbatim to the spawned `rush run --worktree/--base/--branch`; the
+  session defaults to the worktree slug (else the task id). One active
+  task per worktree slug per workspace — a second active task is
+  refused. Prints the task id.
+- **`rush queue run --concurrent K --retries N`** (also `--max-tasks`,
+  `--stop-on-fail`) — acquires an exclusive per-workspace queue lock
+  (one runner per workspace) and reclaims orphaned running tasks. K is
+  the maximum number of concurrently spawned lockstep `rush run`
+  children and is never exceeded across retries/waits. `--retries N`
+  (default 2; 0 disables) retries only a child that exits on a
+  transient provider failure (`exit_reason: "error"`, no
+  `quota_reset_at`, error text contains `too many requests`): it
+  becomes `waiting_retry` after bounded backoff (5s doubling, capped at
+  300s) and is later re-claimed continuing the SAME session prompt-less
+  (built-in continuation prompt); retries exhausted -> failed. A hard
+  quota (`exit_reason: "provider_limit"`) with a parseable
+  `quota_reset_at` becomes `waiting_quota` with due = that reset
+  instant and pauses ALL dispatch until that instant while running
+  children are left alone to finish (it does not consume
+  `retry_count`). A hard quota with an unknown or unparseable reset
+  marks that task failed and makes `queue run` exit with an error
+  naming the task and its resume command. Any other failure is final;
+  `--stop-on-fail` cancels remaining in-flight work.
+- **`rush queue list [--status pending|waiting_retry|waiting_quota|running|done|failed|cancelled] [--json]`**
+  — prints columns ID / STATE / SESSION / WORKTREE / ATTEMPTS / DUE /
+  COST / TOKENS / CREATED (NDJSON with `--json`; `--status` is an exact
+  match, including the derived waiting states).
+  `rush queue show <task-id>` prints Status, State, Session,
+  Worktree/Base/Branch when set, Attempts, Due when set, Role, Prompt
+  (truncated to 200 display cells), limits, Cost, Tokens, Exit Reason
+  and timestamps. `waiting_retry`/`waiting_quota` are derived states
+  stored as `status=pending` with a wait reason, so `show` prints
+  `Status: pending` with `State: waiting_retry`/`waiting_quota` and a
+  `Due:` line. `rush queue rm <task-id>` removes only
+  pending/done/failed/cancelled tasks (running left);
+  `rush queue clear [--status]`.
+- **Rate limit vs quota on the queue** — a lane that dies on a rate
+  limit (after the in-run wait budget or a non-waited 429) becomes
+  `waiting_retry` on the queue — do not restart it manually; a hard
+  quota with a known reset becomes `waiting_quota` and pauses all
+  dispatch until that instant. A lane run by the queue is never passed
+  `--wait-quota-reset`; the queue owns the quota pause.
+- **Concurrency ceiling** — No numeric concurrent ceiling exists in code
+  or help — code and help enforce only `--concurrent >= 1`
+  and one active task per worktree slug per workspace. Keep K small enough that
+  the spawned rush runs plus their builds/tests fit within the
+  machine's shared memory ceiling; use distinct worktree slugs for
+  concurrent writer lanes (workspace edits are not isolated); serialize
+  heavy commands with `rush lock run`.
 
 ### 4. Token & prompt-cache statistics
 
@@ -940,7 +1128,7 @@ four slots. Missing keys are a no-op.
 - `rush roles list|show|set|remove` — custom model roles (see docs/custom-roles.md)
 - `rush system-prompt` — print the system prompt that would be sent to the model
 - `rush batch` — run and inspect durable job batches ([docs/jobbatch.md](docs/jobbatch.md),
-  [batch spec formats](docs/batch-spec-formats.md)); `rush queue` — persistent task queue for batched `rush run` invocations
+  [batch spec formats](docs/batch-spec-formats.md)); `rush queue` — persistent task queue for batched `rush run` lanes (`queue add --worktree/--base/--branch`, `queue run --concurrent/--retries`, states `waiting_retry`/`waiting_quota`, see [Queueing lanes](#queueing-lanes-rush-queue) above)
 
 `rush roles set <name> <provider/model[@effort]> [--tools '<json>']` defines
 a custom role usable as `rush run --role <name>`, in delegated `agent` input,

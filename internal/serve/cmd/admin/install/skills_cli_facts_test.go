@@ -1,4 +1,4 @@
-package install
+package install_test
 
 // Pins the corrected CLI-fact statements and the current-CLI additions in the
 // editable command sources so a regression turns red. Every pinned string was
@@ -27,9 +27,16 @@ package install
 //     standalone CLI; `rush lock` non-interactive use needs `--yes`.
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/install/targets"
@@ -156,4 +163,446 @@ func loadSkillBody(t *testing.T, name string) (string, error) {
 	t.Helper()
 	_, body, err := targets.LoadSkillSource(name, targets.SkillTargetClaude)
 	return strings.Join(strings.Fields(body), " "), err
+}
+
+func loadRawSkillBody(t *testing.T, name string) string {
+	t.Helper()
+	_, body, err := targets.LoadSkillSource(name, targets.SkillTargetClaude)
+	require.NoError(t, err, name)
+	return body
+}
+
+// ---------------------------------------------------------------------------
+// Playbook mention scanner: extracts `rush ...` command mentions from the
+// playbook bodies' code spans and fenced code blocks (the playbook is
+// prose+tables+code fences, so prose without backticks is deliberately not
+// scanned) and resolves every `rush <subcommand...>` path and every long
+// flag against the REAL cobra command tree.
+// ---------------------------------------------------------------------------
+
+var (
+	mentionPathTokenRe = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	mentionLongFlagRe  = regexp.MustCompile(`--([a-z][a-z0-9-]*)`)
+	mentionTokenPunct  = "\"'`[](){},.;:"
+)
+
+// scanCodeTexts returns the code text to scan: lines inside ``` fenced code
+// blocks and the contents of every `code span` (including spans in table
+// rows). Prose without backticks is skipped on purpose.
+func scanCodeTexts(body string) []string {
+	var texts []string
+	inFence := false
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			texts = append(texts, line)
+			continue
+		}
+		texts = append(texts, codeSpans(line)...)
+	}
+	return texts
+}
+
+// codeSpans extracts the contents of every `...` span on a line.
+func codeSpans(line string) []string {
+	var out []string
+	for i := 0; i < len(line); {
+		start := strings.IndexByte(line[i:], '`')
+		if start < 0 {
+			break
+		}
+		start += i
+		rel := strings.IndexByte(line[start+1:], '`')
+		if rel < 0 {
+			break
+		}
+		end := start + 1 + rel
+		if end > start+1 {
+			out = append(out, line[start+1:end])
+		}
+		i = end + 1
+	}
+	return out
+}
+
+// shellSegments splits a scanned text at shell separators (`;`, `&&`, `|`)
+// and cuts shell comments (line starting `#` or a ` #`).
+func shellSegments(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
+		if idx := strings.Index(t, " #"); idx >= 0 {
+			t = t[:idx]
+		}
+		for _, bySemi := range strings.Split(t, ";") {
+			for _, byAnd := range strings.Split(bySemi, "&&") {
+				out = append(out, strings.Split(byAnd, "|")...)
+			}
+		}
+	}
+	return out
+}
+
+func isMentionBoundaryChar(r byte) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '/'
+}
+
+// rushMentionSlices finds each `rush ` occurrence preceded by start-of-text
+// or a non-[A-Za-z0-9_/] char (ignoring `/rush`, `crush`, `.rush`) and slices
+// from it to the next `rush ` occurrence (or the end of the text).
+func rushMentionSlices(text string) []string {
+	var out []string
+	for i := 0; i+5 <= len(text); {
+		idx := strings.Index(text[i:], "rush ")
+		if idx < 0 {
+			break
+		}
+		pos := i + idx
+		prevOk := pos == 0 || !isMentionBoundaryChar(text[pos-1])
+		end := len(text)
+		if rel := strings.Index(text[pos+5:], "rush "); rel >= 0 {
+			end = pos + 5 + rel
+		}
+		if prevOk {
+			out = append(out, text[pos:end])
+			i = end
+		} else {
+			i = pos + 5
+		}
+	}
+	return out
+}
+
+func trimMentionToken(s string) string {
+	return strings.Trim(s, mentionTokenPunct)
+}
+
+// resolveMentionCommandPath walks plain lowercase child-name tokens from
+// root, stopping at a flag, placeholder, quoted arg, or an unresolved name.
+// Returns the resolved command and how many tokens were consumed (including
+// the leading `rush`).
+func resolveMentionCommandPath(root *cobra.Command, tokens []string) (*cobra.Command, int) {
+	cmd := root
+	i := 1
+	for i < len(tokens) {
+		tok := trimMentionToken(tokens[i])
+		if !mentionPathTokenRe.MatchString(tok) {
+			break
+		}
+		var child *cobra.Command
+		for _, c := range cmd.Commands() {
+			if c.Name() == tok {
+				child = c
+				break
+			}
+		}
+		if child == nil {
+			break
+		}
+		cmd = child
+		i++
+	}
+	return cmd, i
+}
+
+// lookupMentionFlag resolves a flag on the command or any ancestor's
+// persistent flags.
+func lookupMentionFlag(cmd *cobra.Command, name string) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Flags().Lookup(name) != nil || c.PersistentFlags().Lookup(name) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mentionLongFlags scans the mention's remaining tokens for long flags.
+// A cleaned token that is exactly `--` stops the scan (child exec args
+// follow); tokens containing `---` are skipped; shorthand flags are not
+// checked.
+func mentionLongFlags(mention string) []string {
+	tokens := strings.Fields(mention)
+	var flags []string
+	for _, tok := range tokens[1:] {
+		cleaned := trimMentionToken(tok)
+		if cleaned == "--" {
+			break
+		}
+		if strings.Contains(tok, "---") {
+			continue
+		}
+		for _, m := range mentionLongFlagRe.FindAllStringSubmatch(cleaned, -1) {
+			flags = append(flags, m[1])
+		}
+	}
+	return flags
+}
+
+// TestPlaybookCommandsAndFlagsExistInRootTree fails if any `rush ...`
+// command mention in the playbook bodies names a command or long flag that
+// does not exist in the real CLI tree.
+func TestPlaybookCommandsAndFlagsExistInRootTree(t *testing.T) {
+	root := cli.NewRootCmd()
+	for _, name := range []string{
+		"claude_slash_command",
+		"claude_crush_fallback_command",
+		"claude_wrush_command",
+		"claude_wcrush_command",
+	} {
+		body := loadRawSkillBody(t, name)
+		for _, text := range scanCodeTexts(body) {
+			for _, segment := range shellSegments(text) {
+				for _, mention := range rushMentionSlices(segment) {
+					tokens := strings.Fields(mention)
+					cmd, used := resolveMentionCommandPath(root, tokens)
+					if used == 1 {
+						// First token after `rush` is not a root child: prose.
+						continue
+					}
+					for _, flag := range mentionLongFlags(mention) {
+						require.True(t, lookupMentionFlag(cmd, flag),
+							"%s: command path %q has no flag --%s in the real CLI tree; offending mention: %q",
+							name, cmd.CommandPath(), flag, mention)
+					}
+				}
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Pinned new-feature facts across the playbook bodies, README, and docs.
+// ---------------------------------------------------------------------------
+
+func normalizedDoc(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err, path)
+	return strings.Join(strings.Fields(string(data)), " ")
+}
+
+func requireCommandFlags(t *testing.T, root *cobra.Command, path []string, flag string, usageContains string) {
+	t.Helper()
+	cmd := root
+	for _, seg := range path {
+		var child *cobra.Command
+		for _, c := range cmd.Commands() {
+			if c.Name() == seg {
+				child = c
+				break
+			}
+		}
+		require.NotNil(t, child, "command %q not found under %q", seg, cmd.CommandPath())
+		cmd = child
+	}
+	if flag == "" {
+		return
+	}
+	var found *pflag.Flag
+	for c := cmd; c != nil && found == nil; c = c.Parent() {
+		if f := c.Flags().Lookup(flag); f != nil {
+			found = f
+		} else if f := c.PersistentFlags().Lookup(flag); f != nil {
+			found = f
+		}
+	}
+	require.NotNil(t, found, "command %q has no flag --%s", cmd.CommandPath(), flag)
+	if usageContains != "" {
+		require.Contains(t, found.Usage, usageContains,
+			"command %q flag --%s usage must mention %q", cmd.CommandPath(), flag, usageContains)
+	}
+}
+
+func TestPlaybookAndReadmePinNewFeatureFacts(t *testing.T) {
+	bodies := []string{
+		loadRawSkillBody(t, "claude_slash_command"),
+		loadRawSkillBody(t, "claude_crush_fallback_command"),
+		loadRawSkillBody(t, "claude_wrush_command"),
+		loadRawSkillBody(t, "claude_wcrush_command"),
+	}
+	playbook := strings.Join(strings.Fields(strings.Join(bodies, "\n")), " ")
+	readme := normalizedDoc(t, filepath.Join("..", "..", "..", "..", "..", "README.md"))
+	worktreeRun := normalizedDoc(t, filepath.Join("..", "..", "..", "..", "..", "docs", "worktree-run.md"))
+	peakHours := normalizedDoc(t, filepath.Join("..", "..", "..", "..", "..", "docs", "peak-hours.md"))
+
+	for _, s := range []string{
+		"--wait-quota-reset",
+		"quota_reset_at",
+		"compare instants, never clock readings",
+		"changed_files",
+		"deleted_files",
+		"delete_files",
+		"rush worktree exec <slug> -- <read-only command>",
+		"options.worktree.default_base",
+		"rush queue add",
+		"rush queue run --concurrent K --retries N",
+		"waiting_retry",
+		"waiting_quota",
+		"rush sessions inject --status <message-id>",
+		"ACCEPT",
+		"CHANGES REQUESTED",
+		"never adds `--allow-peak-hours`",
+		"Continue from where you stopped. Do not redo finished work.",
+		"exit code 0 for all three",
+		"No numeric concurrent ceiling",
+	} {
+		require.Contains(t, playbook, s, "combined playbook bodies must pin %q", s)
+	}
+	for _, s := range []string{
+		"--wait-quota-reset",
+		"quota_reset_at",
+		"compare instants, never clock readings",
+		"changed_files",
+		"deleted_files",
+		"delete_files",
+		"worktree exec",
+		"options.worktree.default_base",
+		"queue add",
+		"queue run",
+		"--concurrent",
+		"--retries",
+		"waiting_retry",
+		"waiting_quota",
+		"inject --status",
+		"ACCEPT",
+		"CHANGES REQUESTED",
+		"Continue from where you stopped. Do not redo finished work.",
+		"No numeric concurrent ceiling",
+	} {
+		require.Contains(t, readme, s, "README.md must pin %q", s)
+	}
+	for _, s := range []string{
+		"options.worktree.default_base",
+		"worktree exec",
+		"KILL",
+		"--data-dir",
+		"SLUG / BRANCH / SESSION / KILL / PATH",
+		"126",
+		"127",
+	} {
+		require.Contains(t, worktreeRun, s, "docs/worktree-run.md must pin %q", s)
+	}
+	for _, s := range []string{"--wait-quota-reset", "provider_limit", "peak_hours"} {
+		require.Contains(t, peakHours, s, "docs/peak-hours.md must pin %q", s)
+	}
+	// The playbook bodies must still carry the command+flag mentions the pin
+	// table relies on — removing a mention must fail too.
+	for _, s := range []string{
+		"--wait-quota-reset",
+		"--worktree",
+		"--base",
+		"--branch",
+		"rush worktree exec",
+		"--concurrent",
+		"--retries",
+		"--status",
+		"--prompt-file",
+		"--keep-branch",
+		"--force",
+	} {
+		require.Contains(t, playbook, s, "combined playbook bodies must mention %q", s)
+	}
+
+	// Verify the pinned facts against the real CLI tree.
+	root := cli.NewRootCmd()
+	requireCommandFlags(t, root, []string{"run"}, "worktree", "--session")
+	requireCommandFlags(t, root, []string{"run"}, "base", "options.worktree.default_base")
+	requireCommandFlags(t, root, []string{"run"}, "branch", "slug")
+	requireCommandFlags(t, root, []string{"run"}, "isolated-store", "--data-dir")
+	requireCommandFlags(t, root, []string{"run"}, "wait-quota-reset", "provider_limit")
+	for _, f := range []string{
+		"session", "json", "role", "findings-from", "fail-on-review",
+		"allow-peak-hours", "timeout", "timeout-extends-on-progress", "timeout-hard-cap",
+		"stall-timeout", "idle-timeout", "on-finish", "format",
+	} {
+		requireCommandFlags(t, root, []string{"run"}, f, "")
+	}
+	findCommand(t, root, []string{"worktree", "list"})
+	requireCommandFlags(t, root, []string{"worktree", "remove"}, "keep-branch", "")
+	requireCommandFlags(t, root, []string{"worktree", "remove"}, "force", "live session lock")
+	worktreeExec := findCommand(t, root, []string{"worktree", "exec"})
+	require.True(t, worktreeExec.DisableFlagParsing, "worktree exec must disable flag parsing")
+
+	requireCommandFlags(t, root, []string{"queue", "add"}, "worktree", "slug")
+	requireCommandFlags(t, root, []string{"queue", "add"}, "base", "--worktree")
+	requireCommandFlags(t, root, []string{"queue", "add"}, "branch", "--worktree")
+	for _, f := range []string{"prompt-file", "role", "session", "max-cost", "max-tokens", "timeout"} {
+		requireCommandFlags(t, root, []string{"queue", "add"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"queue", "run"}, "concurrent", "concurrently")
+	requireCommandFlags(t, root, []string{"queue", "run"}, "retries", "transient")
+	requireCommandFlags(t, root, []string{"queue", "run"}, "max-tasks", "")
+	requireCommandFlags(t, root, []string{"queue", "run"}, "stop-on-fail", "")
+	requireCommandFlags(t, root, []string{"queue", "list"}, "status", "")
+	requireCommandFlags(t, root, []string{"queue", "list"}, "json", "")
+	findCommand(t, root, []string{"queue", "show"})
+	findCommand(t, root, []string{"queue", "rm"})
+	findCommand(t, root, []string{"queue", "clear"})
+	requireCommandFlags(t, root, []string{"queue", "clear"}, "status", "")
+
+	requireCommandFlags(t, root, []string{"sessions", "inject"}, "status", "delivery status")
+	requireCommandFlags(t, root, []string{"sessions", "inject"}, "session", "--status")
+	for _, f := range []string{"message", "file", "interrupt", "json"} {
+		requireCommandFlags(t, root, []string{"sessions", "inject"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"sessions", "fork"}, "cwd", "")
+	requireCommandFlags(t, root, []string{"sessions", "fork"}, "session", "")
+	requireCommandFlags(t, root, []string{"sessions", "kill"}, "wait", "")
+	requireCommandFlags(t, root, nil, "data-dir", "")
+	requireCommandFlags(t, root, []string{"sessions", "reset"}, "force", "")
+	findCommand(t, root, []string{"sessions", "reap"})
+	requireCommandFlags(t, root, []string{"sessions", "compact"}, "role", "")
+	requireCommandFlags(t, root, []string{"sessions", "compact"}, "dry-run", "")
+	requireCommandFlags(t, root, []string{"sessions", "compact"}, "force", "")
+	requireCommandFlags(t, root, []string{"sessions", "compact"}, "json", "")
+
+	for _, f := range []string{"review", "field", "json", "history", "check-capture"} {
+		requireCommandFlags(t, root, []string{"result"}, f, "")
+	}
+	for _, f := range []string{"force-safe", "idle", "on-stuck", "timeout", "wait"} {
+		requireCommandFlags(t, root, []string{"lock", "run"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"lock"}, "yes", "")
+	for _, f := range []string{"worker", "reviewer", "smart", "fast", "global", "local"} {
+		requireCommandFlags(t, root, []string{"models", "use"}, f, "")
+	}
+	requireCommandFlags(t, root, []string{"models", "state"}, "json", "")
+	requireCommandFlags(t, root, []string{"models", "bump"}, "global", "")
+	requireCommandFlags(t, root, []string{"models", "bump"}, "local", "")
+	requireCommandFlags(t, root, []string{"providers", "set"}, "peak-hours", "")
+	requireCommandFlags(t, root, []string{"providers", "set"}, "peak-hours-message", "")
+	requireCommandFlags(t, root, []string{"providers", "set"}, "local", "")
+	for _, seg := range []string{"pause", "resume", "list", "show"} {
+		findCommand(t, root, []string{"providers", "peak-hours", seg})
+	}
+	requireCommandFlags(t, root, []string{"verify", "guards"}, "json", "")
+	for _, path := range [][]string{
+		{"ps"}, {"logs", "summary"}, {"batch", "add"}, {"batch", "run"}, {"batch", "show"}, {"batch", "stop"},
+	} {
+		findCommand(t, root, path)
+	}
+}
+
+func findCommand(t *testing.T, root *cobra.Command, path []string) *cobra.Command {
+	t.Helper()
+	cmd := root
+	for _, seg := range path {
+		var child *cobra.Command
+		for _, c := range cmd.Commands() {
+			if c.Name() == seg {
+				child = c
+				break
+			}
+		}
+		require.NotNil(t, child, "command %q not found under %q", seg, cmd.CommandPath())
+		cmd = child
+	}
+	return cmd
 }

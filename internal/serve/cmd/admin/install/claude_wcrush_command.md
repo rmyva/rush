@@ -21,6 +21,7 @@ The agent's final assistant message must state what verification policy applied 
 1. Tests written and the failure scenario each is intended to catch.
 2. What checks were run, or the exact CI commands required by the caller's policy (not run locally when CI-only).
 3. Any known limitations or assumptions.
+4. Deletion inside the phase-1 worktree used the `delete_files` tool (all-or-nothing, journaled in the envelope's `deleted_files`; never shell `rm`), and the phase-1 `--json` envelope's `changed_files`/`deleted_files` lists report what the handover actually touched — the parent reads them instead of `git status` peeking.
 
 Without this, phase 2 must reverse-engineer the intent.
 

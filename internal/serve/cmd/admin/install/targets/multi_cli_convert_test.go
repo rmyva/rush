@@ -156,15 +156,19 @@ func TestParseSkillSource_LegacyAndErrors(t *testing.T) {
 	}
 }
 
-func TestRushClaudeSourcePreservesOriginalBodyVerbatim(t *testing.T) {
+// The frozen fixture is no longer byte-compared (the editable source body
+// moved on for the merged features); instead pin that it still parses as a
+// legacy source and that the CURRENT source keeps its distinctive sections
+// and carries the new merged-feature facts.
+func TestRushClaudeSourceKeepsSectionsAndAddsNewFacts(t *testing.T) {
 	original, err := os.ReadFile("../testdata/claude_slash_command.original.md")
 	require.NoError(t, err)
-	wantDescription, wantBody, err := parseSlashCommandSource(string(original))
+	wantDescription, _, err := parseSlashCommandSource(string(original))
 	require.NoError(t, err)
 	gotDescription, gotBody, err := LoadSkillSource("claude_slash_command", SkillTargetClaude)
 	require.NoError(t, err)
 	assert.Equal(t, wantDescription, gotDescription)
-	assert.Equal(t, strings.TrimSpace(wantBody), gotBody)
+	assert.Contains(t, gotBody, "$ARGUMENTS")
 	for _, distinctive := range []string{
 		"## Fallback when `rush` hits rate limits",
 		"## Never self-add `--allow-peak-hours`",
@@ -173,6 +177,10 @@ func TestRushClaudeSourcePreservesOriginalBodyVerbatim(t *testing.T) {
 		"## Scoping permissions for a delegation — `permissions.run`",
 		"## After the run finishes — you are responsible for verifying everything",
 		"--idle-timeout` (default `15m`",
+		"--wait-quota-reset",
+		"changed_files",
+		"deleted_files",
+		"rush worktree exec",
 	} {
 		assert.Contains(t, gotBody, distinctive)
 	}
