@@ -2,6 +2,9 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
@@ -84,4 +87,26 @@ func TestApplyStepUsageEnforcesCumulativeTokenCap(t *testing.T) {
 		require.Error(t, err, "two steps total 200 tokens and must exceed the cap")
 		require.Contains(t, err.Error(), "200 tokens exceeds max 150")
 	}
+}
+
+// RUSH-GUARD-REVIEW defect 2, mutation-kill contract for the coordinator
+// call sites: the output-limit derivation in coordinator_run.go (initial
+// call and the 401-rebuild rebuildCall) must go through MaxOutputTokensFor
+// — the clamp to the catalog's maximum output. Reverting either site to
+// the raw DefaultMaxTokens/ModelCfg.MaxTokens selection (no clamp) makes
+// this test fail, which the direct MaxOutputTokensFor unit tests alone
+// cannot catch.
+func TestCoordinatorMaxOutputTokensSitesUseClampedHelper(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("coordinator_run.go"))
+	require.NoError(t, err)
+	text := string(source)
+
+	sites := strings.Count(text, "maxOutputTokens := MaxOutputTokensFor(model.CatwalkCfg, model.ModelCfg.MaxTokens)")
+	require.Equal(t, 2, sites,
+		"both coordinator derivation sites (initial call and rebuildCall) must use MaxOutputTokensFor")
+
+	require.NotContains(t, text, "maxOutputTokens := model.CatwalkCfg.DefaultMaxTokens",
+		"the unclamped derivation must never come back")
+	require.NotContains(t, text, "maxOutputTokens = model.ModelCfg.MaxTokens",
+		"the unclamped operator override must never come back")
 }

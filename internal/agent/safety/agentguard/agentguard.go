@@ -78,6 +78,18 @@ func rushDenial(snippet string) error {
 	}
 }
 
+// rushInvocationTokens trims the literal wrapper utilities (time, env, nice,
+// …) that resolveCommandHead stripped before the "rush" head branch, so the
+// rush matcher sees the argv starting at the rush executable itself.
+func rushInvocationTokens(tokens []string) []string {
+	for i, tok := range tokens {
+		if canonicalName(tok) == "rush" {
+			return tokens[i:]
+		}
+	}
+	return tokens
+}
+
 // CommandBlockFunc adapts the agent policy to Rush's runtime shell boundary.
 // Callers use it alongside the canonical hard-deny block funcs so dynamic
 // command heads are checked after expansion and before process creation.
@@ -117,6 +129,9 @@ func checkArgvCandidate(args []string, snippet string) error {
 	head := canonicalName(args[0])
 	if head == "rush" {
 		if _, allowed := shell.RushLockCommand(args, true); allowed {
+			return nil
+		}
+		if shell.RushResultCommand(args, true) {
 			return nil
 		}
 		return rushDenial(snippet)
@@ -297,7 +312,10 @@ func checkSegment(segment string) error {
 	rest := res.rest
 
 	if res.headCanon == "rush" {
-		if _, allowed := shell.RushLockCommand(tokens, true); allowed {
+		if _, allowed := shell.RushLockCommand(rushInvocationTokens(tokens), true); allowed {
+			return nil
+		}
+		if shell.RushResultCommand(rushInvocationTokens(tokens), true) {
 			return nil
 		}
 		return rushDenial(segment)

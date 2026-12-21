@@ -649,7 +649,11 @@ func reviewFailureKeepsPrimary(runCtx context.Context, err error) bool {
 func recordReviewFailure(final *RunResult, stderr io.Writer, err error) {
 	if final != nil {
 		final.ReviewVerdict = "error"
-		warning := fmt.Sprintf("reviewer pass failed: %v", err)
+		// RUSH-GUARD-REVIEW defect 2 observability: carry the failure text
+		// in its own envelope field so orchestrators can tell a review
+		// that never ran from a verdict without re-parsing warnings.
+		final.ReviewError = fmt.Sprintf("reviewer pass failed: %v", err)
+		warning := final.ReviewError
 		if !slices.Contains(final.Warnings, warning) {
 			final.Warnings = append(final.Warnings, warning)
 		}

@@ -85,6 +85,7 @@ var (
 	CommandBlocked                 = shpolicy.CommandBlocked
 	CommandCandidatesForPlatform   = shpolicy.CommandCandidatesForPlatform
 	RushLockCommand                = shpolicy.RushLockCommand
+	RushResultCommand              = shpolicy.RushResultCommand
 	SkipLauncherPrefixes           = shpolicy.SkipLauncherPrefixes
 	DecodePowerShellEncodedCommand = shpolicy.DecodePowerShellEncodedCommand
 	IsNoOpCommand                  = shpolicy.IsNoOpCommand

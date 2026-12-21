@@ -37,6 +37,16 @@ func TestApplyModelFactsEveryTableRow(t *testing.T) {
 		{"glm-5.3-flashx floors zero", "zai", catwalk.Model{ID: "glm-5.3-flashx"}, 1_000_000, 131_072},
 		{"glm-5.3 keeps a larger window", "zai", catwalk.Model{ID: "glm-5.3", ContextWindow: 2_000_000}, 2_000_000, 131_072},
 		{"glm-5.3 never lowers", "zai", catwalk.Model{ID: "glm-5.3", ContextWindow: 500_000}, 1_000_000, 131_072},
+		// RUSH-GUARD-REVIEW defect 2: glm-5.4 is visible and selectable
+		// (model_visibility_test.go) but had no facts row, so the discovered
+		// catalog entry carries default_max_tokens 0 and no output cap. Its
+		// real maximum output is 131072 — the bound zai's API enforces
+		// ("The max_tokens parameter is illegal. 限制数值范围[1,131072]").
+		// The row must fill it so the clamp in agent.MaxOutputTokensFor has
+		// a cap to work with.
+		{"glm-5.4 fills zero max output", "zai", catwalk.Model{ID: "glm-5.4"}, 0, 131_072},
+		{"glm-5.4 keeps a user window", "zai", catwalk.Model{ID: "glm-5.4", ContextWindow: 2_000_000}, 2_000_000, 131_072},
+		{"glm-5.4 user-set max wins", "zai", catwalk.Model{ID: "glm-5.4", DefaultMaxTokens: 65536}, 0, 65536},
 		{"glm-4.7 has no row", "zai", catwalk.Model{ID: "glm-4.7", ContextWindow: 0}, 0, 0},
 	}
 	for _, test := range tests {

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
@@ -849,4 +850,26 @@ func (c *coordinator) RebuildSessionAgentCall(ctx context.Context, rowID string,
 		call.CallOptions.RoleContract = agentcall.CloneRoleContractForCall(call.RoleContract)
 	}
 	return call, nil
+}
+
+// MaxOutputTokensFor resolves the output-token limit a call sends for a
+// model: the operator's per-model max_tokens when set, else the catalog's
+// default — clamped to the catalog's maximum output when the catalog knows
+// one (zai rejects max_tokens outside [1,131072]; the schema-legal 200000
+// used to go out unclamped and fail every reviewer pass, RUSH-GUARD-REVIEW
+// defect 2). A catalog cap of 0 means unknown: the value passes through,
+// and 0 still means "don't send the parameter" (agent_turn.go).
+func MaxOutputTokensFor(cfg catwalk.Model, configured int64) int64 {
+	limit := cfg.DefaultMaxTokens
+	if configured != 0 {
+		limit = configured
+	}
+	if cap := cfg.DefaultMaxTokens; cap > 0 && limit > cap {
+		limit = cap
+		// One line, only when an operator-configured value is actually
+		// reduced; the clamp itself stays unconditional.
+		slog.Warn("output token limit reduced to model catalog maximum",
+			"model", cfg.ID, "configured", configured, "cap", cap)
+	}
+	return limit
 }

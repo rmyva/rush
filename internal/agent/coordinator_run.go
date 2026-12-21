@@ -153,10 +153,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 		})
 	}
 	slog.Debug("Coordinator: running with model", "sessionID", sessionID, "model", model.ModelCfg.Model)
-	maxOutputTokens := model.CatwalkCfg.DefaultMaxTokens
-	if model.ModelCfg.MaxTokens != 0 {
-		maxOutputTokens = model.ModelCfg.MaxTokens
-	}
+	maxOutputTokens := MaxOutputTokensFor(model.CatwalkCfg, model.ModelCfg.MaxTokens)
 
 	if !model.CatwalkCfg.SupportsImages && attachments != nil {
 		filteredAttachments := make([]message.Attachment, 0, len(attachments))
@@ -380,10 +377,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 
 		// Rebuild the call with the new models, preserving all logical fields.
 		model := pinned.smart
-		maxOutputTokens := model.CatwalkCfg.DefaultMaxTokens
-		if model.ModelCfg.MaxTokens != 0 {
-			maxOutputTokens = model.ModelCfg.MaxTokens
-		}
+		maxOutputTokens := MaxOutputTokensFor(model.CatwalkCfg, model.ModelCfg.MaxTokens)
 
 		// Re-filter attachments for the new model's image support.
 		if !model.CatwalkCfg.SupportsImages && attachments != nil {

@@ -227,3 +227,25 @@ func TestResultMutualFlagHelper(t *testing.T) {
 	assert.True(t, names["field"])
 	assert.True(t, names["history"])
 }
+
+// RUSH-GUARD-REVIEW defect 2: a failed reviewer pass has no verdict —
+// text mode and --review mode must print `review: not run (<reason>)`
+// instead of a verdict line. Envelopes with a real verdict keep their
+// existing rendering (TestResultReview above).
+func TestResultReviewNotRun(t *testing.T) {
+	env := `{"session_id":"s9","exit_reason":"stop","final_text":"answer","review_verdict":"error","review_error":"reviewer pass failed: bad request: The max_tokens parameter is illegal"}`
+
+	cmd, buf := newResultHarness(t)
+	path := writeEnv(t, "notrun.out", env)
+	cmd.SetArgs([]string{path})
+	require.NoError(t, cmd.Execute())
+	out := buf.String()
+	assert.Contains(t, out, "review: not run (reviewer pass failed: bad request: The max_tokens parameter is illegal)")
+	assert.NotContains(t, out, "review verdict:")
+
+	cmd, buf = newResultHarness(t)
+	cmd.SetArgs([]string{path, "--review"})
+	require.NoError(t, cmd.Execute())
+	assert.Contains(t, buf.String(), "review: not run (reviewer pass failed: bad request: The max_tokens parameter is illegal)")
+	assert.NotContains(t, buf.String(), "verdict:")
+}

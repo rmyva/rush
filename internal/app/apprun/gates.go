@@ -16,9 +16,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"charm.land/catwalk/pkg/catwalk"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
@@ -202,6 +203,48 @@ func ShouldRunReviewerPass(role config.SelectedModelType, cfg *config.Config) bo
 	}
 	reviewerModelCfg, ok := cfg.Models[config.SelectedModelTypeReviewer]
 	return ok && reviewerModelCfg.Model != ""
+}
+
+// ReviewerOutputLimitWarning returns the one-line run-start warning for a
+// reviewer whose OPERATOR-CONFIGURED max_tokens (cfg.Models[
+// SelectedModelTypeReviewer].MaxTokens) exceeds the model's catalog
+// maximum output — i.e. the value the runtime clamp (agent.
+// MaxOutputTokensFor) reduces before every provider request. The clamp is
+// the single cap authority: the warning derives the reduced value from the
+// SAME function the requests use, so it can only fire when a reduction is
+// really happening, and never re-derives the cap itself. Empty when no
+// reviewer is configured, no model entry is known, no max_tokens is set,
+// or the configured value is already within the cap. Pure read: never
+// mutates config.
+func ReviewerOutputLimitWarning(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	reviewerModelCfg, ok := cfg.Models[config.SelectedModelTypeReviewer]
+	if !ok || reviewerModelCfg.Model == "" || reviewerModelCfg.MaxTokens <= 0 {
+		return ""
+	}
+	providerCfg, ok := cfg.Providers.Get(reviewerModelCfg.Provider)
+	if !ok {
+		return ""
+	}
+	var entry *catwalk.Model
+	for i := range providerCfg.Models {
+		if providerCfg.Models[i].ID == reviewerModelCfg.Model {
+			entry = &providerCfg.Models[i]
+			break
+		}
+	}
+	if entry == nil {
+		return ""
+	}
+	limit := agent.MaxOutputTokensFor(*entry, reviewerModelCfg.MaxTokens)
+	if limit >= reviewerModelCfg.MaxTokens {
+		return ""
+	}
+	return fmt.Sprintf(
+		"rush run: reviewer output limit reduced from %d to %d (the %s/%s catalog maximum output)",
+		reviewerModelCfg.MaxTokens, limit, reviewerModelCfg.Provider, reviewerModelCfg.Model)
 }
 
 // ReviewerScopeOpenRetries bounds how many times ReviewerPassBlocked

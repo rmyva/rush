@@ -134,7 +134,11 @@ func runResultCmd(cmd *cobra.Command, args []string) error {
 		_, err := out.Write(raw)
 		return err
 	case asReview:
-		if env.ReviewVerdict != "" {
+		// RUSH-GUARD-REVIEW defect 2: a failed reviewer pass has no
+		// verdict — say why it did not run instead of a verdict line.
+		if env.ReviewError != "" {
+			fmt.Fprintf(out, "review: not run (%s)\n", env.ReviewError)
+		} else if env.ReviewVerdict != "" {
 			fmt.Fprintf(out, "verdict: %s\n", env.ReviewVerdict)
 		}
 		if env.Review != "" {
@@ -228,7 +232,12 @@ func writeResultText(w io.Writer, env *app.RunResult) {
 	} else {
 		buf.WriteString("(empty)\n")
 	}
-	if env.ReviewVerdict != "" {
+	if env.ReviewError != "" {
+		// RUSH-GUARD-REVIEW defect 2: a failed reviewer pass has no
+		// verdict — say so instead of a verdict line.
+		buf.WriteString("\n")
+		fmt.Fprintf(&buf, "review: not run (%s)\n", env.ReviewError)
+	} else if env.ReviewVerdict != "" {
 		buf.WriteString("\n")
 		fmt.Fprintf(&buf, "review verdict: %s\n", env.ReviewVerdict)
 	}

@@ -59,6 +59,11 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	}()
 	stdout := setup.stdout
 	stderr := setup.stderr
+	// RUSH-GUARD-REVIEW defect 2 (i): fail visibly at run start, not only
+	// when the reviewer pass errors out at run end.
+	if warning := apprun.ReviewerOutputLimitWarning(env.Config.Config()); warning != "" {
+		fmt.Fprintln(stderr, warning)
+	}
 	credsRunner := setup.credsRunner
 	smartOverride := setup.smartOverride
 	fastOverride := setup.fastOverride

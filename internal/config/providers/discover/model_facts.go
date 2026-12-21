@@ -31,6 +31,14 @@ const (
 	// (glm-5.3, glm-5.3-flash, glm-5.3-flashx).
 	glm53ContextWindow    int64 = 1_000_000
 	glm53DefaultMaxTokens int64 = 131_072
+	// glm54DefaultMaxTokens is the documented maximum output of GLM-5.4,
+	// the same bound the zai API enforces on the max_tokens parameter
+	// ("The max_tokens parameter is illegal. 限制数值范围[1,131072]"). The
+	// provider's own /models roster and the embedded catwalk catalog both
+	// leave the value unknown (0) for glm-5.4, so without this row no cap
+	// exists and an operator max_tokens above the real cap went out
+	// unclamped and failed every reviewer pass (RUSH-GUARD-REVIEW defect 2).
+	glm54DefaultMaxTokens int64 = 131_072
 )
 
 // factKind selects how a row treats an existing value.
@@ -172,6 +180,13 @@ var modelFactRules = [...]modelFactRule{
 		contextWindow:    codexDefaultContextWindow,
 		defaultMaxTokens: codexDefaultMaxTokens,
 		source:           "ChatGPT Codex catalog default",
+	},
+	{
+		provider:         "zai",
+		match:            modelIDMatcher{prefix: "glm-5.4"},
+		kind:             factDefault,
+		defaultMaxTokens: glm54DefaultMaxTokens,
+		source:           "glm-5.4: zai API max_tokens bound 限制数值范围[1,131072] (provider error observed 2026-12-20); window unknown, left as reported",
 	},
 	{
 		provider:         "zai",

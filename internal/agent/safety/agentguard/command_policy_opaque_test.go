@@ -195,6 +195,111 @@ func TestCommandDeniedErrorDetail(t *testing.T) {
 	}
 }
 
+// TestLockShapeTable runs every plausible real-world `rush lock`/`rush result`
+// shape a lane would actually type through the real guard (Check on the
+// command string). want=true means the guard must accept the shape; want=false
+// means it must refuse. Newly-accepted shapes are expected to fail BEFORE the
+// guard widening; every refusal control must pass before and after.
+func TestLockShapeTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		want    bool
+	}{
+		// 1. global flags before the subcommand
+		{"global --cwd before lock run", `rush --cwd X lock run name -- cmd`, true},
+		{"global -c before lock run", `rush -c X lock run name -- cmd`, true},
+		{"global -D before lock run", `rush -D X lock run name -- cmd`, true},
+		{"global --debug before lock run", `rush --debug lock run name -- cmd`, true},
+		{"global --cwd before lock list", `rush --cwd X lock list`, true},
+		// 2. executable path variants
+		{"relative ./rush", `./rush lock run name -- cmd`, true},
+		{"rush.exe", `rush.exe lock run name -- cmd`, true},
+		{"windows absolute path", `C:\full\path\rush.exe lock run name -- cmd`, true},
+		{"forward-slash absolute path", `C:/full/path/rush.exe lock run name -- cmd`, true},
+		// 3. flag order and = forms
+		{"run flag before name", `rush lock run --cwd X name -- cmd`, true},
+		{"run --idle= form", `rush lock run name --idle=5 -- cmd`, true},
+		{"run --timeout --wait order", `rush lock run name --timeout 120 --wait 30 -- cmd`, true},
+		{"run --timeout= form", `rush lock run name --timeout=120 -- cmd`, true},
+		{"run -c= shorthand = form", `rush lock run name -c=X -- cmd`, true},
+		// 4/5. on-stuck, force-safe, bare-number values
+		{"on-stuck= plus force-safe", `rush lock run name --on-stuck=stop --force-safe -- cmd`, true},
+		{"bare-number idle", `rush lock run name --idle 5 -- cmd`, true},
+		// 6. inner command behind win-nice wrappers / env
+		{"inner capc", `rush lock run name -- capc 2 cargo clippy`, true},
+		{"inner capm", `rush lock run name -- capm 3g go test ./pkg`, true},
+		{"inner env", `rush lock run name -- env FOO=1 cmd`, true},
+		{"inner caps", `rush lock run name -- caps 3 npm test`, true},
+		// 7. inner command with its own --
+		{"inner trailing --", `rush lock run name -- cargo clippy -- -D warnings`, true},
+		// 8. composite wrappers
+		{"cd && prefix", `cd dir && rush lock run name -- cmd`, true},
+		{"time prefix", `time rush lock run name -- cmd`, true},
+		{"trailing redirect", `rush lock run name -- cmd 2>&1`, true},
+		{"pipe to tail", `rush lock run name -- cmd | tail -n 40`, true},
+		// 9. quoting; $VAR stays fail-closed
+		{"quoted inner arg", `rush lock run name -- echo "quoted arg"`, true},
+		{"inner $VAR (accepted; runtime boundary stays authoritative)", `rush lock run name -- go test $PKG`, true},
+		// 10. bash -c wrapping
+		{"bash -c lock run", `bash -c 'rush lock run name -- cmd'`, true},
+		{"bash -c time lock run", `bash -c 'time rush lock run name -- cmd'`, true},
+		{"bash -c cd && lock run", `bash -c 'cd dir && rush lock run name -- cmd'`, true},
+		// inspection forms
+		{"lock list", `rush lock list`, true},
+		{"lock list --cwd", `rush lock list --cwd /tmp/work`, true},
+		{"lock list --cwd= form", `rush lock list --cwd=/tmp/work`, true},
+		// STEP C: rush result read-only forms
+		{"result bare", `rush result abc-session`, true},
+		{"result --json", `rush result abc-session --json`, true},
+		{"result --review", `rush result abc-session --review`, true},
+		{"result --field", `rush result abc-session --field final_text`, true},
+		{"result --field= form", `rush result abc-session --field=exit_reason`, true},
+		{"result --history", `rush result abc-session --history`, true},
+		{"result --check-capture", `rush result abc-session --check-capture attempt.out`, true},
+		{"result flag before arg", `rush result --json abc-session`, true},
+		{"result flag order mix", `rush result --history --json abc-session`, true},
+		{"result absolute path", `rush result /abs/path/envelope.out`, true},
+		{"result via cd", `cd dir && rush result abc-session --json`, true},
+		{"result via time", `time rush result abc-session --json`, true},
+		{"result via bash -c", `bash -c 'rush result abc-session --json'`, true},
+		{"result global flag", `rush --cwd X result abc-session --json`, true},
+		// negative controls that MUST STAY REFUSED
+		{"lock password subcommand", `rush lock s3cr3t`, false},
+		{"lock list --yes", `rush lock list --yes`, false},
+		{"lock --yes between", `rush lock --yes run name -- cmd`, false},
+		{"unknown run flag", `rush lock run name --whatever 1 -- cmd`, false},
+		{"unknown result flag", `rush result abc-session --unknown`, false},
+		{"result via bash -c unknown flag", `bash -c 'rush result abc-session --unknown'`, false},
+		{"bare rush prefix", `rush`, false},
+		{"bare lock prefix", `rush lock`, false},
+		{"denied inner agent", `rush lock run name -- claude`, false},
+		{"denied inner agent via bash -c", `bash -c 'rush lock run name -- claude'`, false},
+		{"denied inner agent via time", `time rush lock run name -- claude`, false},
+		{"inner rush run", `rush lock run a -- rush run x`, false},
+		{"rush sessions", `rush sessions list`, false},
+		{"rush run", `rush run task`, false},
+		{"run flag missing value", `rush lock run name --timeout -- cmd`, false},
+		{"run without separator", `rush lock run name echo ok`, false},
+		{"global flag missing its value at the end", `rush --cwd`, false},
+		{"global flag value is another flag", `rush --cwd --debug lock run name -- cmd`, false},
+		{"result without a session", `rush result`, false},
+		{"result lone unknown flag", `rush result --unknown`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Check(tc.command)
+			if tc.want {
+				require.NoError(t, err, "shape must be accepted")
+				return
+			}
+			require.Error(t, err, "shape must be refused")
+			var denied *DeniedError
+			require.ErrorAs(t, err, &denied)
+		})
+	}
+}
+
 func TestCheck_AllowsRushLockInspectionAndRun(t *testing.T) {
 	commands := []string{"rush lock list", "rush lock list --cwd /tmp/work", "rush lock list --data-dir /tmp/rush-data", "rush lock run task-138 -- go test ./internal/agent/safety/agentguard", "rush lock run task-138 --cwd /tmp/work --data-dir /tmp/data -- echo ok", "/usr/bin/rush lock list", "rush.exe lock run task-138 -- echo ok", "echo ok && rush lock list"}
 	for _, command := range commands {

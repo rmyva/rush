@@ -54,6 +54,13 @@ type RunResult struct {
 	// answer was kept). Empty when no reviewer pass ran. It is an opinion
 	// of a second model and never changes the exit code.
 	ReviewVerdict string `json:"review_verdict,omitempty"`
+	// ReviewError carries WHY the reviewer pass did not run, when
+	// ReviewVerdict is "error" (e.g. "reviewer pass failed: ... bad
+	// request: The max_tokens parameter is illegal"). Empty whenever a
+	// real verdict exists or no reviewer pass was attempted, so every
+	// pre-field envelope marshals byte-identically. Additive, stable
+	// envelope field (RUSH-GUARD-REVIEW defect 2 observability).
+	ReviewError string `json:"review_error,omitempty"`
 	// Fork patch (orchestrator UX): when --json or --format json
 	// triggered the fence/preamble stripper and the model HAD wrapped
 	// its answer in prose or a markdown fence, the unstripped original
