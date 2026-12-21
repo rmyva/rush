@@ -21,16 +21,17 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// validateRunWorktreeFlags validates the --worktree/--base/--branch flag
-// combination, including conflicts with --cwd. It must be callable when
-// --worktree is empty to catch --base/--branch without --worktree.
+// validateRunWorktreeFlags validates the --worktree/--base/--branch/--fetch
+// flag combination, including conflicts with --cwd. It must be callable when
+// --worktree is empty to catch --base/--branch/--fetch without --worktree.
 func validateRunWorktreeFlags(cmd *cobra.Command, slug, base, branch string) error {
 	cwdFlag, _ := cmd.Flags().GetString("cwd")
+	fetchFlag, _ := cmd.Flags().GetBool("fetch")
 	switch {
-	case slug == "" && base == "" && branch == "":
+	case slug == "" && base == "" && branch == "" && !fetchFlag:
 		return nil
 	case slug == "":
-		return fmt.Errorf("--base/--branch require --worktree")
+		return fmt.Errorf("--base/--branch/--fetch require --worktree")
 	}
 	if cwdFlag != "" {
 		return fmt.Errorf("--worktree is incompatible with --cwd: " +
@@ -93,16 +94,22 @@ type runWorktree struct {
 	startedAt    time.Time
 }
 
-// resolveRunWorktree reads options.worktree.default_base through the
-// config layers of cwd and resolves or creates the worktree.
+// resolveRunWorktree reads options.worktree.default_base and
+// options.worktree.fetch through the config layers of cwd and resolves
+// or creates the worktree. fetchFlag is the --fetch flag; it wins over
+// the config switch (bool flags cannot express an explicit false, so the
+// effective switch is flag || config).
 func resolveRunWorktree(
 	ctx context.Context, cwd, dataDirFlag, slug, base, branch string, stderr io.Writer,
+	fetchFlag bool,
 ) (wtree.WorktreeTarget, error) {
-	defaultBase, err := config.ResolveWorktreeDefaultBase(cwd, dataDirFlag)
+	wo, err := config.ResolveWorktreeOptions(cwd, dataDirFlag)
 	if err != nil {
 		return wtree.WorktreeTarget{}, err
 	}
-	return wtree.PrepareWorktree(ctx, cwd, slug, base, branch, defaultBase, stderr)
+	return wtree.PrepareWorktree(ctx, cwd, slug, base, branch,
+		strings.TrimSpace(wo.DefaultBase), stderr,
+		wtree.WithWorktreeFetch(fetchFlag || wo.Fetch))
 }
 
 // prepareRunWorktree resolves or creates the worktree, chdirs into it,
@@ -110,12 +117,13 @@ func resolveRunWorktree(
 // when slug != "".
 func prepareRunWorktree(
 	ctx context.Context, cmd *cobra.Command, slug, base, branch, sessionID string,
+	fetchFlag bool,
 ) (*runWorktree, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, fmt.Errorf("resolve current directory: %w", err)
 	}
-	target, err := resolveRunWorktree(ctx, cwd, dataFlag(cmd), slug, base, branch, os.Stderr)
+	target, err := resolveRunWorktree(ctx, cwd, dataFlag(cmd), slug, base, branch, os.Stderr, fetchFlag)
 	if err != nil {
 		return nil, err
 	}

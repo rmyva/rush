@@ -29,6 +29,7 @@ func newWorktreeFlagTestCmd() *cobra.Command {
 	c.Flags().StringP("cwd", "c", "", "")
 	c.Flags().String("data-dir", "", "")
 	c.Flags().Bool("isolated-store", false, "")
+	c.Flags().Bool("fetch", false, "")
 	return c
 }
 
@@ -40,6 +41,7 @@ func TestValidateRunWorktreeFlags(t *testing.T) {
 		slug      string
 		base      string
 		branch    string
+		fetch     bool
 		cwd       string
 		dataDir   string
 		wantErrBy string // Substring of the expected error; "" = no error.
@@ -52,6 +54,8 @@ func TestValidateRunWorktreeFlags(t *testing.T) {
 		{name: "base without slug", base: "main", wantErrBy: "require --worktree"},
 		{name: "branch without slug", branch: "feat/x", wantErrBy: "require --worktree"},
 		{name: "base and branch without slug", base: "main", branch: "feat/x", wantErrBy: "require --worktree"},
+		{name: "fetch without slug", fetch: true, wantErrBy: "--fetch require --worktree"},
+		{name: "fetch with slug ok", slug: "task-a", fetch: true},
 		{name: "invalid slug dotdot", slug: "..", wantErrBy: "worktree slug"},
 		{name: "invalid slug uppercase", slug: "A", wantErrBy: "worktree slug"},
 	}
@@ -60,6 +64,9 @@ func TestValidateRunWorktreeFlags(t *testing.T) {
 			cmd := newWorktreeFlagTestCmd()
 			require.NoError(t, cmd.Flags().Set("cwd", tc.cwd))
 			require.NoError(t, cmd.Flags().Set("data-dir", tc.dataDir))
+			if tc.fetch {
+				require.NoError(t, cmd.Flags().Set("fetch", "true"))
+			}
 			err := validateRunWorktreeFlags(cmd, tc.slug, tc.base, tc.branch)
 			if tc.wantErrBy == "" {
 				require.NoError(t, err)
@@ -297,7 +304,7 @@ func TestResolveRunWorktreeConfiguredDefaultBase(t *testing.T) {
 	rtGit(t, repo, "commit", "-q", "-m", "local ahead")
 
 	var buf strings.Builder
-	target, err := resolveRunWorktree(context.Background(), repo, "", "lane-cfg", "", "", &buf)
+	target, err := resolveRunWorktree(context.Background(), repo, "", "lane-cfg", "", "", &buf, false)
 	require.NoError(t, err)
 	require.Equal(t, rtWorktreeBranchSha(t, repo, "lane-cfg"), c1)
 	require.Equal(t, repo, target.MainRoot)
@@ -316,7 +323,7 @@ func TestResolveRunWorktreeExplicitBaseBeatsOption(t *testing.T) {
 	rtGit(t, repo, "checkout", "-q", "main")
 
 	var buf strings.Builder
-	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-x", "alt", "", &buf)
+	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-x", "alt", "", &buf, false)
 	require.NoError(t, err)
 	require.Equal(t, altSha, rtWorktreeBranchSha(t, repo, "lane-x"))
 }
@@ -329,7 +336,7 @@ func TestResolveRunWorktreeExistingBranchIgnoresBrokenOption(t *testing.T) {
 	rtGit(t, repo, "branch", "lane-old", c1)
 
 	var buf strings.Builder
-	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-old", "", "", &buf)
+	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-old", "", "", &buf, false)
 	require.NoError(t, err)
 	require.Equal(t, c1, rtWorktreeBranchSha(t, repo, "lane-old"))
 	require.Empty(t, buf.String())
@@ -341,7 +348,7 @@ func TestResolveRunWorktreeUnresolvableConfiguredBaseRefused(t *testing.T) {
 	writeRunWorktreeOption(t, repo, "no-such-ref")
 
 	var buf strings.Builder
-	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-bad", "", "", &buf)
+	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-bad", "", "", &buf, false)
 	require.Error(t, err)
 	var typed *wtree.InvalidDefaultBaseError
 	require.ErrorAs(t, err, &typed)
@@ -359,7 +366,7 @@ func TestResolveRunWorktreeLaggingBaseWarns(t *testing.T) {
 	rtAdvanceOrigin(t, repo, 2)
 
 	var buf strings.Builder
-	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-lag", "", "", &buf)
+	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-lag", "", "", &buf, false)
 	require.NoError(t, err)
 	trimmed := strings.TrimSpace(buf.String())
 	require.NotEmpty(t, trimmed)
@@ -377,7 +384,7 @@ func TestResolveRunWorktreeCurrentBaseSilent(t *testing.T) {
 	mainSha := rtGit(t, repo, "rev-parse", "main")
 
 	var buf strings.Builder
-	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-cur", "", "", &buf)
+	_, err := resolveRunWorktree(context.Background(), repo, "", "lane-cur", "", "", &buf, false)
 	require.NoError(t, err)
 	require.Equal(t, mainSha, rtWorktreeBranchSha(t, repo, "lane-cur"))
 	require.Empty(t, buf.String())

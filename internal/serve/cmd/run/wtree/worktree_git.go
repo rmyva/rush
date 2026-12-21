@@ -408,6 +408,104 @@ type WorktreeTarget struct {
 	Branch   string
 }
 
+// worktreeFetchTimeout bounds the `git fetch <remote> <ref>` performed
+// for --fetch before a worktree branch is created.
+const worktreeFetchTimeout = 30 * time.Second
+
+// splitRemoteBase reports whether base is a remote-tracking base that
+// --fetch may fetch: the first path component must name a CONFIGURED
+// remote (git remote in dir) or base must start with an explicit
+// refs/remotes/<remote>/ prefix, which is stripped so the fetch is
+// `git fetch <remote> <rest>`. Anything else (a local branch with a
+// slash such as release/1.2, a tag, refs/heads/..., HEAD, a bare remote
+// name) is not a remote base and ok=false — there is nothing to fetch.
+func splitRemoteBase(ctx context.Context, dir, base string) (remote, ref string, ok bool) {
+	if rest, hasPrefix := strings.CutPrefix(base, "refs/remotes/"); hasPrefix {
+		remote, ref, found := strings.Cut(rest, "/")
+		if !found || remote == "" || ref == "" {
+			return "", "", false
+		}
+		if !remoteConfigured(ctx, dir, remote) {
+			return "", "", false
+		}
+		return remote, ref, true
+	}
+	head, rest, found := strings.Cut(base, "/")
+	if !found || head == "" || rest == "" {
+		return "", "", false
+	}
+	if !remoteConfigured(ctx, dir, head) {
+		return "", "", false
+	}
+	return head, rest, true
+}
+
+// remoteConfigured reports whether name appears in `git remote` output
+// for the repository at dir. On any git failure the remote is reported
+// unconfigured so no fetch is attempted.
+func remoteConfigured(ctx context.Context, dir, name string) bool {
+	out, err := GitIn(ctx, dir, "remote")
+	if err != nil {
+		return false
+	}
+	for _, remote := range strings.Split(out, "\n") {
+		if remote == name {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchRunner runs the assembled fetch argv in dir. Tests inject it to
+// capture the exact git argv without weakening the real execution.
+type fetchRunner func(ctx context.Context, dir string, args ...string) error
+
+// fetchRemoteRef runs exactly `git fetch --no-tags <remote> <ref>` in
+// dir (never --all, no --prune, never tags (--no-tags), no bare
+// `git fetch <remote>`), bounded by worktreeFetchTimeout. The error
+// names the remote and the ref so a failure can never be mistaken for a
+// stale local ref success.
+func fetchRemoteRef(
+	ctx context.Context, dir, remote, ref string, run fetchRunner,
+) error {
+	fetchCtx, cancel := context.WithTimeout(ctx, worktreeFetchTimeout)
+	defer cancel()
+	args := []string{"fetch", "--no-tags", remote, ref}
+	var err error
+	if run == nil {
+		_, err = GitIn(fetchCtx, dir, args...)
+	} else {
+		err = run(fetchCtx, dir, args...)
+	}
+	if err != nil {
+		return fmt.Errorf("could not fetch ref %s from remote %s before creating the worktree branch: %w",
+			ref, remote, err)
+	}
+	return nil
+}
+
+// WorktreeOption customizes PrepareWorktree without breaking the
+// positional call sites.
+type WorktreeOption func(*worktreePrepareOptions)
+
+// worktreePrepareOptions is the option bag PrepareWorktree reads.
+type worktreePrepareOptions struct {
+	fetch       bool
+	fetchRunner fetchRunner
+}
+
+// WithWorktreeFetch opts PrepareWorktree into fetching the resolved
+// <remote>/<ref> base before creating a new branch.
+func WithWorktreeFetch(fetch bool) WorktreeOption {
+	return func(o *worktreePrepareOptions) { o.fetch = fetch }
+}
+
+// WithWorktreeFetchRunner overrides the fetch execution for tests; the
+// production default is GitIn with the exact argv fetchRemoteRef builds.
+func WithWorktreeFetchRunner(run fetchRunner) WorktreeOption {
+	return func(o *worktreePrepareOptions) { o.fetchRunner = run }
+}
+
 // PrepareWorktree resolves or creates <main>/worktrees/<slug>. cwd
 // locates the repository, base is explicit --base, defaultBase is the
 // configured options.worktree.default_base ("" when unset) and branch
@@ -416,8 +514,12 @@ type WorktreeTarget struct {
 // option.
 func PrepareWorktree(
 	ctx context.Context, cwd, slug, base, branch, defaultBase string,
-	stderr io.Writer,
+	stderr io.Writer, opts ...WorktreeOption,
 ) (WorktreeTarget, error) {
+	var opt worktreePrepareOptions
+	for _, apply := range opts {
+		apply(&opt)
+	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -452,6 +554,19 @@ func PrepareWorktree(
 			plan.Path, plan.Branch)
 	case WorktreePlanCreate:
 		baseRef, fromDefault := ResolveWorktreeBase(base, defaultBase)
+		// Opt-in fetch: only for a NEW branch (this case) whose resolved
+		// base names a configured remote (<remote>/<ref>, or an explicit
+		// refs/remotes/<remote>/ prefix). It runs BEFORE the default_base
+		// verification so a remote-only-new branch (the tracking ref does
+		// not resolve yet) is fetched instead of refused. A fetch failure
+		// refuses the run instead of falling back to the stale local ref.
+		if opt.fetch {
+			if remote, ref, ok := splitRemoteBase(ctx, mainRoot, baseRef); ok {
+				if err := fetchRemoteRef(ctx, mainRoot, remote, ref, opt.fetchRunner); err != nil {
+					return WorktreeTarget{}, err
+				}
+			}
+		}
 		if fromDefault {
 			if err := VerifyWorktreeDefaultBase(ctx, mainRoot, baseRef); err != nil {
 				return WorktreeTarget{}, err

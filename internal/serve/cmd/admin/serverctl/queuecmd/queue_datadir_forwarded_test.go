@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,6 +130,89 @@ func TestQueueRunCmdRun_ForwardsDataDirToSpawnedChild(t *testing.T) {
 	require.True(t, found, "spawned child argv must include --data-dir: %v", capturedArgs)
 
 	waitForSQLiteHandleRelease(t, explicitDataDir)
+}
+
+// Tests for `rush queue add --fetch` persistence and forwarding: the
+// fetch switch is stored on the task row and forwarded verbatim as
+// `--fetch` to the spawned `rush run` by queue run.
+
+// Revert-check: drop the worktree_fetch column/field and the flag value
+// is lost between `queue add` and `queue run`.
+func TestQueueAddFetchPersisted(t *testing.T) {
+	env := newQueueTestEnv(t)
+	addPrompt(t, env, "fetch lane", map[string]string{
+		"worktree": "lane-f", "base": "main", "fetch": "true",
+	})
+	task := singleTask(t, env)
+	assert.Equal(t, "lane-f", task.Worktree)
+	assert.True(t, task.WorktreeFetch, "--fetch must be persisted on the task row")
+
+	env2 := newQueueTestEnv(t)
+	addPrompt(t, env2, "plain lane", map[string]string{"worktree": "lane-g"})
+	assert.False(t, singleTask(t, env2).WorktreeFetch)
+}
+
+// Revert-check: accept --fetch without --worktree and the queued run has
+// no worktree to fetch into.
+func TestQueueAddFetchWithoutWorktreeRefused(t *testing.T) {
+	env := newQueueTestEnv(t)
+	err := addPromptErr(t, env, "p", map[string]string{"fetch": "true"})
+	require.ErrorContains(t, err, "requires --worktree")
+	assert.Empty(t, listJSON(t, env))
+}
+
+// Revert-check: drop the forwarding line in runQueueTaskOutcome and a
+// queued --fetch task spawns rush run WITHOUT --fetch.
+func TestQueueRunForwardsFetchToRushRun(t *testing.T) {
+	env := newQueueTestEnv(t)
+	var mu sync.Mutex
+	var calls []capturedCall
+	queueTaskExecOverride = func(args []string, cwd, prompt string) ([]byte, error) {
+		mu.Lock()
+		calls = append(calls, capturedCall{args: append([]string(nil), args...), prompt: prompt})
+		mu.Unlock()
+		return []byte(`{"session_id":"lane-h","exit_reason":"stop"}`), nil
+	}
+
+	addPrompt(t, env, "fetch lane", map[string]string{
+		"worktree": "lane-h", "base": "main", "fetch": "true",
+	})
+	require.NoError(t, runQueue(t, env))
+
+	mu.Lock()
+	got := append([]capturedCall(nil), calls...)
+	mu.Unlock()
+	require.Len(t, got, 1)
+	assert.Contains(t, got[0].args, "--fetch",
+		"queue run must forward --fetch verbatim to rush run")
+	consecutiveArgPairs(t, got[0].args, [][2]string{
+		{"--worktree", "lane-h"}, {"--base", "main"},
+	})
+}
+
+// Revert-check: forward --fetch unconditionally and non-fetch tasks
+// change behavior.
+func TestQueueRunNoFetchFlagWithoutFetch(t *testing.T) {
+	env := newQueueTestEnv(t)
+	var mu sync.Mutex
+	var calls []capturedCall
+	queueTaskExecOverride = func(args []string, cwd, prompt string) ([]byte, error) {
+		mu.Lock()
+		calls = append(calls, capturedCall{args: append([]string(nil), args...), prompt: prompt})
+		mu.Unlock()
+		return []byte(`{"session_id":"lane-i","exit_reason":"stop"}`), nil
+	}
+
+	addPrompt(t, env, "plain lane", map[string]string{"worktree": "lane-i"})
+	require.NoError(t, runQueue(t, env))
+
+	mu.Lock()
+	got := append([]capturedCall(nil), calls...)
+	mu.Unlock()
+	require.Len(t, got, 1)
+	assert.NotContains(t, got[0].args, "--fetch")
+	task := singleTask(t, env)
+	assert.False(t, task.WorktreeFetch)
 }
 
 // TestQueueRunCmdRun_ForwardsVerifyFlagsToSpawnedChild covers the fork patch

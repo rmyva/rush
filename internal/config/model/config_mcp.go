@@ -139,6 +139,10 @@ type WorktreeOptions struct {
 	// from when --base is not passed. An unresolvable ref refuses the
 	// run. Empty means the main checkout's HEAD.
 	DefaultBase string `json:"default_base,omitempty" jsonschema:"description=Git ref a new --worktree branch is created from when --base is not passed (example: origin/main); an unresolvable ref refuses the run. Default: the main checkout's HEAD.,example=origin/main"`
+
+	// Fetch opts `rush run --worktree` into fetching the resolved
+	// <remote>/<ref> base before creating a NEW branch. Off by default.
+	Fetch bool `json:"fetch,omitempty" jsonschema:"description=Fetch the remote of the resolved --worktree base (only <remote>/<ref> bases) before creating a new branch; the base ref itself is unchanged and the fetch never runs when the branch already exists. Off by default; --fetch wins.,default=false"`
 }
 
 type TUIOptions struct {

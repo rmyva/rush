@@ -45,6 +45,30 @@ func TestQueueRmLong_PinsDeletableStatuses(t *testing.T) {
 	require.NotContains(t, strings.ToLower(queueRmCmd.Long), "remove a pending queue task")
 }
 
+func TestQueueRunLong_PinsQuotaPauseAndRetrySemantics(t *testing.T) {
+	// lane RUSH-WT-UX item 2: the run Long documents quota pausing, verified
+	// against the runner (queue.go RunE + queue.ClassifyRunOutcome):
+	//   - hard quota with a known reset: task marked waiting_quota (not
+	//     failed), dispatch sleeps until the reset instant, then continues;
+	//   - unknown reset: queue stops and a resume command is printed;
+	//   - transient 429: retried per --retries as waiting_retry with a
+	//     due_at backoff (ClaimPendingAt skips rows until due_at elapses).
+	require.Contains(t, queueRunCmd.Long, "waiting_quota")
+	require.Contains(t, queueRunCmd.Long, "resumes automatically")
+	require.Contains(t, queueRunCmd.Long, "unknown reset instant")
+	require.Contains(t, queueRunCmd.Long, "resume command")
+	require.Contains(t, queueRunCmd.Long, "waiting_retry")
+	require.Contains(t, queueRunCmd.Long, "--retries")
+}
+
+func TestQueueListLong_MentionsWaitingStates(t *testing.T) {
+	// lane RUSH-WT-UX item 2: the list Long must not advertise only the
+	// persisted statuses while --status also accepts the two derived
+	// waiting states (queue.StateWaitingRetry/StateWaitingQuota).
+	require.Contains(t, queueListCmd.Long, "waiting_retry")
+	require.Contains(t, queueListCmd.Long, "waiting_quota")
+}
+
 func TestQueueClearLong_PinsDefaultStatusesAndExactStatusFlag(t *testing.T) {
 	require.Contains(t, queueClearCmd.Long, "pending, done, failed and cancelled")
 	require.Contains(t, queueClearCmd.Long, "leaves running tasks alone")

@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/config/io/slotmigrate"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
@@ -409,12 +410,23 @@ func ResolveDataDirectory(workingDir, dataDir string) (string, error) {
 // migration, no disk writes. Empty string means the default: the main
 // checkout's HEAD.
 func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
+	wo, err := ResolveWorktreeOptions(workingDir, dataDir)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(wo.DefaultBase), nil
+}
+
+// ResolveWorktreeOptions resolves the whole options.worktree block by
+// replaying the pure, local, pre-network part of Load (see
+// ResolveWorktreeDefaultBase).
+func ResolveWorktreeOptions(workingDir, dataDir string) (cfgmodel.WorktreeOptions, error) {
 	groups := docread.LookupConfigCandidateGroups(workingDir)
 	configPaths := append(groups.Global, groups.Project...)
 
 	cfg, loadedPaths, _, _, err := loadConfigCandidateStableForWorkingDir(configPaths, workingDir)
 	if err != nil {
-		return "", fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
+		return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
 	}
 
 	// Same ordered data-directory resolution Load performs, so the
@@ -431,22 +443,22 @@ func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
 	if !docread.PathAlreadyLoaded(loadedPaths, workspacePath) && workingDir != "" {
 		expectedOwner, enforceOwner, ownerErr := docread.ConfigOwnerForWorkingDir(workingDir)
 		if ownerErr != nil {
-			return "", fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
+			return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
 		}
 		wsData, _, readErr := docread.ReadStableConfigFileOwned(workspaceDiscoveryPath, expectedOwner, enforceOwner)
 		if readErr == nil {
 			wsData, err = docread.DecodeConfigDocument(workspaceDiscoveryPath, wsData)
 			if err != nil {
-				return "", fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
+				return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
 			}
 		}
 		if readErr == nil && len(wsData) > 0 {
 			if !json.Valid(wsData) {
-				return "", fmt.Errorf("invalid JSON in config file %s", workspacePath)
+				return cfgmodel.WorktreeOptions{}, fmt.Errorf("invalid JSON in config file %s", workspacePath)
 			}
 			merged, mergeErr := loadFromBytes(append([][]byte{mustMarshalConfig(cfg)}, wsData))
 			if mergeErr != nil {
-				return "", fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
+				return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
 			}
 			// Preserve defaults that setDefaults already applied.
 			setDefaults(merged, workingDir, cfg.Options.DataDirectory)
@@ -455,9 +467,9 @@ func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
 	}
 
 	if cfg.Options == nil || cfg.Options.Worktree == nil {
-		return "", nil
+		return cfgmodel.WorktreeOptions{}, nil
 	}
-	return strings.TrimSpace(cfg.Options.Worktree.DefaultBase), nil
+	return *cfg.Options.Worktree, nil
 }
 
 // mustMarshalConfig marshals the config to JSON bytes, returning empty JSON on

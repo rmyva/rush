@@ -329,6 +329,7 @@ ps|--watch||bool|false
 ps|ps
 queue add|--base||string|
 queue add|--branch||string|
+queue add|--fetch||bool|false
 queue add|--max-cost||float64|0
 queue add|--max-tokens||int64|0
 queue add|--prompt-file||string|
@@ -385,6 +386,7 @@ run|--continue|C|bool|false
 run|--effort||string|
 run|--fail-on-review||bool|false
 run|--fast-model||string|
+run|--fetch||bool|false
 run|--findings-from||string|
 run|--format||string|
 run|--idle-timeout||string|15m

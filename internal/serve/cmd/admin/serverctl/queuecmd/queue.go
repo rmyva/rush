@@ -74,6 +74,7 @@ var queueAddCmd = &cobra.Command{
 		worktree, _ := cmd.Flags().GetString("worktree")
 		base, _ := cmd.Flags().GetString("base")
 		branch, _ := cmd.Flags().GetString("branch")
+		fetch, _ := cmd.Flags().GetBool("fetch")
 		// Fork patch (verify): forward the `rush run --verify*` flags verbatim
 		// to the spawned rush run.
 		verifyCommand, _ := cmd.Flags().GetString("verify")
@@ -86,6 +87,9 @@ var queueAddCmd = &cobra.Command{
 		// malformed invocation fails fast instead of blocking on a pipe.
 		if worktree == "" && (base != "" || branch != "") {
 			return fmt.Errorf("--base/--branch require --worktree")
+		}
+		if worktree == "" && fetch {
+			return fmt.Errorf("--fetch requires --worktree")
 		}
 		if worktree != "" {
 			if err := wtree.ValidateWorktreeSlug(worktree); err != nil {
@@ -150,6 +154,7 @@ var queueAddCmd = &cobra.Command{
 			Worktree:       worktree,
 			WorktreeBase:   base,
 			WorktreeBranch: branch,
+			WorktreeFetch:  fetch,
 		}
 		if verifyCommand != "" {
 			task.VerifyCommand = verifyCommand
@@ -181,7 +186,7 @@ var queueListCmd = &cobra.Command{
 	Use:   "list",
 	Args:  cobra.NoArgs,
 	Short: "List queue tasks",
-	Long:  `List queue tasks, optionally filtered by --status (pending, running, done, failed, cancelled; exact match); --json prints one JSON object per task.`,
+	Long:  `List queue tasks, optionally filtered by --status (pending, waiting_retry, waiting_quota, running, done, failed, cancelled; exact match); --json prints one JSON object per task.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		status, _ := cmd.Flags().GetString("status")
 		asJSON, _ := cmd.Flags().GetBool("json")
@@ -291,7 +296,15 @@ var queueRunCmd = &cobra.Command{
 
 Each task is executed by spawning a ` + "`rush run`" + ` subprocess with the
 task's prompt, role, cost limit, and timeout. Results (cost, tokens, exit
-reason) are written back to the queue.`,
+reason) are written back to the queue.
+
+Quota pauses: on a hard usage/quota limit with a known reset instant, the
+task is marked waiting_quota (not failed) and the runner sleeps until that
+instant, then resumes automatically and continues the queue. A quota limit
+with an unknown reset instant marks that task failed, stops the queue and
+prints a resume command.
+A transient 429 is retried per --retries: the task is marked waiting_retry
+with a due_at backoff and is skipped by later claims until it is due.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		concurrent, _ := cmd.Flags().GetInt("concurrent")
 		stopOnFail, _ := cmd.Flags().GetBool("stop-on-fail")
@@ -637,14 +650,6 @@ type queueTaskResult struct {
 	outcome queueTaskOutcome
 }
 
-// roleOrDefault maps an empty task role to the runner default.
-func roleOrDefault(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	return role
-}
-
 // runQueueTask is the legacy tuple-shaped wrapper around runQueueTaskOutcome.
 func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (string, float64, int64, string, error) {
 	out := runQueueTaskOutcome(ctx, cwd, dataDir, task)
@@ -690,15 +695,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 		"--role", role,
 		"--data-dir", dataDir,
 	}
-	if task.Worktree != "" {
-		cmdArgs = append(cmdArgs, "--worktree", task.Worktree)
-	}
-	if task.WorktreeBase != "" {
-		cmdArgs = append(cmdArgs, "--base", task.WorktreeBase)
-	}
-	if task.WorktreeBranch != "" {
-		cmdArgs = append(cmdArgs, "--branch", task.WorktreeBranch)
-	}
+	cmdArgs = appendWorktreeTaskArgs(cmdArgs, task)
 	if task.MaxCost > 0 {
 		cmdArgs = append(cmdArgs, "--max-cost", fmt.Sprintf("%.4f", task.MaxCost))
 	}
@@ -855,6 +852,7 @@ func NewQueueCmd() *cobra.Command {
 		queueAddCmd.Flags().String("prompt-file", "", "Read prompt from this file instead of stdin")
 		queueAddCmd.Flags().String("worktree", "", "Worktree slug forwarded verbatim to the spawned `rush run --worktree <slug>` (queue run); defaults the session to the slug")
 		queueAddCmd.Flags().String("base", "", "Base ref forwarded verbatim to `rush run --base <ref>`; requires --worktree")
+		queueAddCmd.Flags().Bool("fetch", false, "Forwarded as `rush run --fetch`: fetch the remote of the resolved --worktree base before creating a new branch; requires --worktree")
 		queueAddCmd.Flags().String("branch", "", "Branch forwarded verbatim to `rush run --branch <branch>`; requires --worktree")
 		// Fork patch (verify): forwarded verbatim to the spawned `rush run`.
 		queueAddCmd.Flags().String("verify", "", "After the queued run's agent turn ends cleanly, run this shell command (same semantics as `rush run --verify`); the output tail of a failing round feeds a fix turn")

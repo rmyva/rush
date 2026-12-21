@@ -108,6 +108,7 @@ var runCmd = &cobra.Command{
 			worktreeSlug, _   = cmd.Flags().GetString("worktree")
 			worktreeBase, _   = cmd.Flags().GetString("base")
 			worktreeBranch, _ = cmd.Flags().GetString("branch")
+			worktreeFetch, _  = cmd.Flags().GetBool("fetch")
 			// Fork patch (verify): --verify runs the command after the
 			// agent's turn ends cleanly; a failing round feeds its tail
 			// back as a fix turn. See apprun.VerifyConfig.
@@ -295,7 +296,7 @@ var runCmd = &cobra.Command{
 		var wtExitRes *app.RunResult // B2: run outcome for the worktree finish site
 		if worktreeSlug != "" {
 			var err error
-			wt, err = prepareRunWorktree(ctx, cmd, worktreeSlug, worktreeBase, worktreeBranch, sessionID)
+			wt, err = prepareRunWorktree(ctx, cmd, worktreeSlug, worktreeBase, worktreeBranch, sessionID, worktreeFetch)
 			if err != nil {
 				return err
 			}
@@ -556,6 +557,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().String("worktree", "", "Resolve or create the git worktree <main>/worktrees/<slug>, run there, default --session to the slug, and mirror stdout/stderr into <main>/.rush/stdin/<session>.{out,err}. Incompatible with --cwd. Manage with `rush worktree list` / `rush worktree remove <slug>`.")
 		runCmd.Flags().Bool("isolated-store", false, "With --worktree: use an isolated session store under <main>/.rush/agent-dbs/<session>/.rush unless --data-dir is explicitly set.")
 		runCmd.Flags().String("base", "", "With --worktree: the ref the worktree's branch is created from (default: options.worktree.default_base, or the main checkout's HEAD when unset). An unresolvable options.worktree.default_base refuses the run instead of falling back; when the base used lags or is not contained in its locally known upstream, a stderr warning names how far and the fix (no network). Ignored when the branch already exists. Requires --worktree.")
+		runCmd.Flags().Bool("fetch", false, "Fetch the remote of the resolved --worktree base before creating a new branch; the base ref itself is unchanged (default remains the main checkout's HEAD when no --base/default_base is set). Never fetches when the branch already exists. Requires --worktree.")
 		runCmd.Flags().String("branch", "", "With --worktree: the branch the worktree uses, created when missing (default: the slug). Required to match when reusing a worktree that sits on a different branch. Requires --worktree.")
 		// Fork patch (verify): the harness, not the agent, runs the check.
 		runCmd.Flags().String("verify", "", "After the agent's turn ends cleanly, run this shell command in the run's working directory under the machine lock --verify-lock names (exit 0 = verified). On failure the output tail is fed back to the SAME session as a fix turn, then verified again, up to --verify-rounds fix rounds. The last failing round sets exit_reason=verify_failed and a non-zero exit. Example: rush run --role smart --verify \"go test ./...\" \"implement X\"")

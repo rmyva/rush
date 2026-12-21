@@ -596,6 +596,36 @@ func NewBatchCmd() *cobra.Command {
 	return cmdkit.DeepFreshCmd(batchCmd)
 }
 
+// roleOrDefault maps an empty task role to the runner default. Moved from
+// queue.go (pure move) to keep that file under its 880-line cap.
+func roleOrDefault(role string) string {
+	if role == "" {
+		return "smart"
+	}
+	return role
+}
+
+// appendWorktreeTaskArgs appends the stored worktree flags (--worktree,
+// --fetch, --base, --branch) to the spawned rush run argv (fork patch
+// (worktree-fetch)). --fetch is emitted only when the row carries it and only
+// after --worktree. Lives next to appendVerifyTaskArgs instead of queue.go to
+// keep that file under its 880-line cap.
+func appendWorktreeTaskArgs(args []string, t queue.Task) []string {
+	if t.Worktree != "" {
+		args = append(args, "--worktree", t.Worktree)
+		if t.WorktreeFetch {
+			args = append(args, "--fetch")
+		}
+	}
+	if t.WorktreeBase != "" {
+		args = append(args, "--base", t.WorktreeBase)
+	}
+	if t.WorktreeBranch != "" {
+		args = append(args, "--branch", t.WorktreeBranch)
+	}
+	return args
+}
+
 // appendVerifyTaskArgs appends the `rush run --verify*` flags stored on a
 // queue task to the spawned rush run argv, verbatim (fork patch (verify)).
 // Mirrors the append style of --max-cost/--max-tokens/--timeout in
