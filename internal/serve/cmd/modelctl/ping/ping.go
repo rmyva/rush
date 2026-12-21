@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ import (
 )
 
 var pingCmd = &cobra.Command{
-	Use:   "ping [--role smart|fast] [--model <atom-or-provider/model>] [--json] [--timeout 1m] [--prompt \"<custom>\"]",
+	Use:   "ping [--role smart|fast|worker|reviewer|<custom role>] [--model <atom-or-provider/model>] [--json] [--timeout 1m] [--prompt \"<custom>\"]",
 	Args:  cobra.NoArgs,
 	Short: "Ping a configured model to verify connectivity and API key",
 	Long: `Send a minimal request to the configured model to verify connectivity,
@@ -60,7 +61,8 @@ Text output reports the effective context window and source.
 optional cheap delegated-work slot) | reviewer (the optional strongest
 slot). worker/reviewer ping as "not configured" unless already set via
 "rush models use --worker/--reviewer <model>" (or the web UI /
-rush.json directly).
+rush.json directly). Any custom role from 'rush roles list' is accepted
+by its exact name and pings the model (and effort) that role maps to.
 
 --model pings an ad-hoc model directly instead of a persisted slot — accepts
 an atom short code (glm5_turbo, oh, ox-high) or raw "provider/model[@effort]"
@@ -85,6 +87,9 @@ rush ping --role smart
 # Ping the optional worker/reviewer slots (if configured)
 rush ping --role worker
 rush ping --role reviewer
+
+# Ping a custom role by its exact name (see 'rush roles list')
+rush ping --role reader
 
 # Ping the fast model slot
 rush ping-fast
@@ -134,11 +139,11 @@ rush ping --timeout 30s --prompt "Reply with yes or no"
 			return runPing(cmd, a, "", &sel)
 		}
 
-		modelType, rerr := resolvePingRole(role)
+		modelType, roleSel, rerr := resolvePingTarget(a.Config(), role)
 		if rerr != nil {
 			return rerr
 		}
-		return runPing(cmd, a, modelType, nil)
+		return runPing(cmd, a, modelType, roleSel)
 	},
 }
 
@@ -736,6 +741,27 @@ func resolvePingRole(role string) (config.SelectedModelType, error) {
 	return resolveModelRole(role)
 }
 
+// resolvePingTarget extends resolvePingRole with the configured custom
+// roles (`rush roles list`): a built-in slot name resolves to its slot, any
+// other name that is a custom role resolves to that role's model as an
+// ad-hoc selection (never written back), and anything else is rejected with
+// the built-in vocabulary plus the configured custom role names.
+func resolvePingTarget(cfg *config.Config, role string) (config.SelectedModelType, *config.SelectedModel, error) {
+	modelType, err := resolvePingRole(role)
+	if err == nil {
+		return modelType, nil, nil
+	}
+	if custom, ok := cfg.Roles[role]; ok {
+		sel := custom.SelectedModel
+		return "", &sel, nil
+	}
+	names := slices.Sorted(maps.Keys(cfg.Roles))
+	if len(names) == 0 {
+		return "", nil, fmt.Errorf("--role: invalid value %q (allowed: smart, fast, worker, reviewer; no custom roles configured, see `rush roles set --help`)", role)
+	}
+	return "", nil, fmt.Errorf("--role: invalid value %q (allowed: smart, fast, worker, reviewer, or a custom role: %s)", role, strings.Join(names, ", "))
+}
+
 // resolveModelRole is a thin bridge to the modeluse seam (lane M2); the
 // ping tests and pingResolveRole keep calling it in package cmd until the
 // M3 band moves them.
@@ -765,7 +791,7 @@ func NewPingCmd() *cobra.Command {
 		pingCmd.Flags().Bool("json", false, "Emit JSON output instead of human-readable text")
 		pingCmd.Flags().Duration("timeout", time.Minute, "Request timeout")
 		pingCmd.Flags().String("prompt", "", "Custom user prompt (default: an instruction to reply OK)")
-		pingCmd.Flags().String("role", "", "Which model slot to ping: smart (default) | fast | worker | reviewer (worker/reviewer are optional, set via `rush models use --worker/--reviewer`)")
+		pingCmd.Flags().String("role", "", "Which model slot or custom role to ping: smart (default) | fast | worker | reviewer (worker/reviewer are optional, set via `rush models use --worker/--reviewer`) | an exact custom role name from `rush roles list`")
 		pingCmd.Flags().String("model", "", "Ping an ad-hoc model directly (atom short code or provider/model[@effort]) instead of a persisted slot — nothing is written to config. Mutually exclusive with --role.")
 
 		pingFastCmd.Flags().Bool("json", false, "Emit JSON output instead of human-readable text")

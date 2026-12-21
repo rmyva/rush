@@ -243,7 +243,7 @@ ping|--model||string|
 ping|--prompt||string|
 ping|--role||string|
 ping|--timeout||duration|1m0s
-ping|ping [--role smart|fast] [--model <atom-or-provider/model>] [--json] [--timeout 1m] [--prompt "<custom>"]
+ping|ping [--role smart|fast|worker|reviewer|<custom role>] [--model <atom-or-provider/model>] [--json] [--timeout 1m] [--prompt "<custom>"]
 projects|--json||bool|false
 projects|projects
 providers add|--api-key||string|
