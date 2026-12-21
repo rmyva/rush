@@ -31,6 +31,12 @@ import (
 // writer.
 var ErrStoreUnavailable = errors.New("session store unavailable")
 
+// ErrStoreMissing marks the "no store file exists in this data directory"
+// case inside ErrStoreUnavailable. Cross-store listing omits such
+// directories; commands that require their selected store still report the
+// wrapped ErrStoreUnavailable text.
+var ErrStoreMissing = errors.New("no session store found")
+
 // openBudget bounds every I/O Open performs: an unresponsive or locked
 // store fails fast instead of hanging the command.
 const openBudget = 5 * time.Second
@@ -104,7 +110,7 @@ func Open(ctx context.Context, dataDir string) (*Observer, error) {
 	dbPath := storepath.ActivePath(dataDir)
 	if _, err := os.Stat(dbPath); err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%w: no session store found in %s", ErrStoreUnavailable, dataDir)
+			return nil, fmt.Errorf("%w: %w in %s", ErrStoreUnavailable, ErrStoreMissing, dataDir)
 		}
 		return nil, fmt.Errorf("%w: stat %s: %v", ErrStoreUnavailable, dbPath, err)
 	}

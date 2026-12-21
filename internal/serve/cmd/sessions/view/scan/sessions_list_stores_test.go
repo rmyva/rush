@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,7 +29,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -591,4 +597,272 @@ func TestSessionsListAllStores_ChildSessionsExcluded(t *testing.T) {
 	})
 	require.Contains(t, out, "sess-parent")
 	require.NotContains(t, out, "sess-child-worker", "a sub-session must not be listed:\n%s", out)
+}
+
+// TestSessionsListAllStores_LiveDriverBetweenTurnsIsRunning pins the
+// between-turns liveness rule: a lane waiting on its own outstanding batch
+// job or delegation has no session lock and no heartbeat, only a live
+// `rush run` driver marker plus that held batch work. The list must
+// classify it running from the same activity reader `sessions status` uses.
+func TestSessionsListAllStores_LiveDriverBetweenTurnsIsRunning(t *testing.T) {
+	mainRoot, _, isoData, _ := crossStoreEnv(t)
+	nowTs := time.Now().Unix()
+	const jobID = "sess-driven-between-turns"
+	const delegationID = "sess-driven-delegation"
+	seedStoreSession(t, isoData, jobID, "driven between turns on a job", nowTs-60, "")
+	seedStoreSession(t, isoData, delegationID, "driven between turns on a delegation", nowTs-120, "")
+	cmdtest.ReleasedLock(t, isoData, jobID)
+	cmdtest.ReleasedLock(t, isoData, delegationID)
+	t.Setenv("RUSH_HEARTBEAT_DIR", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_DIR", t.TempDir())
+
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, isoData)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(isoData) })
+	host := sessionhosts.NewHostStore(conn, isoData, os.Getpid(), "allstores-driver-fixture")
+	t.Cleanup(func() { _ = host.Close(context.Background()) })
+	hostID, err := host.EnsureHost(ctx)
+	require.NoError(t, err)
+	require.NoError(t, host.ClaimSessionDriver(ctx, jobID))
+	require.NoError(t, host.ClaimSessionDriver(ctx, delegationID))
+
+	bs := session.NewBatchStore(conn)
+	// The lane waits between turns on its own outstanding shell job.
+	_, err = bs.Reserve(ctx, session.BatchReservation{
+		Owner: jobID, Host: hostID, RunnerID: "allstores-driver-fixture",
+		ToolCallID: "call-job", InputHash: "hash-job", Sequence: 1,
+		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
+			Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true},
+			State: "running", ControlState: "none",
+		}, Children: []session.BatchReservationNode{
+			{Values: db.ReserveBatchNodeParams{
+				Kind: "task", TaskKind: sql.NullString{String: "command", Valid: true},
+				State: "running", ControlState: "none",
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	// The lane waits between turns on a live sub-agent delegation.
+	_, err = bs.Reserve(ctx, session.BatchReservation{
+		Owner: delegationID, Host: hostID, RunnerID: "allstores-driver-fixture",
+		ToolCallID: "call-delegation", InputHash: "hash-delegation", Sequence: 1,
+		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
+			Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true},
+			State: "running", ControlState: "none",
+		}, Children: []session.BatchReservationNode{
+			{Values: db.ReserveBatchNodeParams{
+				Kind: "task", TaskKind: sql.NullString{String: "command", Valid: true},
+				State: "running", ControlState: "none",
+				ChildSessionID: sql.NullString{String: "child-session-1", Valid: true},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+
+	out := runListCapture(t, mainRoot, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-stores", "true"))
+	})
+	for _, id := range []string{jobID, delegationID} {
+		row := tableRowFor(out, id)
+		require.NotEmpty(t, row, "%s must be listed:\n%s", id, out)
+		require.Contains(t, row, "running",
+			"a live driver marker with outstanding batch work must classify running, got row: %s", row)
+		require.NotContains(t, row, "finished")
+	}
+}
+
+// Work held open only by a killed driver is not a running lane: a store kept
+// for a month listed every crashed session as running.
+func TestSessionsListAllStores_DeadDriverIsNotRunning(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []sessionfacts.ActivityKind{sessionfacts.ActivityBetweenTurns, sessionfacts.ActivityDelegating} {
+		v := sessionfacts.ActivityVerdict{Kind: kind}
+		require.Equal(t, "running", crossStoreState(v, coresession.Session{ID: "s"}, nil, time.Now()))
+		v.DriverDead = true
+		require.Equal(t, "finished (driver died)", crossStoreState(v, coresession.Session{ID: "s"}, nil, time.Now()))
+	}
+	scheduled := sessionfacts.ActivityVerdict{Kind: sessionfacts.ActivityBetweenTurns, WaitingOn: []string{sessionfacts.WaitSchedule}}
+	ended := coresession.Session{ID: "s", EndedReason: "timeout"}
+	require.Equal(t, "finished (exit timeout)", crossStoreState(scheduled, ended, nil, time.Now()),
+		"an open schedule without a driver runs nothing")
+	scheduled.PID = 42
+	require.Equal(t, "running", crossStoreState(scheduled, ended, nil, time.Now()))
+}
+
+// An expired liveness read proves nothing: 210 of 391 sessions once read as
+// running because their facts were not read in time.
+func TestSessionsListAllStores_UnreadLivenessIsNotRunning(t *testing.T) {
+	t.Parallel()
+	s := coresession.Session{ID: "s", EndedReason: "done"}
+	v := sessionfacts.ClassifySessionActivity(sessionfacts.ActivityFacts{
+		EndedReason: "done", Unreadable: []string{"the session's own jobs", "the session's wake schedules"},
+	})
+	require.Equal(t, "unreadable: the session's own jobs, the session's wake schedules", crossStoreState(v, s, nil, time.Now()))
+	beats := map[string]heartbeat.Entry{"s": {Session: "s", Alive: true}}
+	require.Equal(t, "running", crossStoreState(v, s, beats, time.Now()), "a live heartbeat is evidence of its own")
+
+	proven := sessionfacts.ClassifySessionActivity(sessionfacts.ActivityFacts{
+		OwnRunningJobs: 1, Unreadable: []string{"the session's wake schedules"},
+	})
+	require.Equal(t, "running", crossStoreState(proven, s, nil, time.Now()), "a running job was read")
+}
+
+// TestSessionsListAllStores_DiscoveredWorktreeWithoutStoreOmitted pins the
+// noise-row fix: a discovered worktree whose .rush directory exists but
+// holds no session store is omitted from the table and the NDJSON stream,
+// while a store that exists but cannot be read is still reported unreadable.
+func TestSessionsListAllStores_DiscoveredWorktreeWithoutStoreOmitted(t *testing.T) {
+	cmdtest.IsolateConfigEnvForTests(t)
+	mainRoot, err := os.MkdirTemp("", "rush-cross-store-absent-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(mainRoot) })
+	t.Cleanup(func() { waitForSQLiteHandleRelease(t, mainRoot) })
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+	t.Setenv("RUSH_GLOBAL_DIR", t.TempDir())
+
+	ctx := context.Background()
+	git := func(args ...string) string {
+		cmd := platform.Command(ctx, "git", args...)
+		cmd.Dir = mainRoot
+		out, gerr := cmd.CombinedOutput()
+		require.NoError(t, gerr, "git %v failed: %s", args, out)
+		return string(out)
+	}
+	git("init")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "test")
+	require.NoError(t, os.WriteFile(filepath.Join(mainRoot, "seed.txt"), []byte("seed"), 0o644))
+	git("add", "seed.txt")
+	git("commit", "-m", "seed")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(mainRoot, "worktrees"), 0o755))
+	noStoreWT := filepath.Join(mainRoot, "worktrees", "nostore")
+	git("worktree", "add", noStoreWT, "-b", "feat/nostore")
+	require.NoError(t, os.MkdirAll(filepath.Join(noStoreWT, ".rush"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(noStoreWT, ".rush", "rush.json"), []byte("{}"), 0o600))
+
+	brokenWT := filepath.Join(mainRoot, "worktrees", "broken")
+	git("worktree", "add", brokenWT, "-b", "feat/broken")
+	brokenDir := filepath.Join(brokenWT, ".rush")
+	require.NoError(t, os.MkdirAll(brokenDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenDir, "rush_store_v1.db"), []byte("not a sqlite database"), 0o644))
+
+	mainData := filepath.Join(mainRoot, ".rush")
+	require.NoError(t, os.MkdirAll(mainData, 0o755))
+	seedStoreSession(t, mainData, "sess-main-only", "main row", time.Now().Unix()-60, "")
+
+	out := runListCapture(t, mainRoot, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-stores", "true"))
+	})
+	require.Contains(t, out, "sess-main-only")
+	require.NotContains(t, out, "nostore",
+		"a discovered worktree with no store must not produce a row:\n%s", out)
+	require.NotContains(t, out, "no session store found",
+		"an absent store is not an error row:\n%s", out)
+	brokenRow := tableRowFor(out, "worktrees/broken/.rush")
+	require.NotEmpty(t, brokenRow, "a store that exists but cannot be read must still be a row:\n%s", out)
+	require.Contains(t, brokenRow, "unreadable:")
+
+	jsonOut := runListCapture(t, mainRoot, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-stores", "true"))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	require.NotContains(t, jsonOut, "nostore",
+		"the absent store must also be omitted from --json:\n%s", jsonOut)
+	require.NotContains(t, jsonOut, "no session store found")
+	require.Contains(t, jsonOut, `"state":"unreadable:`)
+}
+
+// seedStoreSessionInWorktree inserts one top-level session row bound to
+// the recorded worktree root and branch.
+func seedStoreSessionInWorktree(t *testing.T, dataDir, id, title string, updatedAt int64, workspaceRoot, gitBranch string) {
+	t.Helper()
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(context.Background(),
+		`INSERT INTO sessions (id, title, created_at, updated_at, workspace_root, git_branch) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, title, updatedAt-10, updatedAt, workspaceRoot, gitBranch)
+	require.NoError(t, err)
+	require.NoError(t, db.ReleaseConn(conn))
+	_ = db.Release(dataDir)
+	t.Cleanup(func() {
+		waitForSQLiteHandleRelease(t, dataDir)
+	})
+}
+
+// TestSessionsListAllStores_SecondSessionOnWorktreeMapsRecordedWorktree
+// pins the isolated-store row mapping: an isolated store is named by the
+// session id, so a second session on an existing worktree must show the
+// worktree/branch the run recorded, not the store directory name.
+func TestSessionsListAllStores_SecondSessionOnWorktreeMapsRecordedWorktree(t *testing.T) {
+	cmdtest.IsolateConfigEnvForTests(t)
+	mainRoot, err := os.MkdirTemp("", "rush-cross-store-wt2-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(mainRoot) })
+	t.Cleanup(func() { waitForSQLiteHandleRelease(t, mainRoot) })
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+	t.Setenv("RUSH_GLOBAL_DIR", t.TempDir())
+
+	ctx := context.Background()
+	git := func(args ...string) string {
+		cmd := platform.Command(ctx, "git", args...)
+		cmd.Dir = mainRoot
+		out, gerr := cmd.CombinedOutput()
+		require.NoError(t, gerr, "git %v failed: %s", args, out)
+		return string(out)
+	}
+	git("init")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "test")
+	require.NoError(t, os.WriteFile(filepath.Join(mainRoot, "seed.txt"), []byte("seed"), 0o644))
+	git("add", "seed.txt")
+	git("commit", "-m", "seed")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(mainRoot, "worktrees"), 0o755))
+	wtPath := filepath.Join(mainRoot, "worktrees", "lane")
+	git("worktree", "add", wtPath, "-b", "feat/lane")
+
+	nowTs := time.Now().Unix()
+	require.NoError(t, os.MkdirAll(filepath.Join(mainRoot, ".rush"), 0o755))
+	// Two sessions on the same worktree, each in its own session-named
+	// isolated store: the second must resolve from the recorded worktree.
+	for i, id := range []string{"lane-1", "lane-2"} {
+		dataDir := filepath.Join(mainRoot, ".rush", "agent-dbs", id, ".rush")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		seedStoreSessionInWorktree(t, dataDir, id, "session "+id, nowTs-int64(120-60*i), wtPath, "feat/lane")
+	}
+
+	out := runListCapture(t, mainRoot, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-stores", "true"))
+	})
+	for _, id := range []string{"lane-1", "lane-2"} {
+		row := tableRowFor(out, id)
+		require.NotEmpty(t, row, "%s must be listed:\n%s", id, out)
+		fields := strings.Fields(row)
+		require.GreaterOrEqual(t, len(fields), 3, "row must have SESSION WORKTREE BRANCH columns: %s", row)
+		require.Equal(t, "lane", fields[1], "%s: WORKTREE must come from the recorded worktree, got row: %s", id, row)
+		require.Equal(t, "feat/lane", fields[2], "%s: BRANCH must come from the recorded worktree, got row: %s", id, row)
+	}
+
+	jsonOut := runListCapture(t, mainRoot, func(cmd *cobra.Command) {
+		require.NoError(t, cmd.Flags().Set("all-stores", "true"))
+		require.NoError(t, cmd.Flags().Set("json", "true"))
+	})
+	bySession := map[string]crossStoreListItem{}
+	for _, line := range strings.Split(strings.TrimSpace(jsonOut), "\n") {
+		var item crossStoreListItem
+		require.NoError(t, json.Unmarshal([]byte(line), &item))
+		bySession[item.Session] = item
+	}
+	for _, id := range []string{"lane-1", "lane-2"} {
+		item, ok := bySession[id]
+		require.True(t, ok, "%s missing from --json:\n%s", id, jsonOut)
+		require.Equal(t, "lane", item.Worktree)
+		require.Equal(t, "feat/lane", item.Branch)
+	}
 }

@@ -8,6 +8,7 @@ package sessscan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,7 +46,8 @@ DISCOVERED: the configured/selected data directory (options.data_directory
 or the workspace default, worktree shared and dev-isolated selection
 included), every <main-checkout>/.rush/agent-dbs/<slug>/.rush isolated
 store (--isolated-store), and every rush worktree's .rush / .rush/dev
-data directory that exists on disk.
+data directory that exists on disk. A discovered directory that holds no
+session store file is skipped: it has no sessions and is not an error.
 NOT DISCOVERED: a store another run created with its own --data-dir — pass
 it explicitly as --store <path> (a --data-dir given to this command is
 searched as the selected store). Nothing is ever created, locked or written:
@@ -54,13 +56,18 @@ every store is opened strictly read-only.
 With --all-stores or --store, ONE table is printed across all discovered
 stores, ordered by last activity (newest first), with columns SESSION,
 WORKTREE, BRANCH, STATE, LAST ACTIVITY, ELAPSED, STORE. STATE is one of
-running (a live driver process holds the session lock, or its heartbeat
-is alive), waiting (its heartbeat reports a future provider rate-limit
+running (the same live evidence ` + "`sessions status`" + ` reads: a held session
+lock, a live ` + "`rush run`" + ` driver marker or running
+batch work), waiting (its heartbeat reports a future provider rate-limit
 deadline), finished (optionally "finished (exit <reason>)" when an exit
-state is recorded), or "unreadable: <reason>" for a store that could not
-be read (the listing never aborts on such a store). --since <duration>
-omits rows whose last activity is older; --state (repeatable) filters by
-the classified state (running/waiting/finished/unreadable).
+state is recorded, or "finished (driver died)" when the driver process is
+gone and left work open: continue the session to resume it), or
+"unreadable: <reason>" for a store that exists but could not be read (the
+listing never aborts on such a store) or for a session whose liveness facts
+could not be read in time.
+--since <duration> omits rows whose last activity is older; --state
+(repeatable) filters by the classified state
+(running/waiting/finished/unreadable).
 
 With --json, each row is one NDJSON object with the stable snake_case
 fields: session, worktree, branch, state, last_activity, elapsed_seconds,
@@ -415,6 +422,9 @@ func makeSessionListItem(s coresession.Session, costUSD float64) sessionListItem
 // cannot hang the listing.
 const crossStoreOpenBudget = 3 * time.Second
 
+// crossStoreActivityBudget bounds the separate liveness read of one store.
+const crossStoreActivityBudget = 10 * time.Second
+
 // crossStoreRow is one output row of the cross-store table / NDJSON stream.
 type crossStoreRow struct {
 	session      string
@@ -446,7 +456,8 @@ func runCrossStoreList(cmd *cobra.Command, asJSON bool, since time.Duration, sta
 		mainRoot = cwd
 	}
 
-	cands, err := datadir.DiscoverStoreCandidates(mainRoot, selected, sessobs.WorktreeRefsForDiscovery(ctx, mainRoot), storeOverrides)
+	worktrees := sessobs.WorktreeRefsForDiscovery(ctx, mainRoot)
+	cands, err := datadir.DiscoverStoreCandidates(mainRoot, selected, worktrees, storeOverrides)
 	if err != nil {
 		return fmt.Errorf("failed to discover stores: %w", err)
 	}
@@ -455,7 +466,7 @@ func runCrossStoreList(cmd *cobra.Command, asJSON bool, since time.Duration, sta
 	now := time.Now()
 	rows := make([]crossStoreRow, 0, len(cands))
 	for _, cand := range cands {
-		rows = append(rows, crossStoreRowsForStore(ctx, mainRoot, cand, beats, now, since)...)
+		rows = append(rows, crossStoreRowsForStore(ctx, mainRoot, cand, worktrees, beats, now, since)...)
 	}
 
 	// Newest first; the session id breaks ties deterministically.
@@ -523,8 +534,10 @@ func crossStoreHeartbeats() map[string]heartbeat.Entry {
 
 // crossStoreRowsForStore reads one store read-only and returns its rows.
 // An unreadable store yields exactly one row naming the reason, with
-// absolute paths folded into the store's relative label.
-func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.StoreCandidate, beats map[string]heartbeat.Entry, now time.Time, since time.Duration) []crossStoreRow {
+// absolute paths folded into the store's relative label. A discovered
+// directory with no session store file yields no rows: it holds no
+// sessions and is not an error.
+func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.StoreCandidate, worktrees []datadir.WorktreeRef, beats map[string]heartbeat.Entry, now time.Time, since time.Duration) []crossStoreRow {
 	storeCell := cand.Label
 	if rel, err := filepath.Rel(mainRoot, cand.Path); err == nil && !strings.HasPrefix(rel, "..") {
 		storeCell = filepath.ToSlash(rel)
@@ -534,6 +547,9 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 	defer cancel()
 	obs, err := sessobs.Open(openCtx, cand.Path)
 	if err != nil {
+		if errors.Is(err, sessobs.ErrStoreMissing) {
+			return nil
+		}
 		reason := strings.ReplaceAll(err.Error(), cand.Path, storeCell)
 		return []crossStoreRow{{
 			state: "unreadable: " + reason,
@@ -554,7 +570,8 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 	if since > 0 {
 		cutoff = now.Add(-since).Unix()
 	}
-	rows := make([]crossStoreRow, 0, len(sessions))
+	visible := make([]coresession.Session, 0, len(sessions))
+	ids := make([]string, 0, len(sessions))
 	for _, s := range sessions {
 		// Top-level rows only, same as the single-store listing.
 		if s.ParentSessionID != "" {
@@ -563,11 +580,30 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 		if cutoff > 0 && s.UpdatedAt < cutoff {
 			continue
 		}
+		visible = append(visible, s)
+		ids = append(ids, s.ID)
+	}
+	// The same activity reader `sessions status` uses: lock, run-driver
+	// markers, batch work, wake schedules and the shared classifier.
+	// It gets its own budget: a slow open must not turn a store whose
+	// sessions were already read into an unreadable one.
+	actCtx, cancelAct := context.WithTimeout(ctx, crossStoreActivityBudget)
+	defer cancelAct()
+	activities, err := obs.App.SessionActivityBatch(actCtx, ids)
+	if err != nil {
+		return []crossStoreRow{{
+			state: "unreadable: session activity failed: " + strings.ReplaceAll(err.Error(), cand.Path, storeCell),
+			store: storeCell,
+		}}
+	}
+	rows := make([]crossStoreRow, 0, len(visible))
+	for _, s := range visible {
+		worktree, branch := crossStoreRowWorktree(s, cand, worktrees)
 		rows = append(rows, crossStoreRow{
 			session:      s.ID,
-			worktree:     cand.Worktree,
-			branch:       cand.Branch,
-			state:        crossStoreState(cand.Path, s, beats, now),
+			worktree:     worktree,
+			branch:       branch,
+			state:        crossStoreState(activities.ByID[s.ID].Verdict, s, beats, now),
 			lastActivity: s.UpdatedAt,
 			store:        storeCell,
 		})
@@ -575,25 +611,87 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 	return rows
 }
 
-// crossStoreState classifies one session:
+// crossStoreRowWorktree resolves the WORKTREE/BRANCH cells from the
+// worktree the run recorded on the session row, not from the store
+// directory name (an isolated store is named by the session id).
+func crossStoreRowWorktree(s coresession.Session, cand datadir.StoreCandidate, worktrees []datadir.WorktreeRef) (string, string) {
+	if s.WorkspaceRoot != "" {
+		for _, wt := range worktrees {
+			if wt.Path == "" || !datadir.SameDir(wt.Path, s.WorkspaceRoot) {
+				continue
+			}
+			slug := wt.Slug
+			if slug == "" {
+				slug = cand.Worktree
+			}
+			branch := s.GitBranch
+			if branch == "" {
+				branch = wt.Branch
+			}
+			return slug, branch
+		}
+		// No git worktree ref (probe failed): a worktree-scoped store
+		// still names the recorded checkout, never the store dir.
+		if cand.Worktree != "" {
+			branch := s.GitBranch
+			if branch == "" {
+				branch = cand.Branch
+			}
+			return filepath.Base(filepath.Clean(s.WorkspaceRoot)), branch
+		}
+	}
+	return cand.Worktree, cand.Branch
+}
+
+// crossStoreState classifies one session from the same activity verdict
+// `sessions status` reads:
 //   - "waiting" only on a live heartbeat entry carrying a future provider
 //     rate-limit deadline (the reliable signal; it outranks running for a
 //     live process currently rate-limit-waiting);
-//   - "running" when a live driver process holds the session lock (fresh
-//     touch pulse or an alive recorded holder PID) or the heartbeat is
-//     alive;
+//   - "running" when the shared classifier reports live work (a held
+//     session lock, a live `rush run` driver marker or running batch work;
+//     an open wake schedule alone runs nothing);
+//   - "finished (driver died)" when that work is held only by a provably dead
+//     driver;
+//   - "unreadable: <facts>" when liveness facts could not be read and nothing
+//     else proves live work;
 //   - "finished" otherwise, with the recorded exit reason as a suffix.
-func crossStoreState(dataDir string, s coresession.Session, beats map[string]heartbeat.Entry, now time.Time) string {
+func crossStoreState(v sessionfacts.ActivityVerdict, s coresession.Session, beats map[string]heartbeat.Entry, now time.Time) string {
 	if e, ok := beats[s.ID]; ok && e.Alive && crossStoreRateLimitedUntilFuture(e, now) {
 		return "waiting"
 	}
-	if crossStoreSessionLockLive(dataDir, s.ID) || crossStoreBeatAlive(beats, s.ID) {
+	if sesskit.KindIsLive(v.Kind) && !crossStoreNoWorkProven(v) {
+		// Work left by a killed driver stays open on paper; nothing runs it.
+		if v.DriverDead {
+			return "finished (driver died)"
+		}
 		return "running"
+	}
+	// Facts that were not read prove neither running nor finished.
+	if len(v.Unreadable) > 0 && !v.DriverDead {
+		if beats[s.ID].Alive {
+			return "running"
+		}
+		return "unreadable: " + strings.Join(v.Unreadable, ", ")
 	}
 	if s.EndedReason != "" {
 		return "finished (exit " + s.EndedReason + ")"
 	}
 	return "finished"
+}
+
+// crossStoreNoWorkProven reports a "live" verdict without a driver that rests
+// only on an open wake schedule (a plan, not a process) or on unread facts.
+func crossStoreNoWorkProven(v sessionfacts.ActivityVerdict) bool {
+	if v.Kind != sessionfacts.ActivityBetweenTurns || v.PID != 0 || v.DriverDead || len(v.WaitingOn) == 0 {
+		return false
+	}
+	for _, w := range v.WaitingOn {
+		if w != sessionfacts.WaitSchedule && w != sessionfacts.WaitUnknown {
+			return false
+		}
+	}
+	return true
 }
 
 // crossStoreRateLimitedUntilFuture reports whether the entry's
@@ -604,23 +702,6 @@ func crossStoreRateLimitedUntilFuture(e heartbeat.Entry, now time.Time) bool {
 	}
 	t, err := time.Parse(time.RFC3339, e.RateLimitedUntil)
 	return err == nil && t.After(now)
-}
-
-// crossStoreBeatAlive reports whether a live heartbeat exists for the
-// session id.
-func crossStoreBeatAlive(beats map[string]heartbeat.Entry, sessionID string) bool {
-	e, ok := beats[sessionID]
-	return ok && e.Alive
-}
-
-// crossStoreSessionLockLive reports (never acquiring anything) whether a
-// live driver holds the session lock. It uses the one sanctioned lock-fact
-// reader: an empty (released) file is LockReleased whatever its mtime, a
-// held record with a live PID is LockHeld (whether in the lock file or its
-// .pid sidecar), and an unreadable record fails open as LockUnknown.
-func crossStoreSessionLockLive(dataDir, sessionID string) bool {
-	f := sessionfacts.InspectSessionLockFact(dataDir, sessionID)
-	return f.Kind == sessionfacts.LockHeld || f.Kind == sessionfacts.LockUnknown
 }
 
 // crossStoreAllowedStates are the classified states --state accepts.
