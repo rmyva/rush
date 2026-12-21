@@ -59,6 +59,10 @@ func wtRunMerge(t *testing.T, mainRoot, slug, into string, flags map[string]stri
 func wtMergeSetup(t *testing.T) (main, target string) {
 	t.Helper()
 	main = makeWorktreeTestRepo(t)
+	// No CRLF conversion: `git merge --abort` re-checks files out, and a
+	// Windows autocrlf default would turn LF fixtures into CRLF, breaking the
+	// byte-identical fingerprints below without any product fault.
+	wtTestGitRun(t, main, "config", "core.autocrlf", "false")
 	require.NoError(t, os.WriteFile(filepath.Join(main, ".gitignore"), []byte("worktrees/\n"), 0o644))
 	wtTestGitRun(t, main, "add", ".")
 	wtTestGitRun(t, main, "commit", "-q", "-m", "ignore worktrees")

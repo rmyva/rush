@@ -26,6 +26,7 @@ func TestMain(m *testing.M) {
 	NewDirsCmd()
 	NewSchemaCmd()
 	NewUpdateProvidersCmd()
+	NewLimitsCmd()
 	// Config option builder the moved setupAppLite path needs (package
 	// cmd's init no longer runs in this binary).
 	cmdkit.UseCommandLoadOptions(modelatoms.CommandLoadOptions)

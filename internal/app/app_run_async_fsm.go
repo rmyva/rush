@@ -150,6 +150,7 @@ func (l *cliLoop) applyTotals(final *RunResult) {
 		l.flushQueuedUsage(l.sessionUsage())
 	}
 	l.tot.applyTo(final, l.started)
+	final.SlotWaitMs = l.overrides.SlotWaitMs
 	// The run's cost is the SUBTREE spend from the claim to now (#1130):
 	// sum of cost_self over the delegation subtree minus nothing else — the
 	// difference covers what happened between turns (a delegated child's

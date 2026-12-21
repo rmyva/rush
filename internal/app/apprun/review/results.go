@@ -128,6 +128,11 @@ type RunResult struct {
 	DeletedFilesTruncated bool `json:"deleted_files_truncated,omitempty"`
 	DeletedFilesTotal     int  `json:"deleted_files_total,omitempty"`
 
+	// SlotWaitMs is how long the run waited for a machine-wide run slot
+	// before its clocks started. Additive, stable envelope field; omitted
+	// when there was no wait.
+	SlotWaitMs int64 `json:"slot_wait_ms,omitempty"`
+
 	// LastText is the newest assistant message WITH non-empty text of the
 	// TOP-LEVEL session (never a child/sub-session), read from the same
 	// message store `rush sessions last` uses. It is emitted ONLY when

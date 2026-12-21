@@ -202,6 +202,9 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 			Origin: overrides.Origin, Stdout: output, Stderr: os.Stderr,
 			HideSpinner: hideSpinner,
 		})
+		if final != nil {
+			final.SlotWaitMs = overrides.SlotWaitMs
+		}
 		if mode == RunModeJSON && final != nil {
 			if err := json.NewEncoder(output).Encode(final); err != nil {
 				return final, fmt.Errorf("failed to encode JSON result: %w", err)
@@ -312,6 +315,9 @@ func (l *cliLoop) runTurn(first bool) (*RunResult, *bytes.Buffer, error) {
 		},
 	})
 	result, err := l.host.executeRun(turnCtx, req)
+	if result != nil {
+		result.SlotWaitMs = l.overrides.SlotWaitMs
+	}
 	if cliLoopTurnDoneSeam != nil {
 		cliLoopTurnDoneSeam()
 	}

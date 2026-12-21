@@ -108,6 +108,7 @@ var runCmd = &cobra.Command{
 			worktreeSlug, _   = cmd.Flags().GetString("worktree")
 			worktreeBase, _   = cmd.Flags().GetString("base")
 			worktreeBranch, _ = cmd.Flags().GetString("branch")
+			slotWaitFlag, _   = cmd.Flags().GetString("slot-wait")
 			worktreeFetch, _  = cmd.Flags().GetBool("fetch")
 			// Fork patch (verify): --verify runs the command after the
 			// agent's turn ends cleanly; a failing round feeds its tail
@@ -274,8 +275,35 @@ var runCmd = &cobra.Command{
 		// (hook and Shutdown still run, R8C-7).
 		defer cliproc.KeepBrokenPipeAsError()()
 
+		// Pure flag validation runs before the machine-wide slot gate below:
+		// a bad --worktree combo must fail without queueing behind live runs.
+		if err := validateRunWorktreeFlags(cmd, worktreeSlug, worktreeBase, worktreeBranch); err != nil {
+			return err
+		}
+
 		ctx, cancel := cliproc.CommandSignalContext(context.Background(), cliproc.CancelSignals()...)
 		defer cancel()
+
+		// The machine-wide run-slot gate is acquired after argument validation
+		// and before any clock, worktree creation or store touch, so a waiting
+		// run holds nothing the running ones need and the wait is not charged
+		// to --timeout (the run's clocks start when the slot is granted).
+		slotLimit, err := config.ResolveMaxConcurrentRuns()
+		if err != nil {
+			return err
+		}
+		slotWaitDur, err := parseSlotWait(slotWaitFlag)
+		if err != nil {
+			return err
+		}
+		slotRelease, slotWaitMs, err := acquireRunSlot(ctx, cmd, slotLimit, slotWaitDur, asJSON,
+			requestedSession, worktreeSlug)
+		if err != nil {
+			return err
+		}
+		if slotRelease != nil {
+			defer slotRelease()
+		}
 
 		// Both run deadlines carry their owned cause through graceful cleanup.
 		// Only a process still alive past hardKillGrace is force-killed.
@@ -289,9 +317,6 @@ var runCmd = &cobra.Command{
 		// creates <main>/worktrees/<slug>, chdirs the run into it,
 		// defaults --session to the slug, and mirrors completed stdout/stderr
 		// into the main checkout's .rush/stdin.
-		if err := validateRunWorktreeFlags(cmd, worktreeSlug, worktreeBase, worktreeBranch); err != nil {
-			return err
-		}
 		var wt *runWorktree
 		var wtExitRes *app.RunResult // B2: run outcome for the worktree finish site
 		if worktreeSlug != "" {
@@ -434,7 +459,8 @@ var runCmd = &cobra.Command{
 			SupervisionInterval:         supervisionIntervalDur,   // Fork patch: supervision interval override
 			BackgroundJobDefaultTimeout: jobTimeoutDur,            // Fork patch: default background-job deadline
 			Origin:                      message.OriginCLI,        // Fork patch: entry-channel origin
-			Verify:                      verifyCfg,                // Fork patch (verify)
+			SlotWaitMs:                  slotWaitMs,
+			Verify:                      verifyCfg, // Fork patch (verify)
 		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
@@ -566,6 +592,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for the --verify command (repeatable). Example: --verify-env GOFLAGS=-count=1")
 		runCmd.Flags().String("verify-timeout", apprun.DefaultVerifyTimeout.String(), "Per-round wall-clock deadline for the --verify command (e.g. 5m, 300 — plain number = seconds). A timed-out round counts as failing. Default 20m.")
 		runCmd.MarkFlagsMutuallyExclusive("session", "continue")
+		runCmd.Flags().String("slot-wait", "4h", "Maximum wait for a machine-wide run slot when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a ceiling, e.g. 4h, 30m, 90 (bare number = minutes), 0 = no bound. The wait is NOT counted in --timeout: the run's clocks start when the slot is granted. Default 4h.")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
 		runCmd.MarkFlagsMutuallyExclusive("stream", "json")
 	})

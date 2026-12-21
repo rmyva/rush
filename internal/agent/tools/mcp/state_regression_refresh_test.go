@@ -731,20 +731,31 @@ func TestMaybeTimeoutErrPreservesNonTimeoutCancellation(t *testing.T) {
 }
 
 func TestSessionCancellationClassification(t *testing.T) {
-	newBlockingServer := func() (*httptest.Server, <-chan struct{}) {
-		started := make(chan struct{}, 1)
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			signalStarted(started)
+	// stop releases the handler before Close: httptest.Server.Close waits for
+	// every handler, and one that waits only on the client's disconnect hung a
+	// race run for 14 minutes when the server never observed the disconnect.
+	newBlockingServer := func() (server *httptest.Server, started <-chan struct{}, stop func()) {
+		startedCh := make(chan struct{}, 1)
+		release := make(chan struct{})
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			signalStarted(startedCh)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-		})), started
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		return server, startedCh, func() {
+			close(release)
+			server.Close()
+		}
 	}
 
 	t.Run("caller cancellation remains canceled", func(t *testing.T) {
-		server, started := newBlockingServer()
-		defer server.Close()
+		server, started, stop := newBlockingServer()
+		defer stop()
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
@@ -761,8 +772,8 @@ func TestSessionCancellationClassification(t *testing.T) {
 	})
 
 	t.Run("caller deadline remains caller deadline", func(t *testing.T) {
-		server, started := newBlockingServer()
-		defer server.Close()
+		server, started, stop := newBlockingServer()
+		defer stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		done := make(chan error, 1)
@@ -779,8 +790,8 @@ func TestSessionCancellationClassification(t *testing.T) {
 	})
 
 	t.Run("admission cancellation remains canceled", func(t *testing.T) {
-		server, started := newBlockingServer()
-		defer server.Close()
+		server, started, stop := newBlockingServer()
+		defer stop()
 		const name = "admission-cancel"
 		store := config.NewTestStore(&config.Config{MCP: config.MCPs{
 			name: {Type: config.MCPHttp, URL: server.URL, Timeout: 60},
@@ -804,8 +815,8 @@ func TestSessionCancellationClassification(t *testing.T) {
 	})
 
 	t.Run("owned timeout reports timed out", func(t *testing.T) {
-		server, started := newBlockingServer()
-		defer server.Close()
+		server, started, stop := newBlockingServer()
+		defer stop()
 		done := make(chan error, 1)
 		go func() {
 			_, err := createSession(context.Background(), "owned-timeout", config.MCPConfig{

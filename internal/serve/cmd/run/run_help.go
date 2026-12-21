@@ -238,7 +238,12 @@ falls back to returning the content via final_text — both of which
 keep the redirect target intact.
 
 == Limits and timeouts ==
-Flags: --timeout, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, RUSH_RUN_DEFAULT_HARD_TIMEOUT
+Flags: --timeout, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, --slot-wait, RUSH_RUN_DEFAULT_HARD_TIMEOUT
+
+Machine-wide ceiling: when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a limit,
+extra runs wait in FIFO order for a slot; the wait is visible on stderr every 60s and
+bounded by --slot-wait (default 4h; a slot_wait_timeout exit names the holders), and it
+is not counted in --timeout.
 
 A stop refusal exits with code 75 before run setup; exit 124 is used when the process is force-killed after the timeout grace period.
 

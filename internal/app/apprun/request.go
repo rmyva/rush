@@ -207,6 +207,10 @@ type RunOverrides struct {
 	// (RunNonInteractive takes parameters directly, not a RunRequest).
 	// Empty = unspecified.
 	Origin message.Origin
+	// SlotWaitMs is how long this invocation waited for a machine-wide run
+	// slot before starting (0 = no wait). The CLI run gate sets it; the run
+	// loop copies it into the envelope's additive slot_wait_ms field.
+	SlotWaitMs int64
 }
 
 // RoleContract returns the immutable contract snapshot shared only within

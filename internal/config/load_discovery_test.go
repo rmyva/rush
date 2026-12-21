@@ -574,3 +574,90 @@ func TestConfig_ExplicitSkillsPathsClaudeDirKept(t *testing.T) {
 		"explicit skills_paths entries must be preserved verbatim, got: %v",
 		cfg.Options.SkillsPaths)
 }
+
+func TestValidateMaxConcurrentRuns(t *testing.T) {
+	require.NoError(t, validateMaxConcurrentRuns(nil))
+	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 0}))
+	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 3}))
+	err := validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: -1})
+	require.ErrorContains(t, err, "options.max_concurrent_runs")
+}
+
+func TestParseMaxConcurrentRunsEnv(t *testing.T) {
+	n, err := ParseMaxConcurrentRunsEnv("3")
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	_, err = ParseMaxConcurrentRunsEnv("abc")
+	require.ErrorContains(t, err, "RUSH_MAX_RUNS")
+	require.ErrorContains(t, err, "non-negative integer")
+	_, err = ParseMaxConcurrentRunsEnv("-1")
+	require.Error(t, err)
+}
+
+func TestResolveMaxConcurrentRunsGlobalAndEnvOverride(t *testing.T) {
+	_, dataDir := isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_MAX_RUNS", "")
+
+	// No config anywhere resolves to 0 = unlimited.
+	n, err := ResolveMaxConcurrentRuns()
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	// Global data slot sets the ceiling.
+	globalPath := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{"options":{"max_concurrent_runs":2}}`), 0o600))
+	n, err = ResolveMaxConcurrentRuns()
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+
+	// The env override wins over the config value.
+	t.Setenv("RUSH_MAX_RUNS", "5")
+	n, err = ResolveMaxConcurrentRuns()
+	require.NoError(t, err)
+	require.Equal(t, 5, n)
+
+	// An invalid override is an error, never silently unlimited.
+	t.Setenv("RUSH_MAX_RUNS", "abc")
+	_, err = ResolveMaxConcurrentRuns()
+	require.ErrorContains(t, err, "RUSH_MAX_RUNS")
+	t.Setenv("RUSH_MAX_RUNS", "")
+
+	// A negative global config value is rejected at resolution time.
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{"options":{"max_concurrent_runs":-2}}`), 0o600))
+	_, err = ResolveMaxConcurrentRuns()
+	require.ErrorContains(t, err, "options.max_concurrent_runs")
+}
+
+func TestResolveMaxConcurrentRunsIgnoresWorkspaceConfig(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_MAX_RUNS", "")
+	project := t.TempDir()
+	path := filepath.Join(project, "rush.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"options":{"max_concurrent_runs":9}}`), 0o600))
+	n, err := ResolveMaxConcurrentRuns()
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+}
+
+func TestLoadRejectsNegativeMaxConcurrentRuns(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	project := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	path := filepath.Join(project, "rush.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"options":{"max_concurrent_runs":-3}}`), 0o600))
+	_, err := Load(project, dataDir, false, WithDiscoveryProviders())
+	require.ErrorContains(t, err, "options.max_concurrent_runs")
+}
+
+func TestLoadRejectsNonIntegerMaxConcurrentRuns(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	project := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	path := filepath.Join(project, "rush.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"options":{"max_concurrent_runs":"two"}}`), 0o600))
+	_, err := Load(project, dataDir, false, WithDiscoveryProviders())
+	// Real message: "json: cannot unmarshal string into Go struct field
+	// Config.options.max_concurrent_runs of type int".
+	require.ErrorContains(t, err, "max_concurrent_runs")
+}

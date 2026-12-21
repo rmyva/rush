@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,15 +222,34 @@ func TestCLIQuotaFinishMetadataAloneDoesNotClearLiveWork(t *testing.T) {
 		message.Finish{Reason: message.FinishReasonError, Message: "Stopped: agent asked a question and is awaiting an answer", Details: agent.AwaitingAnswerGuidance("which port?", []string{"8080"}, child.ID, "smart")},
 	}})
 	require.NoError(t, err)
-	runCtx, cancel := context.WithTimeout(t.Context(), quotaRetryWait()+1*time.Second)
+	// The run is ended by the test the moment the "still has active work"
+	// diagnostic appears (a generous cap guards a hang), not by a fixed 1 s
+	// deadline: on a loaded machine the setup alone can outlast such a window
+	// and the diagnostic would never be printed before the deadline.
+	runCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	// Capture stderr exactly like app_run_quota_boundary_test.go:25-26:
 	// the "still has active work" diagnostic goes to errOut()
 	// (app_run_async.go:272-279 -> cliLoopStderr), never to the JSON wire.
-	var stderrOut syncBuffer
+	var stderrOut guardedBuffer
 	prevStderr := cliLoopStderr
 	cliLoopStderr = &stderrOut
 	t.Cleanup(func() { cliLoopStderr = prevStderr })
+	go func() {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+				if strings.Contains(stderrOut.String(), "still has active work") {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	res, _, runErr := h.run(runCtx, RunOverrides{})
 	require.Error(t, runErr)
 	require.NotNil(t, res)
@@ -571,4 +591,23 @@ func TestCLIQuotaWaitSecondQuotaWaitsAgain(t *testing.T) {
 	require.EqualValues(t, 3, h.requests.Load())
 	require.GreaterOrEqual(t, *tickCount, 4, "two waits happened")
 	require.Equal(t, h.sessionID, res.SessionID)
+}
+
+// guardedBuffer is a mutex-guarded writer whose contents may be read while
+// the run still writes to it.
+type guardedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (g *guardedBuffer) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.b.Write(p)
+}
+
+func (g *guardedBuffer) String() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.b.String()
 }

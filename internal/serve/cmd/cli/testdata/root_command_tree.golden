@@ -112,6 +112,11 @@ grok-del|grok-del
 grok-init|--global||bool|false
 grok-init|--local||bool|false
 grok-init|grok-init
+limits clear|clear
+limits set|--max-runs||int|0
+limits set|set
+limits show|show
+limits|limits
 lock list|list
 lock run|--force-safe||bool|false
 lock run|--idle||duration|0s
@@ -403,6 +408,7 @@ run|--quiet|q|bool|false
 run|--report-retry||int|1
 run|--role||string|
 run|--session|s|string|
+run|--slot-wait||string|4h
 run|--stall-timeout||duration|30m0s
 run|--stream||bool|false
 run|--supervision-interval||string|

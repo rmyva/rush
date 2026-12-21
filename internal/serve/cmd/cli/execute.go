@@ -81,6 +81,13 @@ func commandErrorHandler(w io.Writer, styles fang.Styles, err error) {
 		fmt.Fprintf(w, "rush: %s; resume: %s; stored work remains in the session (rush sessions show/last)\n", timeoutErr.Error(), timeoutErr.ResumeCommand)
 		return
 	}
+	var slotTimeout run.SlotWaitTimeoutError
+	if errors.As(err, &slotTimeout) {
+		if !slotTimeout.JSON {
+			fmt.Fprintln(w, slotTimeout.Error())
+		}
+		return
+	}
 	var stopped run.StopError
 	if errors.As(err, &stopped) {
 		if !stopped.JSON {

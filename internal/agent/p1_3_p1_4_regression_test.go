@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -366,19 +368,20 @@ func TestP1_4_CleanupUsesCancelImmuneContext(t *testing.T) {
 	t.Parallel()
 
 	// Create a mock provider that blocks so we can cancel the context mid-stream.
-	var streamStarted atomic.Bool
 	var calls atomic.Int64
+	started := make(chan struct{})
+	var startedOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		streamStarted.Store(true)
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)
 
 		// Send the role delta.
 		fmt.Fprintf(w, `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n`)
 		fl.Flush()
+		startedOnce.Do(func() { close(started) })
 
-		// Block forever - the test will cancel the context.
+		// Block until the test cancels the context.
 		<-r.Context().Done()
 	}))
 	t.Cleanup(srv.Close)
@@ -437,20 +440,28 @@ func TestP1_4_CleanupUsesCancelImmuneContext(t *testing.T) {
 		summarizeDone <- sa.runSummarizeSilent(ctx, sess.ID, fantasy.ProviderOptions{}, smartModel, systemPromptPrefix)
 	}()
 
-	// Wait for the stream to start.
-	for !streamStarted.Load() {
-		select {
-		case <-ctx.Done():
-			t.Fatal("context canceled before stream started")
-		default:
-		}
+	// Wait for the stream to start. A channel, not a spin: on a loaded runner
+	// a busy loop competes with the very goroutines it waits for.
+	select {
+	case <-started:
+	case <-time.After(60 * time.Second):
+		cancel()
+		t.Fatal("the provider never received the summary request within 60s")
 	}
 
 	// Now cancel the context mid-stream.
 	cancel()
 
-	// The summary should fail with context.Canceled.
-	err = <-summarizeDone
+	// The summary should fail with context.Canceled. A bounded wait that dumps
+	// every stack on a hang, so a repeat names the blocked goroutine instead of
+	// ending in a 10 minute package timeout.
+	select {
+	case err = <-summarizeDone:
+	case <-time.After(60 * time.Second):
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("summarize did not return within 60s after cancel; stacks:\n%s", buf[:n])
+	}
 	require.Error(t, err)
 	require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded),
 		"error should be context.Canceled or context.DeadlineExceeded, got: %T", err)

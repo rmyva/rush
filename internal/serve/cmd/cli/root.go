@@ -85,8 +85,8 @@ Companion CLI subcommands for scripting and CI:
 Full inventory of registered commands (see each command's --help for
 details; the bullets above only highlight the scripting/CI ones):
   api, batch, claude-del, claude-init, cli-refresh, codex-del,
-  codex-init, dirs, gemini-del, gemini-init, grok-del, grok-init, lock,
-  login, logs, mcp, migrate, models, omp-del, omp-init, opencode-del,
+  codex-init, dirs, gemini-del, gemini-init, grok-del, grok-init, limits,
+  lock, login, logs, mcp, migrate, models, omp-del, omp-init, opencode-del,
   opencode-init, ping, ping-fast, projects, providers, ps, queue,
   qwen-del, qwen-init, result, roles, run, schema, serve, sessions, stats,
   stop, system-prompt, tokens, unlock, update-providers, verify, web,
@@ -284,6 +284,7 @@ authenticate — it is never transmitted as part of the URL.
 		providers.NewProvidersCmd(),
 		wtree.NewWorktreeCmd(),
 		settingsctl.NewMcpCmd(),
+		settingsctl.NewLimitsCmd(),
 		install.NewClaudeInitCmd(),
 		install.NewClaudeDelCmd(),
 		install.NewCliRefreshCmd(),

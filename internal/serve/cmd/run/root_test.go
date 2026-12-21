@@ -416,3 +416,13 @@ func TestMaybePrependStdin_DrainPendingChunkReportsEmptyChannel(t *testing.T) {
 	require.False(t, ok, "drainPendingChunk must report ok=false on an empty channel, not block or fabricate a chunk")
 	require.Equal(t, stdinChunkResult{}, chunk, "the returned chunk must be the zero value when nothing was pending")
 }
+
+// The slot holder label is recorded in the machine-wide gate directory and in
+// other runs' timeout messages: exactly these three shapes, never any
+// argument text (the prompt).
+func TestSlotHolderCommandExactLabels(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "rush run", slotHolderCommand("", ""))
+	require.Equal(t, "rush run session=s1", slotHolderCommand("s1", ""))
+	require.Equal(t, "rush run worktree=lane", slotHolderCommand("s1", "lane"))
+}

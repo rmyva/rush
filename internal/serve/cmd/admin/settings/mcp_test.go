@@ -60,6 +60,8 @@ func lockCLIEnv(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(base, "data"))
 	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(base, "config"))
+	// RUSH_GLOBAL_DIR, when set, overrides both paths above.
+	t.Setenv("RUSH_GLOBAL_DIR", "")
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "xdg-data"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-config"))
 }

@@ -363,6 +363,10 @@ func TestRuntimeParkResumeFairnessRoundRobin(t *testing.T) {
 	// z.1 fresh eligible (a.2 trails z in the circular scan) → z.1 wins
 	// the slot, cursor=2≡0. z.1 runs and parks.
 	runtimeTestFinish(t, ctx, r, a1, StateCompleted)
+	// a.1's own completion left a token in reportDone: consume it here, or
+	// the wait below returns on that stale token before z.1's stale
+	// completion is processed and the Y barrier still sees report=false.
+	runtimeTestReceive(t, ctx, reportDone)
 	z1 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
 	v := runtimeTestView(t, ctx, r, "z.1")
 	require.NoError(t, r.parkEvent(ctx, Event{Type: EventParkPublished, Node: "z.1", Token: v.Token, Seq: 1}))
