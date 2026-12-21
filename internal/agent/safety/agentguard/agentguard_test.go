@@ -785,3 +785,18 @@ func TestCheckAll_MirrorsRuntimeGOOS(t *testing.T) {
 		require.NoError(t, err, "off windows CheckAll must skip the window-opener guard")
 	}
 }
+
+func TestCheckArgs_RefusesRushWorktreeMerge(t *testing.T) {
+	// Negative control for `rush worktree merge` (lane RUSH-WT-MERGE):
+	// any direct `rush` invocation that is not the allow-listed lock-run
+	// or result shape stays refused — a new rush subcommand must not
+	// silently widen the guard's allow-list.
+	err := CheckArgs([]string{"rush", "worktree", "merge", "task-a", "--into", "main"})
+	require.Error(t, err)
+	var denied *DeniedError
+	require.ErrorAs(t, err, &denied, "expected *DeniedError, got %T", err)
+	require.Equal(t, "rush", denied.Tool)
+	err = Check("rush worktree merge task-a --into main")
+	require.Error(t, err)
+	require.ErrorAs(t, err, &denied)
+}

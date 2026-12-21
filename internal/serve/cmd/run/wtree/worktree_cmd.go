@@ -26,6 +26,8 @@ var worktreeCmd = &cobra.Command{
 		"Subcommands:\n" +
 		"  remove <slug>  Remove one rush-managed worktree (and by default its branch).\n" +
 		"  list           List every rush-managed worktree with its live session.\n" +
+		"  merge <slug> --into <branch>\n" +
+		"                 Merge a rush-managed worktree's branch into a target branch.\n" +
 		"  exec <slug> -- <cmd> [args...]\n" +
 		"                 Run a read-only allow-listed command in the worktree (no shell).",
 }
@@ -489,7 +491,22 @@ func NewWorktreeCmd() *cobra.Command {
 			"Remove a worktree with uncommitted or untracked changes and "+
 				"delete the branch even when unmerged (a live session lock "+
 				"still refuses removal)")
-		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd)
+		worktreeMergeCmd.Flags().String("into", "", "Target branch to merge into (required)")
+		worktreeMergeCmd.Flags().Bool("dry-run", false,
+			"Compute files and conflicts with git merge-tree --write-tree "+
+				"(git >= 2.38) and touch nothing")
+		worktreeMergeCmd.Flags().Bool("ff", false,
+			"Allow a fast-forward merge (default is --no-ff)")
+		worktreeMergeCmd.Flags().String("message", "",
+			"Second paragraph of the merge commit message")
+		worktreeMergeCmd.Flags().Bool("keep-conflicts", false,
+			"On conflict, leave the conflicted merge in place and print the "+
+				"git merge --abort undo hint")
+		worktreeMergeCmd.Flags().Bool("force", false,
+			"Merge even when a live session lock is held for the lane worktree")
+		worktreeMergeCmd.Flags().Bool("json", false, "Print the merge result as JSON")
+		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
+			worktreeMergeCmd)
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }

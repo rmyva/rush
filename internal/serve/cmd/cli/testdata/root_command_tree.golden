@@ -577,6 +577,14 @@ web|--port|p|int|0
 web|web
 worktree exec|exec <slug> -- <command> [args...]
 worktree list|list
+worktree merge|--dry-run||bool|false
+worktree merge|--ff||bool|false
+worktree merge|--force||bool|false
+worktree merge|--into||string|
+worktree merge|--json||bool|false
+worktree merge|--keep-conflicts||bool|false
+worktree merge|--message||string|
+worktree merge|merge <slug> --into <branch>
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
