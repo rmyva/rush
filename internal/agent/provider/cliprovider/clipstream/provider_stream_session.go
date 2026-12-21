@@ -346,3 +346,11 @@ func NewModel(spec clipspec.CLISpec, workingDir, dataDir string, yoloFn func() b
 		cliSessions: cliSessions,
 	}
 }
+
+func (m *cliModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	s, err := m.StartStream(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	return s.Stream(), nil
+}

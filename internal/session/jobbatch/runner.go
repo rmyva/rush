@@ -827,3 +827,32 @@ func (r *Runner) afterClosed(q *runnerRequest) (answer runnerAnswer) {
 	}
 	return runnerAnswer{snapshot: runnerCopySnapshot(s)}
 }
+
+// runnerRequestAdoptReady is the read-only PORT-E adopt-precondition probe
+// (explicit value: it must not disturb the runnerRequestOp iota constants).
+const runnerRequestAdoptReady runnerRequestOp = 200
+
+func (r *Runner) adoptReadyOnLoop() error {
+	if err := r.FaultErr(); err != nil {
+		return err
+	}
+	if r.closing || r.finalApplied {
+		return ErrClosing
+	}
+	if len(r.engine.roots) > 0 || len(r.engine.nodes) > 0 || len(r.batches) > 0 {
+		return ErrAdoptNonEmpty
+	}
+	return nil
+}
+
+// AdoptReady reports the read-only ImportAdopted preconditions: a live,
+// EMPTY Runner (no roots, nodes or handles). It writes and dispatches nothing.
+func (r *Runner) AdoptReady(ctx context.Context) error {
+	if err := r.FaultErr(); err != nil {
+		return err
+	}
+	if r.isClosed() {
+		return r.resultAfterFault(ErrClosed)
+	}
+	return r.request(ctx, &runnerRequest{op: runnerRequestAdoptReady}).err
+}

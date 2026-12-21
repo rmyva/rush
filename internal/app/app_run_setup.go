@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -829,4 +830,31 @@ func normalizeAppRunOrigin(o message.Origin) message.Origin {
 		return message.OriginUnspecified
 	}
 	return o
+}
+
+// runReviewerTurn runs the reviewer pass: a plain turn on the claimed session,
+// no Drain marker on its ctx.
+func (l *cliLoop) runReviewerTurn() (*RunResult, *bytes.Buffer, error) {
+	buffered, turnOutput := l.turnSink()
+	// The loop-private controls travel through the exported control API
+	// (design §3.3).
+	req := RunRequest{
+		Overrides: l.turnOverrides, Mode: l.mode,
+		ContinueSessionID: l.sessionID,
+		Origin:            l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
+		HideSpinner: l.hideSpinner,
+	}
+	req.SetLoopControls(RunLoopControls{
+		CaptureResult:     true,
+		LoopTurn:          true,
+		ReviewerTurn:      true,
+		ReviewerReport:    l.final.FinalText,
+		ReviewBasis:       l.reviewBasis,
+		OnSessionResolved: l.claim,
+	})
+	result, err := l.host.executeRun(l.ctx, req)
+	if cliLoopTurnDoneSeam != nil {
+		cliLoopTurnDoneSeam()
+	}
+	return result, buffered, err
 }

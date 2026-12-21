@@ -728,55 +728,6 @@ var (
 	ErrFinalizationHoldsRegistryUnreadable = finalize.FinalizationHoldsRegistryUnreadableError()
 )
 
-// diskOwnerKeysOfKind snapshots the manager's owner keys of the given kinds
-// under one lock acquisition, releasing the lock before attribution runs.
-func diskOwnerKeysOfKind(m *diskCapabilityManager, kinds ...diskOwnerKind) []diskOwnerKey {
-	if m == nil {
-		return nil
-	}
-	selected := make(map[diskOwnerKind]struct{}, len(kinds))
-	for _, kind := range kinds {
-		selected[kind] = struct{}{}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	keys := make([]diskOwnerKey, 0, len(m.owners))
-	for key := range m.owners {
-		if _, ok := selected[key.kind]; ok {
-			keys = append(keys, key)
-		}
-	}
-	return keys
-}
-
-// batchRootLeaseRoots snapshots the lease ledger's root ids under one lock
-// acquisition — delegated to the lease's Roots read (batchflow port via
-// batchRootLeaseStore.roots), one independent observation beside the caps
-// owners snapshot in the caller.
-func batchRootLeaseRoots(s *batchRootLeaseStore) map[jobbatch.ID]struct{} {
-	if s == nil {
-		return nil
-	}
-	return s.Roots()
-}
-
-// NewFinalizationBatchRootHoldsProvider counts the batch-root physical holds
-// owned by one session from the live capability owner set and the lease
-// ledger. The attribution body is child-owned by
-// runtime/batch/batchcore/finalize.NewFinalizationBatchRootHoldsProviderFromSource
-// behind the finalize.BatchRootHoldSource port (task 225 finalwiring lane);
-// this agent-root function keeps the outside-package identity and adapts the
-// disk cluster (BatchRootLeaseStore, DiskProviderRegistry) to the port.
-func NewFinalizationBatchRootHoldsProvider(
-	leases *BatchRootLeaseStore,
-	caps *DiskProviderRegistry,
-) session.FinalizationHoldsProvider {
-	if caps == nil || leases == nil {
-		return finalize.NewFinalizationBatchRootHoldsProviderFromSource(nil)
-	}
-	return finalize.NewFinalizationBatchRootHoldsProviderFromSource(batchRootHoldSourceAdapter{leases: leases, caps: caps})
-}
-
 // ---------------------------------------------------------------------------
 // Interrupt-inject polling constants and the cancellation/shutdown half of
 // the interrupt extraction (task #114). The behavior lives in

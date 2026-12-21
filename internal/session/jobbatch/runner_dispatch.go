@@ -772,3 +772,88 @@ func (r *Runner) detachHandedOffRoot(root ID) {
 	}
 	r.engine.Detach(root)
 }
+
+// ---------------------------------------------------------------------------
+// PORT-C2 Runner handoff (dormant lane: no production caller, no command, no
+// flag, no config key). One root is frozen, its outgoing work joined, the
+// caller's commit runs OFF the owner loop at the root's last committed
+// sequence, and only a nil commit detaches that root. Every state read and
+// mutation below runs on the owner loop.
+// ---------------------------------------------------------------------------
+
+// runnerHandoff is the loop-only state of one in-progress handoff. commit
+// becomes nil while the commit callback runs off the loop.
+type runnerHandoff struct {
+	root     ID
+	commit   func(revision uint64) error
+	revision uint64
+	done     chan error
+}
+
+// Handoff freezes one root, joins its attempts and handles, runs commit with
+// the root's last committed sequence off the owner loop, and detaches only
+// that root after a nil commit. A failed commit thaws the root, returns the
+// error and detaches nothing; a refusal (ErrHandoffBusy) thaws the root
+// before returning. Other roots keep running.
+func (r *Runner) Handoff(ctx context.Context, root ID, commit func(revision uint64) error) error {
+	if commit == nil { // typed refusal: a handoff always commits (dormant lane).
+		return fmt.Errorf("%w: nil commit", ErrHandoffBusy)
+	}
+	if err := r.FaultErr(); err != nil {
+		return err
+	}
+	q := &runnerRequest{op: runnerRequestHandoff, handoffRoot: root, handoffCommit: commit, handoffDone: make(chan error, 1)}
+	select {
+	case r.requests <- q:
+	case <-ctx.Done():
+		return r.resultAfterFault(ctx.Err())
+	case <-r.faulted:
+		return r.FaultErr()
+	case <-r.exited:
+		return ErrClosed
+	}
+	select {
+	case err := <-q.handoffDone:
+		return r.resultAfterFault(err)
+	case <-r.faulted:
+		select {
+		case err := <-q.handoffDone:
+			return r.resultAfterFault(err)
+		default:
+			return r.FaultErr()
+		}
+	case <-ctx.Done():
+		// PORT-C2: retract the abandoned handoff so the owner loop thaws the
+		// root and never runs its queued commit (an already dispatched commit
+		// still resolves through finishHandoff).
+		r.enqueue(runnerMessage{kind: runnerHandoffAbandon, handoffRoot: root})
+		return r.resultAfterFault(ctx.Err())
+	case <-r.exited:
+		return ErrClosed
+	}
+}
+
+// beginHandoff installs the freeze on the owner loop and starts stepping.
+func (r *Runner) beginHandoff(q *runnerRequest) {
+	if r.handoff != nil {
+		q.handoffDone <- fmt.Errorf("%w: handoff of %s already in progress", ErrHandoffBusy, r.handoff.root)
+		return
+	}
+	if r.closing || r.finalApplied {
+		q.handoffDone <- ErrClosing
+		return
+	}
+	if r.detached[q.handoffRoot] {
+		q.handoffDone <- fmt.Errorf("%w: %s was handed off", ErrReleased, q.handoffRoot)
+		return
+	}
+	if _, ok := r.batches[q.handoffRoot]; !ok {
+		q.handoffDone <- fmt.Errorf("%w: %s", ErrUnknownNode, q.handoffRoot)
+		return
+	}
+	r.handoff = &runnerHandoff{
+		root: q.handoffRoot, commit: q.handoffCommit, done: q.handoffDone,
+		revision: r.rootSequences[q.handoffRoot],
+	}
+	r.stepHandoff()
+}

@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
@@ -15,6 +17,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	batchsession "github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/google/uuid"
 )
@@ -668,4 +672,95 @@ func wireContinuationAuthority(deps *BatchInstallDeps) {
 	deps.AgentDeps.ValidateResumeAuthority = func(ctx context.Context, req batchAgentRunRequest, entry *childagent.ResumeEntry) error {
 		return batchContinuationAuthority(ctx, *deps, req, entry)
 	}
+}
+
+// diskOwnerKeysOfKind snapshots the manager's owner keys of the given kinds
+// under one lock acquisition, releasing the lock before attribution runs.
+func diskOwnerKeysOfKind(m *diskCapabilityManager, kinds ...diskOwnerKind) []diskOwnerKey {
+	if m == nil {
+		return nil
+	}
+	selected := make(map[diskOwnerKind]struct{}, len(kinds))
+	for _, kind := range kinds {
+		selected[kind] = struct{}{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := make([]diskOwnerKey, 0, len(m.owners))
+	for key := range m.owners {
+		if _, ok := selected[key.kind]; ok {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// batchRootLeaseRoots snapshots the lease ledger's root ids under one lock
+// acquisition — delegated to the lease's Roots read (batchflow port via
+// batchRootLeaseStore.roots), one independent observation beside the caps
+// owners snapshot in the caller.
+func batchRootLeaseRoots(s *batchRootLeaseStore) map[jobbatch.ID]struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.Roots()
+}
+
+// NewFinalizationBatchRootHoldsProvider counts the batch-root physical holds
+// owned by one session from the live capability owner set and the lease
+// ledger. The attribution body is child-owned by
+// runtime/batch/batchcore/finalize.NewFinalizationBatchRootHoldsProviderFromSource
+// behind the finalize.BatchRootHoldSource port (task 225 finalwiring lane);
+// this agent-root function keeps the outside-package identity and adapts the
+// disk cluster (BatchRootLeaseStore, DiskProviderRegistry) to the port.
+func NewFinalizationBatchRootHoldsProvider(
+	leases *BatchRootLeaseStore,
+	caps *DiskProviderRegistry,
+) batchsession.FinalizationHoldsProvider {
+	if caps == nil || leases == nil {
+		return finalize.NewFinalizationBatchRootHoldsProviderFromSource(nil)
+	}
+	return finalize.NewFinalizationBatchRootHoldsProviderFromSource(batchRootHoldSourceAdapter{leases: leases, caps: caps})
+}
+
+// DrainDiskBindings closes residual construction scopes on the GRACEFUL
+// shutdown path: construction records whose only remaining owners are their
+// own Construction pins are released, so unused toolsets never outlive the
+// calls that built them. R12-H2b §2.3: residual Continuation owners are
+// dropped alongside (durable rows are picked up by the next process against
+// ITS OWN store). Forced shutdown never calls this — owners are retained
+// until process exit, never bulk-decremented.
+func (i *BatchInstall) DrainDiskBindings() {
+	if i == nil || i.DiskBindings == nil {
+		return
+	}
+	i.DiskBindings.releaseResidualConstructions()
+	i.DiskBindings.releaseResidualContinuations()
+}
+
+func leafHostPorts() batchexec.LeafPorts {
+	return batchexec.LeafPorts{
+		ValidateAgentRoleInput:     validateAgentRoleInput,
+		RoleContractAllowsTool:     roleContractAllowsTool,
+		WithSelectedRoleContract:   WithSelectedRoleContract,
+		LeafRunContext:             batchLeafRunContext,
+		ErrDiskProviderUnavailable: ErrDiskProviderUnavailable,
+		AcquireExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) error {
+			m, ok := reg.(*DiskProviderRegistry)
+			if !ok || m == nil {
+				return ErrDiskProviderUnavailable
+			}
+			return m.acquire(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
+		},
+		ReleaseExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) {
+			if m, ok := reg.(*DiskProviderRegistry); ok && m != nil {
+				m.release(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
+			}
+		},
+	}
+}
+
+func diskRegistryOf(reg batchexec.DiskBindingRegistry) *DiskProviderRegistry {
+	m, _ := reg.(*DiskProviderRegistry)
+	return m
 }

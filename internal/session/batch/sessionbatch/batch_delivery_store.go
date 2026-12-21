@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -809,4 +811,45 @@ func batchProjectParkTx(ctx context.Context, q *db.Queries, host, runner string,
 		rows[i].ProjectionSequence = sequence
 	}
 	return q.InsertBatchParkImagesTx(ctx, owner, root, time.Now().Unix(), rows)
+}
+
+// parseBatchQuestionMarkerFull extracts (node, token, sequence, child) from
+// a published question marker header; ok=false when any field is absent or
+// zero/empty. Mirrors the agent-side parsers.
+func parseBatchQuestionMarkerFull(text string) (node string, token, sequence int64, child string, ok bool) {
+	if !strings.HasPrefix(text, "[batch-question ") {
+		return "", 0, 0, "", false
+	}
+	header := strings.TrimPrefix(text, "[batch-question ")
+	if idx := strings.Index(header, "]"); idx >= 0 {
+		header = header[:idx]
+	}
+	for _, field := range strings.Fields(header) {
+		name, value, isField := strings.Cut(field, "=")
+		if !isField {
+			continue
+		}
+		switch name {
+		case "node":
+			node = value
+		case "child":
+			child = value
+		case "token":
+			t, perr := strconv.ParseInt(value, 10, 64)
+			if perr != nil {
+				return "", 0, 0, "", false
+			}
+			token = t
+		case "sequence":
+			sq, perr := strconv.ParseInt(value, 10, 64)
+			if perr != nil {
+				return "", 0, 0, "", false
+			}
+			sequence = sq
+		}
+	}
+	if node == "" || child == "" || token <= 0 || sequence <= 0 {
+		return "", 0, 0, "", false
+	}
+	return node, token, sequence, child, true
 }

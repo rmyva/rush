@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
@@ -847,4 +849,28 @@ func (c *coordinator) isDurableDelegationChild(ctx context.Context, sessionID st
 
 func (c *coordinator) sessionDebtIsBGShellOnly(ctx context.Context, sessionID string) (bgOnly bool, err error) {
 	return newDrainComponent(c).sessionDebtIsBGShellOnly(ctx, sessionID)
+}
+
+type pscChildReactionFacts struct {
+	scope   func(context.Context, string) (CLIScopeState, error)
+	outcome func(context.Context, string, batchdispatch.AsyncCompletion) (batchdispatch.AsyncCompletion, bool)
+}
+
+func projectChildScope(st CLIScopeState) state.ChildScope {
+	return state.ChildScope{WorkOpen: st.WorkOpen, DrainOwed: st.Drain == DrainOwed, DrainPaced: st.Drain == DrainPaced}
+}
+func pscChildScopeOpen(st CLIScopeState) bool { return projectChildScope(st).Open() }
+func (f pscChildReactionFacts) ChildReactionScopeOpen(ctx context.Context, childSessionID string) (bool, bool) {
+	var facts state.ReactionFacts
+	if scope := f.scope; scope != nil {
+		facts.Scope = func(ctx context.Context, id string) (state.ChildScope, error) {
+			st, err := scope(ctx, id)
+			return projectChildScope(st), err
+		}
+	}
+	return facts.ChildReactionScopeOpen(ctx, childSessionID)
+}
+
+func (f pscChildReactionFacts) ChildFinalOutcome(ctx context.Context, childSessionID string, initial batchdispatch.AsyncCompletion) (batchdispatch.AsyncCompletion, bool) {
+	return (state.ReactionFacts{Outcome: f.outcome}).ChildFinalOutcome(ctx, childSessionID, initial)
 }

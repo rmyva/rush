@@ -551,21 +551,6 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 	return install, nil
 }
 
-// DrainDiskBindings closes residual construction scopes on the GRACEFUL
-// shutdown path: construction records whose only remaining owners are their
-// own Construction pins are released, so unused toolsets never outlive the
-// calls that built them. R12-H2b §2.3: residual Continuation owners are
-// dropped alongside (durable rows are picked up by the next process against
-// ITS OWN store). Forced shutdown never calls this — owners are retained
-// until process exit, never bulk-decremented.
-func (i *BatchInstall) DrainDiskBindings() {
-	if i == nil || i.DiskBindings == nil {
-		return
-	}
-	i.DiskBindings.releaseResidualConstructions()
-	i.DiskBindings.releaseResidualContinuations()
-}
-
 // BuildRunner constructs the real Runner for a deferred install (R11F P1-6)
 // and attaches it to the runner handle (making the ingress live). Idempotent
 // per install: the first construction wins; later calls return the same
@@ -633,30 +618,6 @@ type batchCoordinatorDescendants struct {
 
 func (d batchCoordinatorDescendants) DescendantsLive(ctx context.Context, req batchAgentRunRequest) (bool, bool) {
 	return (state.Descendants{Live: d.live, Child: d.child}).DescendantsLive(ctx, req.ChildSessionID)
-}
-
-type pscChildReactionFacts struct {
-	scope   func(context.Context, string) (CLIScopeState, error)
-	outcome func(context.Context, string, batchdispatch.AsyncCompletion) (batchdispatch.AsyncCompletion, bool)
-}
-
-func projectChildScope(st CLIScopeState) state.ChildScope {
-	return state.ChildScope{WorkOpen: st.WorkOpen, DrainOwed: st.Drain == DrainOwed, DrainPaced: st.Drain == DrainPaced}
-}
-func pscChildScopeOpen(st CLIScopeState) bool { return projectChildScope(st).Open() }
-func (f pscChildReactionFacts) ChildReactionScopeOpen(ctx context.Context, childSessionID string) (bool, bool) {
-	var facts state.ReactionFacts
-	if scope := f.scope; scope != nil {
-		facts.Scope = func(ctx context.Context, id string) (state.ChildScope, error) {
-			st, err := scope(ctx, id)
-			return projectChildScope(st), err
-		}
-	}
-	return facts.ChildReactionScopeOpen(ctx, childSessionID)
-}
-
-func (f pscChildReactionFacts) ChildFinalOutcome(ctx context.Context, childSessionID string, initial batchdispatch.AsyncCompletion) (batchdispatch.AsyncCompletion, bool) {
-	return (state.ReactionFacts{Outcome: f.outcome}).ChildFinalOutcome(ctx, childSessionID, initial)
 }
 
 type (

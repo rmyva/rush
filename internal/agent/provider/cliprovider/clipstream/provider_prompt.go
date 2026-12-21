@@ -276,3 +276,8 @@ func extractText(msg fantasy.Message) string {
 	}
 	return sb.String()
 }
+
+func usePromptStdin(spec CLISpec, noPTY bool, prompt string) bool {
+	return spec.AlwaysStdin || noPTY || len(prompt) > effectiveMaxPromptArgLen(spec.Binary) ||
+		strings.ContainsAny(prompt, "\r\n")
+}

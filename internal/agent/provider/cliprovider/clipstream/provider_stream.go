@@ -25,38 +25,6 @@ import (
 	gopty "github.com/aymanbagabas/go-pty"
 )
 
-func cliEventLogFields(raw []byte, rawEnabled bool) []any {
-	if rawEnabled {
-		return []any{"raw", string(raw)}
-	}
-	var event struct {
-		Type string `json:"type"`
-	}
-	_ = json.Unmarshal(raw, &event)
-	switch event.Type {
-	case "system", "assistant", "user", "result", "stream_event",
-		"init", "message", "thread.started", "turn.started", "item.started",
-		"item.updated", "item.completed", "turn.completed", "turn.failed", "error":
-		// These are known CLI protocol event names, not arbitrary payload text.
-	default:
-		event.Type = "unknown"
-	}
-	return []any{"type", event.Type, "bytes", len(raw)}
-}
-
-func (m *cliModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	s, err := m.StartStream(ctx, call)
-	if err != nil {
-		return nil, err
-	}
-	return s.Stream(), nil
-}
-
-func usePromptStdin(spec CLISpec, noPTY bool, prompt string) bool {
-	return spec.AlwaysStdin || noPTY || len(prompt) > effectiveMaxPromptArgLen(spec.Binary) ||
-		strings.ContainsAny(prompt, "\r\n")
-}
-
 func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamSession, error) {
 	binaryPath, resolveErr := resolveLaunchBinary(m.spec.Binary)
 	if resolveErr != nil {

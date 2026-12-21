@@ -4,6 +4,7 @@
 package clipstream
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 )
@@ -84,4 +85,23 @@ func sanitizeArgs(args []string) []string {
 		}
 	}
 	return result
+}
+
+func cliEventLogFields(raw []byte, rawEnabled bool) []any {
+	if rawEnabled {
+		return []any{"raw", string(raw)}
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(raw, &event)
+	switch event.Type {
+	case "system", "assistant", "user", "result", "stream_event",
+		"init", "message", "thread.started", "turn.started", "item.started",
+		"item.updated", "item.completed", "turn.completed", "turn.failed", "error":
+		// These are known CLI protocol event names, not arbitrary payload text.
+	default:
+		event.Type = "unknown"
+	}
+	return []any{"type", event.Type, "bytes", len(raw)}
 }

@@ -1,9 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"strings"
@@ -841,5 +844,27 @@ func resolveRunRole(env RunEnv, overrides *RunOverrides) error {
 		contract.Model.ReasoningEffort = overrides.ReasoningEffort
 	}
 	overrides.SetRoleContract(contract.Clone())
+	return nil
+}
+
+// flushLoopExit renders final's envelope through output exactly the way the
+// loop's normal "scope closed" exit always did: every exit from the loop --
+// refusal give-up, ctx cancellation, a wait error, a stuck debt, or the
+// ordinary scope-closed end -- flushes a REAL prior turn's terse text or JSON
+// envelope through the SAME path. final == nil is a no-op.
+func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffered *bytes.Buffer) error {
+	if final == nil {
+		return nil
+	}
+	switch mode {
+	case RunModeTerse:
+		if _, err := io.Copy(output, lastBuffered); err != nil {
+			return err
+		}
+	case RunModeJSON:
+		if err := json.NewEncoder(output).Encode(final); err != nil {
+			return fmt.Errorf("failed to encode JSON result: %w", err)
+		}
+	}
 	return nil
 }
