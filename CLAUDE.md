@@ -276,20 +276,41 @@ Remotes:
 Workflow for a change:
 
 1. Work on a lane branch in its own worktree under `worktrees/`.
-2. Push the exact head to `rmyva` as `validation/<slug>` and dispatch CI
-   there (`gh workflow run ci.yml --repo rmyva/rush --ref
-   validation/<slug>`); wait with `gh run watch <id> -i 300`. If the
-   guard refuses the push, push the branch to `origin` and dispatch there
-   instead (`gh workflow run ci.yml --ref <branch>`).
-3. On a green run on that exact head, push the branch to `origin` (if
-   not there yet), open a pull request and merge it with
+2. Push the branch to `origin` and open its pull request at once. The
+   pull request's own CI run on that head is the validation run; do not
+   dispatch a second one. (`rmyva` stays available as a fallback runner:
+   `gh workflow run ci.yml --repo rmyva/rush --ref validation/<slug>`.)
+3. On a green run of that exact head, merge with
    `--merge --match-head-commit <sha>`. If `origin/main` moved and
    shares a file with the pull request, merge `origin/main` into the
    branch and validate again.
-4. Delete the worktree, the local branch, the `origin` branch and the
+4. Delete the worktree, the local branch, the `origin` branch and any
    `validation/<slug>` branch; then bring every branch level: local
    `main` contains `origin/main`, and the fork's `main` is fast-forwarded
    to `origin/main`. Always keep all branches up to date.
+
+## Running a Wave of Lanes
+
+Measured on 2026-12-21: twelve lanes at once exhausted the Windows commit
+limit and killed three drivers, and every heavy test waited in one machine
+queue. These rules follow from that.
+
+- **At most five writing lanes at a time.** The rest wait for a free slot
+  and enough free memory; more lanes only lengthen the shared queue.
+- **Defects before features.** A P0/P1 found while running lanes takes the
+  next free slot.
+- **Local runs prove the change, CI proves the repository.** A lane runs
+  the tests it wrote and those of the lines it touched. The full suites of
+  `internal/agent`, `internal/app`, `sessionbatch`, `cmd/cli` and
+  `cmd/sessions` run in CI only.
+- **CI starts as soon as the diff is read and lint is clean.** Mutation
+  checks run while CI runs; the merge waits for both. Do not push a new
+  head for cosmetics while a run is in progress: it cancels the run.
+- **Lanes that touch the same shared file merge as one train.** Collect up
+  to four accepted lanes in one integration branch, resolve the shared
+  files and regenerate the command-tree golden once, and validate once.
+- **An accepted lane is finished before a new one starts.** Merging and
+  cleanup come before launching.
 
 ## Subagents Working on This Repo
 
