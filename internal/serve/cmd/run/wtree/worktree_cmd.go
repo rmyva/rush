@@ -15,7 +15,9 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtland"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtprune"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtsync"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -526,7 +528,7 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	return writer.Flush()
 }
 
-// commitLiveProbe gives `rush worktree commit` the same live-run check merge
+// commitLiveProbe gives `rush worktree commit`, push and land the same live-run check merge
 // and remove use.
 func commitLiveProbe(ctx context.Context, wtPath, mainRoot string) (sessionID, killCommand string, err error) {
 	live, err := worktreeLiveSession(ctx, wtPath, mainRoot)
@@ -619,7 +621,9 @@ func NewWorktreeCmd() *cobra.Command {
 		worktreeLogCmd.Flags().Bool("json", false, "Print the log as a JSON array")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
 			worktreeMergeCmd, worktreeStatusCmd, worktreeDiffCmd, worktreeLogCmd,
-			wtcommit.NewCommitCmd(commitLiveProbe), wtprune.NewPruneCmd(pruneDeps()))
+			wtcommit.NewCommitCmd(commitLiveProbe), wtprune.NewPruneCmd(pruneDeps()),
+			wtland.NewPushCmd(commitLiveProbe), wtland.NewPRCmd(), wtland.NewLandCmd(commitLiveProbe),
+			wtsync.NewSyncCmd(commitLiveProbe))
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
@@ -508,6 +509,7 @@ func TestCLIQuotaWaitResetBeyondCapExitsAsToday(t *testing.T) {
 	require.EqualValues(t, 1, h.requests.Load())
 	require.Contains(t, wire, "quota_reset_at")
 	require.Contains(t, wire, "resume_command")
+	require.ErrorContains(t, runErr, "Limit resets: "+reset.In(usage.DisplayZone()).Format("2006-01-02 15:04:05 -07:00")+" (local time)")
 }
 
 // Revert-check m7: treating an unknown reset as known must not wait.

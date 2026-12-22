@@ -2,6 +2,8 @@
 
 package procinfo
 
+import "time"
+
 // tokensSupported: unsupported platform.
 const tokensSupported = false
 
@@ -18,3 +20,6 @@ func Alive(pid int) bool {
 
 // StartToken is unavailable on this platform.
 func StartToken(int) string { return "" }
+
+// ProcessStartTime is unavailable on this platform.
+func ProcessStartTime(int) (time.Time, bool) { return time.Time{}, false }

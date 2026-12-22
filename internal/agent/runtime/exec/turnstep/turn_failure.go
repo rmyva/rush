@@ -277,6 +277,7 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 		}
 	}
 	var fantasyErr *fantasy.Error
+	var runawayErr *retrycls.RunawayToolInputError
 	var providerErr *fantasy.ProviderError
 	var peakErr *usagepolicy.PeakHoursError
 	var awaitingErr *agentcall.AwaitingAnswerError
@@ -350,6 +351,8 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 			}
 			(*f.Assistant).AddFinish(message.FinishReasonError, cmp.Or(stringext.Capitalize(providerErr.Title), defaultTitle), details)
 		}
+	} else if errors.As(err, &runawayErr) {
+		(*f.Assistant).AddFinish(message.FinishReasonError, retrycls.RunawayToolInputFinishTitle, runawayErr.Error())
 	} else if errors.As(err, &fantasyErr) {
 		(*f.Assistant).AddFinish(message.FinishReasonError, cmp.Or(stringext.Capitalize(fantasyErr.Title), defaultTitle), fantasyErr.Message)
 	} else if errors.As(err, &peakErr) {

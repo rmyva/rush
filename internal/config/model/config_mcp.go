@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config/model/envresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
@@ -131,6 +133,15 @@ func hasCommandSubstitution(value string) bool {
 	return shell.HasCommandSubstitution(value)
 }
 
+// WorktreeHook is one configured command hook for a lane worktree
+// lifecycle phase (options.worktree.after_sync / before_commit). Cmd is
+// an argv vector run directly in the lane directory (no shell); Paths are
+// lane-relative paths staged with `git add` (never -f) after Cmd exits 0.
+type WorktreeHook struct {
+	Cmd   []string `json:"cmd,omitempty" jsonschema:"description=Command argv run directly in the lane worktree directory with no shell (list form [prog arg ...]); the program name must be non-empty.,example=cargo"`
+	Paths []string `json:"paths,omitempty" jsonschema:"description=Lane-relative paths staged with git add (never -f; respects .gitignore) after the command succeeds; staged changes are amended into the sync merge commit.,example=Cargo.lock"`
+}
+
 // WorktreeOptions holds options for `rush run --worktree` worktree
 // creation. DefaultBase is empty by default, meaning the new branch is
 // created from the main checkout's HEAD.
@@ -143,6 +154,77 @@ type WorktreeOptions struct {
 	// Fetch opts `rush run --worktree` into fetching the resolved
 	// <remote>/<ref> base before creating a NEW branch. Off by default.
 	Fetch bool `json:"fetch,omitempty" jsonschema:"description=Fetch the remote of the resolved --worktree base (only <remote>/<ref> bases) before creating a new branch; the base ref itself is unchanged and the fetch never runs when the branch already exists. Off by default; --fetch wins.,default=false"`
+
+	// Publish is the policy for the publish commands (rush worktree
+	// push/pr/land). Global config only: a project or workspace config
+	// cannot set or widen it. Nil = all three commands refuse.
+	Publish *WorktreePublishOptions `json:"publish,omitempty" jsonschema:"description=Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push, pr and land all refuse."`
+
+	// AfterSync holds hooks run by `rush worktree sync` after a
+	// successful merge.
+	AfterSync []WorktreeHook `json:"after_sync,omitempty" jsonschema:"description=Hooks run by rush worktree sync after a successful merge; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f) and amends staged changes into the merge commit."`
+
+	// BeforeCommit holds hooks for `rush worktree commit`: declared and
+	// validated here; rush worktree commit runs them (not sync).
+	BeforeCommit []WorktreeHook `json:"before_commit,omitempty" jsonschema:"description=Hooks run by rush worktree commit before committing; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f). Declared and validated here; rush worktree sync does not run them."`
+}
+
+// Validate checks the options.worktree hook lists. Every error names the
+// offending config key.
+func (w *WorktreeOptions) Validate() error {
+	if w == nil {
+		return nil
+	}
+	if err := validateWorktreeHooks("options.worktree.after_sync", w.AfterSync); err != nil {
+		return err
+	}
+	return validateWorktreeHooks("options.worktree.before_commit", w.BeforeCommit)
+}
+
+func validateWorktreeHooks(key string, hooks []WorktreeHook) error {
+	for i, h := range hooks {
+		if len(h.Cmd) == 0 || strings.TrimSpace(h.Cmd[0]) == "" {
+			return fmt.Errorf("%s[%d].cmd: command is required (list form [prog, arg, ...])", key, i)
+		}
+		for j, arg := range h.Cmd {
+			if strings.ContainsRune(arg, 0) {
+				return fmt.Errorf("%s[%d].cmd[%d]: must not contain NUL", key, i, j)
+			}
+		}
+		for j, p := range h.Paths {
+			if err := validateWorktreeHookPath(p); err != nil {
+				return fmt.Errorf("%s[%d].paths[%d]: %w", key, i, j, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateWorktreeHookPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("path must not be empty")
+	}
+	if strings.ContainsRune(p, 0) {
+		return fmt.Errorf("path must not contain NUL")
+	}
+	if filepath.IsAbs(p) || filepath.VolumeName(p) != "" {
+		return fmt.Errorf("path %q must be relative to the lane worktree", p)
+	}
+	clean := filepath.Clean(filepath.FromSlash(p))
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes the lane worktree", p)
+	}
+	return nil
+}
+
+// WorktreePublishOptions is the options.worktree.publish policy for
+// `rush worktree push`, `pr` and `land`. Global config only. Tags are
+// never pushed and there is no key to allow them.
+type WorktreePublishOptions struct {
+	Remotes        []string `json:"remotes,omitempty" jsonschema:"description=Allowed git remote names for push, pr and land; every command resolves the remote URL and refuses names not listed. At least one is required when publish is set.,example=origin"`
+	BranchPatterns []string `json:"branch_patterns,omitempty" jsonschema:"description=Allowed lane branch globs matched with path.Match (for example numeric-fk-*); a lane branch matching none is refused. At least one is required when publish is set.,example=numeric-fk-*"`
+	LandInto       []string `json:"land_into,omitempty" jsonschema:"description=Allowed PR target branches for land. Omitted or empty means the repository's non-default branches only: main, master and the repository default branch are refused unless listed here."`
+	AuditFile      string   `json:"audit_file,omitempty" jsonschema:"description=Path of the JSONL audit file; a relative path is resolved against the main checkout root. Default: <main>/.rush/audit/publish.jsonl.,example=.rush/audit/publish.jsonl"`
 }
 
 type TUIOptions struct {
@@ -240,6 +322,16 @@ type RunPermissions struct {
 	// LockWrap opts matching foreground commands into a machine-wide lock.
 	// Background (&) commands and retained sessions are deliberately not wrapped.
 	LockWrap []string `json:"lock_wrap,omitempty" jsonschema:"description=Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies only to foreground commands; background (&) commands and retained sessions are never wrapped.,default=false,example=go build,example=exact:go test ./...,example=glob:go build *"`
+	// WritePaths lists glob patterns, relative to the run's working
+	// directory (slash-separated; '*' matches within one path segment, '?'
+	// matches one character, '**' as a whole segment matches any number of
+	// segments; deny beats scope) of paths the run may write. Empty means
+	// writes are unrestricted.
+	WritePaths []string `json:"write_paths,omitempty" jsonschema:"description=Glob patterns relative to the run's working directory (slash-separated; '*' matches within one path segment, '?' matches one character, '**' as a whole segment matches any number of segments; deny beats scope) of paths the run may write. Empty = unrestricted.,example=src/**"`
+
+	// WriteDenyPaths lists glob patterns (same syntax as write_paths) of
+	// paths the run may never write or change; deny beats write_paths.
+	WriteDenyPaths []string `json:"write_deny_paths,omitempty" jsonschema:"description=Glob patterns (same syntax as write_paths) of paths the run may never write or change; deny beats write_paths.,example=.rush/**"`
 }
 
 type TrailerStyle string
@@ -358,6 +450,10 @@ type Options struct {
 	// built-in default") from 0 ("explicitly disable retries — surface on
 	// first occurrence"). Built-in default is 2 retries (3 total attempts).
 	StreamStallRetries *int `json:"stream_stall_retries,omitempty" jsonschema:"description=Number of automatic retries after a transient provider failure (stream stall\\, empty stream\\, overload\\, 5xx\\, network). Omit to use the default (2 retries\\, 3 total attempts). 0 = disabled. Operator-actionable failures (quota\\, auth\\, context overflow) always surface immediately. Exponential backoff: 10s\\, 30s\\, 90s.,example=3"`
+	// StreamToolInputMaxBytes and StreamToolInputMaxSeconds bound the tool-call
+	// arguments one model step may stream; nil = the built-in default, 0 = off.
+	StreamToolInputMaxBytes   *int `json:"stream_tool_input_max_bytes,omitempty" jsonschema:"description=Max bytes of tool-call arguments one model step may stream (all its calls together) before the step is cancelled and retried once with a hint. Omit for the default (262144 = 256 KB). 0 = off.,minimum=0,example=524288"`
+	StreamToolInputMaxSeconds *int `json:"stream_tool_input_max_seconds,omitempty" jsonschema:"description=Max seconds one tool call may keep streaming its arguments\\, counted from its first chunk\\, before the step is cancelled and retried once with a hint. Omit for the default (600 = 10 minutes). 0 = off.,minimum=0,example=1200"`
 	// Fork patch: batch 8 — mid-stream auto-checkpoint interval.
 	// When > 0, the agent flushes in-progress streaming Parts to DB
 	// at most once per this interval, bounding text lost to SIGTERM
@@ -765,4 +861,32 @@ func MCPConfigHasDynamicResolution(m MCPConfig) bool {
 // validateResponsesTransportWrite for the cfgstore component.
 func ValidateResponsesTransportWrite(raw []byte, keys []string) error {
 	return validateResponsesTransportWrite(raw, keys)
+}
+
+const (
+	defaultToolInputMaxBytes = 256 << 10
+	defaultToolInputMaxTime  = 10 * time.Minute
+)
+
+// ToolInputLimits resolves the stream_tool_input_* limits (0 = off).
+func (o *Options) ToolInputLimits() (maxBytes int64, maxTime time.Duration) {
+	maxBytes, maxTime = defaultToolInputMaxBytes, defaultToolInputMaxTime
+	if o != nil && o.StreamToolInputMaxBytes != nil {
+		maxBytes = int64(*o.StreamToolInputMaxBytes)
+	}
+	if o != nil && o.StreamToolInputMaxSeconds != nil {
+		maxTime = time.Duration(*o.StreamToolInputMaxSeconds) * time.Second
+	}
+	return maxBytes, maxTime
+}
+
+// ValidateToolInputLimits refuses negative stream_tool_input_* limits.
+func (o *Options) ValidateToolInputLimits() error {
+	if o.StreamToolInputMaxBytes != nil && *o.StreamToolInputMaxBytes < 0 {
+		return fmt.Errorf("options.stream_tool_input_max_bytes: must be a non-negative integer (got %d)", *o.StreamToolInputMaxBytes)
+	}
+	if o.StreamToolInputMaxSeconds != nil && *o.StreamToolInputMaxSeconds < 0 {
+		return fmt.Errorf("options.stream_tool_input_max_seconds: must be a non-negative integer (got %d)", *o.StreamToolInputMaxSeconds)
+	}
+	return nil
 }

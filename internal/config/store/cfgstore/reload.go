@@ -281,6 +281,10 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		return fmt.Errorf("invalid hook configuration on reload: %w", err)
 	}
 
+	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
+		return fmt.Errorf("invalid permissions.run write scope: %w", err)
+	}
+
 	// env/resolvers are built fresh from the real process environment on
 	// every reload. The candidate resolver carries ctx so cancellation can
 	// abort an in-flight shell substitution, while the resolver published

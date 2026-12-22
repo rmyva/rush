@@ -16,7 +16,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
-	sessionowner "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionowner"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
@@ -67,6 +66,9 @@ func modelInvocationAtCall(ctx context.Context, inv BatchInvocation, call fantas
 	}
 	inv.Policy.FolderScope = folderScopeSpecFrom(ctx)
 	inv.Policy.RunAllowlist = runAllowlistSpecFrom(ctx)
+	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
+		inv.Policy.WriteScope = opts.WriteScope.Spec()
+	}
 	// The calling session's own answer route: absent marker = a
 	// top-level session whose operator/UI/orchestrator surface is the
 	// established route; present marker = a batch incarnation
@@ -274,9 +276,10 @@ var (
 	errBatchRankConflict     = batchinst.ErrBatchRankConflict
 )
 
-type BatchProfileCaps = batchinst.BatchProfileCaps
-
-type BatchProfile = batchinst.BatchProfile
+type (
+	BatchProfileCaps = batchinst.BatchProfileCaps
+	BatchProfile     = batchinst.BatchProfile
+)
 
 func validateBatchRanks(ranks map[string]int) error { return batchinst.ValidateBatchRanks(ranks) }
 
@@ -402,13 +405,7 @@ func (c *coordinator) buildCall(ctx context.Context, sessionID, prompt string, p
 
 // Session ownership delegates and reserved-ownership context plumbing
 // moved from agent_ownership.go into this existing root file (task #114).
-// promptHash delegates to sessionowner.PromptHash (task #114 pure move:
-// the safe-log prompt hashing helper lives with the durable-enqueue
-// producer; the agent root's orphan-outbox regression test reaches it by
-// the original unexported name).
-func promptHash(prompt string) string {
-	return sessionowner.PromptHash(prompt)
-}
+// (promptHash now lives in disk_provider_capability.go.)
 
 // getMailbox returns the per-session mailbox for sessionID, creating it
 // lazily on first touch. Delegate to sessionowner.Component.GetMailbox

@@ -242,6 +242,7 @@ func changedFilesInitRepo(t *testing.T) string {
 	changedFilesGitRun(t, dir, "init", "--initial-branch=main")
 	changedFilesGitRun(t, dir, "config", "user.email", "test@example.com")
 	changedFilesGitRun(t, dir, "config", "user.name", "Test")
+	changedFilesGitRun(t, dir, "config", "core.autocrlf", "false")
 	for _, name := range []string{"edit.txt", "delete.txt", "rename_old.txt", "reviewed.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("one\n"), 0o644))
 	}

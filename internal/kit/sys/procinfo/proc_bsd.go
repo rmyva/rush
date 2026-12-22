@@ -2,7 +2,16 @@
 
 package procinfo
 
-import "syscall"
+import (
+	"context"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+)
 
 // tokensSupported: no portable start token on these platforms.
 const tokensSupported = false
@@ -31,3 +40,24 @@ func Alive(pid int) bool {
 
 // StartToken is unavailable on these platforms.
 func StartToken(int) string { return "" }
+
+// ProcessStartTime returns the process start time via ps lstart, or false
+// when it cannot be determined.
+func ProcessStartTime(pid int) (time.Time, bool) {
+	if pid <= 0 {
+		return time.Time{}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := platform.Command(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("Mon Jan _2 15:04:05 2006", strings.TrimSpace(string(out)))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}

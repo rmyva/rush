@@ -239,6 +239,12 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
 		}
 	}
+	if err := validateWorktreePublishOptions(cfg.Options); err != nil {
+		return nil, err
+	}
+	if err := rejectNonGlobalWorktreePublish(configDocuments, groups.Global); err != nil {
+		return nil, err
+	}
 	// store is constructed with a placeholder snapshot only because
 	// configureProviders and mergeExternalMCPServers need a *ConfigStore to
 	// call scope-aware helpers (RemoveConfigField, HasConfigField) that
@@ -273,6 +279,16 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	// hooks also get their matcher regexes compiled.
 	if err := cfg.ValidateHooks(); err != nil {
 		return nil, fmt.Errorf("invalid hook configuration: %w", err)
+	}
+
+	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
+		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
+	}
+
+	if cfg.Options != nil && cfg.Options.Worktree != nil {
+		if err := cfg.Options.Worktree.Validate(); err != nil {
+			return nil, err
+		}
 	}
 
 	// The no-repo walk limits must key on the working directory Load was
@@ -427,12 +443,45 @@ func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
 // replaying the pure, local, pre-network part of Load (see
 // ResolveWorktreeDefaultBase).
 func ResolveWorktreeOptions(workingDir, dataDir string) (cfgmodel.WorktreeOptions, error) {
+	cfg, err := loadLocalConfig(workingDir, dataDir)
+	if err != nil {
+		return cfgmodel.WorktreeOptions{}, err
+	}
+	if cfg.Options == nil || cfg.Options.Worktree == nil {
+		return cfgmodel.WorktreeOptions{}, nil
+	}
+	if err := cfg.Options.Worktree.Validate(); err != nil {
+		return cfgmodel.WorktreeOptions{}, err
+	}
+	return *cfg.Options.Worktree, nil
+}
+
+// ReviewerModelConfigured reports whether models.reviewer names a model in
+// the resolved config (global + project candidates plus the workspace
+// config merge). It replays the pure, local, pre-network part of Load: no
+// provider discovery, no network, no ktav migration, no disk writes. Used
+// by `rush run --until-review-pass` and `rush queue add --until-review-pass`
+// to refuse before anything runs when no reviewer is configured.
+func ReviewerModelConfigured(workingDir, dataDir string) (bool, error) {
+	cfg, err := loadLocalConfig(workingDir, dataDir)
+	if err != nil {
+		return false, err
+	}
+	reviewer, ok := cfg.Models[SelectedModelTypeReviewer]
+	return ok && reviewer.Model != "", nil
+}
+
+// loadLocalConfig loads the global + project config candidates, applies
+// setDefaults and merges the workspace config, without any network or
+// persist side effect. Shared by the pure resolvers above; it contains
+// exactly the loading logic ResolveWorktreeOptions used to inline.
+func loadLocalConfig(workingDir, dataDir string) (*Config, error) {
 	groups := docread.LookupConfigCandidateGroups(workingDir)
 	configPaths := append(groups.Global, groups.Project...)
 
 	cfg, loadedPaths, _, _, err := loadConfigCandidateStableForWorkingDir(configPaths, workingDir)
 	if err != nil {
-		return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
+		return nil, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
 	}
 
 	// Same ordered data-directory resolution Load performs, so the
@@ -449,22 +498,22 @@ func ResolveWorktreeOptions(workingDir, dataDir string) (cfgmodel.WorktreeOption
 	if !docread.PathAlreadyLoaded(loadedPaths, workspacePath) && workingDir != "" {
 		expectedOwner, enforceOwner, ownerErr := docread.ConfigOwnerForWorkingDir(workingDir)
 		if ownerErr != nil {
-			return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
+			return nil, fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
 		}
 		wsData, _, readErr := docread.ReadStableConfigFileOwned(workspaceDiscoveryPath, expectedOwner, enforceOwner)
 		if readErr == nil {
 			wsData, err = docread.DecodeConfigDocument(workspaceDiscoveryPath, wsData)
 			if err != nil {
-				return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
+				return nil, fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
 			}
 		}
 		if readErr == nil && len(wsData) > 0 {
 			if !json.Valid(wsData) {
-				return cfgmodel.WorktreeOptions{}, fmt.Errorf("invalid JSON in config file %s", workspacePath)
+				return nil, fmt.Errorf("invalid JSON in config file %s", workspacePath)
 			}
 			merged, mergeErr := loadFromBytes(append([][]byte{mustMarshalConfig(cfg)}, wsData))
 			if mergeErr != nil {
-				return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
+				return nil, fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
 			}
 			// Preserve defaults that setDefaults already applied.
 			setDefaults(merged, workingDir, cfg.Options.DataDirectory)
@@ -472,10 +521,7 @@ func ResolveWorktreeOptions(workingDir, dataDir string) (cfgmodel.WorktreeOption
 		}
 	}
 
-	if cfg.Options == nil || cfg.Options.Worktree == nil {
-		return cfgmodel.WorktreeOptions{}, nil
-	}
-	return *cfg.Options.Worktree, nil
+	return cfg, nil
 }
 
 // mustMarshalConfig marshals the config to JSON bytes, returning empty JSON on
@@ -540,9 +586,13 @@ func validateAutoPurgeOptions(options *Options) error {
 	return nil
 }
 
+// validateMaxConcurrentRuns checks the numeric run and stream limits.
 func validateMaxConcurrentRuns(options *Options) error {
 	if options == nil {
 		return nil
+	}
+	if err := options.ValidateToolInputLimits(); err != nil {
+		return err
 	}
 	if options.MaxConcurrentRuns < 0 {
 		return fmt.Errorf("options.max_concurrent_runs: must be a non-negative integer (got %d)", options.MaxConcurrentRuns)

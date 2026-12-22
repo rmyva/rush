@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -42,6 +43,9 @@ type RunResult struct {
 	//       peak-hours refusal (docs/peak-hours.md §6): a deliberate,
 	//       resumable pause, not a crash; the exit code stays non-zero
 	//       and final_text names the window and the RESUME AT time.
+	//   "scope_violation" (fork-only)                        — write-scope
+	//       enforcement found changed/deleted paths outside the run's
+	//       configured write scope (see scope_violations);
 	//   "rate_limited" (fork-only)                           — provider
 	//       non-quota 429 retry budget exhausted (or retries
 	//       disabled); retry_after_seconds carries the wait before
@@ -50,6 +54,9 @@ type RunResult struct {
 	//   "incomplete_stream" (fork-only)                      — provider
 	//       stream ended without a finish reason; the step was retried
 	//       within stream_stall_retries and stayed incomplete.
+	//   "runaway_tool_input" (fork-only)                     — the model
+	//       streamed tool-call arguments past the size or time limit twice
+	//       in one turn; none of those calls ran.
 	ExitReason string `json:"exit_reason"`
 	FinalText  string `json:"final_text"`
 	// Review carries the automatic reviewer pass's verdict when one ran
@@ -162,6 +169,23 @@ type RunResult struct {
 	// the wire) when --verify was not passed — the envelope is then
 	// byte-identical to a run without it. Additive, stable envelope field.
 	Verify []VerifyRound `json:"verify,omitempty"`
+	// ScopeViolations lists the changed/deleted paths outside the run's
+	// configured write scope. Omitted when no scope was configured or the
+	// run stayed inside it. Additive envelope field.
+	ScopeViolations []writescope.Violation `json:"scope_violations,omitempty"`
+	// ScopeReverted lists violating paths restored from HEAD or deleted by
+	// --scope-revert. Omitted when --scope-revert did not run.
+	ScopeReverted []string `json:"scope_reverted,omitempty"`
+	// ScopeRevertRefused lists violating paths --scope-revert refused to
+	// touch (e.g. a path that already had uncommitted changes before the
+	// run). Omitted when empty.
+	ScopeRevertRefused []writescope.RevertRefusal `json:"scope_revert_refused,omitempty"`
+
+	// Attempts lists every attempt of a `rush run --until-review-pass`
+	// invocation in order. Additive, stable envelope field; omitted
+	// (omitempty) when --until-review-pass did not drive the run, which
+	// keeps every non-retry envelope byte-identical.
+	Attempts []RunAttempt `json:"attempts,omitempty"`
 
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`
@@ -181,6 +205,16 @@ type VerifyRound struct {
 	Name string `json:"name,omitempty"`
 	Row  int    `json:"row,omitempty"`
 	Cmd  string `json:"cmd,omitempty"`
+}
+
+// RunAttempt is one attempt of a `rush run --until-review-pass`
+// invocation in the envelope. Every entry carries all five fields.
+type RunAttempt struct {
+	Attempt       int     `json:"attempt"`
+	ExitReason    string  `json:"exit_reason"`
+	ReviewVerdict string  `json:"review_verdict"`
+	DurationMS    int64   `json:"duration_ms"`
+	CostUSD       float64 `json:"cost_usd"`
 }
 
 // FinishedWork preserves durable results without consuming their pending notices.
@@ -401,11 +435,8 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 	if rateLimitErr != nil && reason == "rate_limited" {
 		retryAfterSeconds = retryAfterSecondsValue(rateLimitErr.RetryAfter)
 	}
-	var incompleteErr *retrycls.IncompleteStreamError
-	if errors.As(err, &incompleteErr) && (reason == "" || reason == "error") {
-		reason = "incomplete_stream"
-	} else if reason == "error" && finalErrTitle == retrycls.IncompleteStreamFinishTitle {
-		reason = "incomplete_stream"
+	if cut := retrycls.StreamExitReason(err, finalErrTitle); cut != "" && (reason == "" || reason == "error") {
+		reason = cut
 	}
 	calls := make([]ToolCallStat, 0, len(toolCounts))
 	for name, count := range toolCounts {
@@ -485,7 +516,7 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 		errMsg = err.Error()
 	case unconfirmedCanceledTerminal:
 		errMsg = err.Error()
-	case reason == "error" || reason == "incomplete_stream":
+	case reason == "error" || reason == retrycls.ExitIncompleteStream || reason == retrycls.ExitRunawayToolInput:
 		// In-band error: the agent finished its turn but the model's
 		// Finish part says reason=error (e.g. watchdog stall, provider
 		// error, empty stream). Surface title + details so wrappers

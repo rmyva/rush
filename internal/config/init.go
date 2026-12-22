@@ -1,19 +1,23 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/PHPCraftdream/rush/internal/config/io/cfghooks"
+	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
@@ -500,4 +504,182 @@ func HasInitialDataConfig(store *ConfigStore) bool {
 		return false
 	}
 	return store.Config().IsConfigured()
+}
+
+// validateWorktreePublishOptions checks the global-only
+// options.worktree.publish policy: remote names, branch globs, land
+// targets and the audit file path. Nil sections are always valid.
+func validateWorktreePublishOptions(options *cfgmodel.Options) error {
+	if options == nil || options.Worktree == nil || options.Worktree.Publish == nil {
+		return nil
+	}
+	p := options.Worktree.Publish
+	if err := validateWorktreePublishRemotes(p.Remotes); err != nil {
+		return err
+	}
+	if err := validateWorktreePublishBranchPatterns(p.BranchPatterns); err != nil {
+		return err
+	}
+	if err := validateWorktreePublishLandInto(p.LandInto); err != nil {
+		return err
+	}
+	return validateWorktreePublishAuditFile(p.AuditFile)
+}
+
+// validateWorktreePublishRemotes rejects an empty allowlist and any
+// remote name that is not a safe git remote shorthand.
+func validateWorktreePublishRemotes(remotes []string) error {
+	if len(remotes) == 0 {
+		return fmt.Errorf("options.worktree.publish.remotes: must list at least one allowed remote when options.worktree.publish is set")
+	}
+	seen := make(map[string]struct{}, len(remotes))
+	for _, remote := range remotes {
+		if strings.TrimSpace(remote) == "" {
+			return fmt.Errorf("options.worktree.publish.remotes: remote name must not be empty")
+		}
+		if strings.HasPrefix(remote, "-") {
+			return fmt.Errorf("options.worktree.publish.remotes: remote name %q must not start with '-'", remote)
+		}
+		if err := rejectWorktreePublishForbiddenRunes("options.worktree.publish.remotes", remote); err != nil {
+			return err
+		}
+		if strings.ContainsAny(remote, "/\\") || strings.Contains(remote, "..") {
+			return fmt.Errorf("options.worktree.publish.remotes: remote name %q must not contain '/', '\\' or '..'", remote)
+		}
+		if _, duplicate := seen[remote]; duplicate {
+			return fmt.Errorf("options.worktree.publish.remotes: duplicate remote name %q", remote)
+		}
+		seen[remote] = struct{}{}
+	}
+	return nil
+}
+
+// validateWorktreePublishBranchPatterns rejects an empty allowlist,
+// malformed globs and duplicates.
+func validateWorktreePublishBranchPatterns(patterns []string) error {
+	if len(patterns) == 0 {
+		return fmt.Errorf("options.worktree.publish.branch_patterns: must list at least one allowed branch glob when options.worktree.publish is set")
+	}
+	seen := make(map[string]struct{}, len(patterns))
+	for _, pattern := range patterns {
+		if pattern == "" {
+			return fmt.Errorf("options.worktree.publish.branch_patterns: pattern must not be empty")
+		}
+		if _, err := path.Match(pattern, "probe"); err != nil {
+			return fmt.Errorf("options.worktree.publish.branch_patterns: invalid glob %q: %v", pattern, err)
+		}
+		if _, duplicate := seen[pattern]; duplicate {
+			return fmt.Errorf("options.worktree.publish.branch_patterns: duplicate pattern %q", pattern)
+		}
+		seen[pattern] = struct{}{}
+	}
+	return nil
+}
+
+// validateWorktreePublishLandInto rejects unsafe PR target branch
+// names; the list itself is optional.
+func validateWorktreePublishLandInto(landInto []string) error {
+	seen := make(map[string]struct{}, len(landInto))
+	for _, branch := range landInto {
+		if strings.TrimSpace(branch) == "" {
+			return fmt.Errorf("options.worktree.publish.land_into: branch name must not be empty")
+		}
+		if strings.HasPrefix(branch, "-") {
+			return fmt.Errorf("options.worktree.publish.land_into: branch name %q must not start with '-'", branch)
+		}
+		if err := rejectWorktreePublishForbiddenRunes("options.worktree.publish.land_into", branch); err != nil {
+			return err
+		}
+		if strings.ContainsAny(branch, "@") || strings.Contains(branch, "..") || strings.HasSuffix(branch, "@{") {
+			return fmt.Errorf("options.worktree.publish.land_into: branch name %q must not contain '@' or '..'", branch)
+		}
+		if strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".lock") {
+			return fmt.Errorf("options.worktree.publish.land_into: branch name %q must not start or end with '/' or end with '.lock'", branch)
+		}
+		if _, duplicate := seen[branch]; duplicate {
+			return fmt.Errorf("options.worktree.publish.land_into: duplicate branch name %q", branch)
+		}
+		seen[branch] = struct{}{}
+	}
+	return nil
+}
+
+// validateWorktreePublishAuditFile rejects a whitespace-only or
+// control-character audit file path.
+func validateWorktreePublishAuditFile(auditFile string) error {
+	if auditFile == "" {
+		return nil
+	}
+	if strings.TrimSpace(auditFile) == "" {
+		return fmt.Errorf("options.worktree.publish.audit_file: must not be whitespace-only")
+	}
+	for _, r := range auditFile {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("options.worktree.publish.audit_file: must not contain control characters")
+		}
+	}
+	return nil
+}
+
+// rejectWorktreePublishForbiddenRunes refuses whitespace, control
+// characters and the git-reference metacharacters `~^:?*[\`.
+func rejectWorktreePublishForbiddenRunes(prefix, value string) error {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("%s: %q must not contain whitespace or control characters", prefix, value)
+		}
+		if strings.ContainsRune("~^:?*[\\", r) {
+			return fmt.Errorf("%s: %q must not contain any of '~^:?*[\\'", prefix, value)
+		}
+	}
+	return nil
+}
+
+// ResolveWorktreePublishPolicy resolves the options.worktree.publish
+// policy from the global config slots only. Absent everywhere yields a
+// nil policy: the publish commands refuse.
+func ResolveWorktreePublishPolicy() (*WorktreePublishOptions, error) {
+	groups := docread.LookupConfigCandidateGroups("")
+	cfg, _, _, _, err := loadConfigCandidateStableForWorkingDir(groups.Global, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to load global config for options.worktree.publish: %w", err)
+	}
+	if cfg.Options == nil || cfg.Options.Worktree == nil || cfg.Options.Worktree.Publish == nil {
+		return nil, nil
+	}
+	if err := validateWorktreePublishOptions(cfg.Options); err != nil {
+		return nil, err
+	}
+	return cfg.Options.Worktree.Publish, nil
+}
+
+// rejectNonGlobalWorktreePublish refuses options.worktree.publish in
+// any non-global config document: the key is global-only.
+func rejectNonGlobalWorktreePublish(documents []stableConfigDocument, globalPaths []string) error {
+	globals := make(map[string]struct{}, len(globalPaths))
+	for _, p := range globalPaths {
+		globals[docread.NormalizeDiscoveryPath(p)] = struct{}{}
+	}
+	for _, doc := range documents {
+		if !doc.Present || len(doc.Data) == 0 {
+			continue
+		}
+		if _, isGlobal := globals[docread.NormalizeDiscoveryPath(doc.Path)]; isGlobal {
+			continue
+		}
+		var probe struct {
+			Options struct {
+				Worktree *struct {
+					Publish json.RawMessage `json:"publish"`
+				} `json:"worktree"`
+			} `json:"options"`
+		}
+		if err := json.Unmarshal(doc.Data, &probe); err != nil {
+			continue
+		}
+		if probe.Options.Worktree != nil && len(probe.Options.Worktree.Publish) > 0 && string(bytes.TrimSpace(probe.Options.Worktree.Publish)) != "null" {
+			return fmt.Errorf("options.worktree.publish is global-only: remove it from %s (only the global rush config can enable publish commands)", doc.Path)
+		}
+	}
+	return nil
 }

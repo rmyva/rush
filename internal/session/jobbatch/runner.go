@@ -848,11 +848,5 @@ func (r *Runner) adoptReadyOnLoop() error {
 // AdoptReady reports the read-only ImportAdopted preconditions: a live,
 // EMPTY Runner (no roots, nodes or handles). It writes and dispatches nothing.
 func (r *Runner) AdoptReady(ctx context.Context) error {
-	if err := r.FaultErr(); err != nil {
-		return err
-	}
-	if r.isClosed() {
-		return r.resultAfterFault(ErrClosed)
-	}
 	return r.request(ctx, &runnerRequest{op: runnerRequestAdoptReady}).err
 }

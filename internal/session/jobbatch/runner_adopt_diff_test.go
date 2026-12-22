@@ -611,6 +611,7 @@ func TestImportAdoptedRefusalsLeaveRunnerUnchanged(t *testing.T) {
 		hooksAtClose := len(s.log.take()) // Close's own host_closing commit
 		_, err = s.r.ImportAdopted(s.ctx, &img)
 		require.ErrorIs(t, err, ErrClosed)
+		require.ErrorIs(t, s.r.AdoptReady(s.ctx), ErrClosed)
 		require.Len(t, s.log.take(), hooksAtClose, "closed-refusal reached the commit hook")
 	})
 

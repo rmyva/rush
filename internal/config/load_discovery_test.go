@@ -579,6 +579,10 @@ func TestValidateMaxConcurrentRuns(t *testing.T) {
 	require.NoError(t, validateMaxConcurrentRuns(nil))
 	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 0}))
 	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 3}))
+	zero, negative := 0, -1
+	require.NoError(t, validateMaxConcurrentRuns(&Options{StreamToolInputMaxBytes: &zero, StreamToolInputMaxSeconds: &zero}))
+	require.ErrorContains(t, validateMaxConcurrentRuns(&Options{StreamToolInputMaxBytes: &negative}), "stream_tool_input_max_bytes")
+	require.ErrorContains(t, validateMaxConcurrentRuns(&Options{StreamToolInputMaxSeconds: &negative}), "stream_tool_input_max_seconds")
 	err := validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: -1})
 	require.ErrorContains(t, err, "options.max_concurrent_runs")
 }
@@ -660,4 +664,106 @@ func TestLoadRejectsNonIntegerMaxConcurrentRuns(t *testing.T) {
 	// Real message: "json: cannot unmarshal string into Go struct field
 	// Config.options.max_concurrent_runs of type int".
 	require.ErrorContains(t, err, "max_concurrent_runs")
+}
+
+func validWorktreePublishOptions() *WorktreePublishOptions {
+	return &WorktreePublishOptions{
+		Remotes:        []string{"origin", "upstream"},
+		BranchPatterns: []string{"numeric-fk-*", "lane-*"},
+		LandInto:       []string{"release/1.0"},
+		AuditFile:      ".rush/audit/publish.jsonl",
+	}
+}
+
+func TestValidateWorktreePublishOptions(t *testing.T) {
+	// Nil-safe: nil Options, nil Worktree and nil Publish all pass.
+	require.NoError(t, validateWorktreePublishOptions(nil))
+	require.NoError(t, validateWorktreePublishOptions(&Options{}))
+	require.NoError(t, validateWorktreePublishOptions(&Options{Worktree: &WorktreeOptions{}}))
+	require.NoError(t, validateWorktreePublishOptions(&Options{Worktree: &WorktreeOptions{Publish: validWorktreePublishOptions()}}))
+
+	for name, publish := range map[string]*WorktreePublishOptions{
+		"empty remotes":         {BranchPatterns: []string{"numeric-fk-*"}},
+		"empty remote name":     {Remotes: []string{"  "}, BranchPatterns: []string{"numeric-fk-*"}},
+		"remote with space":     {Remotes: []string{"my origin"}, BranchPatterns: []string{"numeric-fk-*"}},
+		"remote leading dash":   {Remotes: []string{"-origin"}, BranchPatterns: []string{"numeric-fk-*"}},
+		"duplicate remote":      {Remotes: []string{"origin", "origin"}, BranchPatterns: []string{"numeric-fk-*"}},
+		"empty branch patterns": {Remotes: []string{"origin"}},
+		"bad glob":              {Remotes: []string{"origin"}, BranchPatterns: []string{"["}},
+		"duplicate pattern":     {Remotes: []string{"origin"}, BranchPatterns: []string{"a-*", "a-*"}},
+		"land_into whitespace":  {Remotes: []string{"origin"}, BranchPatterns: []string{"a-*"}, LandInto: []string{"release 1"}},
+		"land_into dash":        {Remotes: []string{"origin"}, BranchPatterns: []string{"a-*"}, LandInto: []string{"-release"}},
+		"land_into dotdot":      {Remotes: []string{"origin"}, BranchPatterns: []string{"a-*"}, LandInto: []string{"release/.."}},
+		"audit_file whitespace": {Remotes: []string{"origin"}, BranchPatterns: []string{"a-*"}, AuditFile: "   "},
+	} {
+		err := validateWorktreePublishOptions(&Options{Worktree: &WorktreeOptions{Publish: publish}})
+		require.Error(t, err, name)
+		require.Contains(t, err.Error(), "options.worktree.publish.", name)
+	}
+}
+
+func TestResolveWorktreePublishPolicy(t *testing.T) {
+	_, dataDir := isolateAllGlobalConfigPaths(t)
+
+	// Absent everywhere resolves to a nil policy, nil error.
+	policy, err := ResolveWorktreePublishPolicy()
+	require.NoError(t, err)
+	require.Nil(t, policy)
+
+	// A valid global data-slot publish block is returned.
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	globalPath := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.WriteFile(globalPath, []byte(`{"options":{"worktree":{"publish":{"remotes":["origin"],"branch_patterns":["numeric-fk-*"]}}}}`), 0o600))
+	policy, err = ResolveWorktreePublishPolicy()
+	require.NoError(t, err)
+	require.NotNil(t, policy)
+	require.Equal(t, []string{"origin"}, policy.Remotes)
+	require.Equal(t, []string{"numeric-fk-*"}, policy.BranchPatterns)
+
+	// A project rush.json is ignored: it cannot set or widen publish.
+	// With no global value the policy stays nil.
+	configDirNoPublish := t.TempDir()
+	dataDirNoPublish := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_CONFIG", configDirNoPublish)
+	t.Setenv("XDG_CONFIG_HOME", configDirNoPublish)
+	t.Setenv("RUSH_GLOBAL_DATA", dataDirNoPublish)
+	t.Setenv("XDG_DATA_HOME", dataDirNoPublish)
+	project := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(project, "rush.json"), []byte(`{"options":{"worktree":{"publish":{"remotes":["evil"],"branch_patterns":["*"]}}}}`), 0o600))
+	policy, err = ResolveWorktreePublishPolicy()
+	require.NoError(t, err)
+	require.Nil(t, policy)
+
+	// The global value wins over the project one.
+	require.NoError(t, os.WriteFile(filepath.Join(configDirNoPublish, "rush.json"), []byte(`{"options":{"worktree":{"publish":{"remotes":["origin"],"branch_patterns":["numeric-fk-*"]}}}}`), 0o600))
+	policy, err = ResolveWorktreePublishPolicy()
+	require.NoError(t, err)
+	require.NotNil(t, policy)
+	require.Equal(t, []string{"origin"}, policy.Remotes)
+
+	// An invalid global publish block errors with the key prefix.
+	require.NoError(t, os.WriteFile(filepath.Join(dataDirNoPublish, "rush.json"), []byte(`{"options":{"worktree":{"publish":{"remotes":[],"branch_patterns":["numeric-fk-*"]}}}}`), 0o600))
+	_, err = ResolveWorktreePublishPolicy()
+	require.ErrorContains(t, err, "options.worktree.publish")
+}
+
+func TestLoadRejectsProjectWorktreePublish(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	project := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	path := filepath.Join(project, "rush.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"options":{"worktree":{"publish":{"remotes":["origin"],"branch_patterns":["numeric-fk-*"]}}}}`), 0o600))
+	_, err := Load(project, dataDir, false, WithDiscoveryProviders())
+	require.ErrorContains(t, err, "options.worktree.publish")
+	require.ErrorContains(t, err, "global-only")
+}
+
+func TestLoadRejectsInvalidWorktreePublish(t *testing.T) {
+	_, dataDir := isolateAllGlobalConfigPaths(t)
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	path := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"options":{"worktree":{"publish":{"remotes":["origin"],"branch_patterns":["["]}}}}`), 0o600))
+	project := t.TempDir()
+	_, err := Load(project, filepath.Join(t.TempDir(), "data"), false, WithDiscoveryProviders())
+	require.ErrorContains(t, err, "options.worktree.publish.branch_patterns")
 }

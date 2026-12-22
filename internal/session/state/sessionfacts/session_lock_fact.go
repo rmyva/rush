@@ -19,6 +19,10 @@ import (
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 )
 
+// lockHolderPIDReused is a seam so tests can simulate an unknown process
+// start time (the helper reports false whenever reuse cannot be proven).
+var lockHolderPIDReused = sessionlock.LockHolderPIDReused
+
 // SessionLockStem is the lock-FILE stem of a real session id: ids sanitise
 // into file names lossily, so the stem maps to real ids only forward
 // (R7C-2/R8C-8). The batched activity reader returns the reverse map for
@@ -28,8 +32,9 @@ func SessionLockStem(sessionID string) string {
 }
 
 // InspectSessionLockFact reads one session's lock state without acquiring
-// it. No mtime is consulted: a held lock always carries a fresh .pid
-// sidecar (writePIDSidecar at acquire), so the record's content decides.
+// it. The record's content decides: a held lock always carries a fresh .pid
+// sidecar (writePIDSidecar at acquire). A live PID whose process started
+// after the holder's last sign of life is a reused PID and reads dead.
 func InspectSessionLockFact(dataDir, sessionID string) LockFact {
 	path := sessionlock.SessionLockPath(dataDir, sessionID)
 	if _, err := os.Stat(path); err != nil {
@@ -49,6 +54,9 @@ func InspectSessionLockFact(dataDir, sessionID string) LockFact {
 		return LockFact{Kind: LockReleased}
 	}
 	if procinfo.IsProcessAlive(pid) {
+		if lockHolderPIDReused(path, pid) {
+			return LockFact{Kind: LockDead, PID: pid}
+		}
 		return LockFact{Kind: LockHeld, PID: pid}
 	}
 	return LockFact{Kind: LockDead, PID: pid}

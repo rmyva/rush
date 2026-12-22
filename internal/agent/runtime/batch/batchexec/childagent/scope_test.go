@@ -140,7 +140,7 @@ func TestParkSequenceCallbackOrder(t *testing.T) {
 	t.Run("missing_quiet_skips_y", func(t *testing.T) {
 		yacked := false
 		exit := make(chan struct{})
-		go func() { time.Sleep(10 * time.Millisecond); close(exit) }()
+		close(exit)
 		require.NoError(t, ParkSequence(t.Context(), ParkSequenceCallbacks{
 			Packed: func(context.Context) error { return nil },
 			Report: func(jobbatch.Result) {},

@@ -343,12 +343,16 @@ ps|ps
 queue add|--base||string|
 queue add|--branch||string|
 queue add|--fetch||bool|false
+queue add|--max-attempts||int|3
 queue add|--max-cost||float64|0
 queue add|--max-tokens||int64|0
-queue add|--prompt-file||string|
+queue add|--prompt-file||stringArray|[]
 queue add|--role||string|
+queue add|--scope-revert||bool|false
 queue add|--session||string|
+queue add|--system-prompt-include||stringArray|[]
 queue add|--timeout||duration|0s
+queue add|--until-review-pass||bool|false
 queue add|--verify-env||stringArray|[]
 queue add|--verify-lock||string|verify
 queue add|--verify-rounds||int|3
@@ -357,6 +361,8 @@ queue add|--verify-timeout||duration|0s
 queue add|--verify-wrap||string|
 queue add|--verify||stringArray|[]
 queue add|--worktree||string|
+queue add|--write-deny||stringArray|[]
+queue add|--write-scope||stringArray|[]
 queue add|add
 queue clear|--status||string|
 queue clear|clear
@@ -410,25 +416,30 @@ run|--isolated-store||bool|false
 run|--job-timeout||string|
 run|--json||bool|false
 run|--max-agent-depth||int|2
+run|--max-attempts||int|3
 run|--max-cost||string|
 run|--max-tokens||string|
 run|--model|m|string|
 run|--no-supervision||bool|false
 run|--on-finish||string|
 run|--out||string|
+run|--prompt-file||stringArray|[]
 run|--quiet|q|bool|false
 run|--report-retry||int|1
 run|--role||string|
+run|--scope-revert||bool|false
 run|--session|s|string|
 run|--slot-wait||string|4h
 run|--stall-timeout||duration|30m0s
 run|--stream||bool|false
 run|--supervision-interval||string|
 run|--system-prompt-file||string|
+run|--system-prompt-include||stringArray|[]
 run|--system-prompt||string|
 run|--timeout-extends-on-progress||bool|false
 run|--timeout-hard-cap||string|0
 run|--timeout||string|0
+run|--until-review-pass||bool|false
 run|--verbose|v|bool|false
 run|--verify-env||stringArray|[]
 run|--verify-lock||string|verify
@@ -439,6 +450,8 @@ run|--verify-wrap||string|
 run|--verify||stringArray|[]
 run|--wait-quota-reset||bool|false
 run|--worktree||string|
+run|--write-deny||stringArray|[]
+run|--write-scope||stringArray|[]
 run|run [prompt...]
 schema|schema
 serve|--allow-cleartext||bool|false
@@ -639,6 +652,14 @@ worktree diff|--name-only||bool|false
 worktree diff|--stat||bool|false
 worktree diff|diff <slug> [--stat] [--name-only] [--base <ref>] [-- <paths>...]
 worktree exec|exec <slug> -- <command> [args...]
+worktree land|--allow-fail||stringArray|[]
+worktree land|--json||bool|false
+worktree land|--match-head||string|
+worktree land|--merge||bool|false
+worktree land|--pr||int|0
+worktree land|--require-checks||bool|false
+worktree land|--squash||bool|false
+worktree land|land <slug>
 worktree list|list
 worktree log|--base||string|
 worktree log|--json||bool|false
@@ -659,6 +680,17 @@ worktree prune|--keep-branch||bool|false
 worktree prune|--merged-into||string|
 worktree prune|--older-than||string|
 worktree prune|prune --merged-into <branch> [--older-than <duration>] [--dry-run] [--keep-branch] [--json]
+worktree pr|--base||string|
+worktree pr|--body-file||string|
+worktree pr|--body||string|
+worktree pr|--draft||bool|false
+worktree pr|--json||bool|false
+worktree pr|--title||string|
+worktree pr|pr <slug>
+worktree push|--json||bool|false
+worktree push|--remote||string|
+worktree push|--set-upstream||bool|false
+worktree push|push <slug>
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
@@ -666,4 +698,11 @@ worktree status|--all||bool|false
 worktree status|--base||string|
 worktree status|--json||bool|false
 worktree status|status [<slug>] [--all]
+worktree sync|--fetch||bool|false
+worktree sync|--force||bool|false
+worktree sync|--from||string|
+worktree sync|--json||bool|false
+worktree sync|--keep-conflicts||bool|false
+worktree sync|--strategy||stringArray|[]
+worktree sync|sync <slug>
 worktree|worktree

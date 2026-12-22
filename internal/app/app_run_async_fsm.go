@@ -536,9 +536,8 @@ func (l *cliLoop) endedReasonFor(final *RunResult, err error) string {
 	case exitedCanceled(nil, err) || l.ctx.Err() != nil:
 		return "canceled"
 	}
-	var incomplete *retrycls.IncompleteStreamError
-	if errors.As(err, &incomplete) {
-		return "incomplete_stream"
+	if cut := retrycls.StreamExitReason(err, ""); cut != "" {
+		return cut
 	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {
@@ -751,6 +750,9 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 	// assigns), so the CLI loop's final envelope always carries the
 	// whole-invocation, in-order list.
 	review.AttachDeletedFiles(reportCtx, l.final, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started)
+	if scopeErr := l.checkScope(reportCtx); scopeErr != nil && err == nil {
+		err = scopeErr
+	}
 	// last_text: only when final_text is empty (the attach itself skips).
 	review.AttachLastText(reportCtx, l.final, l.env.Messages(), l.sessionID, l.started)
 	l.clearHonouredCancel(l.final, err)
@@ -868,9 +870,8 @@ func incompleteExitReason(err error) string {
 	if errors.As(err, &rateLimited) {
 		return "rate_limited"
 	}
-	var incomplete *retrycls.IncompleteStreamError
-	if errors.As(err, &incomplete) {
-		return "incomplete_stream"
+	if cut := retrycls.StreamExitReason(err, ""); cut != "" {
+		return cut
 	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {

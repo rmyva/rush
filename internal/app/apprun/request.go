@@ -157,6 +157,15 @@ type RunOverrides struct {
 	// matches are auto-approved; everything else is denied cleanly.
 	// Fork patch (run allowlist).
 	RestrictedRun bool
+	// WriteScope and WriteDeny are glob patterns relative to the run's
+	// working directory restricting file writes for this invocation,
+	// merged with permissions.run.write_paths / write_deny_paths. Deny
+	// globs win over scope. Empty means unrestricted.
+	WriteScope []string
+	WriteDeny  []string
+	// ScopeRevert restores violating paths after a scope violation: tracked
+	// paths from HEAD, untracked ones deleted; pre-dirty paths are refused.
+	ScopeRevert bool
 	// AllowBash appends bash command patterns for this run, merged with
 	// permissions.run.allow_bash from config. Fork patch (run allowlist).
 	AllowBash []string

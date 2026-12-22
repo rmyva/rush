@@ -195,7 +195,8 @@ One exception, measured on 2026-12-14: linking the app-sized test binaries
 more than 2 GB. Under `capm 2g` the linker climbs to the cap and then
 freezes without exiting (CPU flat for 8+ minutes, no error), so the
 caller hangs; the same test passes in 8-14 s under `capm 3g`. Run those
-packages under `capm 3g`. A frozen command under `rush lock run` is now
+packages under `capm 3g`. The same freeze was measured on 2026-12-22 for
+`internal/agent` and `internal/app`. A frozen command under `rush lock run` is now
 stopped by default after the idle window (`--on-stuck=auto`).
 
 ## Removed Subsystems — Do NOT Re-add
@@ -299,18 +300,39 @@ queue. These rules follow from that.
   and enough free memory; more lanes only lengthen the shared queue.
 - **Defects before features.** A P0/P1 found while running lanes takes the
   next free slot.
-- **Local runs prove the change, CI proves the repository.** A lane runs
-  the tests it wrote and those of the lines it touched. The full suites of
-  `internal/agent`, `internal/app`, `sessionbatch`, `cmd/cli` and
-  `cmd/sessions` run in CI only.
-- **CI starts as soon as the diff is read and lint is clean.** Mutation
-  checks run while CI runs; the merge waits for both. Do not push a new
-  head for cosmetics while a run is in progress: it cancels the run.
+- **Locally only the linter and the formatter run** (operator's decision of
+  2026-12-22). No tests, `go build`, `go vet` or mutation runs on this
+  machine, for the orchestrator and for agents alike; golangci-lint also
+  proves that the code compiles. Tests run in GitHub CI only. This replaces
+  every older instruction here to run a test locally.
+- **CI starts as soon as the diff is read and lint is clean.** Read test code
+  as carefully as production code: CI is its first run. Collect every failure
+  of a run before pushing the next head, because a push cancels the run.
 - **Lanes that touch the same shared file merge as one train.** Collect up
   to four accepted lanes in one integration branch, resolve the shared
   files and regenerate the command-tree golden once, and validate once.
 - **An accepted lane is finished before a new one starts.** Merging and
   cleanup come before launching.
+- **No nested pull requests.** Never keep two open pull requests where one
+  contains the other. On 2026-12-22 three nested ones ran together: their
+  jobs waited 754 job-minutes and ran 572, and the middle one could not be
+  merged once the first had landed. One train is one pull request.
+- **One run for the merge and for the deploy.** The last train before a
+  deploy gets the `full-ci` label before its final push, so the run that
+  validates it is also the full run; no second full run on `main` follows.
+- **A dormant step is done only when the real path reaches it.** A test that
+  replaces the executor, the question's assignee or the tool registry proves
+  everything except what it replaced. An enabling task begins with an
+  end-to-end test through the public entry, written first and failing.
+  LOCAL-Q looked ready to switch on and needed six more fixes because every
+  earlier step was tested with a substitute.
+- **Lanes are written by `sh` sub-agents** (operator's decision of
+  2026-12-22), one worktree each. They write code and tests, name for each
+  test the one-line change that must break it, and commit nothing; the
+  orchestrator reads the diff, runs lint and commits.
+- **The task list shows real execution.** `in_progress` means somebody works
+  on it now. A finished lane waiting for its merge is `completed`; the train
+  task carries the merge. Completed tasks are deleted once merged.
 
 ## Subagents Working on This Repo
 
@@ -319,9 +341,8 @@ the shared-workspace git-safety clause already in your prompt:
 
 - **Do not fetch, merge or port anything from `charmbracelet/crush`.**
   Ever; it is not tracked.
-- **Do not run project-wide test suites** (`go test ./...`,
-  `make test`). Test only the packages you touched. The orchestrator
-  runs the full suite at the end.
+- **Do not run any tests locally.** Only the linter and the formatter;
+  tests run in GitHub CI.
 - **Do not touch CLAUDE.md** (this file) unless explicitly told to.
 - **Do not touch `.github/workflows/`** to re-enable cron schedules.
 - **Do not delete `web/dist/.gitkeep`** — it's required by

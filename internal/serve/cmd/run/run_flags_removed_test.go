@@ -51,3 +51,31 @@ func TestRunHelpOffersConfigNotPermissionFlags(t *testing.T) {
 	require.Contains(t, long, "allow_bash")
 	require.Contains(t, long, "allow_tools")
 }
+
+// TestRunWriteScopeFlags pins the rush run write-scope flag set: the
+// three flags must exist with the expected types, and the help text
+// must document them, the scope_violation exit reason and the
+// permissions.run config keys. Revert-check: removing a flag
+// registration or the help documentation fails the assertions.
+func TestRunWriteScopeFlags(t *testing.T) {
+	t.Parallel()
+
+	cmd := NewRunCmd()
+	scopeFlag := cmd.Flags().Lookup("write-scope")
+	require.NotNil(t, scopeFlag, "rush run must register --write-scope")
+	require.Equal(t, "stringArray", scopeFlag.Value.Type())
+	denyFlag := cmd.Flags().Lookup("write-deny")
+	require.NotNil(t, denyFlag, "rush run must register --write-deny")
+	require.Equal(t, "stringArray", denyFlag.Value.Type())
+	revertFlag := cmd.Flags().Lookup("scope-revert")
+	require.NotNil(t, revertFlag, "rush run must register --scope-revert")
+	require.Equal(t, "bool", revertFlag.Value.Type())
+
+	long := NewRunCmd().Long
+	require.Contains(t, long, "--write-scope")
+	require.Contains(t, long, "--write-deny")
+	require.Contains(t, long, "--scope-revert")
+	require.Contains(t, long, "scope_violation")
+	require.Contains(t, long, "permissions.run.write_paths")
+	require.Contains(t, long, "permissions.run.write_deny_paths")
+}

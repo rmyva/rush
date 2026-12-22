@@ -187,7 +187,8 @@ func InspectSessionLock(dataDir, sessionID string, liveThreshold time.Duration) 
 		// for an unrelated process can't keep reporting Live: true forever
 		// once the lock is old enough that no genuinely healthy holder
 		// could still be running.
-		live = procinfo.IsProcessAlive(pid)
+		// A PID whose process started after acquire is not the holder.
+		live = procinfo.IsProcessAlive(pid) && !LockHolderPIDReused(path, pid)
 	}
 	return LockState{
 		Exists: true,
@@ -195,6 +196,61 @@ func InspectSessionLock(dataDir, sessionID string, liveThreshold time.Duration) 
 		Age:    age,
 		Live:   live,
 	}
+}
+
+// lockStartTimeTolerance covers whole-second start times and a few missed
+// 10 s heartbeats, also right after the system clock was stepped.
+const lockStartTimeTolerance = time.Minute
+
+// processStartTimeOf is a seam so tests can simulate an unknown start time.
+var processStartTimeOf = procinfo.ProcessStartTime
+
+// lockAcquiredTime returns when lockPath was acquired: the .gen sidecar's
+// "<pid>-<unix nanos>" token when it names holderPID, else the .pid
+// sidecar's mtime. ok is false when neither source is readable.
+func lockAcquiredTime(lockPath string, holderPID int) (time.Time, bool) {
+	if data, err := os.ReadFile(generationSidecarPath(lockPath)); err == nil {
+		parts := strings.SplitN(strings.TrimSpace(string(data)), "-", 2)
+		if len(parts) == 2 {
+			pid, perr := strconv.Atoi(parts[0])
+			nanos, nerr := strconv.ParseInt(parts[1], 10, 64)
+			if perr == nil && nerr == nil && pid == holderPID && nanos > 0 {
+				return time.Unix(0, nanos), true
+			}
+		}
+	}
+	st, err := os.Stat(pidSidecarPath(lockPath))
+	if err != nil || st.ModTime().IsZero() {
+		return time.Time{}, false
+	}
+	return st.ModTime(), true
+}
+
+// LockHolderPIDReused reports whether pid started after the last sign of life
+// of the lock's holder, so the PID belongs to a younger process. The last sign
+// is the acquire or, when later, the heartbeat that a live holder writes to the
+// lock file: with the acquire time alone, a stepped clock could make a live
+// holder look younger than its own lock. Any unknown returns false (fail-open).
+func LockHolderPIDReused(lockPath string, pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	lastSign, ok := lockAcquiredTime(lockPath, pid)
+	if !ok {
+		return false
+	}
+	st, err := os.Stat(lockPath)
+	if err != nil {
+		return false
+	}
+	if st.ModTime().After(lastSign) {
+		lastSign = st.ModTime()
+	}
+	started, ok := processStartTimeOf(pid)
+	if !ok {
+		return false
+	}
+	return started.After(lastSign.Add(lockStartTimeTolerance))
 }
 
 // PIDSidecarPath returns the companion, never-locked file that carries a

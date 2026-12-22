@@ -695,6 +695,7 @@ func batchLeafRunContext(base context.Context, p batchLeafPayload) context.Conte
 		}
 		ctx = tools.WithBackgroundJobLimits(ctx, wall, idle)
 	}
+	ctx = withPolicyWriteScope(ctx, p.Policy)
 	return ctx
 }
 

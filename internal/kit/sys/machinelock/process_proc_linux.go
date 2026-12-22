@@ -7,7 +7,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
@@ -211,56 +210,4 @@ func processStartKey(pid int) (string, bool) {
 		return "", false
 	}
 	return fields[19], true
-}
-
-// procClockTicksOf is a seam so tests can pin the clock-tick rate.
-var procClockTicksOf = procClockTicks
-
-func procClockTicks() int64 {
-	// golang.org/x/sys/unix (v0.50.0) has no Sysconf(SC_CLK_TCK) on Linux
-	// (Solaris only), so derive the tick rate from the procfs convention:
-	// Linux kernel exposes all /proc/<pid>/stat CPU times in fixed USER_HZ
-	// units, which equals 100 ticks/sec on every supported Linux arch
-	// (CONFIG_HZ is internal; userspace ABI is hardwired to 100).
-	return 100
-}
-
-// parseProcBootTime reads the boot time (btime, seconds) from /proc/stat.
-func parseProcBootTime(s string) (int64, bool) {
-	for _, line := range strings.Split(s, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
-		if !ok || key != "btime" {
-			continue
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		return n, true
-	}
-	return 0, false
-}
-
-// processCreationUnix combines the existing start-ticks start key with the
-// boot time recorded in the same procfs tree (btime), so a legacy record's
-// StartedAt can be compared with the live PID's creation without a second
-// process probe.
-func processCreationUnix(pid int) (time.Time, bool) {
-	key, ok := processStartKey(pid)
-	if !ok {
-		return time.Time{}, false
-	}
-	ticks, err := strconv.ParseUint(key, 10, 64)
-	if err != nil {
-		return time.Time{}, false
-	}
-	b, err := os.ReadFile(procRoot + "/stat")
-	if err != nil {
-		return time.Time{}, false
-	}
-	btime, ok := parseProcBootTime(string(b))
-	if !ok {
-		return time.Time{}, false
-	}
-	return time.Unix(btime+int64(ticks/uint64(procClockTicksOf())), 0), true
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -107,6 +108,10 @@ type PolicyContext struct {
 	// executor's job; the ID flows into the canonical spec payload hash.
 	DiskBindingID     string `json:"disk_binding_id,omitempty"`
 	RestrictedToolset string `json:"restricted_toolset"`
+	// WriteScope is the compiled write-scope spec of the enclosing run
+	// (nil = unrestricted). It rides the durable payload so a rebuilt leaf
+	// re-attaches the same scope to its CallOptions.
+	WriteScope *writescope.Spec `json:"write_scope,omitempty"`
 	// RoleContract is the trusted parent's immutable tool ceiling. It is
 	// carried separately from a leaf's selected role snapshot and is never
 	// populated from public request fields.

@@ -112,7 +112,7 @@ func TestLegacyRecordAliveByCreationTable(t *testing.T) {
 // sampler: this process was created before "now" and long before +1h.
 func TestLegacyRecordRealProcessCreation(t *testing.T) {
 	self := os.Getpid()
-	created, ok := processCreationUnix(self)
+	created, ok := processCreationOf(self)
 	require.True(t, ok, "the live platform must expose the current process creation time")
 	require.True(t, created.Before(time.Now()), "creation time must be in the past")
 	require.True(t, recordAliveFrom(Record{PID: self, StartedAt: time.Now()}), "a record written by this process stays alive")

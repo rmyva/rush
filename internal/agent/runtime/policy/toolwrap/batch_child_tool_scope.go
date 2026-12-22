@@ -167,6 +167,8 @@ func CapturedToolFrom(tool fantasy.AgentTool) CapturedClaimer {
 			tool = wrapped.inner
 		case *loggedTool:
 			tool = wrapped.inner
+		case *writeScopeTool:
+			tool = wrapped.inner
 		case capturedLeafUnwrap:
 			// pct: BatchLeafRegistryStore.Register wraps every agent leaf.
 			tool = wrapped.UnwrapCapturedCredentialLeaf()

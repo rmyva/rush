@@ -1,7 +1,6 @@
 package queuecmd
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,10 +17,12 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/runopts"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
@@ -90,7 +91,7 @@ var queueAddCmd = &cobra.Command{
 		maxCost, _ := cmd.Flags().GetFloat64("max-cost")
 		maxTokens, _ := cmd.Flags().GetInt64("max-tokens")
 		timeout, _ := cmd.Flags().GetDuration("timeout")
-		promptFile, _ := cmd.Flags().GetString("prompt-file")
+		runFlags, runFlagsErr := runopts.Read(cmd, role)
 		worktree, _ := cmd.Flags().GetString("worktree")
 		base, _ := cmd.Flags().GetString("base")
 		branch, _ := cmd.Flags().GetString("branch")
@@ -102,6 +103,11 @@ var queueAddCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		// Fork patch (write scope): forward the `rush run --write-scope*`
+		// flags verbatim to the spawned rush run.
+		writeScope, _ := cmd.Flags().GetStringArray("write-scope")
+		writeDeny, _ := cmd.Flags().GetStringArray("write-deny")
+		scopeRevert, _ := cmd.Flags().GetBool("scope-revert")
 
 		// Flag-shape validation happens BEFORE any stdin read or app setup so a
 		// malformed invocation fails fast instead of blocking on a pipe.
@@ -116,22 +122,24 @@ var queueAddCmd = &cobra.Command{
 				return err
 			}
 		}
+		if err := writescope.ValidateGlobs(writeScope, "--write-scope"); err != nil {
+			return err
+		}
+		if err := writescope.ValidateGlobs(writeDeny, "--write-deny"); err != nil {
+			return err
+		}
+		if runFlagsErr != nil {
+			return runFlagsErr
+		}
 
-		var prompt string
-		if promptFile != "" {
-			bts, err := os.ReadFile(promptFile)
-			if err != nil {
-				return fmt.Errorf("failed to read prompt file: %w", err)
-			}
-			prompt = string(bts)
-		} else {
+		prompt := strings.TrimSpace(runFlags.PromptFileText)
+		if prompt == "" && !cmd.Flags().Changed("prompt-file") {
 			bts, err := io.ReadAll(os.Stdin)
 			if err != nil {
 				return fmt.Errorf("failed to read stdin: %w", err)
 			}
-			prompt = string(bts)
+			prompt = strings.TrimSpace(string(bts))
 		}
-		prompt = strings.TrimSpace(prompt)
 		if prompt == "" {
 			return fmt.Errorf("no prompt provided (pipe to stdin or use --prompt-file)")
 		}
@@ -167,8 +175,12 @@ var queueAddCmd = &cobra.Command{
 			WorktreeBase:   base,
 			WorktreeBranch: branch,
 			WorktreeFetch:  fetch,
+			WriteScope:     strings.Join(writeScope, "\n"),
+			WriteDeny:      strings.Join(writeDeny, "\n"),
+			ScopeRevert:    scopeRevert,
 		}
 		applyQueueAddVerifyFlags(cmd, &task, verifyFlags)
+		applyRunFlagsToTask(&task, runFlags)
 		id, err := q.AddTask(cmd.Context(), task)
 		if err != nil {
 			return err
@@ -703,6 +715,8 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 	// Fork patch (verify): forward the stored --verify* flags verbatim.
 	cmdArgs = appendVerifyTaskArgs(cmdArgs, task)
+	cmdArgs = appendScopeTaskArgs(cmdArgs, task)
+	cmdArgs = appendRunOptsTaskArgs(cmdArgs, task)
 
 	// A retried task continues the SAME session prompt-less: the claimed task
 	// carries its original WaitReason ("retry"/"quota"), and `rush run
@@ -795,43 +809,6 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 }
 
-// queueRunEnvelope is the subset of the child `rush run --json` envelope the
-// queue runner consumes (see internal/app/app_run_result.go for the producer).
-type queueRunEnvelope struct {
-	SessionID  string `json:"session_id"`
-	ExitReason string `json:"exit_reason"`
-	// Quota diagnostics: provider-reported reset instant and a suggested
-	// resume command, present when the child hit a hard provider quota.
-	Error         string `json:"error"`
-	QuotaResetAt  string `json:"quota_reset_at"`
-	ResumeCommand string `json:"resume_command"`
-	Usage         struct {
-		DeltaTokens  int64   `json:"delta_tokens"`
-		DeltaCostUSD float64 `json:"delta_cost_usd"`
-		Session      *struct {
-			TotalTokens int64   `json:"total_tokens"`
-			CostUSD     float64 `json:"cost_usd"`
-		} `json:"session"`
-	} `json:"usage"`
-	// parseErr is non-nil only when decoding failed.
-	parseErr error
-}
-
-// decodeRunEnvelope decodes the child's full buffered stdout so large
-// final_text fields cannot hide usage fields later in the envelope.
-func decodeRunEnvelope(output []byte) (queueRunEnvelope, bool) {
-	var env queueRunEnvelope
-	if len(bytes.TrimSpace(output)) == 0 {
-		env.parseErr = fmt.Errorf("child stdout is empty")
-		return env, false
-	}
-	if jsonErr := json.Unmarshal(output, &env); jsonErr != nil {
-		env.parseErr = jsonErr
-		return env, false
-	}
-	return env, true
-}
-
 // NewQueueCmd returns the rush queueCmd command tree, registering its flags and children
 // exactly once (former package init body; lane K2 of the sprint0 cmd split
 // removed package init registration). The command object itself is a package
@@ -840,12 +817,15 @@ var newQueueCmdOnce sync.Once
 
 func NewQueueCmd() *cobra.Command {
 	newQueueCmdOnce.Do(func() {
+		queueAddCmd.Flags().StringArray("write-scope", nil, "Restrict file writes for the queued run to paths matching this glob (repeatable; same syntax and semantics as `rush run --write-scope`)")
+		queueAddCmd.Flags().StringArray("write-deny", nil, "Deny file writes to paths matching this glob (repeatable; deny beats --write-scope; same as `rush run --write-deny`)")
+		queueAddCmd.Flags().Bool("scope-revert", false, "Revert violating paths after a scope violation (same as `rush run --scope-revert`)")
 		queueAddCmd.Flags().String("session", "", "Session ID for the run (default: auto-generated from task ID)")
 		queueAddCmd.Flags().String("role", "", "Model role forwarded verbatim to the spawned `rush run --role <role>` (queue run): smart | fast | worker | reviewer (default: smart)")
 		queueAddCmd.Flags().Float64("max-cost", 0, "Abort if cost exceeds this value (USD)")
 		queueAddCmd.Flags().Int64("max-tokens", 0, "Abort if tokens exceed this value")
 		queueAddCmd.Flags().Duration("timeout", 0, "Timeout for the run (e.g. 10m)")
-		queueAddCmd.Flags().String("prompt-file", "", "Read prompt from this file instead of stdin")
+		runopts.Register(queueAddCmd)
 		queueAddCmd.Flags().String("worktree", "", "Worktree slug forwarded verbatim to the spawned `rush run --worktree <slug>` (queue run); defaults the session to the slug")
 		queueAddCmd.Flags().String("base", "", "Base ref forwarded verbatim to `rush run --base <ref>`; requires --worktree")
 		queueAddCmd.Flags().Bool("fetch", false, "Forwarded as `rush run --fetch`: fetch the remote of the resolved --worktree base before creating a new branch; requires --worktree")

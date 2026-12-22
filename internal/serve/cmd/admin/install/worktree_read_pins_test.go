@@ -41,3 +41,41 @@ func TestWorktreeReadCommandsExistInRootTree(t *testing.T) {
 	require.NotNil(t, log.Flags().Lookup("json"), "log --json")
 	requireCommandFlags(t, root, []string{"worktree", "status"}, "json", "")
 }
+
+// The lane-cycle facts of the installed playbook, and the same commands and
+// flags in the real command tree.
+func TestLaneCycleCommandsPinned(t *testing.T) {
+	body, err := loadSkillBody(t, "claude_slash_command")
+	require.NoError(t, err)
+	for _, fact := range []string{
+		"PARENT ONLY", "rush worktree commit <slug>", "rush worktree sync <slug>",
+		"rush worktree push <slug>", "rush worktree pr <slug>", "rush worktree land <slug> --pr <n>",
+		"OFF until the operator sets `options.worktree.publish` in the GLOBAL config",
+		"rush ci wait <pr, run id or sha>", "3 `not_acquired`", "rush wait <session>...",
+		"--write-scope <glob>", `exit_reason: "scope_violation"`, "--until-review-pass", "--system-prompt-include <file>",
+		"rush sessions verify <session-id>", "rush worktree prune --merged-into <branch>", "options.worktree.before_commit",
+	} {
+		require.Contains(t, body, fact)
+	}
+	root := cli.NewRootCmd()
+	for _, c := range []struct {
+		path  []string
+		flags []string
+	}{
+		{[]string{"worktree", "commit"}, []string{"all", "paths", "from-last-run", "exclude", "message", "message-file", "trailer"}},
+		{[]string{"worktree", "sync"}, []string{"from", "fetch", "strategy", "keep-conflicts"}},
+		{[]string{"worktree", "push"}, []string{"remote", "set-upstream"}},
+		{[]string{"worktree", "pr"}, []string{"title", "body", "body-file", "base", "draft"}},
+		{[]string{"worktree", "land"}, []string{"pr", "merge", "squash", "require-checks", "allow-fail", "match-head"}},
+		{[]string{"worktree", "prune"}, []string{"merged-into", "older-than", "dry-run", "keep-branch"}},
+		{[]string{"wait"}, []string{"any", "timeout", "json"}},
+		{[]string{"ci", "wait"}, []string{"allow-fail", "rerun-unacquired", "timeout", "json"}},
+		{[]string{"sessions", "verify"}, []string{"verify", "verify-row", "verify-wrap"}},
+		{[]string{"run"}, []string{"write-scope", "write-deny", "scope-revert", "until-review-pass", "max-attempts", "prompt-file", "system-prompt-include"}},
+		{[]string{"whatsnew"}, []string{"since"}},
+	} {
+		for _, flag := range c.flags {
+			requireCommandFlags(t, root, c.path, flag, "")
+		}
+	}
+}

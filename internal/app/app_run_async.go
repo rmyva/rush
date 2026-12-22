@@ -15,7 +15,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -91,6 +93,11 @@ type cliLoop struct {
 	verifyRoundsRun int // `rush run --verify` state; see verifyCloseStep (app_lifecycle.go)
 	verifyEligible  bool
 	verifyRoundsAll []review.VerifyRound // every round across fix turns (each turn replaces l.final); re-attached by attachVerifyRounds
+
+	// scope checks the worktree against --write-scope/--write-deny (nil when
+	// unrestricted); scopeViolated marks an already reported violation.
+	scope         *writescope.Guard
+	scopeViolated bool
 
 	// firstSubmitted: the user's own turn was launched (every setup step that
 	// can fail before it had passed). A failure before that ends the run.
@@ -220,9 +227,14 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 				final.Usage.DeltaCostUSD, final.Usage.DeltaTokens, time.Since(started))
 		}
 	}()
+	writeScope, scopeErr := apprun.ResolveWriteScope(env.Config.Config().Permissions, overrides, env.Config.WorkingDir())
+	if scopeErr != nil {
+		return nil, scopeErr
+	}
 	l := &cliLoop{
-		env:  env,
-		host: newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
+		scope: writescope.NewGuard(ctx, writeScope, env.Config.Config().Options.DataDirectory),
+		env:   env,
+		host:  newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
 		hideSpinner: hideSpinner, overrides: overrides, turnOverrides: turnOverrides,
 		prompt: prompt, continueSessionID: continueSessionID, useLast: useLast,
 		started: started, sessionID: continueSessionID, lastBuffered: &bytes.Buffer{},
@@ -357,6 +369,9 @@ func (l *cliLoop) runReportRecoveryTurn() (*RunResult, *bytes.Buffer, error) {
 // the run keeps its answer (R6C-4), and a cancelled run keeps its last
 // completed answer.
 func (l *cliLoop) closePhase() cliStepResult {
+	if res, ended := l.scopeGuard(); ended {
+		return res
+	}
 	if res, stop := l.verifyCloseStep(); !stop {
 		return res
 	}
@@ -722,19 +737,6 @@ const (
 	// error is the precheck-style stop error.
 	stepCanceled
 )
-
-// cliOpenScopeWaitNoticeInterval bounds how often the loop prints its "still
-// waiting on open work" stderr heartbeat (C17 fix): the first line comes when
-// the loop starts waiting, then at most one per interval over the WHOLE run
-// (the cadence is not restarted by a Drain). An `Unknown` host-liveness
-// verdict keeps a session's scope reported open for up to `sessions gc`'s 6h
-// horizon with NO observable signal otherwise. A var so a test can shrink it.
-var cliOpenScopeWaitNoticeInterval = 60 * time.Second
-
-// cliDBErrorRetryOverallLimit bounds the DB-read-error retry loop (C17 fix): a
-// persistent DB failure (disk issue, corruption) was previously retried
-// forever with only a slog.Warn line. A var so a test can shrink it.
-var cliDBErrorRetryOverallLimit = 30 * time.Second
 
 // nextStep implements doc sec.3.5's CLI-loop decision through the
 // coordinator's single CLIScope answer, waiting as long as it must: Owed --

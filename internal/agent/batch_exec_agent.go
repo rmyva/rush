@@ -590,6 +590,7 @@ func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 	if p.DiskProvider != nil && p.Policy != nil {
 		runCtx = WithCallOptions(runCtx, boundCallOptions(p.DiskProvider, p.Policy.DiskBindingID, diskRegistryOf(env.DiskBindings)))
 	}
+	runCtx = withPolicyWriteScope(runCtx, p.Policy)
 	e := batchexec.NewGeneric(cancel, batchExecutionOutput(env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID), batchmeta.OutputCursorClamp))
 	call := fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}
 	go e.Run(runCtx, leaf, call, report)

@@ -6,6 +6,7 @@ package procinfo
 
 import (
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -42,6 +43,31 @@ func Probe(pid int) (alive bool, token string, known bool) {
 		return true, "", false
 	}
 	return true, strconv.FormatUint(uint64(c.HighDateTime)<<32|uint64(c.LowDateTime), 10), true
+}
+
+// ProcessStartTime returns the process creation time, or false when it
+// cannot be determined.
+func ProcessStartTime(pid int) (time.Time, bool) {
+	_, token, known := Probe(pid)
+	if !known || token == "" {
+		return time.Time{}, false
+	}
+	ticks, err := strconv.ParseUint(token, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return filetimeToUnix(ticks)
+}
+
+// filetimeToUnix converts Windows FILETIME 100ns ticks since 1601 to UTC
+// time since 1970.
+func filetimeToUnix(ticks uint64) (time.Time, bool) {
+	const epochDiff = 116444736000000000
+	if ticks < epochDiff {
+		return time.Time{}, false
+	}
+	since := ticks - epochDiff
+	return time.Unix(int64(since/10000000), int64((since%10000000)*100)), true
 }
 
 // Alive reports whether pid identifies a running process.

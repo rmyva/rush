@@ -302,6 +302,11 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		}
 	}
 
+	writeScope, err := apprun.ResolveWriteScope(env.Config.Config().Permissions, overrides, env.Config.WorkingDir())
+	if err != nil {
+		return nil, cancel, nil, err
+	}
+
 	// R12-H2a (P0): a typed-nil DiskProvider override (a non-nil interface
 	// holding a nil concrete value) passes tools.HasDiskProvider but panics
 	// on its first method call — which would happen inside the folder-scope
@@ -497,6 +502,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		FolderScope:       folderScope,
 		DiskProvider:      overrides.DiskProvider,
 		FailIfSessionBusy: failIfSessionBusy,
+		WriteScope:        writeScope,
 	}
 	if tools.IsCustomDiskProvider(overrides.DiskProvider) {
 		// (persisted Apps) and falls back to the ephemeral App's in-memory
@@ -700,6 +706,7 @@ func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 		FailIfSessionBusy: primary.FailIfSessionBusy,
 		FolderScope:       primary.FolderScope,
 		DiskProvider:      primary.DiskProvider,
+		WriteScope:        primary.WriteScope,
 		// H2a §1.2 borrow semantics: a reviewer follow-up on a
 		// provider-dependent invocation keeps the SAME binding (the
 		// caller's trusted identity, borrowed as an immutable handle — no
@@ -831,6 +838,19 @@ func normalizeAppRunOrigin(o message.Origin) message.Origin {
 	}
 	return o
 }
+
+// cliOpenScopeWaitNoticeInterval bounds how often the loop prints its "still
+// waiting on open work" stderr heartbeat (C17 fix): the first line comes when
+// the loop starts waiting, then at most one per interval over the WHOLE run
+// (the cadence is not restarted by a Drain). An `Unknown` host-liveness
+// verdict keeps a session's scope reported open for up to `sessions gc`'s 6h
+// horizon with NO observable signal otherwise. A var so a test can shrink it.
+var cliOpenScopeWaitNoticeInterval = 60 * time.Second
+
+// cliDBErrorRetryOverallLimit bounds the DB-read-error retry loop (C17 fix): a
+// persistent DB failure (disk issue, corruption) was previously retried
+// forever with only a slog.Warn line. A var so a test can shrink it.
+var cliDBErrorRetryOverallLimit = 30 * time.Second
 
 // runReviewerTurn runs the reviewer pass: a plain turn on the claimed session,
 // no Drain marker on its ctx.

@@ -11,3 +11,8 @@
 - `rush web --allow-cleartext` is required for non-loopback hosts; `rush serve --allow-cleartext`.
 - `rush lock run|list`, `rush stop`.
 - New agent tool: `delete_files`.
+- The lane cycle for the parent: `rush worktree commit`, `sync`, `push`, `pr`, `land` (publishing is off until `options.worktree.publish` is set in the global config), and `rush worktree status|diff|log`.
+- `rush wait <session>...`, `rush ci wait <pr|run|sha>`, `rush sessions verify <session>`.
+- `rush run --write-scope`, `--write-deny`, `--scope-revert`; `--until-review-pass` with `--max-attempts`; repeatable `--prompt-file` and `--system-prompt-include`; `--out` and `--err`; `--verify-row` and `--verify-wrap`.
+- `rush whatsnew`.
+- A runaway stream of tool-call arguments is cut and retried once (`exit_reason: "runaway_tool_input"`).

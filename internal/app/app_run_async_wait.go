@@ -750,7 +750,8 @@ func (l *cliLoop) quotaPhase() cliStepResult {
 	l.tot.subAgentOutputs = l.host.collectSubAgentOutputs(l.ctx, l.sessionID)
 	text := "Hard provider quota exhausted: " + l.quota.cause.Error()
 	if l.final.QuotaResetAt != "" {
-		text += "\nLimit resets: " + l.final.QuotaResetAt
+		// The envelope keeps the provider's offset; a reader of the text needs local time.
+		text += "\nLimit resets: " + l.quota.reset.In(usage.DisplayZone()).Format("2006-01-02 15:04:05 -07:00") + " (local time)"
 	}
 	text += "\nResume: " + l.final.ResumeCommand
 	text += "\nOwn once schedules were ignored for this run and remain persisted; they may fire on a later host."

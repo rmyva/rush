@@ -106,6 +106,9 @@ func restrictedRunWrapped(tool fantasy.AgentTool) bool {
 	if hooked, ok := tool.(*hookedTool); ok {
 		return restrictedRunWrapped(hooked.inner)
 	}
+	if scoped, ok := tool.(*writeScopeTool); ok {
+		return restrictedRunWrapped(scoped.inner)
+	}
 	_, ok := tool.(restrictedRunMarker)
 	return ok
 }

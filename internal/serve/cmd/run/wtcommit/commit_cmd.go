@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wthooks"
 	"github.com/spf13/cobra"
 )
 
@@ -61,6 +63,12 @@ var commitCmd = &cobra.Command{
 		"appended as the message's last paragraph. Repository hooks ALWAYS " +
 		"run: the commit uses `git commit --cleanup=verbatim -F -` and " +
 		"never passes --no-verify.\n\n" +
+
+		"options.worktree.before_commit in the config lists commands run " +
+		"after staging, in the lane directory, as argv with no shell: " +
+		"[{\"cmd\": [\"prog\", \"arg\"], \"paths\": [\"file\"]}]. The paths they " +
+		"name are staged and join the commit; a failing command commits " +
+		"nothing and leaves the staged changes in the lane index.\n\n" +
 
 		"Refusals (exit code 1): unknown slug; detached HEAD; a merge or " +
 		"rebase in progress in the lane; a live session lock for the lane " +
@@ -262,6 +270,16 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 		}
 	}
 
+	// Read the hooks first: an invalid config refuses before any staging.
+	options, err := config.ResolveWorktreeOptions(lane.MainRoot, "")
+	if err != nil {
+		return err
+	}
+	hooks := make([]wthooks.Hook, 0, len(options.BeforeCommit))
+	for _, h := range options.BeforeCommit {
+		hooks = append(hooks, wthooks.Hook{Cmd: h.Cmd, Paths: h.Paths})
+	}
+
 	// Build the selection and refuse pre-staged paths outside it BEFORE
 	// any staging: this command never resets the index.
 	var selected []string
@@ -329,9 +347,18 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 			"(an empty commit is never created)", slug)
 	}
 
+	// Both streams go to stderr so the --json stdout stays clean.
+	if err := wthooks.Run(ctx, lane.Path, wthooks.ConfigKeyBeforeCommit, hooks,
+		cmd.ErrOrStderr(), cmd.ErrOrStderr()); err != nil {
+		return fmt.Errorf("nothing was committed in worktree %s, the staged changes are left in its index: %w", slug, err)
+	}
 	paths, err := stagedDiffStatus(ctx, lane.Path)
 	if err != nil {
 		return err
+	}
+	if len(paths) == 0 {
+		return fmt.Errorf("nothing to commit in worktree %s: the %s hooks undid every staged change",
+			slug, wthooks.ConfigKeyBeforeCommit)
 	}
 
 	finalMessage := appendTrailers(message, trailers)

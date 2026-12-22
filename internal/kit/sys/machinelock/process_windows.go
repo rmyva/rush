@@ -91,27 +91,6 @@ func filetimeTicks(ft windows.Filetime) uint64 {
 	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
 }
 
-// processCreationUnix converts the Windows FILETIME creation time (100ns
-// ticks since 1601) into a comparable wall-clock time: no second probe.
-func processCreationUnix(pid int) (time.Time, bool) {
-	key, ok := startKeyOf(pid)
-	if !ok {
-		return time.Time{}, false
-	}
-	ticks, err := strconv.ParseUint(key, 10, 64)
-	if err != nil {
-		return time.Time{}, false
-	}
-	const epochDiff = 116444736000000000 // 100ns ticks between 1601 and 1970
-	if ticks < epochDiff {
-		return time.Time{}, false
-	}
-	since := ticks - epochDiff
-	secs := int64(since / 10000000)
-	nsecs := int64((since % 10000000) * 100)
-	return time.Unix(secs, nsecs), true
-}
-
 func processCreationTime(pid int) (uint64, bool) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {

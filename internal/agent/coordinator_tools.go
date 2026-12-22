@@ -732,6 +732,9 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 			inv.Policy.MessageID, inv.Policy.SupportsImages, inv.Policy.ModelName = inv.MessageID, tools.GetSupportsImagesFromContext(ctx), tools.GetModelNameFromContext(ctx)
 			inv.WaiterRank = batchGroupRankOf(batchGroupDefault)
 			inv.Policy.FolderScope, inv.Policy.RunAllowlist = folderScopeSpecFrom(ctx), runAllowlistSpecFrom(ctx)
+			if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
+				inv.Policy.WriteScope = opts.WriteScope.Spec()
+			}
 			if opts := callOptionsFrom(ctx); opts != nil && opts.DiskBindingID != "" {
 				inv.Policy.DiskBindingID, inv.Policy.DiskProvider = opts.DiskBindingID, true
 			}

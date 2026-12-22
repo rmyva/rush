@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
@@ -30,6 +31,23 @@ func TestSelfIdentity(t *testing.T) {
 	}
 	if Alive(0) || Alive(-1) {
 		t.Fatal("nonpositive pid is alive")
+	}
+}
+
+func TestProcessStartTimeSelf(t *testing.T) {
+	t.Parallel()
+	start, ok := ProcessStartTime(os.Getpid())
+	if !ok {
+		t.Fatal("self start time is unknown")
+	}
+	if start.After(time.Now()) {
+		t.Fatalf("self start time is in the future: %v", start)
+	}
+	if _, ok := ProcessStartTime(2147483647); ok {
+		t.Fatal("bogus pid start time is known")
+	}
+	if _, ok := ProcessStartTime(0); ok {
+		t.Fatal("zero pid start time is known")
 	}
 }
 

@@ -26,7 +26,6 @@ import (
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -60,18 +59,6 @@ var runTurnToolsSnapshotSeam func()
 // the preamble above and the tail below are deliberately NOT moved there,
 // since neither is fantasy callback state.
 
-// providerStreamModel stamps each live provider stream, per fantasy step.
-type providerStreamModel struct {
-	fantasy.LanguageModel
-	stall *drainctl.StallClock
-}
-
-func (m providerStreamModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	m.stall.MarkStreamOpened()
-	diagCtx := codexprovider.WithStreamDiagnostics(ctx, m.stall.RecordStreamEvent, m.stall.RecordWebSocketConnectionAge)
-	return m.LanguageModel.Stream(diagCtx, call)
-}
-
 func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *sessionlock.SessionLock, epoch uint64, runCancel context.CancelFunc, att *drainAttempt) (res *fantasy.AgentResult, next SessionAgentCall, hasNext bool, resErr error) {
 	restoredCtx, authorityErr := a.restoreFinalizationCallContext(ctx, &call)
 	if authorityErr != nil {
@@ -103,6 +90,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// may publish new tools, but cannot grant them to this invocation.
 	if call.CallOptions != nil && call.CallOptions.RoleContract != nil {
 		ctx = WithCallRoleContract(ctx, call.CallOptions.RoleContract)
+	}
+	if call.CallOptions != nil {
+		ctx = WithCallOptions(ctx, call.CallOptions)
 	}
 	if len(toolwrap.RoleToolContractsFrom(ctx)) > 0 {
 		agentTools = toolwrap.FilterRoleContractTools(ctx, agentTools)
@@ -649,6 +639,8 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		idleTimeout:      idleTimeout,
 	})
 
+	ts.toolInput = turnstep.NewToolInputGuard(a.config, smartModel.ModelCfg)
+
 	// The peak-hours gate is pre-flight only (task #56): a window opening
 	// mid-turn never aborts a running stream.
 
@@ -690,11 +682,11 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	stallRetryFiles := files
 	stallRetryReady := false
 	var stallRetryErr error
-	err = drainctl.RunStallRetried(stall, func() error {
+	attempt := func() (*fantasy.AgentResult, error) {
 		attemptHistory := history
 		attemptFiles := files
 		if stallRetryErr != nil {
-			return stallRetryErr
+			return nil, stallRetryErr
 		}
 		if stallRetryReady {
 			attemptHistory, attemptFiles = stallRetryHistory, stallRetryFiles
@@ -713,9 +705,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		if fatal := fatalTools.Take(); fatal != nil {
 			streamErr = fatal
 		}
-		return streamErr
-	}, func(retry int) {
-		slog.Warn("turn-stall policy: re-issuing stalled provider step", "session_id", call.SessionID, "retry", retry)
+		return result, streamErr
+	}
+	reissue := func(retry int) {
+		slog.Warn("re-issuing a cut provider step", "session_id", call.SessionID, "retry", retry)
 		// A stalled Stream re-enters fantasy from its initial Messages, not
 		// from responseMessages accumulated by earlier completed steps. Reload
 		// persisted history so completed tool calls/results are not replayed.
@@ -725,21 +718,31 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		} else {
 			stallRetryHistory, stallRetryFiles = a.preparePrompt(persisted, currentSession.Todos, smartModel.Model.Provider(), call.Attachments...)
 			stallRetryReady = true
-			if call.IsDrain && call.Prompt == "" {
+			// The reloaded history already holds this turn's user message.
+			if userMessageCreated && !call.RecoveryContinuation {
+				ts.promptInHistory, stallRetryFiles = true, nil
+			}
+			if ts.promptInHistory || (call.IsDrain && call.Prompt == "") {
 				last := len(stallRetryHistory) - 1
 				if last < 0 || (stallRetryHistory[last].Role != fantasy.MessageRoleUser && stallRetryHistory[last].Role != fantasy.MessageRoleTool) {
 					nudge := "Continue based on the notice(s) above."
-					if call.DrainTurnCommitted {
+					if ts.promptInHistory {
+						nudge = "The previous response was cut off. Continue."
+					} else if call.DrainTurnCommitted {
 						nudge = "The conversation was summarized; continue reacting to the notice(s) above."
 					}
 					stallRetryHistory = append(stallRetryHistory, fantasy.NewUserMessage(nudge))
 				}
 			}
+			if hint := ts.toolInput.RetryHint(); hint != "" {
+				stallRetryHistory = append(stallRetryHistory, fantasy.NewUserMessage(hint))
+			}
 		}
-		ts.mu.Lock()
-		ts.retryStale = true
-		ts.mu.Unlock()
-	})
+		ts.markRetryStale()
+	}
+	err = drainctl.RunStallRetried(stall, func() error {
+		return ts.toolInput.Run(attempt, ts.discardCutToolCalls, func() { reissue(1) })
+	}, reissue)
 	// Defensive: normally OnStepFinish stops the checkpoint ticker (via
 	// stopCheckpoint()) before its own final write. But if agent.Stream
 	// returned an error before any step completed (e.g. the very first

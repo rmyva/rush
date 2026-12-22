@@ -224,6 +224,8 @@ func roleContractsFromTool(tool fantasy.AgentTool) []*session.RoleContract {
 			tool = wrapped.AgentTool
 		case *PrivateFetchIngressTool:
 			tool = wrapped.AgentTool
+		case *writeScopeTool:
+			tool = wrapped.inner
 		case policyLeafWrapped:
 			tool = wrapped.PolicyLeafTool()
 		default:
@@ -273,6 +275,11 @@ func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 		copy := *t
 		copy.inner = leaf
 		return &copy, append([]string{"logging"}, layers...)
+	case *writeScopeTool:
+		leaf, layers := policyLeafExecution(t.inner)
+		copy := *t
+		copy.inner = leaf
+		return &copy, layers
 	default:
 		return tool, []string{"tool"}
 	}
@@ -281,7 +288,7 @@ func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 // DecoratePolicyTools preserves hook-before-restricted execution and child
 // hook omission. Permissions, scope and agentguard remain in the same tools.
 func DecoratePolicyTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer, runner *hooks.Runner, child bool) []fantasy.AgentTool {
-	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(tools, authorizer), runner, child)
+	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(wrapToolsWithWriteScope(tools), authorizer), runner, child)
 }
 
 func DecorateSessionTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer) []fantasy.AgentTool {

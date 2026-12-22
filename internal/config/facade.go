@@ -128,6 +128,7 @@ type (
 	TrailerStyle              = cfgmodel.TrailerStyle
 	TUIOptions                = cfgmodel.TUIOptions
 	WorktreeOptions           = cfgmodel.WorktreeOptions
+	WorktreePublishOptions    = cfgmodel.WorktreePublishOptions
 	VariableResolver          = envresolve.VariableResolver
 )
 

@@ -341,3 +341,38 @@ func TestEnsureQueueColumnsConcurrentProcesses(t *testing.T) {
 		}
 	}
 }
+
+// TestAddTaskStoresWriteScope checks the typed write-scope fields on the
+// row (fork patch (write scope)): AddTask stores them, Get returns them,
+// the *Patterns() helpers split the stored newline-joined globs, and a
+// plain task keeps them zero-valued.
+func TestAddTaskStoresWriteScope(t *testing.T) {
+	db := setupTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	q := NewService(db)
+	id, err := q.AddTask(ctx, Task{
+		Prompt:      "scoped task",
+		WriteScope:  "a/**\nb/**",
+		WriteDeny:   "a/gen/**",
+		ScopeRevert: true,
+	})
+	require.NoError(t, err)
+	stored, err := q.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "a/**\nb/**", stored.WriteScope)
+	require.Equal(t, "a/gen/**", stored.WriteDeny)
+	require.True(t, stored.ScopeRevert, "--scope-revert must survive the round trip")
+	require.Equal(t, []string{"a/**", "b/**"}, stored.WriteScopePatterns())
+	require.Equal(t, []string{"a/gen/**"}, stored.WriteDenyPatterns())
+
+	plainID, err := q.AddTask(ctx, Task{Prompt: "plain task"})
+	require.NoError(t, err)
+	plain, err := q.Get(ctx, plainID)
+	require.NoError(t, err)
+	require.Empty(t, plain.WriteScope)
+	require.Empty(t, plain.WriteDeny)
+	require.Nil(t, plain.WriteScopePatterns(), "a task without --write-scope forwards no scope globs")
+	require.Nil(t, plain.WriteDenyPatterns())
+	require.False(t, plain.ScopeRevert)
+}

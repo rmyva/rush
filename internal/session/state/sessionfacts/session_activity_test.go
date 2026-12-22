@@ -1,6 +1,7 @@
 package sessionfacts
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -343,6 +344,66 @@ func TestInspectSessionLockFact(t *testing.T) {
 	require.NoError(t, writeFile(released, ""))
 	f = InspectSessionLockFact(dataDir, "released")
 	require.Equal(t, LockReleased, f.Kind)
+}
+
+// A live PID that started after the lock was acquired is an OS PID reuse,
+// not the holder: the record reads dead.
+func TestInspectSessionLockFact_ReusedPIDIsDead(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	lockPath := sessionlock.SessionLockPath(dataDir, "reused-pid")
+	require.NoError(t, writeFile(lockPath, itoa2(os.Getpid())+"\n"))
+	require.NoError(t, writeFile(lockPath+".pid", itoa2(os.Getpid())+"\n"))
+	require.NoError(t, writeFile(lockPath+".gen", fmt.Sprintf("%d-%d", os.Getpid(), time.Now().Add(-time.Hour).UnixNano())))
+	lastBeat := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(lockPath, lastBeat, lastBeat))
+	f := InspectSessionLockFact(dataDir, "reused-pid")
+	require.Equal(t, LockDead, f.Kind, "a PID started after the lock was acquired cannot be its holder")
+	require.Equal(t, os.Getpid(), f.PID)
+}
+
+func TestInspectSessionLockFact_FreshAndUnknownStayHeld(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	self := os.Getpid()
+
+	fresh := sessionlock.SessionLockPath(dataDir, "fresh")
+	require.NoError(t, writeFile(fresh, itoa2(self)+"\n"))
+	require.NoError(t, writeFile(fresh+".pid", itoa2(self)+"\n"))
+	require.NoError(t, writeFile(fresh+".gen", fmt.Sprintf("%d-%d", self, time.Now().UnixNano())))
+	require.Equal(t, LockHeld, InspectSessionLockFact(dataDir, "fresh").Kind, "a record this process wrote just now stays held")
+
+	fallback := sessionlock.SessionLockPath(dataDir, "fallback")
+	require.NoError(t, writeFile(fallback, itoa2(self)+"\n"))
+	require.NoError(t, writeFile(fallback+".pid", itoa2(self)+"\n"))
+	require.Equal(t, LockHeld, InspectSessionLockFact(dataDir, "fallback").Kind, ".pid mtime fallback stays held")
+
+	noAcquire := sessionlock.SessionLockPath(dataDir, "no-acquire")
+	require.NoError(t, writeFile(noAcquire, itoa2(self)+"\n"))
+	require.Equal(t, LockHeld, InspectSessionLockFact(dataDir, "no-acquire").Kind, "unknown acquire time stays held")
+
+	badGen := sessionlock.SessionLockPath(dataDir, "bad-gen")
+	require.NoError(t, writeFile(badGen, itoa2(self)+"\n"))
+	require.NoError(t, writeFile(badGen+".gen", "junk"))
+	require.Equal(t, LockHeld, InspectSessionLockFact(dataDir, "bad-gen").Kind, "malformed generation stays held")
+
+	mismatch := sessionlock.SessionLockPath(dataDir, "mismatch")
+	require.NoError(t, writeFile(mismatch, itoa2(self)+"\n"))
+	require.NoError(t, writeFile(mismatch+".gen", fmt.Sprintf("1-%d", time.Now().Add(-time.Hour).UnixNano())))
+	require.Equal(t, LockHeld, InspectSessionLockFact(dataDir, "mismatch").Kind, "generation for another PID stays held")
+}
+
+func TestInspectSessionLockFact_UnknownStartTimeStaysHeld(t *testing.T) {
+	orig := lockHolderPIDReused
+	lockHolderPIDReused = func(string, int) bool { return false }
+	t.Cleanup(func() { lockHolderPIDReused = orig })
+
+	dataDir := t.TempDir()
+	lockPath := sessionlock.SessionLockPath(dataDir, "unknown-start")
+	require.NoError(t, writeFile(lockPath, itoa2(os.Getpid())+"\n"))
+	require.NoError(t, writeFile(lockPath+".pid", itoa2(os.Getpid())+"\n"))
+	require.NoError(t, writeFile(lockPath+".gen", fmt.Sprintf("%d-%d", os.Getpid(), time.Now().Add(-time.Hour).UnixNano())))
+	require.Equal(t, LockHeld, InspectSessionLockFact(dataDir, "unknown-start").Kind, "unknown process start time stays held")
 }
 
 // Live work whose `rush run` driver marker names a dead host is still live work

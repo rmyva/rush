@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,8 +15,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
-	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
-	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -608,137 +605,6 @@ func NewBatchCmd() *cobra.Command {
 	})
 	return cmdkit.DeepFreshCmd(batchCmd)
 }
-
-// roleOrDefault maps an empty task role to the runner default. Moved from
-// queue.go (pure move) to keep that file under its 880-line cap.
-func roleOrDefault(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	return role
-}
-
-// appendWorktreeTaskArgs appends the stored worktree flags (--worktree,
-// --fetch, --base, --branch) to the spawned rush run argv (fork patch
-// (worktree-fetch)). --fetch is emitted only when the row carries it and only
-// after --worktree. Lives next to appendVerifyTaskArgs instead of queue.go to
-// keep that file under its 880-line cap.
-func appendWorktreeTaskArgs(args []string, t queue.Task) []string {
-	if t.Worktree != "" {
-		args = append(args, "--worktree", t.Worktree)
-		if t.WorktreeFetch {
-			args = append(args, "--fetch")
-		}
-	}
-	if t.WorktreeBase != "" {
-		args = append(args, "--base", t.WorktreeBase)
-	}
-	if t.WorktreeBranch != "" {
-		args = append(args, "--branch", t.WorktreeBranch)
-	}
-	return args
-}
-
-// appendVerifyTaskArgs appends the `rush run --verify*` flags stored on a
-// queue task to the spawned rush run argv, verbatim (fork patch (verify)).
-// Mirrors the append style of --max-cost/--max-tokens/--timeout in
-// runQueueTaskOutcome: entries are added only when the row actually carries
-// them, and an explicit --verify-rounds 0 survives the round trip (it is
-// stored as a non-NULL 0). Lives here instead of queue.go to keep that file
-// under its 880-line cap.
-func appendVerifyTaskArgs(args []string, t queue.Task) []string {
-	if t.VerifyCommand == "" && t.VerifyCommands == "" && t.VerifyRows == "" && t.VerifyWrap == "" {
-		return args
-	}
-	if t.VerifyCommand != "" {
-		args = append(args, "--verify", t.VerifyCommand)
-	}
-	if t.VerifyRounds.Valid {
-		args = append(args, "--verify-rounds", strconv.FormatInt(t.VerifyRounds.Int64, 10))
-	}
-	if t.VerifyLock != "" {
-		args = append(args, "--verify-lock", t.VerifyLock)
-	}
-	for _, pair := range t.VerifyEnvPairs() {
-		if pair != "" {
-			args = append(args, "--verify-env", pair)
-		}
-	}
-	if t.VerifyTimeout != "" {
-		args = append(args, "--verify-timeout", t.VerifyTimeout)
-	}
-	for _, c := range t.VerifyCommandList() {
-		if c != "" {
-			args = append(args, "--verify", c)
-		}
-	}
-	for _, spec := range t.VerifyRowSpecs() {
-		if spec != "" {
-			args = append(args, "--verify-row", spec)
-		}
-	}
-	if t.VerifyWrap != "" {
-		args = append(args, "--verify-wrap", t.VerifyWrap)
-	}
-	return args
-}
-
-// readQueueAddVerifyFlags reads and validates the verify flags of
-// `rush queue add` before any stdin read, using the same parser as
-// `rush run --verify`.
-func readQueueAddVerifyFlags(cmd *cobra.Command) (queueVerifyFlags, error) {
-	f := queueVerifyFlags{}
-	f.commands, _ = cmd.Flags().GetStringArray("verify")
-	f.rows, _ = cmd.Flags().GetStringArray("verify-row")
-	f.wrap, _ = cmd.Flags().GetString("verify-wrap")
-	f.rounds, _ = cmd.Flags().GetInt("verify-rounds")
-	f.lock, _ = cmd.Flags().GetString("verify-lock")
-	f.env, _ = cmd.Flags().GetStringArray("verify-env")
-	f.timeout, _ = cmd.Flags().GetDuration("verify-timeout")
-	timeout := ""
-	if f.timeout > 0 {
-		timeout = f.timeout.String()
-	}
-	if _, err := verifyrows.Resolve(verifyrows.Values{
-		Commands: f.commands, RowSpecs: f.rows, Wrap: f.wrap,
-		Rounds: f.rounds, RoundsName: "--verify-rounds",
-		Lock: f.lock, Env: f.env, Timeout: timeout,
-	}); err != nil {
-		return queueVerifyFlags{}, err
-	}
-	return f, nil
-}
-
-// applyQueueAddVerifyFlags stores the verified flags on the task row (first
-// --verify keeps the legacy verify_command column; extras are JSON arrays).
-func applyQueueAddVerifyFlags(cmd *cobra.Command, task *queue.Task, f queueVerifyFlags) {
-	if len(f.commands) == 0 && len(f.rows) == 0 {
-		return
-	}
-	if len(f.commands) > 0 {
-		task.VerifyCommand = f.commands[0]
-		if len(f.commands) > 1 {
-			task.VerifyCommands = queue.EncodeVerifyList(f.commands[1:])
-		}
-	}
-	if len(f.rows) > 0 {
-		task.VerifyRows = queue.EncodeVerifyList(f.rows)
-	}
-	task.VerifyWrap = f.wrap
-	if cmd.Flags().Changed("verify-rounds") || f.rounds != 3 {
-		task.VerifyRounds = sql.NullInt64{Int64: int64(f.rounds), Valid: true}
-	}
-	if cmd.Flags().Changed("verify-lock") || (f.lock != "verify" && f.lock != "") {
-		task.VerifyLock = f.lock
-	}
-	task.VerifyEnv = strings.Join(f.env, "\n")
-	if f.timeout > 0 {
-		task.VerifyTimeout = f.timeout.String()
-	}
-}
-
-// ---- LOCAL-Q-D: dormant `batch resume ROOT` (fixture composition only;
-// never registered in the default tree). -------------------------------
 
 // batchResumeFixtureKey carries the fixture's capabilities and clock into
 // the resume command. Only NewBatchResumeCmd sets it; the default tree never

@@ -121,6 +121,7 @@ func TestRunTurnStallRetryKeepsCompletedToolResult(t *testing.T) {
 	require.True(t, promptHasToolResultText(requests[1], "side-effect-result"), "request 2 must observe the completed side-effect result")
 	require.True(t, promptHasToolResultText(requests[2], "side-effect-result"), "retry request 3 must include the completed side-effect result")
 	require.Equal(t, 1, toolCalls, "stall retry must not replay the side-effect tool")
+	require.Len(t, userTexts(requests[2]), len(userTexts(requests[1])), "the retry must not repeat the user's request")
 }
 
 // isTitleRequest recognises the first-message title request, which the agent
@@ -234,6 +235,7 @@ type incompleteStreamModel struct {
 	mu       sync.Mutex
 	steps    [][]fantasy.StreamPart
 	requests int
+	prompts  []fantasy.Prompt
 }
 
 func (m *incompleteStreamModel) Provider() string { return "incomplete-stream-test" }
@@ -261,6 +263,7 @@ func (m *incompleteStreamModel) Stream(_ context.Context, call fantasy.Call) (fa
 	}
 	m.mu.Lock()
 	m.requests++
+	m.prompts = append(m.prompts, call.Prompt)
 	n := m.requests
 	parts := m.steps[len(m.steps)-1]
 	if n <= len(m.steps) {
@@ -458,4 +461,95 @@ func TestRunTurnIncompleteStreamDrainAfterToolRetried(t *testing.T) {
 	var inc *retrycls.IncompleteStreamError
 	require.ErrorAs(t, err, &inc)
 	require.Equal(t, 1, fake.count(), "a first-step cut leaves the debt open: the launch gate retries it")
+}
+
+func userTexts(prompt fantasy.Prompt) []string {
+	var texts []string
+	for _, msg := range prompt {
+		if msg.Role != fantasy.MessageRoleUser {
+			continue
+		}
+		for _, part := range msg.Content {
+			if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+				texts = append(texts, text.Text)
+			}
+		}
+	}
+	return texts
+}
+
+func probeCall(id, input string) []fantasy.StreamPart {
+	return []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeToolInputStart, ID: id, ToolCallName: "probe_tool"},
+		{Type: fantasy.StreamPartTypeToolInputDelta, ID: id, Delta: input},
+		{Type: fantasy.StreamPartTypeToolInputEnd, ID: id},
+		{Type: fantasy.StreamPartTypeToolCall, ID: id, ToolCallName: "probe_tool", ToolCallInput: input},
+	}
+}
+
+// A step that streams tool-call arguments past the limit runs none of its calls,
+// is retried once with a hint, and leaves none of those arguments in the history.
+func TestRunTurnRunawayToolInput(t *testing.T) {
+	const marker = "degenerate"
+	toolCalls := 0
+	tool := fantasy.NewAgentTool("probe_tool", "count probe calls", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		toolCalls++
+		return fantasy.NewTextResponse("probe-result"), nil
+	})
+	finish := fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls}
+	junk := `{"x":"` + strings.Repeat(marker, 10<<10) + `"}` // 100 KB
+	runaway := append(append(append(probeCall("a", junk), probeCall("b", junk)...), probeCall("c", junk)...), finish)
+
+	t.Run("recovers after the hint", func(t *testing.T) {
+		toolCalls = 0
+		fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+			append(probeCall("ok", "{}"), finish),
+			runaway,
+			append(probeCall("ok2", `{"x":"`+strings.Repeat("y", 96<<10)+`"}`), finish), // a legitimate large call
+			incompleteTextParts("done", fantasy.FinishReasonStop),
+		}}
+		f, pinned := newIncompleteStreamFixture(t, fake, tool)
+		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+		require.NoError(t, err)
+		require.Equal(t, 4, fake.count())
+		require.Equal(t, 2, toolCalls, "only the two good calls ran")
+		retry := userTexts(fake.prompts[2])
+		require.Contains(t, retry[len(retry)-1], "Nothing was executed", "the hint is the last thing the model reads")
+		require.Len(t, retry, len(userTexts(fake.prompts[1]))+1, "the request itself is not repeated")
+		for _, row := range incompleteStreamAssistantRows(t, f) {
+			for _, call := range row.ToolCalls() {
+				require.NotContains(t, call.Input, marker)
+			}
+		}
+	})
+	t.Run("a second hit ends the turn", func(t *testing.T) {
+		toolCalls = 0
+		fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{runaway}}
+		f, pinned := newIncompleteStreamFixture(t, fake, tool)
+		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+		require.Equal(t, retrycls.ExitRunawayToolInput, retrycls.StreamExitReason(err, ""))
+		require.Equal(t, 2, fake.count(), "one retry, and the coordinator adds none")
+		require.Zero(t, toolCalls)
+		rows := incompleteStreamAssistantRows(t, f)
+		last := rows[len(rows)-1]
+		require.Equal(t, retrycls.RunawayToolInputFinishTitle, last.FinishPart().Message)
+		require.Empty(t, last.ToolCalls())
+	})
+	t.Run("output limit inside a call gets the same hint", func(t *testing.T) {
+		toolCalls = 0
+		fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+			{
+				{Type: fantasy.StreamPartTypeToolInputStart, ID: "cut", ToolCallName: "probe_tool"},
+				{Type: fantasy.StreamPartTypeToolInputDelta, ID: "cut", Delta: `{"x":"abc`},
+				{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonLength},
+			},
+			incompleteTextParts("done", fantasy.FinishReasonStop),
+		}}
+		f, pinned := newIncompleteStreamFixture(t, fake, tool)
+		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+		require.NoError(t, err)
+		require.Equal(t, 2, fake.count())
+		retry := userTexts(fake.prompts[1])
+		require.Contains(t, retry[len(retry)-1], "output token limit")
+	})
 }

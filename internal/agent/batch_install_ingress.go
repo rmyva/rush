@@ -253,6 +253,9 @@ func invokeBatchWithCallContext(ctx context.Context, ingress BatchWorkIngress, t
 			inv.Policy.DiskBindingID = opts.DiskBindingID
 		}
 		inv.Policy.DiskProvider = inv.Policy.DiskBindingID != ""
+		if opts.WriteScope != nil {
+			inv.Policy.WriteScope = opts.WriteScope.Spec()
+		}
 	}
 	if inv.Policy.DiskProvider && inv.Policy.DiskBindingID == "" {
 		return fantasy.ToolResponse{}, ErrDiskProviderUnavailable
@@ -413,6 +416,7 @@ func startBatchAgentTurn(ctx context.Context, req batchAgentRunRequest, host chi
 		runCtx = withCallCredentials(runCtx, creds)
 	}
 	runCtx = state.WithQuestionContext(runCtx, depth)
+	runCtx = withPolicyWriteScope(runCtx, req.Policy)
 	// The question marker travels on EVERY batch incarnation's run context
 	// (both values), so the per-call child toolset shaping can tell a
 	// no-route incarnation from a non-batch one. The held-answer bridge

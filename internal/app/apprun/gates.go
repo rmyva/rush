@@ -25,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -551,4 +552,33 @@ func WaitLocalOwnerReleased(p GateParams, ctx context.Context, sessionID string)
 		}
 	}
 	return nil
+}
+
+// ResolveWriteScope merges the config write-scope globs
+// (permissions.run.write_paths / write_deny_paths) with this invocation's
+// overrides and compiles them against root. A nil scope means unrestricted.
+func ResolveWriteScope(perms *config.Permissions, overrides RunOverrides, root string) (*writescope.Scope, error) {
+	var cfgScope, cfgDeny []string
+	if perms != nil && perms.Run != nil {
+		cfgScope = perms.Run.WritePaths
+		cfgDeny = perms.Run.WriteDenyPaths
+	}
+	if err := writescope.ValidateGlobs(cfgScope, "permissions.run.write_paths"); err != nil {
+		return nil, err
+	}
+	if err := writescope.ValidateGlobs(cfgDeny, "permissions.run.write_deny_paths"); err != nil {
+		return nil, err
+	}
+	if err := writescope.ValidateGlobs(overrides.WriteScope, "--write-scope"); err != nil {
+		return nil, err
+	}
+	if err := writescope.ValidateGlobs(overrides.WriteDeny, "--write-deny"); err != nil {
+		return nil, err
+	}
+	allow := append(append([]string{}, cfgScope...), overrides.WriteScope...)
+	deny := append(append([]string{}, cfgDeny...), overrides.WriteDeny...)
+	if len(allow) == 0 && len(deny) == 0 {
+		return nil, nil
+	}
+	return writescope.Compile(root, allow, deny)
 }

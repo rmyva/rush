@@ -47,6 +47,14 @@ func formatFindingsBlock(env *app.RunResult) string {
 	return b.String()
 }
 
+// ApplyFindings appends the findings block of an in-memory run envelope to
+// the prompt, using the same formatter --findings-from uses. The retry loop
+// of --until-review-pass calls this with the previous attempt's envelope so
+// both features produce an identical block.
+func ApplyFindings(prompt string, env *app.RunResult) string {
+	return strings.TrimRight(prompt, "\n") + "\n\n" + formatFindingsBlock(env)
+}
+
 // ApplyFindingsFrom appends the findings block from an envelope to the
 // prompt. An empty ref means the flag was not passed and the prompt is
 // returned unchanged: `rush run` behaves exactly as before. A missing
@@ -64,5 +72,5 @@ func ApplyFindingsFrom(prompt, ref string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimRight(prompt, "\n") + "\n\n" + formatFindingsBlock(env), nil
+	return ApplyFindings(prompt, env), nil
 }

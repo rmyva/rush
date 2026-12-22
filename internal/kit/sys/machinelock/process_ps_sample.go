@@ -7,7 +7,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
@@ -54,20 +53,6 @@ func processProgressSample(pid int) (progressSample, bool) {
 		return progressSample{}, false
 	}
 	return progressSample{userCPU: value, childKey: treeChildKey(pids), childPIDs: pids, combined: true}, true
-}
-
-// processCreationUnix parses the existing TZ=UTC/LC_ALL=C lstart start key
-// into a comparable wall-clock time: no second probe.
-func processCreationUnix(pid int) (time.Time, bool) {
-	key, ok := processStartKey(pid)
-	if !ok {
-		return time.Time{}, false
-	}
-	t, err := time.Parse("Mon Jan _2 15:04:05 2006", key)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return t, true
 }
 
 // processStartKey returns the process start time from portable ps. The

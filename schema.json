@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/PHPCraftdream/rush/internal/config/config",
+  "$id": "https://github.com/PHPCraftdream/rush/internal/config/model/config",
   "$ref": "#/$defs/Config",
   "$defs": {
     "Attribution": {
@@ -63,12 +63,26 @@
           "type": "object",
           "description": "Model configurations for different model types (smart, fast, worker, reviewer)"
         },
+        "roles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CustomRole"
+          },
+          "type": "object",
+          "description": "Named model profiles with optional tool-name glob restrictions"
+        },
         "model_presets": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelPreset"
           },
           "type": "object",
           "description": "Named (smart, fast) model pairs swappable with 'rush models preset use'"
+        },
+        "context_windows": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object",
+          "description": "Per-model context window overrides in tokens keyed by provider/model"
         },
         "providers": {
           "additionalProperties": {
@@ -106,6 +120,98 @@
       },
       "additionalProperties": false,
       "type": "object"
+    },
+    "CustomRole": {
+      "properties": {
+        "model": {
+          "type": "string",
+          "description": "The model ID as used by the provider API",
+          "examples": [
+            "gpt-4o"
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "description": "The model provider ID that matches a key in the providers config",
+          "examples": [
+            "openai"
+          ]
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "description": "Reasoning effort level for OpenAI models that support it"
+        },
+        "service_tier": {
+          "type": "string",
+          "enum": [
+            "fast"
+          ],
+          "description": "Provider speed tier for models that offer one (openai-codex: fast = priority processing)"
+        },
+        "think": {
+          "type": "boolean",
+          "description": "Enable thinking mode for Anthropic models that support reasoning"
+        },
+        "max_tokens": {
+          "type": "integer",
+          "maximum": 200000,
+          "description": "Maximum number of tokens for model responses",
+          "examples": [
+            4096
+          ]
+        },
+        "temperature": {
+          "type": "number",
+          "maximum": 1,
+          "minimum": 0,
+          "description": "Sampling temperature",
+          "examples": [
+            0.7
+          ]
+        },
+        "top_p": {
+          "type": "number",
+          "maximum": 1,
+          "minimum": 0,
+          "description": "Top-p (nucleus) sampling parameter",
+          "examples": [
+            0.9
+          ]
+        },
+        "top_k": {
+          "type": "integer",
+          "description": "Top-k sampling parameter"
+        },
+        "frequency_penalty": {
+          "type": "number",
+          "description": "Frequency penalty to reduce repetition"
+        },
+        "presence_penalty": {
+          "type": "number",
+          "description": "Presence penalty to increase topic diversity"
+        },
+        "provider_options": {
+          "type": "object",
+          "description": "Additional provider-specific options for the model"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "model",
+        "provider"
+      ]
     },
     "FinalizationOptions": {
       "properties": {
@@ -400,9 +506,10 @@
         },
         "auto_purge_max_age": {
           "type": "string",
-          "description": "Reserved for future automatic cleanup; minimum 1d.",
           "default": "30d",
-          "examples": ["45d"]
+          "examples": [
+            "45d"
+          ]
         },
         "reviewer_session_mode": {
           "type": "string",
@@ -466,6 +573,18 @@
           "default": ".rush",
           "examples": [
             ".rush"
+          ]
+        },
+        "worktree": {
+          "$ref": "#/$defs/WorktreeOptions",
+          "description": "Options for rush run --worktree worktree creation"
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "description": "Machine-wide ceiling on simultaneous rush run processes, which then wait in FIFO order for a free slot. Global-only key. 0 = unlimited (default). The RUSH_MAX_RUNS environment variable overrides it.",
+          "default": 0,
+          "examples": [
+            3
           ]
         },
         "disabled_tools": {
@@ -536,9 +655,12 @@
         },
         "responses_transport": {
           "type": "string",
-          "enum": ["auto", "http"],
-          "default": "auto",
-          "description": "Transport for direct Codex and public OpenAI Responses"
+          "enum": [
+            "auto",
+            "http"
+          ],
+          "description": "Transport for direct Codex and public OpenAI Responses",
+          "default": "auto"
         },
         "network": {
           "$ref": "#/$defs/NetworkConfig",
@@ -560,11 +682,35 @@
             3600
           ]
         },
+        "turn_stall_timeout_seconds": {
+          "type": "integer",
+          "description": "Max seconds a turn may run with no durable progress before the turn-stall abort policy fires. 0 = not set (the 30-minute default applies in Go code).",
+          "default": 0,
+          "examples": [
+            1800
+          ]
+        },
         "stream_stall_retries": {
           "type": "integer",
           "description": "Number of automatic retries after a transient provider failure (stream stall, empty stream, overload, 5xx, network). Omit to use the default (2 retries, 3 total attempts). 0 = disabled. Operator-actionable failures (quota, auth, context overflow) always surface immediately. Exponential backoff: 10s, 30s, 90s.",
           "examples": [
             3
+          ]
+        },
+        "stream_tool_input_max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max bytes of tool-call arguments one model step may stream (all its calls together) before the step is cancelled and retried once with a hint. Omit for the default (262144 = 256 KB). 0 = off.",
+          "examples": [
+            524288
+          ]
+        },
+        "stream_tool_input_max_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max seconds one tool call may keep streaming its arguments, counted from its first chunk, before the step is cancelled and retried once with a hint. Omit for the default (600 = 10 minutes). 0 = off.",
+          "examples": [
+            1200
           ]
         },
         "checkpoint_interval_seconds": {
@@ -590,6 +736,35 @@
           "description": "Autonomously resume an idle session when a background job finishes (web/interactive). Default false (opt-in). Bounded by an internal consecutive-resume cap",
           "default": false
         },
+        "supervision_enabled": {
+          "type": "boolean",
+          "description": "Periodically wake the root session with a work summary after chat silence while background jobs/delegations are still open. Default true. Set false to disable.",
+          "default": true
+        },
+        "supervision_interval_minutes": {
+          "type": "integer",
+          "description": "Minutes of chat silence before a supervision check-in while work is open. Default 5. 0 = use default.",
+          "default": 0,
+          "examples": [
+            10
+          ]
+        },
+        "background_job_default_timeout_seconds": {
+          "type": "integer",
+          "description": "Default wall-clock deadline in seconds for background bash/run_command calls that pass no explicit timeout. Omitted = 1800 (30m) safe default; 0 or negative = off; a per-call timeout always wins and keeps the idle guard unless background_job_idle_timeout_seconds turns it off.",
+          "default": 1800,
+          "examples": [
+            120
+          ]
+        },
+        "background_job_idle_timeout_seconds": {
+          "type": "integer",
+          "description": "Default idle-stall quiet period in seconds for background bash/run_command jobs (no output and no process-tree progress). Omitted = 600 (10m) safe default; 0 or negative = off. Explicit wall settings keep this guard unless it is turned off here.",
+          "default": 600,
+          "examples": [
+            300
+          ]
+        },
         "finalization": {
           "$ref": "#/$defs/FinalizationOptions",
           "description": "Agent finalization (batch agents): hold the final answer until children finish, reaction debts settle, there is no cancellation and no open mutations. Default: false."
@@ -597,34 +772,6 @@
       },
       "additionalProperties": false,
       "type": "object"
-    },
-    "PeakHoursWindow": {
-      "properties": {
-        "start": {
-          "type": "string",
-          "description": "Window start in local time HH:MM",
-          "examples": [
-            "09:00"
-          ]
-        },
-        "end": {
-          "type": "string",
-          "description": "Window end in local time HH:MM",
-          "examples": [
-            "18:00"
-          ]
-        },
-        "message": {
-          "type": "string",
-          "description": "Optional custom text appended to the peak-hours exit message"
-        }
-      },
-      "additionalProperties": false,
-      "type": "object",
-      "required": [
-        "start",
-        "end"
-      ]
     },
     "Permissions": {
       "properties": {
@@ -684,6 +831,7 @@
             "bedrock",
             "google-vertex",
             "hyper",
+            "openai-codex",
             "litellm",
             "llamacpp",
             "lmstudio",
@@ -703,6 +851,15 @@
         "oauth": {
           "$ref": "#/$defs/Token",
           "description": "OAuth2 token for authentication with the provider"
+        },
+        "responses_transport": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "http"
+          ],
+          "description": "Transport for direct Codex and public OpenAI Responses",
+          "default": "auto"
         },
         "disable": {
           "type": "boolean",
@@ -745,20 +902,19 @@
           "description": "List of models available from this provider"
         },
         "peak_hours": {
-          "$ref": "#/$defs/PeakHoursWindow",
-          "description": "Optional local-time window during which this provider is refused. Times are HH:MM in the machine local clock, no timezone, no weekday mask. Overnight window (start \u003e end) wraps past midnight. Absent = feature off."
-        },
-        "responses_transport": {
-          "type": "string",
-          "enum": ["auto", "http"],
-          "default": "auto",
-          "description": "Transport for direct Codex and public OpenAI Responses"
+          "$ref": "#/$defs/ProviderPeakHours",
+          "description": "Optional peak-hours refusal settings. Legacy form: {start"
         },
         "network": {
           "$ref": "#/$defs/NetworkConfig",
           "description": "Outbound network settings (proxy, custom DNS/DoH) for this provider; overrides options.network per field. A provider proxy replaces the global one; proxy: none disables it for this provider"
         }
       },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "ProviderPeakHours": {
+      "properties": {},
       "additionalProperties": false,
       "type": "object"
     },
@@ -791,6 +947,41 @@
           },
           "type": "array",
           "description": "Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix), 'exact:cmd', 'glob:pat' (only * and ? are special, cross-platform), 'regex:pat'. Every form except regex rejects compound commands (chaining, backgrounding, or substitution), so a permissive pattern cannot smuggle a second command."
+        },
+        "lock_wrap": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "go build",
+              "exact:go test ./...",
+              "glob:go build *"
+            ]
+          },
+          "type": "array",
+          "description": "Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies only to foreground commands; background (\u0026) commands and retained sessions are never wrapped.",
+          "default": [
+            "false"
+          ]
+        },
+        "write_paths": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "src/**"
+            ]
+          },
+          "type": "array",
+          "description": "Glob patterns relative to the run's working directory (slash-separated; '*' matches within one path segment"
+        },
+        "write_deny_paths": {
+          "items": {
+            "type": "string",
+            "examples": [
+              ".rush/**"
+            ]
+          },
+          "type": "array",
+          "description": "Glob patterns (same syntax as write_paths) of paths the run may never write or change; deny beats write_paths."
         }
       },
       "additionalProperties": false,
@@ -820,6 +1011,13 @@
             "high"
           ],
           "description": "Reasoning effort level for OpenAI models that support it"
+        },
+        "service_tier": {
+          "type": "string",
+          "enum": [
+            "fast"
+          ],
+          "description": "Provider speed tier for models that offer one (openai-codex: fast = priority processing)"
         },
         "think": {
           "type": "boolean",
@@ -925,6 +1123,9 @@
         "expires_at": {
           "type": "integer"
         },
+        "account_id": {
+          "type": "string"
+        },
         "client": {
           "$ref": "#/$defs/OAuthClient"
         }
@@ -976,6 +1177,108 @@
         },
         "grep": {
           "$ref": "#/$defs/ToolGrep"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "WorktreeHook": {
+      "properties": {
+        "cmd": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "cargo"
+            ]
+          },
+          "type": "array",
+          "description": "Command argv run directly in the lane worktree directory with no shell (list form [prog arg ...]); the program name must be non-empty."
+        },
+        "paths": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "Cargo.lock"
+            ]
+          },
+          "type": "array",
+          "description": "Lane-relative paths staged with git add (never -f; respects .gitignore) after the command succeeds; staged changes are amended into the sync merge commit."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "WorktreeOptions": {
+      "properties": {
+        "default_base": {
+          "type": "string",
+          "description": "Git ref a new --worktree branch is created from when --base is not passed (example: origin/main); an unresolvable ref refuses the run. Default: the main checkout's HEAD.",
+          "examples": [
+            "origin/main"
+          ]
+        },
+        "fetch": {
+          "type": "boolean",
+          "description": "Fetch the remote of the resolved --worktree base (only \u003cremote\u003e/\u003cref\u003e bases) before creating a new branch; the base ref itself is unchanged and the fetch never runs when the branch already exists. Off by default; --fetch wins.",
+          "default": false
+        },
+        "publish": {
+          "$ref": "#/$defs/WorktreePublishOptions",
+          "description": "Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push"
+        },
+        "after_sync": {
+          "items": {
+            "$ref": "#/$defs/WorktreeHook"
+          },
+          "type": "array",
+          "description": "Hooks run by rush worktree sync after a successful merge; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f) and amends staged changes into the merge commit."
+        },
+        "before_commit": {
+          "items": {
+            "$ref": "#/$defs/WorktreeHook"
+          },
+          "type": "array",
+          "description": "Hooks run by rush worktree commit before committing; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f). Declared and validated here; rush worktree sync does not run them."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "WorktreePublishOptions": {
+      "properties": {
+        "remotes": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "origin"
+            ]
+          },
+          "type": "array",
+          "description": "Allowed git remote names for push"
+        },
+        "branch_patterns": {
+          "items": {
+            "type": "string",
+            "examples": [
+              "numeric-fk-*"
+            ]
+          },
+          "type": "array",
+          "description": "Allowed lane branch globs matched with path.Match (for example numeric-fk-*); a lane branch matching none is refused. At least one is required when publish is set."
+        },
+        "land_into": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Allowed PR target branches for land. Omitted or empty means the repository's non-default branches only: main"
+        },
+        "audit_file": {
+          "type": "string",
+          "description": "Path of the JSONL audit file; a relative path is resolved against the main checkout root. Default: \u003cmain\u003e/.rush/audit/publish.jsonl.",
+          "examples": [
+            ".rush/audit/publish.jsonl"
+          ]
         }
       },
       "additionalProperties": false,

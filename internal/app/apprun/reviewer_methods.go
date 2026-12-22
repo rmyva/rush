@@ -396,9 +396,8 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 			return nil, review.CancelledRunError(runErr, s.finalReason, s.finalErrTitle, s.finalErrDetails)
 		}
 		*s.hookExitReason = "error"
-		var incompleteErr *retrycls.IncompleteStreamError
-		if errors.As(runErr, &incompleteErr) {
-			*s.hookExitReason = "incomplete_stream"
+		if cut := retrycls.StreamExitReason(runErr, ""); cut != "" {
+			*s.hookExitReason = cut
 		}
 		return nil, fmt.Errorf("agent processing failed: %w", runErr)
 	}
@@ -410,8 +409,8 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 		if reason == "" {
 			reason = "error"
 		}
-		if reason == "error" && s.finalErrTitle == retrycls.IncompleteStreamFinishTitle {
-			reason = "incomplete_stream"
+		if cut := retrycls.StreamExitReason(nil, s.finalErrTitle); cut != "" && reason == "error" {
+			reason = cut
 		}
 		*s.hookExitReason = reason
 		detail := s.finalErrTitle

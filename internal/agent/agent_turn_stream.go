@@ -27,6 +27,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -287,6 +288,10 @@ type turnStream struct {
 	// later step. Kept under mu alongside the currentAssistant it acts
 	// on, though the callbacks themselves are sequential.
 	retryStale bool
+	// toolInput stops a degenerate stream of tool-call arguments.
+	toolInput *retrycls.ToolInputGuard
+	// promptInHistory: a re-issued step finds the user message in its reloaded history.
+	promptInHistory bool
 
 	// See the struct doc's third bullet: asymmetric locking preserved as-is.
 	stepMessages []fantasy.Message
@@ -424,6 +429,8 @@ func (ts *turnStream) streamCall(history []fantasy.Message, files []fantasy.File
 	prompt := message.PromptWithTextAttachments(ts.call.Prompt, ts.call.Attachments)
 	if ts.call.RecoveryContinuation {
 		prompt = codexRecoveryNudge
+	} else if ts.promptInHistory {
+		prompt = ""
 	} else if _, present := ts.historyIDs[ts.call.ExistingMessageID]; ts.call.ExistingMessageID != "" && present {
 		prompt = ""
 	}
@@ -511,6 +518,7 @@ func (ts *turnStream) beginAssistantStep(msg *message.Message) {
 	ts.mu.Lock()
 	ts.currentAssistant = msg
 	ts.retryStale = false
+	ts.toolInput.BeginStep()
 	ts.mu.Unlock()
 }
 
@@ -626,6 +634,7 @@ func (ts *turnStream) onToolInputStart(id string, toolName string) error {
 		Finished:         false,
 	}
 	ts.mu.Lock()
+	ts.toolInput.Start(id, toolName)
 	ts.currentAssistant.AddToolCall(toolCall)
 	snap := ts.currentAssistant.Clone()
 	ts.mu.Unlock()
@@ -638,14 +647,16 @@ func (ts *turnStream) onToolInputDelta(id string, delta string) error {
 	ts.stall.RecordStreamEvent("tool_input_delta")
 	ts.mu.Lock()
 	ts.currentAssistant.AppendToolCallInput(id, delta)
+	err := ts.toolInput.Delta(id, len(delta)) // an error ends the step before any of its calls runs
 	ts.mu.Unlock()
-	return nil // don't spam DB on every delta; ToolInputEnd will persist
+	return err // don't spam DB on every delta; ToolInputEnd will persist
 }
 
 func (ts *turnStream) onToolInputEnd(id string) error {
 	ts.bumpActivity()
 	ts.stall.RecordStreamEvent("tool_input_end")
 	ts.mu.Lock()
+	ts.toolInput.End(id)
 	ts.currentAssistant.FinishToolCall(id)
 	snap := ts.currentAssistant.Clone()
 	ts.mu.Unlock()
@@ -660,9 +671,30 @@ func (ts *turnStream) onRetry(err *fantasy.ProviderError, delay time.Duration) {
 	// PrepareStep is not re-run), so the cut attempt's partial text/reasoning would ride under the
 	// retry's deltas. Arming only — truncation happens lazily on the retried attempt's first content
 	// callback; if the retries fail and no delta ever follows, the partial stays for the coordinator.
+	ts.markRetryStale()
+}
+
+func (ts *turnStream) markRetryStale() {
 	ts.mu.Lock()
 	ts.retryStale = true
+	ts.toolInput.BeginStep()
 	ts.mu.Unlock()
+}
+
+// discardCutToolCalls removes the calls of a cut step from its row: none of them
+// ran, and their arguments must not return to the model with the history.
+func (ts *turnStream) discardCutToolCalls(hit *retrycls.RunawayToolInputError) {
+	slog.Warn("agent: tool-call arguments cut before execution", "session_id", ts.call.SessionID, "tool", hit.Tool, "reason", hit.Reason)
+	ts.mu.Lock()
+	ts.currentAssistant.SetToolCalls(nil)
+	if !ts.currentAssistant.IsFinished() {
+		ts.currentAssistant.AddFinish(message.FinishReasonError, retrycls.RunawayToolInputFinishTitle, hit.Error())
+	}
+	snap := ts.currentAssistant.Clone()
+	ts.mu.Unlock()
+	if err := ts.a.messages.Update(ts.ctx, snap); err != nil {
+		slog.Warn("agent: failed to persist a cut step", "session_id", ts.call.SessionID, "err", err)
+	}
 }
 
 // truncateStaleRetryContentLocked drops the cut attempt's streamed

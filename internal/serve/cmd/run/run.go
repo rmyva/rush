@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +24,8 @@ import (
 	clijournal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	runfinish "github.com/PHPCraftdream/rush/internal/serve/cmd/run/finish"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/runopts"
+	runscope "github.com/PHPCraftdream/rush/internal/serve/cmd/run/scope"
 	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -121,6 +122,10 @@ var runCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		scopeCfg, err := runscope.ParseFlags(cmd)
+		if err != nil {
+			return err
+		}
 		modelOverrides, err := runModelOverrides(cmd)
 		if err != nil {
 			return err
@@ -133,32 +138,18 @@ var runCmd = &cobra.Command{
 		}
 		roleSmart := modelType == config.SelectedModelTypeSmart
 
-		if systemPrompt != "" && systemPromptFile != "" {
-			return fmt.Errorf("--system-prompt and --system-prompt-file are mutually exclusive")
+		// Shared run-input flags: --until-review-pass/--max-attempts,
+		// repeatable --prompt-file and --system-prompt-include. Read
+		// validates everything that can refuse before the run starts.
+		runFlags, err := runopts.Read(cmd, role)
+		if err != nil {
+			return err
 		}
-		if systemPromptFile != "" {
-			bts, err := os.ReadFile(systemPromptFile)
-			if err != nil {
-				return fmt.Errorf("failed to read --system-prompt-file: %w", err)
-			}
-			systemPrompt = string(bts)
-		}
-		// Fork patch (orchestrator UX, round 2 #13): auto-load a repo-local
-		// default system prompt from .rush/system-prompts/default.md if it
-		// exists AND neither --system-prompt nor --system-prompt-file was
-		// supplied. Lets a team commit one set of "always apply these
-		// rules" instructions (scope-control, summary-required, no-commits)
-		// to git instead of every operator passing --system-prompt-file by
-		// hand on every invocation. Explicit flags always win — silent
-		// auto-load only fills the gap when nothing was passed.
-		if systemPrompt == "" {
-			if cwd, cwdErr := cmdkit.ResolveCwd(cmd); cwdErr == nil {
-				autoPath := filepath.Join(cwd, ".rush", "system-prompts", "default.md")
-				if bts, err := os.ReadFile(autoPath); err == nil && len(bts) > 0 {
-					systemPrompt = string(bts)
-					fmt.Fprintf(os.Stderr, "auto-loaded system prompt from %s (%d bytes)\n", autoPath, len(bts))
-				}
-			}
+		// Effective system prompt: explicit flag/file, else the repo's
+		// .rush/system-prompts/default.md, then the includes appended.
+		systemPrompt, err = runopts.ResolveSystemPrompt(cmd, systemPrompt, systemPromptFile, runFlags.SystemPromptIncludes, os.Stderr)
+		if err != nil {
+			return err
 		}
 
 		// Fork patch (orchestrator UX): validate --agents up-front so a
@@ -408,6 +399,7 @@ var runCmd = &cobra.Command{
 			return err
 		}
 
+		prompt = runopts.JoinPromptFiles(runFlags.PromptFileText, prompt)
 		if prompt == "" {
 			// Fork patch (quota resume B): `rush run --session <existing id>`
 			// with no prompt text continues the unfinished turn with the
@@ -475,6 +467,9 @@ var runCmd = &cobra.Command{
 			Origin:                      message.OriginCLI,        // Fork patch: entry-channel origin
 			SlotWaitMs:                  slotWaitMs,
 			Verify:                      verifyCfg, // Fork patch (verify)
+			WriteScope:                  scopeCfg.Scope,
+			WriteDeny:                   scopeCfg.Deny,
+			ScopeRevert:                 scopeCfg.Revert,
 		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
@@ -486,11 +481,23 @@ var runCmd = &cobra.Command{
 		// Fork patch (finalization gate): with options.finalization.enabled
 		// the terminal stdout is buffered and flushed once after the owner's
 		// finalization record seals; flag off keeps the legacy path.
+		passHook := ""
+		if runFlags.UntilReviewPass {
+			passHook, overrides.OnFinishHook = overrides.OnFinishHook, ""
+		}
 		res, runErr := runfinish.RunGatedNonInteractive(ctx, a.Config().Options.AgentFinalizationEnabled(),
 			a.FinalizationTerminalGate, sessionID, cmd.OutOrStdout(),
 			func(out io.Writer) (*app.RunResult, error) {
 				return runWithFinalStopCheck(cmd, a.Config().Options.DataDirectory, lateStopSeam, func() (*app.RunResult, error) {
-					return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
+					if !runFlags.UntilReviewPass {
+						return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
+					}
+					return runopts.RunUntilPass(ctx, runopts.PassConfig{Output: out, Mode: mode, Prompt: prompt, SessionID: sessionID, UseLast: useLast, Role: role, MaxAttempts: runFlags.MaxAttempts, MaxCost: overrides.MaxCost, Hook: passHook, Canceled: runopts.TakeCancel(a.Sessions), Spent: func(c context.Context, id string) (float64, bool) {
+						spent, spendErr := a.Sessions.SubtreeBudget(c, id)
+						return spent, spendErr == nil
+					}, StopCheck: func() error { return CheckStopAtDataDir(cmd, a.Config().Options.DataDirectory) }, Run: func(c context.Context, w io.Writer, p, id string, ul bool, m app.RunMode) (*app.RunResult, error) {
+						return a.RunNonInteractiveWithResult(c, w, p, overrides, hideSpinner, m, id, ul)
+					}})
 				})
 			})
 		wtExitRes = res
@@ -535,6 +542,7 @@ var newRunCmdOnce sync.Once
 
 func NewRunCmd() *cobra.Command {
 	newRunCmdOnce.Do(func() {
+		runscope.Register(runCmd)
 		// A failed/incomplete run returns an error to drive a non-zero exit code
 		// (see app.RunNonInteractive / runIncompleteError). That is a runtime
 		// outcome, not a usage mistake — don't dump the (very long) help text on
@@ -608,6 +616,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().String("slot-wait", "4h", "Maximum wait for a machine-wide run slot when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a ceiling, e.g. 4h, 30m, 90 (bare number = minutes), 0 = no bound. The wait is NOT counted in --timeout: the run's clocks start when the slot is granted. Default 4h.")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
 		runCmd.MarkFlagsMutuallyExclusive("stream", "json")
+		runopts.Register(runCmd)
 	})
 	return cmdkit.DeepFreshCmd(runCmd)
 }

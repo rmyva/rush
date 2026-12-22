@@ -2,16 +2,21 @@ package queuecmd
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/runopts"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/spf13/cobra"
 )
@@ -233,4 +238,218 @@ func parseBatchSpecRawParsed(raw []byte) (jobbatch.Spec, int, batchSpecResumable
 		return jobbatch.Spec{}, 0, resumableAbsent, err
 	}
 	return spec, depth, decl, nil
+}
+
+// roleOrDefault maps an empty task role to the runner default. Moved from
+// queue.go (pure move) to keep that file under its 880-line cap.
+func roleOrDefault(role string) string {
+	if role == "" {
+		return "smart"
+	}
+	return role
+}
+
+// appendWorktreeTaskArgs appends the stored worktree flags (--worktree,
+// --fetch, --base, --branch) to the spawned rush run argv (fork patch
+// (worktree-fetch)). --fetch is emitted only when the row carries it and only
+// after --worktree. Lives next to appendVerifyTaskArgs instead of queue.go to
+// keep that file under its 880-line cap.
+func appendWorktreeTaskArgs(args []string, t queue.Task) []string {
+	if t.Worktree != "" {
+		args = append(args, "--worktree", t.Worktree)
+		if t.WorktreeFetch {
+			args = append(args, "--fetch")
+		}
+	}
+	if t.WorktreeBase != "" {
+		args = append(args, "--base", t.WorktreeBase)
+	}
+	if t.WorktreeBranch != "" {
+		args = append(args, "--branch", t.WorktreeBranch)
+	}
+	return args
+}
+
+// appendVerifyTaskArgs appends the `rush run --verify*` flags stored on a
+// queue task to the spawned rush run argv, verbatim (fork patch (verify)).
+// Mirrors the append style of --max-cost/--max-tokens/--timeout in
+// runQueueTaskOutcome: entries are added only when the row actually carries
+// them, and an explicit --verify-rounds 0 survives the round trip (it is
+// stored as a non-NULL 0). Lives here instead of queue.go to keep that file
+// under its 880-line cap.
+func appendVerifyTaskArgs(args []string, t queue.Task) []string {
+	if t.VerifyCommand == "" && t.VerifyCommands == "" && t.VerifyRows == "" && t.VerifyWrap == "" {
+		return args
+	}
+	if t.VerifyCommand != "" {
+		args = append(args, "--verify", t.VerifyCommand)
+	}
+	if t.VerifyRounds.Valid {
+		args = append(args, "--verify-rounds", strconv.FormatInt(t.VerifyRounds.Int64, 10))
+	}
+	if t.VerifyLock != "" {
+		args = append(args, "--verify-lock", t.VerifyLock)
+	}
+	for _, pair := range t.VerifyEnvPairs() {
+		if pair != "" {
+			args = append(args, "--verify-env", pair)
+		}
+	}
+	if t.VerifyTimeout != "" {
+		args = append(args, "--verify-timeout", t.VerifyTimeout)
+	}
+	for _, c := range t.VerifyCommandList() {
+		if c != "" {
+			args = append(args, "--verify", c)
+		}
+	}
+	for _, spec := range t.VerifyRowSpecs() {
+		if spec != "" {
+			args = append(args, "--verify-row", spec)
+		}
+	}
+	if t.VerifyWrap != "" {
+		args = append(args, "--verify-wrap", t.VerifyWrap)
+	}
+	return args
+}
+
+// readQueueAddVerifyFlags reads and validates the verify flags of
+// `rush queue add` before any stdin read, using the same parser as
+// `rush run --verify`.
+func readQueueAddVerifyFlags(cmd *cobra.Command) (queueVerifyFlags, error) {
+	f := queueVerifyFlags{}
+	f.commands, _ = cmd.Flags().GetStringArray("verify")
+	f.rows, _ = cmd.Flags().GetStringArray("verify-row")
+	f.wrap, _ = cmd.Flags().GetString("verify-wrap")
+	f.rounds, _ = cmd.Flags().GetInt("verify-rounds")
+	f.lock, _ = cmd.Flags().GetString("verify-lock")
+	f.env, _ = cmd.Flags().GetStringArray("verify-env")
+	f.timeout, _ = cmd.Flags().GetDuration("verify-timeout")
+	timeout := ""
+	if f.timeout > 0 {
+		timeout = f.timeout.String()
+	}
+	if _, err := verifyrows.Resolve(verifyrows.Values{
+		Commands: f.commands, RowSpecs: f.rows, Wrap: f.wrap,
+		Rounds: f.rounds, RoundsName: "--verify-rounds",
+		Lock: f.lock, Env: f.env, Timeout: timeout,
+	}); err != nil {
+		return queueVerifyFlags{}, err
+	}
+	return f, nil
+}
+
+// applyQueueAddVerifyFlags stores the verified flags on the task row (first
+// --verify keeps the legacy verify_command column; extras are JSON arrays).
+func applyQueueAddVerifyFlags(cmd *cobra.Command, task *queue.Task, f queueVerifyFlags) {
+	if len(f.commands) == 0 && len(f.rows) == 0 {
+		return
+	}
+	if len(f.commands) > 0 {
+		task.VerifyCommand = f.commands[0]
+		if len(f.commands) > 1 {
+			task.VerifyCommands = queue.EncodeVerifyList(f.commands[1:])
+		}
+	}
+	if len(f.rows) > 0 {
+		task.VerifyRows = queue.EncodeVerifyList(f.rows)
+	}
+	task.VerifyWrap = f.wrap
+	if cmd.Flags().Changed("verify-rounds") || f.rounds != 3 {
+		task.VerifyRounds = sql.NullInt64{Int64: int64(f.rounds), Valid: true}
+	}
+	if cmd.Flags().Changed("verify-lock") || (f.lock != "verify" && f.lock != "") {
+		task.VerifyLock = f.lock
+	}
+	task.VerifyEnv = strings.Join(f.env, "\n")
+	if f.timeout > 0 {
+		task.VerifyTimeout = f.timeout.String()
+	}
+}
+
+// ---- LOCAL-Q-D: dormant `batch resume ROOT` (fixture composition only;
+// never registered in the default tree). -------------------------------
+
+// queueRunEnvelope is the subset of the child `rush run --json` envelope the
+// queue runner consumes (see internal/app/app_run_result.go for the producer).
+type queueRunEnvelope struct {
+	SessionID  string `json:"session_id"`
+	ExitReason string `json:"exit_reason"`
+	// Quota diagnostics: provider-reported reset instant and a suggested
+	// resume command, present when the child hit a hard provider quota.
+	Error         string `json:"error"`
+	QuotaResetAt  string `json:"quota_reset_at"`
+	ResumeCommand string `json:"resume_command"`
+	Usage         struct {
+		DeltaTokens  int64   `json:"delta_tokens"`
+		DeltaCostUSD float64 `json:"delta_cost_usd"`
+		Session      *struct {
+			TotalTokens int64   `json:"total_tokens"`
+			CostUSD     float64 `json:"cost_usd"`
+		} `json:"session"`
+	} `json:"usage"`
+	// parseErr is non-nil only when decoding failed.
+	parseErr error
+}
+
+// decodeRunEnvelope decodes the child's full buffered stdout so large
+// final_text fields cannot hide usage fields later in the envelope.
+func decodeRunEnvelope(output []byte) (queueRunEnvelope, bool) {
+	var env queueRunEnvelope
+	if len(bytes.TrimSpace(output)) == 0 {
+		env.parseErr = fmt.Errorf("child stdout is empty")
+		return env, false
+	}
+	if jsonErr := json.Unmarshal(output, &env); jsonErr != nil {
+		env.parseErr = jsonErr
+		return env, false
+	}
+	return env, true
+}
+
+// appendScopeTaskArgs appends the stored write-scope flags to the spawned
+// rush run argv.
+func appendScopeTaskArgs(args []string, t queue.Task) []string {
+	for _, p := range t.WriteScopePatterns() {
+		if p != "" {
+			args = append(args, "--write-scope", p)
+		}
+	}
+	for _, p := range t.WriteDenyPatterns() {
+		if p != "" {
+			args = append(args, "--write-deny", p)
+		}
+	}
+	if t.ScopeRevert {
+		args = append(args, "--scope-revert")
+	}
+	return args
+}
+
+// applyRunFlagsToTask stores the shared run-input flags on a queue task:
+// --until-review-pass, --max-attempts when the retry loop is armed, and the
+// --system-prompt-include paths as a JSON array.
+func applyRunFlagsToTask(t *queue.Task, f runopts.Flags) {
+	t.UntilReviewPass = f.UntilReviewPass
+	if f.UntilReviewPass {
+		t.MaxAttempts = sql.NullInt64{Int64: int64(f.MaxAttempts), Valid: true}
+	}
+	t.SystemPromptIncludes = queue.EncodeSystemPromptIncludes(f.SystemPromptIncludes)
+}
+
+// appendRunOptsTaskArgs appends the stored shared run-input flags
+// (--until-review-pass, --max-attempts, --system-prompt-include) to the
+// spawned rush run argv, verbatim.
+func appendRunOptsTaskArgs(args []string, t queue.Task) []string {
+	if t.UntilReviewPass {
+		args = append(args, "--until-review-pass")
+		if t.MaxAttempts.Valid {
+			args = append(args, "--max-attempts", strconv.FormatInt(t.MaxAttempts.Int64, 10))
+		}
+	}
+	for _, path := range t.SystemPromptIncludePaths() {
+		args = append(args, "--system-prompt-include", path)
+	}
+	return args
 }

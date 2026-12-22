@@ -21,6 +21,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	"github.com/PHPCraftdream/rush/internal/config"
 	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
@@ -803,4 +805,20 @@ func RunSummarize(deps RunSummarizeDeps, ctx context.Context, genCtx context.Con
 		return nil
 	}
 	return deps.RunQueued(ctx, firstQueued)
+}
+
+// NewToolInputGuard builds the guard of one turn from the configured limits. A
+// local CLI provider has none: it runs its tools itself, so a step cannot be
+// cancelled before they run.
+func NewToolInputGuard(store *config.ConfigStore, model config.SelectedModel) *retrycls.ToolInputGuard {
+	var opts *config.Options
+	if store != nil {
+		cfg := store.Config()
+		opts = cfg.Options
+		if provider, ok := cfg.Providers.Get(model.Provider); ok && config.IsLocalCLIProvider(provider.ID, string(provider.Type)) {
+			return nil
+		}
+	}
+	maxBytes, maxTime := opts.ToolInputLimits()
+	return retrycls.NewToolInputGuard(maxBytes, maxTime, time.Now)
 }

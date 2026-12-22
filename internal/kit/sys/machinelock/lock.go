@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
 )
 
 // pollInterval is a variable so tests can shorten the acquisition poll.
@@ -515,7 +516,7 @@ func recordChildPID(r *Record, pid int) {
 const legacyStartKeyTolerance = 5 * time.Minute
 
 // processCreationOf is a seam so tests can inject a PID creation time.
-var processCreationOf = processCreationUnix
+var processCreationOf = procinfo.ProcessStartTime
 
 // processAliveOf is a seam so tests can inject liveness.
 var processAliveOf = processAlive

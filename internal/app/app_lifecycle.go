@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,7 +13,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -733,7 +736,14 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 		return cliStepResult{}, true
 	}
 	usageBefore := l.sessionUsage()
-	entries, failed, verifyErr := apprun.RunVerifyRoundRows(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
+	var (
+		entries   []apprun.VerifyRound
+		failed    bool
+		verifyErr error
+	)
+	l.scope.AroundVerify(l.ctx, func() {
+		entries, failed, verifyErr = apprun.RunVerifyRoundRows(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
+	})
 	// A cancelled or deadline-expired run NEVER looks successful: the
 	// classification is checked before any other handling, including a
 	// lock error (a cancelled lock wait is a cancellation, not a failure).
@@ -758,6 +768,9 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
 	}
 	l.recordVerifyRounds(entries)
+	if res, ended := l.scopeGuard(); ended {
+		return res, false
+	}
 	// An operator stop recorded between rounds is honored before the
 	// outcome decision — including before a passing round returns success.
 	if stopErr := l.stopError(); stopErr != nil {
@@ -809,6 +822,49 @@ func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, entries []apprun.Ver
 	l.tot.addSince(usageBefore, l.sessionUsage())
 	final, exitErr := l.exitCanceled()
 	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
+}
+
+// scopeGuard ends the run with exit_reason scope_violation when the worktree
+// changed outside the write scope.
+func (l *cliLoop) scopeGuard() (cliStepResult, bool) {
+	if l.scope == nil || l.final == nil {
+		return cliStepResult{}, false
+	}
+	reportCtx, cancel := review.DetachedReportContext(l.ctx)
+	defer cancel()
+	err := l.checkScope(reportCtx)
+	if err == nil {
+		return cliStepResult{}, false
+	}
+	final, exitErr := l.exit(err, "scope_violation")
+	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
+}
+
+// checkScope reports a write-scope violation once: on the envelope and as the
+// returned error. A worktree that cannot be compared (not a git repository,
+// git failed) is a warning, never a silent pass.
+func (l *cliLoop) checkScope(ctx context.Context) error {
+	if l.scope == nil || l.final == nil || l.scopeViolated {
+		return nil
+	}
+	violations, err := l.scope.Check(ctx)
+	if err != nil {
+		warning := "write scope: changes made outside the file tools were NOT checked: " + err.Error()
+		if !slices.Contains(l.final.Warnings, warning) {
+			l.final.Warnings = append(l.final.Warnings, warning)
+		}
+		return nil
+	}
+	if len(violations) == 0 {
+		return nil
+	}
+	l.scopeViolated = true
+	var reverted []string
+	var refused []writescope.RevertRefusal
+	if l.overrides.ScopeRevert {
+		reverted, refused = l.scope.Revert(ctx, violations)
+	}
+	return apprun.ApplyScopeViolations(l.final, violations, reverted, refused)
 }
 
 // recordVerifyRounds keeps the round's entries (completed or the interrupted

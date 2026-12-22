@@ -10,6 +10,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
@@ -197,6 +198,11 @@ type CallOptions struct {
 	// toolset.
 	FolderScope *permission.FolderScope
 
+	// WriteScope restricts this call's file-writing tools to paths
+	// inside the compiled scope. nil means unrestricted (the default).
+	// Sub-agents inherit the parent call's scope through
+	// WithCallOptions.
+	WriteScope *writescope.Scope
 	// DiskProvider redirects THIS call's fs_* filesystem I/O to a
 	// caller-supplied implementation instead of the real disk: every
 	// stat, symlink resolution, read, write, delete, directory listing,
@@ -342,6 +348,14 @@ type callOptionsContextKey struct{}
 // point gets the same answer, and a scoped call's coder prompt always
 // matches the scoped toolset built from the same CallOptions.
 func WithCallOptions(ctx context.Context, o *CallOptions) context.Context {
+	if o != nil && o.WriteScope == nil {
+		if parent := callOptionsFrom(ctx); parent != nil && parent.WriteScope != nil {
+			cp := *o
+			cp.WriteScope = parent.WriteScope
+			o = &cp
+		}
+	}
+
 	if o != nil && o.BuildScope == nil {
 		EnsureCallBuildScope(o)
 	}

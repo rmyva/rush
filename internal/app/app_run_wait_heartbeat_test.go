@@ -5,7 +5,9 @@ package app
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,4 +113,53 @@ func TestNextStep_DeferredLineNamesTheRealReason(t *testing.T) {
 	require.Equal(t, stepExit, step)
 	require.Contains(t, out.String(), "released delegation child")
 	require.NotContains(t, out.String(), "background-shell")
+}
+
+// A run that waits on a background job never waits forever (#461): the job's
+// limit ends it and the model gets the next turn, and a cancel that interrupts
+// the wait ends the run at once.
+func TestRunLoopWaitOnABackgroundJobEnds(t *testing.T) {
+	rootRE := regexp.MustCompile(`batch root ([0-9a-f-]{36})`)
+	run := func(t *testing.T, onWait func(*loopHarness)) (h *loopHarness, lastSeen string, res *RunResult, err error) {
+		var last atomic.Value
+		last.Store("")
+		h = newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, body []byte, _ bool, n int) {
+			_, lastUser, lastTool := lastTurnParts(body)
+			switch n {
+			case 1:
+				admissionWriteSSE(w, []string{admissionSSEToolCall("j", "call_job", "bash", `{"command":"while true; do sleep 1; done","run_in_background":true,"description":"job"}`), admissionSSEStop("j", "tool_calls")})
+			case 2:
+				var root, node string
+				if m := rootRE.FindStringSubmatch(lastTool); m != nil {
+					root = m[1]
+				}
+				if err := h.app.DB().QueryRowContext(context.Background(), `SELECT node_id FROM batch_nodes WHERE root_id = ? AND kind = 'task'`, root).Scan(&node); err != nil {
+					h.t.Errorf("find the job's node: %v", err)
+				}
+				onWait(h)
+				admissionWriteSSE(w, []string{admissionSSEToolCall("o", "call_wait", "batch_output", `{"root_id":"`+root+`","node_id":"`+node+`","cursor":0}`), admissionSSEStop("o", "tool_calls")})
+			default:
+				last.Store(lastUser)
+				loopText(w, "a", "done", 11, 3)
+			}
+		})
+		res, _, err = h.run(loopCtx(t), RunOverrides{BackgroundJobDefaultTimeout: 4 * time.Second})
+		return h, last.Load().(string), res, err
+	}
+
+	t.Run("the job limit gives the model a turn", func(t *testing.T) {
+		h, lastSeen, res, err := run(t, func(*loopHarness) {})
+		require.NoError(t, err)
+		require.Equal(t, "end_turn", res.ExitReason)
+		require.EqualValues(t, 4, h.requests.Load(), "launch, wait, first answer, the turn about the stopped job")
+		require.Contains(t, lastSeen, "background job wall-clock timeout")
+	})
+	t.Run("a cancel during the wait ends the run", func(t *testing.T) {
+		h, _, res, err := run(t, func(h *loopHarness) {
+			time.AfterFunc(500*time.Millisecond, func() { h.app.AgentCoordinator.Cancel(h.sessionID) })
+		})
+		require.Error(t, err)
+		require.Equal(t, "canceled", res.ExitReason)
+		require.EqualValues(t, 2, h.requests.Load(), "no turn after the cancel")
+	})
 }

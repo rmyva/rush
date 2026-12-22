@@ -18,6 +18,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
@@ -363,4 +364,21 @@ func VerifyFixPrompt(cfg VerifyConfig, round VerifyRound) string {
 // reviewer-only role edits nothing, so there is nothing to verify.
 func VerifyRoleEligible(role config.SelectedModelType) bool {
 	return role != config.SelectedModelTypeReviewer
+}
+
+// ApplyScopeViolations records the violation on the envelope and returns
+// the typed error (exit code 1) that drives the non-zero process exit.
+func ApplyScopeViolations(r *review.RunResult, violations []writescope.Violation, reverted []string, refused []writescope.RevertRefusal) error {
+	err := &writescope.ViolationError{Violations: violations}
+	if r == nil {
+		return err
+	}
+	r.ScopeViolations = violations
+	r.ScopeReverted = reverted
+	r.ScopeRevertRefused = refused
+	r.ExitReason = "scope_violation"
+	if r.Error == "" {
+		r.Error = err.Error()
+	}
+	return err
 }

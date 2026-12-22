@@ -593,6 +593,63 @@ the previous attempt by accident. Archived envelopes remain readable via
   agent guard allows only narrow `rush lock run ... -- <command>`, `rush
   lock list` and `rush result` forms.
 
+#### The lane cycle: commit, sync, push, PR, CI, land
+
+The parent can take a lane from edits to a merged pull request with `rush`
+subcommands only. A lane's own agent cannot call any of them. Every command
+refuses a lane with a live run, and a refusal changes nothing. `--help` of each
+command lists all flags and exit codes.
+
+```bash
+rush worktree commit task-a --all -m "fix the parser"
+rush worktree sync task-a --fetch --strategy '**/Cargo.lock=theirs'
+rush worktree push task-a
+rush worktree pr task-a --title "Fix the parser" --body-file notes.md
+rush ci wait 42                 # 0 pass, 1 fail, 3 a job never ran, 124 timeout
+rush worktree land task-a --pr 42 --require-checks
+rush worktree prune --merged-into main --dry-run
+```
+
+- **commit** takes `--all`, `--paths` or `--from-last-run`, and never pushes or
+  amends. `options.worktree.before_commit` hooks run first; the `paths` they
+  name join the commit.
+- **sync** merges the base into the lane and never rebases. Conflicts can be
+  resolved per path (`theirs`, `ours`, `union-lines`, `union-blocks`), from
+  flags or from `.rush/sync.toml` in the main checkout. An unresolved conflict
+  restores the lane and exits 66. `options.worktree.after_sync` hooks run after
+  a real merge.
+- **push**, **pr** and **land** are off by default. The global config turns them
+  on; a project config cannot:
+
+  ```json
+  {"options": {"worktree": {"publish": {
+    "remotes": ["origin"],
+    "branch_patterns": ["task-*"],
+    "land_into": ["develop"]
+  }}}}
+  ```
+
+  They never force and never push tags. `land` checks through the API that the
+  pull request is merged before it deletes the worktree and the branches, and
+  refuses when the lane has commits the pull request does not contain. Without
+  `land_into`, the default branch is refused. Each success adds one line to
+  `.rush/audit/publish.jsonl`.
+- `rush wait <session>...` blocks until runs finish (`--any`, `--timeout`,
+  `--json`).
+
+To keep a run inside its files, give it a write scope:
+
+```bash
+rush run --role smart --write-scope 'crates/server/**' --write-deny '**/gen/**' "..."
+```
+
+File tools refuse other paths before writing, for sub-agents too. Changes made
+by shell commands are checked after the run and end it with
+`exit_reason: "scope_violation"`; `--scope-revert` restores them.
+
+`rush run --until-review-pass` continues the same session with the reviewer's
+findings until the verdict is no longer `fail` (`--max-attempts`, default 3).
+
 #### Serializing heavy commands with `rush lock run`
 
 Use the machine-wide named lock to serialize expensive commands across checkouts and worktrees:
@@ -1358,9 +1415,11 @@ four slots. Missing keys are a no-op.
 - `rush tokens create|list|show|revoke` — API bearer tokens (see [Remote API](#remote-api))
 - `rush lock` / `rush unlock` — settings protection (see [Protecting settings](#protecting-settings);
   `rush lock run <name> -- <cmd>` is the separate machine-wide command lock described above)
-- `rush worktree list|remove|merge|exec` — manage run worktrees (see [Worktree delegation](#worktree-delegation-worktree))
+- `rush worktree list|status|diff|log|exec|merge|commit|sync|push|pr|land|prune|remove` — manage run worktrees (see [Worktree delegation](#worktree-delegation-worktree))
 - `rush cli-refresh` — del-then-init refresh for Claude/Codex/Gemini/Grok/Qwen only (see bootstrap section above)
 - Install/update: Rush itself has **no self-update command** — install via `npm install -g @phpcraftdream/rush` or build from source (see [Installation](#installation)); after updating the binary, refresh delegation integrations with the `*-init` commands or `rush cli-refresh`. Provider/model catalog data updates separately via `rush providers update <id>|--all` and `rush update-providers` (see [Provider management](#provider-management) below).
+- `rush wait <session>...` — block until runs finish; `rush ci wait <pr|run|sha>` — block until CI finishes
+- `rush whatsnew [--since <version>]` — what changed in this version
 - `rush verify guards [path]` — check a worktree against repository guard rules
 - `rush result <session-id|path>` — print a stored run's envelope as text/JSON/review/field (see [Reading a run's result](#reading-a-runs-result-rush-result) above)
 - `rush stats` — usage statistics

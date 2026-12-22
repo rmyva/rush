@@ -7,10 +7,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,8 +23,10 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -475,4 +480,303 @@ func TestRunNonInteractive_FormerDelegationChildReacts(t *testing.T) {
 	require.EqualValues(t, 2, h.requests.Load(), "the first turn and the reaction")
 	require.Equal(t, "the child reacts to its own notice", res.FinalText)
 	require.False(t, h.debtOpen())
+}
+
+// ---- Write-scope enforcement end-to-end over RunNonInteractiveWithResult ----
+//
+// These run the real post-run scope guard (real git baseline snapshot, real
+// scope compile, real revert against HEAD) with the changed-files harness:
+// a real App, an httptest openaicompat provider, mutate hooks that write
+// inside the handler goroutine before the guard runs.
+
+func scopeAppRun(t *testing.T, h *changedFilesHarness, sessionID string, overrides RunOverrides) (*RunResult, string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	res, err := h.app.RunNonInteractiveWithResult(
+		context.Background(), &out, "do it", overrides, true, RunModeJSON, sessionID, false,
+	)
+	return res, out.String(), err
+}
+
+func TestRunScopeViolationPostRunEnvelope(t *testing.T) {
+	dir := changedFilesInitRepo(t)
+	h := newChangedFilesTestApp(t, dir, false, func(d string) error {
+		if err := os.WriteFile(filepath.Join(d, "outside.txt"), []byte("bad\n"), 0o644); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(d, "allowed.txt"), []byte("ok\n"), 0o644)
+	})
+	sess := createModelOverrideSession(t, h.app, "scope-postrun")
+
+	res, stdout, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
+		Origin:     message.OriginCLI,
+		ModelRole:  config.SelectedModelTypeFast,
+		WriteScope: []string{"allowed.txt"},
+	})
+
+	require.Error(t, runErr)
+	var ve *writescope.ViolationError
+	require.ErrorAs(t, runErr, &ve)
+	require.Equal(t, 1, ve.ExitCode(), "a scope violation exits non-zero")
+	require.NotNil(t, res)
+	require.Equal(t, "scope_violation", res.ExitReason)
+	require.Equal(t, []writescope.Violation{{Path: "outside.txt", Status: "added"}}, res.ScopeViolations)
+	_, statErr := os.Stat(filepath.Join(dir, "outside.txt"))
+	require.NoError(t, statErr, "without ScopeRevert the violating file stays on disk")
+	require.Contains(t, stdout, `"scope_violations"`)
+	require.Contains(t, stdout, `"scope_violation"`)
+}
+
+func TestRunScopeRevertAndPreDirtyRefusal(t *testing.T) {
+	t.Run("revert", func(t *testing.T) {
+		dir := changedFilesInitRepo(t)
+		h := newChangedFilesTestApp(t, dir, false, func(d string) error {
+			if err := os.WriteFile(filepath.Join(d, "edit.txt"), []byte("two\n"), 0o644); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(d, "new.txt"), []byte("fresh\n"), 0o644)
+		})
+		sess := createModelOverrideSession(t, h.app, "scope-revert")
+
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
+			Origin:      message.OriginCLI,
+			ModelRole:   config.SelectedModelTypeFast,
+			WriteScope:  []string{"allowed.txt"},
+			ScopeRevert: true,
+		})
+
+		require.Error(t, runErr)
+		require.NotNil(t, res)
+		require.Equal(t, "scope_violation", res.ExitReason)
+		content, err := os.ReadFile(filepath.Join(dir, "edit.txt"))
+		require.NoError(t, err)
+		require.Equal(t, "one\n", string(content), "the tracked violation is restored from HEAD")
+		_, statErr := os.Stat(filepath.Join(dir, "new.txt"))
+		require.True(t, os.IsNotExist(statErr), "the untracked violation is removed")
+		require.ElementsMatch(t, []string{"edit.txt", "new.txt"}, res.ScopeReverted)
+		require.Empty(t, res.ScopeRevertRefused)
+	})
+
+	t.Run("pre-dirty refusal", func(t *testing.T) {
+		dir := changedFilesInitRepo(t)
+		// Pre-dirty BEFORE the run's baseline capture: edit.txt already has
+		// an uncommitted (staged) change when the snapshot is taken, so the
+		// revert later refuses it instead of restoring it from HEAD.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "edit.txt"), []byte("dirty\n"), 0o644))
+		changedFilesGitRun(t, dir, "add", "edit.txt")
+		h := newChangedFilesTestApp(t, dir, false, func(d string) error {
+			return os.WriteFile(filepath.Join(d, "edit.txt"), []byte("run\n"), 0o644)
+		})
+		sess := createModelOverrideSession(t, h.app, "scope-predirty")
+
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
+			Origin:      message.OriginCLI,
+			ModelRole:   config.SelectedModelTypeFast,
+			WriteScope:  []string{"allowed.txt"},
+			ScopeRevert: true,
+		})
+
+		require.Error(t, runErr)
+		require.NotNil(t, res)
+		require.Equal(t, "scope_violation", res.ExitReason)
+		require.Len(t, res.ScopeRevertRefused, 1)
+		require.Equal(t, "edit.txt", res.ScopeRevertRefused[0].Path)
+		require.Contains(t, res.ScopeRevertRefused[0].Reason, "uncommitted changes")
+		content, err := os.ReadFile(filepath.Join(dir, "edit.txt"))
+		require.NoError(t, err)
+		require.Equal(t, "run\n", string(content), "a pre-dirty path is never reverted")
+		require.Empty(t, res.ScopeReverted)
+	})
+}
+
+func TestRunScopeVerifyChangesExcluded(t *testing.T) {
+	verifyLockEnv(t)
+	lock := uniqueVerifyLockName(t)
+
+	t.Run("verify-round changes excluded", func(t *testing.T) {
+		dir := changedFilesInitRepo(t)
+		h := newChangedFilesTestApp(t, dir, false, nil)
+		sess := createModelOverrideSession(t, h.app, "scope-verify")
+
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
+			Origin:     message.OriginCLI,
+			ModelRole:  config.SelectedModelTypeFast,
+			WriteScope: []string{"allowed/**"},
+			Verify:     &apprun.VerifyConfig{Command: "printf lock > Cargo.lock", Rounds: 0, Lock: lock},
+		})
+
+		require.NoError(t, runErr)
+		require.NotNil(t, res)
+		require.NotEqual(t, "scope_violation", res.ExitReason)
+		_, statErr := os.Stat(filepath.Join(dir, "Cargo.lock"))
+		require.NoError(t, statErr, "the verify command ran")
+		require.Empty(t, res.ScopeViolations, "verify-made changes are excluded from the scope check")
+	})
+
+	t.Run("deny beats verify exclusion", func(t *testing.T) {
+		dir := changedFilesInitRepo(t)
+		h := newChangedFilesTestApp(t, dir, false, nil)
+		sess := createModelOverrideSession(t, h.app, "scope-verify-deny")
+
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
+			Origin:     message.OriginCLI,
+			ModelRole:  config.SelectedModelTypeFast,
+			WriteScope: []string{"allowed/**"},
+			WriteDeny:  []string{"Cargo.lock"},
+			Verify:     &apprun.VerifyConfig{Command: "printf lock > Cargo.lock", Rounds: 0, Lock: lock},
+		})
+
+		require.Error(t, runErr)
+		require.NotNil(t, res)
+		require.Equal(t, "scope_violation", res.ExitReason)
+		require.Contains(t, res.ScopeViolations, writescope.Violation{Path: "Cargo.lock", Status: "added"})
+	})
+}
+
+// TestRunScopeSubagentInheritsScope proves a delegated worker's
+// out-of-scope write is refused: the child's allowed write succeeds, the
+// out-of-scope write is refused with the scope message, and the child
+// recovers to answer normally.
+func TestRunScopeSubagentInheritsScope(t *testing.T) {
+	var mu sync.Mutex
+	rootTurns, childTurns := 0, 0
+	var bodies []string
+	// childDone is closed once the child's final "child done" response has
+	// been written; the root's second response waits on it so the root turn
+	// stays alive (scope held) until the child's writes have finished.
+	var childOnce sync.Once
+	childDone := make(chan struct{})
+
+	application, sessionID := newAdmissionRaceApp(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		system, lastUser, lastTool := lastTurnParts(body)
+		// Title-generation requests are tool-less one-shots for a fresh
+		// session; they embed the delegation prompt, so they must never be
+		// routed into the child branch (see app_run_subagent_root_wait_test).
+		isTitle := strings.Contains(system, "generate a short title")
+		isChild := !isTitle && strings.Contains(lastUser, "CHILD write files")
+
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		var chunks []string
+		var childFinal bool
+		if isTitle {
+			chunks = []string{
+				admissionSSEText("title", "title"),
+				admissionSSEStop("title", "stop"),
+			}
+		} else if isChild {
+			switch {
+			case lastTool == "":
+				// Child turn 1: its ALLOWED write.
+				childTurns++
+				chunks = []string{
+					admissionSSEToolCall("child1", "call-w1", "write", `{"file_path":"allowed/ok.txt","content":"ok"}`),
+					admissionSSEStop("child1", "tool_calls"),
+				}
+			case strings.Contains(lastTool, "ok"):
+				// Child turn 2: the OUT-OF-SCOPE write.
+				childTurns++
+				chunks = []string{
+					admissionSSEToolCall("child2", "call-w2", "write", `{"file_path":"outside.txt","content":"bad"}`),
+					admissionSSEStop("child2", "tool_calls"),
+				}
+			default:
+				// Child turn 3+: after the refusal the child recovers with text.
+				childTurns++
+				childFinal = true
+				chunks = []string{
+					admissionSSEText("child3", "child done"),
+					admissionSSEStop("child3", "stop"),
+				}
+			}
+		} else {
+			if rootTurns == 0 {
+				// Root request 1: delegate to the agent tool.
+				rootTurns++
+				chunks = []string{
+					admissionSSEToolCall("root1", "call-agent", "agent", `{"prompt":"CHILD write files"}`),
+					admissionSSEStop("root1", "tool_calls"),
+				}
+			}
+		}
+		mu.Unlock()
+
+		if !isTitle && !isChild && rootTurns > 0 && chunks == nil {
+			// Root request 2: hold the root's response until the child has
+			// written its final answer (or a bounded timeout), so the root's
+			// build scope stays alive through the child's write dispatch.
+			select {
+			case <-childDone:
+			case <-time.After(30 * time.Second):
+				admissionWriteSSE(w, []string{
+					admissionSSEText("root2", "root timeout"),
+					admissionSSEStop("root2", "stop"),
+				})
+				return
+			}
+			admissionWriteSSE(w, []string{
+				admissionSSEText("root2", "root done"),
+				admissionSSEStop("root2", "stop"),
+			})
+			return
+		}
+
+		admissionWriteSSE(w, chunks)
+		if childFinal {
+			childOnce.Do(func() { close(childDone) })
+		}
+	})
+
+	cfg := application.config.Config()
+	application.config.SetSelectedModelRuntime(config.SelectedModelTypeWorker, config.SelectedModel{
+		Provider: "openaicompat",
+		Model:    "probe",
+	})
+	task, ok := cfg.Agents[config.AgentTask]
+	require.True(t, ok, "the delegated task agent must be configured")
+	tools := task.AllowedTools
+	if !slices.Contains(tools, "write") {
+		tools = append(tools, "write")
+	}
+	application.config.UpdateAgentAllowedTools(config.AgentTask, tools)
+
+	var out bytes.Buffer
+	res, runErr := application.RunNonInteractiveWithResult(
+		context.Background(), &out, "delegate write",
+		RunOverrides{
+			Origin:           message.OriginCLI,
+			ModelRole:        config.SelectedModelTypeSmart,
+			DisableSubAgents: false,
+			WriteScope:       []string{"allowed/**"},
+		},
+		true, RunModeJSON, sessionID, false,
+	)
+
+	if runErr != nil {
+		var ve *writescope.ViolationError
+		require.NotErrorAs(t, runErr, &ve, "the model recovers after the refusal; the run must not end as a scope violation")
+	}
+
+	workingDir := application.config.WorkingDir()
+	okContent, err := os.ReadFile(filepath.Join(workingDir, "allowed", "ok.txt"))
+	require.NoError(t, err, "the worker's allowed write must succeed")
+	require.Equal(t, "ok", string(okContent))
+
+	mu.Lock()
+	refusalSeen := false
+	for _, b := range bodies {
+		if strings.Contains(b, "path outside the allowed write scope: outside.txt; allowed: allowed/**") {
+			refusalSeen = true
+			break
+		}
+	}
+	childTurnsSeen := childTurns
+	mu.Unlock()
+
+	_, statErr := os.Stat(filepath.Join(workingDir, "outside.txt"))
+	require.True(t, os.IsNotExist(statErr), "the out-of-scope write must be refused")
+	require.GreaterOrEqual(t, childTurnsSeen, 1, "the child must have been asked to write")
+	require.True(t, refusalSeen, "at least one provider request must carry the child's scope refusal")
+	_ = res
 }

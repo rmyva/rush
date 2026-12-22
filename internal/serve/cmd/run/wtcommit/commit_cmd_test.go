@@ -508,6 +508,43 @@ func TestWorktreeCommitHooks(t *testing.T) {
 	})
 }
 
+// options.worktree.before_commit runs after staging; the paths it names join the
+// commit, and a failing command commits nothing.
+func TestWorktreeCommitBeforeCommitHooks(t *testing.T) {
+	t.Parallel()
+	setHooks := func(t *testing.T, main, hooks string) {
+		wtcWrite(t, filepath.Join(main, "rush.json"), `{"options":{"worktree":{"before_commit":`+hooks+`}}}`)
+	}
+	t.Run("paths join the commit", func(t *testing.T) {
+		t.Parallel()
+		main, lane := wtcFixture(t)
+		wtcWrite(t, filepath.Join(lane, "a.txt"), "a2\n")
+		setHooks(t, main, `[{"cmd":["git","config","--file","generated.txt","x.y","1"],"paths":["generated.txt"]}]`)
+		_, _, err := runCommit(t, main, "task-a", "--paths", "a.txt", "-m", "with hook")
+		require.NoError(t, err)
+		require.Equal(t, "a.txt\ngenerated.txt", wtcGit(t, lane, "show", "--name-only", "--format=", "HEAD"))
+	})
+	t.Run("a failing command commits nothing", func(t *testing.T) {
+		t.Parallel()
+		main, lane := wtcFixture(t)
+		wtcWrite(t, filepath.Join(lane, "a.txt"), "a2\n")
+		setHooks(t, main, `[{"cmd":["git","rev-parse","--verify","no-such-ref"]}]`)
+		head := wtcGit(t, lane, "rev-parse", "HEAD")
+		_, _, err := runCommit(t, main, "task-a", "--all", "-m", "x")
+		require.ErrorContains(t, err, "options.worktree.before_commit[0].cmd")
+		require.Equal(t, head, wtcGit(t, lane, "rev-parse", "HEAD"))
+	})
+	t.Run("an invalid config refuses before staging", func(t *testing.T) {
+		t.Parallel()
+		main, lane := wtcFixture(t)
+		wtcWrite(t, filepath.Join(lane, "a.txt"), "a2\n")
+		setHooks(t, main, `[{"cmd":[]}]`)
+		_, _, err := runCommit(t, main, "task-a", "--all", "-m", "x")
+		require.ErrorContains(t, err, "options.worktree.before_commit[0].cmd")
+		require.Empty(t, wtcGit(t, lane, "diff", "--cached", "--name-only"))
+	})
+}
+
 // wtcReadLaneFile reads a worktree file byte-exact.
 func wtcReadLaneFile(t *testing.T, lane, rel string) string {
 	t.Helper()

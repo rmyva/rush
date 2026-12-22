@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -125,4 +126,31 @@ func TestGuardRefusesWorktreeReadOutsideOwnLane(t *testing.T) {
 	err = Check("rush worktree status task-a")
 	require.Error(t, err)
 	require.ErrorAs(t, err, &denied)
+}
+
+// The commands that commit, publish or wait belong to the parent: a lane's agent
+// gets none of them, even for its own worktree.
+func TestGuardRefusesParentOnlyCommands(t *testing.T) {
+	_, worktree, _ := makeOwnLaneFixture(t)
+	t.Chdir(worktree)
+	for _, argv := range [][]string{
+		{"rush", "worktree", "commit", "task-a", "--all", "-m", "x"},
+		{"rush", "worktree", "sync", "task-a"},
+		{"rush", "worktree", "push", "task-a"},
+		{"rush", "worktree", "pr", "task-a", "--title", "x", "--body", "x"},
+		{"rush", "worktree", "land", "task-a", "--pr", "1"},
+		{"rush", "worktree", "prune", "--merged-into", "main"},
+		{"rush", "wait", "other-session"},
+		{"rush", "ci", "wait", "1"},
+		{"rush", "sessions", "verify", "task-a", "--verify", "echo"},
+		{"rush", "whatsnew"},
+	} {
+		line := strings.Join(argv, " ")
+		t.Run(line, func(t *testing.T) {
+			var denied *DeniedError
+			require.ErrorAs(t, Check(line), &denied)
+			require.ErrorAs(t, CheckArgs(argv), &denied)
+			require.ErrorAs(t, Check("rush lock run x -- "+line), &denied, "nor through the lock wrapper")
+		})
+	}
 }
