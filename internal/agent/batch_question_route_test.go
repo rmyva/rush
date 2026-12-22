@@ -35,6 +35,7 @@ import (
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
@@ -779,4 +780,36 @@ func TestBatchAskWrapperStampsAskStepIdentity(t *testing.T) {
 	require.Equal(t, "call-9", got.ToolCallID)
 	require.Equal(t, []string{"yes", "no"}, got.Options)
 	require.True(t, got.Alone, "a single ask_question call is alone in its step")
+}
+
+// The real executor must address the question to the configured human, or
+// `batch answer` is refused; the zero principal keeps the owner session.
+func TestBatchParkQuestionPrincipal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  resume.RoutePrincipal
+	}{
+		{"human", resume.RoutePrincipal{Kind: "human", ID: "operator-1"}},
+		{"default_owner_session", resume.RoutePrincipal{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := newBatchAgentTestFactory(newBatchAgentTestTurn(childagent.TurnResult{}, &agentcall.ParkOutcome{Depth: 1, Sequence: 1}))
+			proceed := make(chan struct{})
+			parkAskTurn(factory, nil, agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-who"}, 1, "who answers", proceed)
+			deps := batchAgentDeps{Park: childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }), ParkRetryWait: func(context.Context, int) {}, ParkRegistry: childagent.NewResumeRegistry(), ParkResumeAttached: true, ParkRouteRevision: 7, ParkPrincipal: tc.set}
+			e, factory, reader, _ := batchAgentTestRun(t, deps, factory)
+			require.NoError(t, e.bindChildSession(context.Background(), "who-child"))
+			reader.set(false, true)
+			close(proceed)
+			require.Eventually(t, func() bool { return len(factory.questionRig().publishedNotices()) == 1 }, 2*time.Second, time.Millisecond)
+			notice := factory.questionRig().publishedNotices()[0]
+			require.NotNil(t, notice.Ask)
+			want := tc.set
+			if want == (resume.RoutePrincipal{}) {
+				want = resume.RoutePrincipal{Kind: "session", ID: notice.Owner}
+			}
+			require.Equal(t, want, resume.RoutePrincipal{Kind: notice.Ask.RoutePrincipalKind, ID: notice.Ask.RoutePrincipalID})
+			require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+		})
+	}
 }

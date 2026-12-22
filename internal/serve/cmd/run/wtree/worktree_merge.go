@@ -15,7 +15,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
 )
@@ -108,27 +108,6 @@ var worktreeMergeCmd = &cobra.Command{
 		"Exit codes: 0 success or already merged; 66 conflict; 1 refusal.",
 }
 
-// wtMergeGitCombined runs one git command in dir and returns trimmed
-// combined output; on failure the error carries the exit code class via
-// gitExitCode. Mirrors GitIn but keeps stdout+stderr merged so conflict
-// messages can be parsed.
-func wtMergeGitCombined(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	out, err := cmd.CombinedOutput()
-	trimmed := strings.TrimSpace(string(out))
-	if err != nil {
-		if msg := trimmed; msg != "" {
-			return trimmed, fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return trimmed, fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return trimmed, nil
-}
-
 // runWorktreeMerge implements `rush worktree merge`.
 func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
@@ -184,7 +163,7 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("worktree %s is detached; it has no branch to merge", slug)
 	}
 
-	laneDirty, err := worktreeIsDirty(ctx, plan.Path)
+	laneDirty, err := gitcmd.IsDirty(ctx, plan.Path)
 	if err != nil {
 		return err
 	}
@@ -197,7 +176,7 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	targetDirty, err := worktreeIsDirty(ctx, targetPath)
+	targetDirty, err := gitcmd.IsDirty(ctx, targetPath)
 	if err != nil {
 		return err
 	}
@@ -225,7 +204,7 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 	}
 
 	// Already merged: lane tip is an ancestor of the target tip.
-	if ancestor, err := wtMergeIsAncestor(ctx, mainRoot, plan.Branch, into); err == nil && ancestor {
+	if ancestor, err := gitcmd.IsAncestor(ctx, mainRoot, plan.Branch, into); err == nil && ancestor {
 		report := worktreeMergeReport{
 			Slug: slug, LaneBranch: plan.Branch, Target: into,
 			Result: "already_merged",
@@ -243,7 +222,7 @@ func runWorktreeMerge(cmd *cobra.Command, args []string) error {
 // wtMergeResolveTarget finds the single worktree with branch checked
 // out and verifies the branch exists at all.
 func wtMergeResolveTarget(ctx context.Context, entries []WorktreeEntry, mainRoot, into string) (string, error) {
-	exists, err := LocalBranchExists(ctx, mainRoot, into)
+	exists, err := gitcmd.BranchExists(ctx, mainRoot, into)
 	if err != nil {
 		return "", err
 	}
@@ -266,19 +245,6 @@ func wtMergeResolveTarget(ctx context.Context, entries []WorktreeEntry, mainRoot
 		return "", fmt.Errorf("target branch %s is checked out in %d worktrees (%s); refusing to merge",
 			into, len(matches), strings.Join(matches, ", "))
 	}
-}
-
-// wtMergeIsAncestor reports whether `git merge-base --is-ancestor a b`
-// exits 0 (a is an ancestor of b, i.e. already merged).
-func wtMergeIsAncestor(ctx context.Context, dir, a, b string) (bool, error) {
-	_, err := GitIn(ctx, dir, "merge-base", "--is-ancestor", a, b)
-	if err == nil {
-		return true, nil
-	}
-	if code, ok := gitExitCode(err); ok && code == 1 {
-		return false, nil
-	}
-	return false, err
 }
 
 // wtMergeCommitMessage builds the merge commit message: the standard
@@ -313,12 +279,12 @@ func wtMergeReal(
 		return preErr
 	}
 
-	_, mergeErr := wtMergeGitCombined(ctx, targetPath, args...)
+	_, mergeErr := gitcmd.Combined(ctx, targetPath, args...)
 	if mergeErr == nil {
 		return wtMergeReportMerged(cmd, ctx, targetPath, slug, laneBranch, into, pre, asJSON)
 	}
 
-	code, ok := gitExitCode(mergeErr)
+	code, ok := gitcmd.ExitCode(mergeErr)
 	if !ok || code != 1 {
 		// Not a conflict exit: a genuine git failure.
 		return mergeErr
@@ -443,7 +409,7 @@ func wtMergeNameStatus(ctx context.Context, dir, from, to string) []WorktreeMerg
 func wtMergeDryRun(
 	cmd *cobra.Command, ctx context.Context, targetPath, into, slug, laneBranch string, asJSON bool,
 ) error {
-	out, err := wtMergeGitCombined(ctx, targetPath,
+	out, err := gitcmd.Combined(ctx, targetPath,
 		"merge-tree", "--write-tree", into, laneBranch)
 	report := worktreeMergeReport{
 		Slug: slug, LaneBranch: laneBranch, Target: into,
@@ -459,7 +425,7 @@ func wtMergeDryRun(
 		}
 		return wtMergePrint(cmd, &report, asJSON, "")
 	}
-	if code, ok := gitExitCode(err); !ok || code != 1 {
+	if code, ok := gitcmd.ExitCode(err); !ok || code != 1 {
 		if strings.Contains(err.Error(), "unknown option") ||
 			strings.Contains(err.Error(), "usage:") {
 			return fmt.Errorf("the installed git does not support " +

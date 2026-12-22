@@ -34,22 +34,21 @@ import (
 // feature label carried by their not_yet_available diagnostic. The model
 // item's legacy `timeout` member is NOT later-lane: it predates the logic
 // lanes and keeps its existing semantics (E8). The labels mirror
-// logic.Bind exactly (continue_on_error labels itself, matrix_bind labels
-// itself; exports shares the outputs feature).
+// logic.Bind exactly (matrix_bind labels itself; exports shares the outputs
+// feature).
 var laterModelLogicFields = map[string]string{
-	"continue_on_error": "continue_on_error",
-	"matrix":            "matrix",
-	"matrix_bind":       "matrix_bind",
-	"outputs":           "outputs",
-	"inputs":            "inputs",
-	"env":               "env",
-	"answers":           "answers",
-	"exports_answer":    "exports_answer",
-	"answer_id":         "answer_id",
+	"matrix":         "matrix",
+	"matrix_bind":    "matrix_bind",
+	"outputs":        "outputs",
+	"inputs":         "inputs",
+	"env":            "env",
+	"answers":        "answers",
+	"exports_answer": "exports_answer",
+	"answer_id":      "answer_id",
 }
 
-// logicModelFields are the P1 structural members this lane introduces.
-var logicModelFields = map[string]bool{"id": true, "needs": true, "if": true}
+// logicModelFields are the leaf-only logic members.
+var logicModelFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true}
 
 // canonicalModelKeys is every schema member name this walker knows:
 // structural fields the walker reads, the batch_run envelope member
@@ -255,7 +254,7 @@ func emptyModelLogicValueCode(key string, value []byte) string {
 
 // modelLogicMemberTypeOK reports whether an explicitly present, nonempty P1
 // member has the right raw JSON type: id and if must be strings, needs must
-// be an array of strings. For needs it returns the index of the first
+// be an array of strings, continue_on_error a boolean. For needs it returns the index of the first
 // non-string member; -1 means the offending value is the member itself.
 // `input` payloads are never inspected.
 func modelLogicMemberTypeOK(key string, value []byte) (ok bool, badMember int) {
@@ -266,6 +265,9 @@ func modelLogicMemberTypeOK(key string, value []byte) (ok bool, badMember int) {
 	switch key {
 	case "id", "if":
 		_, ok = probe.(string)
+		return ok, -1
+	case "continue_on_error":
+		_, ok = probe.(bool)
 		return ok, -1
 	case "needs":
 		members, isArray := probe.([]any)

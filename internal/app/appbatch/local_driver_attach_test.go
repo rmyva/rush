@@ -614,3 +614,24 @@ func TestLocalAttachCanceledAfterClaimReleasesAndRetries(t *testing.T) {
 		})
 	}
 }
+
+// A process that cannot rebuild the stored toolset refuses before any write,
+// so the root stays handed off for a process that can.
+func TestLocalAttachUnavailableToolsetKeepsHandoff(t *testing.T) {
+	dir := t.TempDir()
+	seedConn := openSeedDB(t, dir)
+	host := newLocalHost(t, dir, "owner", "another-registry")
+	seedLocalParkedRoot(t, dir, seedConn, "owner", "child", "r1", "host-old", "runner-old", "", localRole(t, "coder"), localSeedOpts{})
+	before, beforeEpoch := localAdoptionRow(t, host.conn, "r1")
+	require.Equal(t, resume.PortableOwner, before)
+	_, err := AttachLocalRoot(t.Context(), host.cli, "owner", "r1")
+	require.ErrorIs(t, err, ErrLocalAttachTools)
+	var refusal *ResumeRefusal
+	require.ErrorAs(t, resumeAttachRefusal(t.Context(), host.conn, "r1", err), &refusal)
+	require.Equal(t, CapsReasonBindingsUnavailable, refusal.Reason)
+	after, afterEpoch := localAdoptionRow(t, host.conn, "r1")
+	require.Equal(t, before, after)
+	require.Equal(t, beforeEpoch, afterEpoch)
+	requireUnclaimed(t, host, "r1")
+	require.Zero(t, host.exec.starts.Load())
+}

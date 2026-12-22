@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -142,7 +143,7 @@ type BatchNoticeRow struct {
 	Kind, State, Cause, OutcomeCode, OutcomeSummary, ResponseEnvelopeRef          string
 	Sequence, Ordinal                                                             int64
 	Pending, Active, Completed, Failed, Cancelled, TimedOut, Interrupted, Skipped int64
-	OriginCLI                                                                     bool
+	OriginCLI, Tolerated                                                          bool
 }
 
 // BatchPulledNotice names the exact durable delivery consumed by a pull.
@@ -161,7 +162,7 @@ func batchNoticeRow(n, root db.BatchNode) BatchNoticeRow {
 		Sequence: n.NoticeSequence.Int64, Ordinal: n.NoticeOrdinal.Int64,
 		Pending: n.NoticePending, Active: n.NoticeActive, Completed: n.NoticeCompleted, Failed: n.NoticeFailed,
 		Cancelled: n.NoticeCancelled, TimedOut: n.NoticeTimedOut, Interrupted: n.NoticeInterrupted, Skipped: n.NoticeSkipped,
-		OriginCLI: root.OriginCli != 0,
+		OriginCLI: root.OriginCli != 0, Tolerated: jobbatch.Tolerated(n.NoticeState.String, n.OutcomeState),
 	}
 }
 

@@ -429,7 +429,7 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 				walk(it.Batch.Items, id)
 				continue
 			}
-			if it.ID == nil && it.Needs == nil && it.If == nil {
+			if it.ID == nil && it.Needs == nil && it.If == nil && !it.ContinueOnError {
 				continue
 			}
 			name := ""
@@ -442,7 +442,7 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 					needs = string(b)
 				}
 			}
-			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: 1}
+			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: db.BatchLogicDefinitionVersion(it.ContinueOnError)}
 			if it.If != nil {
 				src := *it.If
 				row.IfSource = &src

@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -120,10 +121,8 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 	}
 	req.SetHandoff(pctClaimCapturedHandoffViaIngress(env, p))
 	req.Ingress = callIngress(env)
-	// RA2b (#378): resumed-Start consult, dormant unless the park port AND
-	// registry are wired. Exact parked scope + token; a hit resumes the
-	// child via the tool-tail continuation; foreign/stale/wrong-token fails
-	// closed (see childagent.ResumeVerdict).
+	// RA2b: resumed-Start consult of the exact parked scope (needs park port
+	// and registry); foreign or stale fails closed (childagent.ResumeVerdict).
 	var parkResume *parkResumeRef
 	if f.deps.Park != nil && f.deps.ParkRegistry != nil {
 		probe := childagent.ResumeRef{Owner: p.SessionID, Root: string(batchmeta.OutputRoot(l.ID)), Node: string(l.ID)}
@@ -278,23 +277,36 @@ type parkResumeRef struct {
 
 // dropParkResume removes the continuation entry on Stop/Dispose.
 func (e *batchAgentExecution) dropParkResume() {
-	if e.parkResume != nil {
-		e.parkResume.registry.Remove(e.parkResume.ref)
+	e.mu.Lock()
+	ref := e.parkResume
+	e.mu.Unlock()
+	if ref != nil {
+		ref.registry.Remove(ref.ref)
 	}
+}
+
+// disownParkResume gives the registry entry up: a resumed incarnation that
+// parks again replaces it, and its own settlement must not remove the new one.
+func (e *batchAgentExecution) disownParkResume() {
+	e.mu.Lock()
+	e.parkResume = nil
+	e.mu.Unlock()
 }
 
 // ask implements the host question channel of one incarnation.
 func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, question string) (json.RawMessage, error) {
-	// Runtime guard ahead of hold AND publish: a no-route incarnation can
-	// never park the scope or emit a child_question notice (no eternal
-	// await, no fake success).
+	// Guard ahead of hold AND publish: a no-route incarnation never parks or
+	// notifies (no eternal await, no fake success).
 	if !e.questionRoute {
 		return nil, batchinst.ErrBatchQuestionNoRoute
 	}
-	if e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
+	parks := e.deps.Park != nil && depth == 1
+	if e.deps.ParkOwner != nil { // only named owners park; the rest keep the live hold.
+		parks = parks && e.deps.ParkOwner(ctx, e.snapshotExecutionRequest().SessionID)
+	} else if e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
 		return nil, fmt.Errorf("%w (depth %d)", childagent.ErrParkAskNotPortable, depth)
 	}
-	if e.deps.Park != nil && depth == 1 { // CHILD RA2a: durable park ask.
+	if parks { // CHILD RA2a: durable park ask.
 		return nil, e.parkAskImpl(ctx, depth, question)
 	}
 	h, err := e.scope.hold(depth)
@@ -337,6 +349,7 @@ func (e *batchAgentExecution) publishQuestion(ctx context.Context, depth int, qu
 func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childagent.Turn, report func(jobbatch.Result)) bool {
 	port := e.deps.Park
 	if e.deps.ParkRegistry != nil { // RA2b: register the entry EXACTLY once, only after P was delivered.
+		var parked childagent.ExactDriveAddress
 		port = childagent.RegisteringParkPort(port, func() {
 			req := e.snapshotExecutionRequest()
 			if seq, held := e.scope.state.HeldParkSequence(); held {
@@ -346,14 +359,22 @@ func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childa
 				if e.deps.ParkResumeAttached && e.deps.ParkRouteRevision > 0 {
 					routeRev = e.deps.ParkRouteRevision
 				}
+				e.disownParkResume()
 				e.deps.ParkRegistry.Register(childagent.ResumeEntry{
 					Owner: req.SessionID, Root: string(e.rootID), Node: string(e.nodeID),
 					QuestionToken: int64(req.Token), Seq: int64(seq),
 					ChildSessionID: req.ChildSessionID, RouteRevision: routeRev,
 					ToolCallID: req.ToolCallID, Scope: e.scope.state,
 				})
+				parked = childagent.ExactDriveAddress{
+					Owner: req.SessionID, ChildSessionID: req.ChildSessionID, Depth: 1, RouteRevision: routeRev,
+					Ref: resume.QuestionRef{RootID: string(e.rootID), NodeID: string(e.nodeID), Token: int64(req.Token), Sequence: int64(seq)},
+				}
 			}
 		})
+		port = childagent.DriveOnAck(port, childagent.ExactDriveDeps{
+			Park: e.deps.Park, Registry: e.deps.ParkRegistry, ReadAnswer: e.deps.ReadParkAnswer, ReadImages: e.deps.ReadParkImages,
+		}, func() childagent.ExactDriveAddress { return parked })
 	}
 	return childagent.ParkOrResolve(turn.Err(), e.deps.Park != nil,
 		func(outcome *agentcall.ParkOutcome) {
@@ -366,7 +387,9 @@ func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childa
 				slog.Error("batch park: park watcher exhausted", "node", string(e.nodeID), "err", err)
 			}
 		}, e.scope.state.HeldParkSequence, func(sequence uint64) error { return e.resolvePublishedQuestions(ctx, sequence) }, e.scope.state.ReleaseHeld,
-		func(err error) { e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: err.Error()}, report) }, nil)
+		func(err error) {
+			e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: err.Error(), Fault: true}, report)
+		}, nil)
 }
 
 // watch waits for turn completion, then confirmed scope closure, and reports exactly once.
@@ -493,8 +516,6 @@ func pctClaimCapturedHandoffViaIngress(env batchLeafEnv, p batchLeafPayload) *to
 		return captured, nil
 	}, p.SessionID, p.ToolCallID)
 }
-
-// R7c design-history comment block (behavior mapping and open decisions) removed 2026-12-13; the live contracts are the code and its tests.
 
 type batchGenericFamily struct{}
 
@@ -663,9 +684,6 @@ func validateBatchOwnerPayloads(owner string, spec jobbatch.Spec) error {
 		}, nil
 	})
 }
-
-// W152: former batch_delivery.go root compatibility names were absorbed
-// verbatim into this authorized file (no new root file).
 
 type (
 	// batchDoneSource is the moved agent.batchDoneSource alias.

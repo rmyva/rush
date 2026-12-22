@@ -687,6 +687,8 @@ type ExactAnswerDeps struct {
 	// HostNow supplies the accept timestamp; nil selects time.Now (still
 	// host time -- the caller's timestamp is never consulted).
 	HostNow func() int64
+	// DurableOnly leaves live holds to the child-only answer (served profile).
+	DurableOnly bool
 }
 
 // ExactAnswerSink implements BatchExactQuestionAnswerer over part A's store

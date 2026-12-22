@@ -464,7 +464,8 @@ func (l *cliLoop) runTodoNudgeTurn() (*RunResult, *bytes.Buffer, error) {
 
 // Stage 5a: the wake-schedule side of the CLI lifetime (operator decisions,
 // docs/plans/2026-09-24-agent-wakes-and-async-job-control.md sec.5): an
-// ACTIVE once schedule holds the run open (CLIScopeState.OnceWakeOpen ->
+// ACTIVE once schedule (await_tasks' max_wait timer only beside live work)
+// holds the run open (CLIScopeState.OnceWakeOpen ->
 // WorkOpen), an ACTIVE loop schedule never does -- when the loop's scope
 // closes with nothing else open, the session's loop schedules are cancelled
 // so the process cannot be kept alive by, or leave behind, an endless timer.
@@ -528,10 +529,10 @@ func (l *cliLoop) runWaitingInterrupt(messageID string) error {
 		return fmt.Errorf("rush run: interrupt requires the durable run queue")
 	}
 	before := l.sessionUsage()
-	if err := l.host.drainPendingBeforeRun(l.ctx, l.sessionID); err != nil {
+	if err := l.host.drainPendingBeforeRun(l.ctx, l.sessionID, l.errOut()); err != nil {
 		return err
 	}
-	if err := l.host.waitLocalOwnerReleased(l.ctx, l.sessionID); err != nil {
+	if err := l.host.waitLocalOwnerReleased(l.ctx, l.sessionID, l.errOut()); err != nil {
 		return err
 	}
 	msgs, err := l.env.Messages().List(l.ctx, l.sessionID)

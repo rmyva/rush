@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	sessionservice "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -162,4 +164,129 @@ func TestRunLoopWaitOnABackgroundJobEnds(t *testing.T) {
 		require.Equal(t, "canceled", res.ExitReason)
 		require.EqualValues(t, 2, h.requests.Load(), "no turn after the cancel")
 	})
+}
+
+// busyCoord is a coordinator that only says whether the session is busy.
+type busyCoord struct {
+	agent.Coordinator
+	busy atomic.Bool
+}
+
+func (c *busyCoord) IsSessionBusy(string) bool { return c.busy.Load() }
+
+// unreadableSessions has no session row: the loop's usage marks stay empty.
+type unreadableSessions struct{ cancelFlagSessions }
+
+func (unreadableSessions) Get(context.Context, string) (sessionservice.Session, error) {
+	return sessionservice.Session{}, errors.New("no row")
+}
+
+// turnStartHost replaces the turn runner and keeps the stderr it started with.
+type turnStartHost struct {
+	LoopHost
+	out     *syncBuffer
+	atStart string
+	err     error
+}
+
+func (h *turnStartHost) executeRun(context.Context, RunRequest) (*RunResult, error) {
+	h.atStart = h.out.String()
+	if h.err != nil {
+		return nil, h.err
+	}
+	return &RunResult{}, nil
+}
+
+// The durations are left out: a stalled machine rounds them up.
+const (
+	queuedWaitLine = `rush run: session "sess-1": still waiting after`
+	queuedDoneLine = `rush run: session "sess-1": done waiting after`
+	queuedStopLine = `rush run: session "sess-1": stopped waiting after`
+)
+
+// loopWithQueuedWait is a loop that has already reported a queued Drain.
+func loopWithQueuedWait(t *testing.T) (*cliLoop, *busyCoord, *turnStartHost, *syncBuffer) {
+	orig := cliWaitNoticeFirst
+	cliWaitNoticeFirst = time.Millisecond
+	t.Cleanup(func() { cliWaitNoticeFirst = orig })
+	coord := &busyCoord{}
+	coord.busy.Store(true)
+	probe := &App{Sessions: unreadableSessions{}, AgentCoordinator: coord}
+	out := &syncBuffer{}
+	host := &turnStartHost{LoopHost: probe.loopHost(), out: out}
+	l := &cliLoop{
+		ctx: t.Context(), sessionID: "sess-1", env: probe.runEnv(), host: host,
+		source: &scriptedScopeSource{}, stderr: out,
+	}
+	for range 2 {
+		done, err := l.afterDrain(nil, &runQueuedError{SessionID: "sess-1"}, nil, usageMark{})
+		require.False(t, done)
+		require.NoError(t, err)
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.Contains(t, out.String(), queuedWaitLine)
+	require.Contains(t, out.String(), "for the reaction turn queued behind another turn of this process")
+	require.NotContains(t, out.String(), queuedDoneLine)
+	return l, coord, host, out
+}
+
+// Revert-check: dropping tickQueuedWait in afterDrain leaves no line at all;
+// dropping the End named by a subtest loses that subtest's closing line.
+func TestCLILoop_QueuedDrainWaitIsReported(t *testing.T) {
+	t.Run("a drain that ran ends the wait", func(t *testing.T) {
+		l, _, _, out := loopWithQueuedWait(t)
+		done, err := l.afterDrain(&RunResult{}, nil, nil, usageMark{})
+		require.False(t, done)
+		require.NoError(t, err)
+		require.Contains(t, out.String(), queuedDoneLine)
+	})
+	t.Run("a released session is reported before the drain starts", func(t *testing.T) {
+		l, coord, host, _ := loopWithQueuedWait(t)
+		coord.busy.Store(false)
+		l.drainPhase()
+		require.Contains(t, host.atStart, queuedDoneLine)
+	})
+	t.Run("a still busy session keeps the wait open", func(t *testing.T) {
+		l, _, host, _ := loopWithQueuedWait(t)
+		l.drainPhase()
+		require.NotContains(t, host.atStart, queuedDoneLine)
+	})
+	t.Run("a closed scope ends the wait", func(t *testing.T) {
+		l, _, _, out := loopWithQueuedWait(t)
+		l.source = &scriptedScopeSource{script: []scopeAnswer{{state: agent.CLIScopeState{}}}}
+		_, _, err := l.nextStep()
+		require.NoError(t, err)
+		require.Contains(t, out.String(), queuedDoneLine)
+	})
+	t.Run("a cancelled run says the wait was abandoned", func(t *testing.T) {
+		l, _, host, out := loopWithQueuedWait(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		l.ctx, host.err = ctx, context.Canceled
+		_, err := l.run()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Contains(t, out.String(), queuedStopLine)
+	})
+}
+
+// The interrupt path of the loop waits through its host; the line reaches the
+// loop's own stderr.
+//
+// Revert-check: building the host's gate params with runGateParams (no
+// Stderr) leaves the output empty.
+func TestLoopHost_WaitForLocalOwnerIsReported(t *testing.T) {
+	orig := cliWaitNoticeFirst
+	cliWaitNoticeFirst = time.Millisecond
+	t.Cleanup(func() { cliWaitNoticeFirst = orig })
+	coord := &busyCoord{}
+	coord.busy.Store(true)
+	probe := &App{AgentCoordinator: coord}
+	var out syncBuffer
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	err := probe.loopHost().waitLocalOwnerReleased(ctx, "sess-1", &out)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, out.String(), "for another turn of this process to release the session")
 }

@@ -263,3 +263,19 @@ func TestBatchOutputTTLDefaultIsTenMinutes(t *testing.T) {
 	require.Equal(t, 10*time.Minute, batchOutputTTL)
 	require.Equal(t, batchOutputTTL, newAPIBatchService(nil).OutputTTL)
 }
+
+func TestBatchIntakeKeepsContinueOnErrorAndReportsTolerated(t *testing.T) {
+	item := intakeTask(t, "agent")
+	item.Task.ContinueOnError = true
+	out, err := BatchIntakePolicy{}.Normalize(intakeBatch(item))
+	require.NoError(t, err)
+	require.True(t, out.Batch.Items[0].Task.ContinueOnError)
+
+	node := db.BatchNode{NodeID: "r.1", Kind: "task", State: "completed", OutcomeState: "failed"}
+	dto := apiBatchNodeDTO(node, apiBatchView{})
+	require.True(t, dto.Tolerated)
+	require.Equal(t, "completed", dto.State)
+	require.Equal(t, "failed", dto.OutcomeState)
+	node.State = "failed"
+	require.False(t, apiBatchNodeDTO(node, apiBatchView{}).Tolerated)
+}

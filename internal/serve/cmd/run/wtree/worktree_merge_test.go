@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/stretchr/testify/require"
 )
@@ -143,10 +144,10 @@ func TestWorktreeMergeCleanMerge(t *testing.T) {
 	require.True(t, strings.Contains(parents, " "), "merge commit must have two parents: %q", parents)
 
 	// Both worktrees clean after the merge.
-	laneDirty, err := worktreeIsDirty(t.Context(), lane)
+	laneDirty, err := gitcmd.IsDirty(t.Context(), lane)
 	require.NoError(t, err)
 	require.False(t, laneDirty)
-	targetDirty, err := worktreeIsDirty(t.Context(), target)
+	targetDirty, err := gitcmd.IsDirty(t.Context(), target)
 	require.NoError(t, err)
 	require.False(t, targetDirty)
 	require.Equal(t, wtTestGitRun(t, main, "rev-parse", "task-a"),

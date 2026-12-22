@@ -53,7 +53,7 @@ const (
 const (
 	RouteTTLSeconds      int64 = 24 * 60 * 60
 	RouteGraceSeconds    int64 = 5 * 60
-	ResumeWindowSeconds  int64 = 24 * 60 * 60
+	ResumeWindowSeconds  int64 = 72 * 60 * 60
 	MaxQuestionRouteHops       = 64
 )
 

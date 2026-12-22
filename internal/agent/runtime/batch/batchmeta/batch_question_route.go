@@ -2,6 +2,7 @@ package batchmeta
 
 import (
 	"context"
+	"slices"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -84,6 +85,34 @@ func ApplyBatchQuestionRouteFloor(ctx context.Context, agent config.Agent) confi
 		kept = append(kept, name)
 	}
 	agent.AllowedTools = kept
+	return agent
+}
+
+type childAskContextKey struct{}
+
+// WithChildAsk marks the tool build of a durable batch. The mark is per build:
+// an attached park profile says nothing about other batches of the process.
+func WithChildAsk(ctx context.Context) context.Context {
+	return context.WithValue(ctx, childAskContextKey{}, true)
+}
+
+// ChildAskFrom reports whether ctx builds the tools of a durable batch.
+func ChildAskFrom(ctx context.Context) bool {
+	marked, _ := ctx.Value(childAskContextKey{}).(bool)
+	return marked
+}
+
+// ApplyChildAsk gives the delegated agent of a durable batch ask_question,
+// with or without a worker model, unless the operator disabled the tool.
+func ApplyChildAsk(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
+	if !isSubAgent || !ChildAskFrom(ctx) || slices.Contains(agent.AllowedTools, tools.AskQuestionToolName) {
+		return agent
+	}
+	if cfg != nil && cfg.Options != nil && slices.Contains(cfg.Options.DisabledTools, tools.AskQuestionToolName) {
+		return agent
+	}
+	// Clone: the slice is shared with the configured agent.
+	agent.AllowedTools = append(slices.Clone(agent.AllowedTools), tools.AskQuestionToolName)
 	return agent
 }
 

@@ -482,6 +482,51 @@ continuation signal on a committed row is the message's
 `TextContent.ContinuationPrompt` part marker, which external requests
 (strings/origin only, no content parts) cannot set.
 
+## Paused durable batches (preview)
+
+A batch started with `rush batch run --questions durable` (or a spec with
+`"resumable": true`) pauses when its sub-agents wait for answers (exit
+code 6). The SDK can list those questions, answer them and continue the
+batch. The SDK cannot start a durable batch itself; the CLI starts it.
+These names may change until the enabling step.
+
+```go
+client, err := sdk.Open(ctx, sdk.Options{
+    WorkingDir:    "./my-project",                  // the batch's workspace
+    BatchAnswerer: sdk.BatchAnswererLocalOperator,  // opt-in: who answers
+})
+scope, err := sdk.NewBatchQuestionScope(sdk.BatchQuestionScopeSession, ownerSessionID)
+questions, _, err := client.ListBatchQuestions(ctx, scope, rootID)
+_, err = client.AnswerBatchQuestion(ctx, scope, ref, "8080") // ref copied from a question
+result, err := client.ResumeBatch(ctx, scope, rootID)
+```
+
+A complete program is in [`examples/resumebatch`](examples/resumebatch/main.go).
+
+- **What the host passes.** The scope (the owner session) and the exact
+  root id, both printed by `rush batch run --json` as `owner_session_id`
+  and `root_id`. The SDK derives neither.
+- **Who answers.** `BatchAnswerer` states that the host answers as the
+  local operator. The process must run as the OS user that started the
+  batch, on the same data directory. Without the option a Client behaves
+  as before: it lists nothing for such a batch and `ResumeBatch` is
+  refused with `not_enabled`.
+- **A resume-only Client.** `Run` and `RunWithCredentials` return
+  `sdk.ErrClientResumeOnly`. The option needs application mode, so there
+  is no resume without a data directory (`Open` returns an error in
+  library mode).
+- **Permissions.** As with `rush batch resume`, tool calls of the batch's
+  session run without permission prompts.
+- **Outcome.** `finished` (`State` says how) or `paused` (answer
+  `Questions`; none means only another resume is left). A step whose
+  question passed its deadline times out and the batch goes on;
+  `UnusedAnswers` names steps whose answer came to a resume too late.
+- **Refusals.** `*sdk.BatchResumeRefusal` carries a `Reason`, see the
+  `sdk.BatchResumeReason...` constants.
+- **One Client per round.** A Client that resumed a batch which paused
+  again cannot continue that batch (`host_self`). Close it and open a new
+  one, or resume from another process.
+
 ## Shutting down
 
 ```go

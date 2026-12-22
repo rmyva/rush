@@ -109,7 +109,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// (2026-09-23, five sessions after a --timeout). Fail-fast callers keep
 	// their immediate-busy contract.
 	if !failIfSessionBusy {
-		if err := apprun.DrainPendingBeforeRun(runGateParams(env), ctx, sess.ID); err != nil {
+		if err := apprun.DrainPendingBeforeRun(waitingGateParams(env, stderr), ctx, sess.ID); err != nil {
 			return nil, err
 		}
 	}

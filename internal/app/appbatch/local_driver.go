@@ -38,6 +38,7 @@ var (
 	ErrLocalAttachLock         = errors.New("batch attach: durable host lock unavailable")
 	ErrLocalAttachScope        = errors.New("batch attach: stored scope unavailable")
 	ErrLocalAttachRequirement  = errors.New("batch attach: stored requirement unavailable")
+	ErrLocalAttachTools        = errors.New("batch attach: stored toolset unavailable")
 	ErrLocalAttachClaim        = errors.New("batch attach: root claim refused")
 )
 
@@ -74,6 +75,10 @@ type LocalResumeScope struct {
 	ChildSessions       []string
 	LiveLeaves          []LocalParkedLeaf
 	RegistryLeaves      []childagent.AdoptedLeaf
+	// FreshLeaves are the live task leaves that never started.
+	FreshLeaves []string
+	// registryPolicies maps the registry of every unfinished leaf to its stored policy.
+	registryPolicies map[string]*batchexec.PolicyContext
 }
 
 // LocalAttachedRoot is the attach result: the imported resting Batch handle
@@ -285,6 +290,18 @@ func AttachLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string) 
 		}
 	}
 
+	// 6a. Toolsets: the stored registry identities lived in the old process.
+	releaseTools, err := restoreLocalRegistries(ctx, p, owner, scope.registryPolicies)
+	if err != nil {
+		return nil, err
+	}
+	retained := false
+	defer func() {
+		if !retained {
+			releaseTools()
+		}
+	}()
+
 	run := &localAttachRun{writer: writer, hs: hs, host: host, dir: DataDirectory(p), root: root}
 
 	// 7. Dead claimant recovery: hand the row back to the reserved owner first.
@@ -396,7 +413,7 @@ func AttachLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string) 
 	}
 
 	// 12. Registry: rebuild and seal the parked leaves' continuation scopes.
-	if err := install.ParkResumeRegistry().AdoptRoot(root, scope.RegistryLeaves); err != nil {
+	if err := install.ParkResumeRegistry().AdoptRoot(root, scope.RegistryLeaves, scope.FreshLeaves...); err != nil {
 		return nil, run.release(ctx, fmt.Errorf("%w: %v", ErrLocalAttachScope, err))
 	}
 	if err := run.fire(ctx, "after_registry"); err != nil {
@@ -407,6 +424,10 @@ func AttachLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string) 
 	if err := install.AttachCLIRoot(ctx, owner, batch); err != nil {
 		return nil, run.release(ctx, fmt.Errorf("%w: %v", ErrLocalAttachBinding, err))
 	}
+	if err := install.RetainCLIConstruction(jobbatch.ID(root), releaseTools); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrLocalAttachBinding, err)
+	}
+	retained = true
 	if err := run.fire(ctx, "after_register"); err != nil {
 		return nil, err
 	}
@@ -455,6 +476,8 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 		Roles:        map[string]*coresession.RoleContract{},
 		Requirements: map[string]*coresession.SessionExecutionRequirement{},
 		AgentDepth:   map[string]int{},
+
+		registryPolicies: map[string]*batchexec.PolicyContext{},
 	}
 	img, err := portable.BuildImage(ctx, writer, owner, root)
 	if errors.Is(err, portable.ErrImageAbsent) {
@@ -542,6 +565,15 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 		payloads = append(payloads, localAttachPayload{node: n, payload: &leaf})
 	}
 
+	// Never-started leaves carry no park scope; the engine starts them later.
+	for _, n := range img.Nodes {
+		r := latest[n.NodeID]
+		if n.Kind == "task" && !hasChildren[n.NodeID] && resume.ClassifyLeaf(n.State, n.Attempts, n.Token,
+			n.ChildSessionID.String, r.State, r.Seq) == resume.LeafNeverStarted {
+			scope.FreshLeaves = append(scope.FreshLeaves, n.NodeID)
+		}
+	}
+
 	// Live parked leaves: pending/running task leaves without children.
 	// Latest question per node from img.Questions (max QuestionSeq).
 	latestQuestion := make(map[string]portable.QuestionImage, len(img.Questions))
@@ -555,16 +587,19 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 		if n.State != "pending" && n.State != "running" || hasChildren[n.NodeID] {
 			continue
 		}
-		r, ok := latest[n.NodeID]
-		if !ok || r.Token <= 0 ||
-			(r.State.Phase != "waiting_for_answer" && r.State.Phase != "answered") ||
-			r.State.Charged || !r.State.Quiesced {
+		r := latest[n.NodeID]
+		class := resume.ClassifyLeaf(n.State, n.Attempts, n.Token, n.ChildSessionID.String, r.State, r.Seq)
+		if class == resume.LeafNeverStarted {
+			continue
+		}
+		if class == resume.LeafBlocks || r.Token <= 0 {
 			return scope, ErrLocalAttachScope
 		}
 		qu, ok := latestQuestion[n.NodeID]
 		if !ok || qu.ChildSessionID == "" || qu.ToolCallID == "" || qu.RouteRevision <= 0 ||
 			qu.Token != r.Token ||
-			(qu.Phase != "waiting_for_answer" && qu.Phase != "answered") {
+			// An expired row under a waiting park: time closed it and the step is not settled yet.
+			(qu.Phase != resume.PhaseWaiting && qu.Phase != resume.PhaseAnswered && qu.Phase != resume.PhaseExpired) {
 			return scope, ErrLocalAttachScope
 		}
 		leaf, leafRegistry := entry.payload, entry.payload.RegistryID
@@ -641,18 +676,22 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 	// Registry identities: every task payload carries exactly one.
 	registrySet := map[string]bool{}
 	for _, entry := range payloads {
-		leaf, policy := entry.payload, (*batchexec.PolicyContext)(nil)
-		if entry.payload.Policy != nil {
-			policy = entry.payload.Policy
+		top, pid, policy := entry.payload.RegistryID, "", entry.payload.Policy
+		if policy != nil {
+			pid = policy.RegistryID
 		}
-		top, pid := leaf.RegistryID, policy.RegistryID
 		if top != "" && pid != "" && top != pid {
 			return scope, ErrLocalAttachScope
 		}
-		if top != "" {
-			registrySet[top] = true
-		} else if pid != "" {
-			registrySet[pid] = true
+		if top == "" {
+			top = pid
+		}
+		if top == "" {
+			continue
+		}
+		registrySet[top] = true
+		if !jobbatch.State(entry.node.State).Terminal() {
+			scope.registryPolicies[top] = policy
 		}
 	}
 	for id := range registrySet {
@@ -801,79 +840,6 @@ func validateLocalAttachRoles(ctx context.Context, p BatchCLIParams, owner strin
 			}
 			// A selection, when present, wins the recorded contract.
 			scope.Roles[entry.node.NodeID] = sc.Clone()
-		}
-	}
-	return nil
-}
-
-// collectLocalAttachRequirements validates every stored disk requirement
-// against THIS install's registered bindings and loads the persisted session
-// execution requirements of the owner and children. No env var, config,
-// provider or ambient credential is read.
-func collectLocalAttachRequirements(ctx context.Context, p BatchCLIParams, install *agent.BatchInstall, owner string, scope *LocalResumeScope, payloads []localAttachPayload) error {
-	bindings := install.DiskBindings
-	checkBinding := func(id string) error {
-		if bindings == nil {
-			return ErrLocalAttachRequirement
-		}
-		if _, err := bindings.Lookup(id); err != nil {
-			return fmt.Errorf("%w: %v", ErrLocalAttachRequirement, err)
-		}
-		return nil
-	}
-	bindingSet := map[string]bool{}
-	addBinding := func(id string) {
-		if !bindingSet[id] {
-			bindingSet[id] = true
-			scope.DiskBindings = append(scope.DiskBindings, id)
-		}
-	}
-	for _, entry := range payloads {
-		policy := entry.payload.Policy
-		if policy == nil {
-			continue
-		}
-		if policy.DiskBindingID != "" {
-			if err := checkBinding(policy.DiskBindingID); err != nil {
-				return err
-			}
-			addBinding(policy.DiskBindingID)
-			continue
-		}
-		if policy.DiskProvider || policy.CustomDisk != "" {
-			return ErrLocalAttachRequirement
-		}
-	}
-
-	var sessions coresession.Service
-	if p.Sessions != nil {
-		sessions = p.Sessions()
-	}
-	reqStore, ok := sessions.(coresession.SessionExecutionRequirementStore)
-	if !ok || reqStore == nil {
-		return nil
-	}
-	ids := []string{owner}
-	ids = append(ids, scope.ChildSessions...)
-	sort.Strings(ids)
-	for _, sid := range ids {
-		req, err := reqStore.LoadSessionExecutionRequirement(ctx, sid)
-		if err != nil {
-			return ErrLocalAttachRequirement
-		}
-		if req == nil {
-			continue
-		}
-		if req.BindingID == "" {
-			return ErrLocalAttachRequirement
-		}
-		if err := checkBinding(req.BindingID); err != nil {
-			return err
-		}
-		addBinding(req.BindingID)
-		scope.Requirements[sid] = req
-		if sid == owner {
-			scope.ProviderRequirement = req
 		}
 	}
 	return nil

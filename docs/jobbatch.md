@@ -39,13 +39,21 @@ Historical transcript display and presentation promises remain; no signoff
 reductions are implied. Detailed rollout is also summarized in the
 [README](../README.md#batch-runtime-rollout-and-data).
 
-## Durable question receipts (storage only, dormant)
+## Tolerated failures (`continue_on_error`)
+
+The engine keeps two facts for a tolerated leaf. The node state is the effective result, `completed`; it is what `needs`, `if`, counts, sequential order, parent and root results read. The outcome (`outcome_state`, code, summary and the stored response envelope) is what the executor reported, `failed`. Nothing else produces `completed` over a failed outcome, so every view derives `tolerated` from those two columns and no column was added.
+
+Only a reported failure with no latched cause is covered. A stop, deadline, host closing, question expiry, host loss or skip latches a cause or writes another state; a start rejection never reaches settlement. Also excluded are failures that the engine or an executor marks as not the task's own: invalid state or code, unknown effect, a child stopped by the operator, a tool panic, payload, kind, tool or binding faults, a cancelled or timed-out run context, and a failed question publication. A tool's own limit that the tool reports as an error response (for example the background wall or idle limit of a shell command) is an ordinary failure and is covered.
+
+The declaration is stored in `batch_logic_definitions` as `definition_version` 2 (version 1 plus `continue_on_error`), so it survives handoff, adoption and Add without a migration. A binary that knows only version 1 refuses to adopt such a root instead of dropping the declaration.
+
+## Durable question receipts
 
 Question controls consult the durable resume ledger before ordinary inject, await, or resume/new-generation actions. Child-addressed controls (model and CLI `sessions inject`, inject_agent with or without interrupt, `resume_session_id`) use exact child scoping, while `await_tasks` uses owner scoping for its own children. A waiting/answered row or an answer without a consumed-message receipt blocks those actions, even if notices are absent or stale; unreadable ledger state refuses. Read-only inspect reports the durable hold as `awaiting_answer`, and finalization treats an outstanding durable question as a held-question pause (unreadable state fails closed before sealing); neither claims to answer it. The exact parked-question answer path and the legacy held-notice bridge when no durable question row exists keep their existing behavior.
 
 The second additive migration (`20261208000002_batch_resume.sql`) installs
-empty side tables for resumable batch questions; nothing writes them from a
-user-facing mode yet and no question behavior changes. `batch_resume_attempts`
+side tables for resumable batch questions; only [durable local
+batches](#durable-local-batches) write them. `batch_resume_attempts`
 keys a logical attempt `(root_id, node_id, logical_token)`; `batch_questions`
 keys each exact ask `Q = (root_id, node_id, logical_token, question_seq)`
 with an immutable ask frame (its `parent_key` scopes export uniqueness to
@@ -78,8 +86,10 @@ assignment revision; the route rows retain the traversed ownership hops for
 read authority. Only a reached principal whose current grants still permit
 access may read, while a new answer must match the current assignee and revision.
 Forwarding never resets the original 24-hour TTL; recipient grace is at most
-five minutes, and the 24-hour resume-by window begins at acceptance. All absolute
+five minutes, and the 72-hour resume-by window begins at acceptance. All absolute
 deadlines are capped by the hard deadline, and equality counts as elapsed.
+A root handed off and not taken for seven days is stopped by maintenance and its
+nodes carry the outcome `handoff_expired`.
 
 A pending stop request is a write fence, not proof of termination. A stop that
 wins first rejects new answers with `stop requested`; an answer that commits
@@ -89,11 +99,11 @@ An `effect_unknown` decision uses the same route chain and accepts typed defer,
 stop, or a verifiable result reference; plain yes is neither a receipt nor
 permission to retry a command. No dormant route mutation wakes a live runtime.
 
-## Continuation authority recheck (dormant)
+## Continuation authority recheck
 
 A resumed agent start rechecks the frozen continuation before its answer
-receipt (C) is written; production does not wire the park registry yet, so the
-hook is dormant. The recheck compares the launch identity with the parked entry,
+receipt (C) is written; only a durable local batch wires the park registry. The
+recheck compares the launch identity with the parked entry,
 resolves the pinned registry and delegated tool live, looks the disk binding up
 live, and compares the frozen ceiling with the owner's current role and the
 admitted child role with the child's bound role. A missing or unreadable role
@@ -121,7 +131,36 @@ rush batch run --json < jobs.json
 
 Files ending in `.ktav` use Ktav; other files use JSON. Stdin is JSON only if the complete input is a valid JSON document, otherwise Ktav is selected. See [batch spec formats](batch-spec-formats.md) for equivalent examples. Omitted `mode` defaults to `parallel`; omitted `notify` defaults to `all` (`NotifyAll`). An explicit `notify: "each"` is honored by notice election (child notices under an `each` parent with no `all` ancestor; a sole child is elided when its parent settles with it), and any other `notify` value is rejected. `on_fail` is valid only for sequential batches (default `stop`) and a nonempty `on_fail` on a parallel batch is rejected. Each item is a task (`tool` + `input`) or nested batch; unknown fields and trailing JSON values are rejected. `max_agent_depth` is bounded and nested values may only narrow the inherited cap.
 
-Standalone `rush batch run` is unattended and has no held-question answer route; use served batch intake when a task needs an answer. `--detach` is unsupported. In the owner process, `rush batch add <root-or-parent>` appends direct items to a batch root or a nested batch parent; a task leaf, unknown, ambiguous, or foreign target is refused, and the single argument resolves its root and node pair locally. This is a local operation: a separate CLI process cannot access the owner's runtime or add to a live runner. `rush batch stop` queues a cross-process cancellation request. `--wait` waits up to 30 seconds for an owner acknowledgement (`applied` means accepted, not terminated); check batch state when termination matters.
+Standalone `rush batch run` is unattended and has no held-question answer route unless the batch is durable (below); served batch intake is the other way to answer. `--detach` is unsupported. In the owner process, `rush batch add <root-or-parent>` appends direct items to a batch root or a nested batch parent; a task leaf, unknown, ambiguous, or foreign target is refused, and the single argument resolves its root and node pair locally. This is a local operation: a separate CLI process cannot access the owner's runtime or add to a live runner. `rush batch stop` queues a cross-process cancellation request. `--wait` waits up to 30 seconds for an owner acknowledgement (`applied` means accepted, not terminated); check batch state when termination matters.
+
+### Durable local batches
+
+A spec with `"resumable": true`, or `rush batch run --questions durable`, keeps a task's question across processes:
+
+```sh
+rush batch run -f jobs.json        # exit 6: questions, answer and resume commands
+rush batch answer <root-id> <node-id> --token T --sequence S --route-revision R --stdin < answer.txt
+rush batch resume <root-id>        # exit 0 when completed, 6 when a question waits again
+```
+
+- `run` waits until every unfinished task that started waits for an answer, then pauses the root and exits 6. A sequential step that has not started does not block the pause; it starts in the resuming process.
+- `answer` only stores the answer. Nothing runs until `resume`, which continues the original sub-agent with that answer as the result of its `ask_question` call. An answer that arrives while the asking turn is still stopping is consumed by `run` itself.
+- A question that passed its deadline ends its step as timed out (`question_expired`), as in a live process, and `resume` runs the rest of the batch by its ordinary rules: later sequential steps and `on_fail`, `needs` and `if`, the root result and exit code. `continue_on_error` does not cover this timeout. The same applies to a question whose deadline passes while `resume` is running. A root nobody resumes stays as it was until maintenance expires it.
+- An accepted answer is not bound by the question deadline: it can be delivered for 72 hours after it was accepted (less if the step's own deadline is earlier). After that the step ends as timed out too, `resume` prints `unused answer: node=<id>` (`unused_answers` with `--json`), and the answer stays stored.
+- `resume` runs in a new process (a process never resumes a root it paused itself), from the same workspace and data directory, and approves the tools of the batch's session as `run` does.
+- The answer belongs to the local operator. Agents cannot run `answer` or `resume`: the sub-agent guard refuses every `rush` command they are not explicitly allowed.
+- Only a task's own agent can ask, at delegation depth 1, with a step that calls nothing else, and only if it has `ask_question`. In a durable batch it has it with or without a configured `worker` model; without one it stays read-only. A tool disabled by `disabled_tools` stays disabled, and a role that does not allow it cannot ask.
+- No model turn of the owner session starts for a question or a completion of a durable batch.
+- Exit codes: 3 denied, 6 paused, 7 stale or conflicting question, 8 the batch cannot be saved or resumed (`unavailable: <reason>`, refused before the batch is created).
+- Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires 24 hours after it was asked; a root paused for 7 days is expired by maintenance. Older Rush binaries are shut out of the data directory, see [older writers](#older-writers).
+
+### Older writers
+
+An older Rush build would damage durable batches: its dead-host recovery interrupts a paused root, its `sessions inject` and resume actions write into a parked child, its retention and session deletion remove questions and accepted answers (which of these applies depends on its age).
+
+- The transaction that creates the first durable batch of a store renames the initial row of `goose_db_version` (`20261022000001`) to `99999999999999`. Every build that ever opened `rush_store_v1.db` refuses such a store at open, before writing, with `schema diverged: unknown versions [99999999999999] ... pending versions [20261022000001]`. This build reads the renamed row as the initial migration; builds that have the fence share the store as before.
+- A process of an older build that is already running passed that check. A durable run or resume is refused with `writers_incompatible` while its host is alive.
+- A store without a durable batch is not changed, so rolling back stays possible. After the first durable batch it is not, and the fence stays when the batch is purged. To roll back anyway, stop every Rush process and run `UPDATE goose_db_version SET version_id = 20261022000001 WHERE version_id = 99999999999999;`: the older build can then damage whatever durable batches remain.
 
 ## Layout and ownership
 

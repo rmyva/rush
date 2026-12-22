@@ -5,8 +5,8 @@
 // fenced out of handed-off roots. StopParkedRoot stops it with NO execution
 // driver, atomically on the caller's connection: the control request
 // receipt, the question fence of the whole target subtree and the node stop
-// intent commit together or not at all. Dormant: no production caller, no
-// command, no flag.
+// intent commit together or not at all. Its one production path is the
+// handoff expiry (expire.go); no command, no flag.
 package portable
 
 import (
@@ -49,7 +49,7 @@ var (
 	// ownership verdict is not handed off, or batch_adoptions does not hold
 	// state 'claimed' with claim_host_id = HandoffClaimHost.
 	ErrStopOwned = errors.New("portable stop: root is not a parked handoff")
-	// ErrStopContainment: a live task leaf of the subtree lacks a latest
+	// ErrStopContainment: a started live task leaf of the subtree lacks a latest
 	// park image with quiesced=1 and charged=0 — the subtree is not fully
 	// parked on confirmed questions, so a driverless stop is unsafe.
 	ErrStopContainment = errors.New("portable stop: subtree not fully parked")
@@ -70,7 +70,12 @@ type StopRequest struct {
 	RequestID      string
 	Now            int64
 	Ownership      StopOwnership
+	// Fence, when set, refuses a handoff row that moved since it was read.
+	Fence *HandoffFence
 }
+
+// HandoffFence is the observed version of a handoff row.
+type HandoffFence struct{ Epoch, UpdatedAt int64 }
 
 // StopReceipt is the stored answer of a stop request. Replayed marks an
 // idempotent retry of an already-answered identical request; nothing is
@@ -113,7 +118,7 @@ func validStopRequest(r StopRequest) error {
 // and write on the same handle. Authorization runs in order: root row for
 // the owner (else ErrStopUnknown), target membership (else
 // ErrStopUnknown), handed-off adoption (else ErrStopOwned), confirmed park
-// images on every live task leaf of the subtree (else ErrStopContainment).
+// images on every started live task leaf of the subtree (else ErrStopContainment).
 // The actor is the owner session: the request's OwnerSessionID is both
 // actor and authority; a route assignee of a question is never one.
 // Idempotency: a request id already answered for the same owner, root,
@@ -127,6 +132,14 @@ func validStopRequest(r StopRequest) error {
 // is never an answered request without the fence, nor a fence without a
 // receipt.
 func StopParkedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (StopReceipt, error) {
+	return inStopTx(ctx, conn, request, stopParkedRootTx)
+}
+
+// inStopTx runs one stop step under the retention writer; a replayed
+// receipt is rolled back.
+func inStopTx(ctx context.Context, conn *sql.DB, request StopRequest,
+	step func(context.Context, *db.Queries, StopRequest) (StopReceipt, error),
+) (StopReceipt, error) {
 	if err := validStopRequest(request); err != nil {
 		return StopReceipt{}, err
 	}
@@ -142,6 +155,18 @@ func StopParkedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (Sto
 	if err := q.BatchRetentionWriter(ctx); err != nil {
 		return StopReceipt{}, err
 	}
+	receipt, err := step(ctx, q, request)
+	if err != nil || receipt.Replayed {
+		return receipt, err
+	}
+	if err := tx.Commit(); err != nil {
+		return StopReceipt{}, err
+	}
+	return receipt, nil
+}
+
+// stopParkedRootTx is StopParkedRoot inside the caller's transaction.
+func stopParkedRootTx(ctx context.Context, q *db.Queries, request StopRequest) (StopReceipt, error) {
 	root, err := q.GetBatchStopRoot(ctx, db.GetBatchStopRootParams{
 		RootID: request.RootID, OwnerSessionID: request.OwnerSessionID,
 	})
@@ -238,9 +263,6 @@ func StopParkedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (Sto
 		return StopReceipt{}, fmt.Errorf("portable stop: request %s not answerable: %w",
 			request.RequestID, ErrStopConflict)
 	}
-	if err := tx.Commit(); err != nil {
-		return StopReceipt{}, err
-	}
 	return StopReceipt{
 		RequestID: request.RequestID, RootID: request.RootID, NodeID: request.NodeID,
 		AnswerCode: stopAnswerCode, AnswerSequence: root.RootSequence,
@@ -264,6 +286,9 @@ func stopHandoffVerified(ctx context.Context, q *db.Queries, request StopRequest
 	}
 	if row.State != resume.AdoptionClaimed || row.ClaimHostID != HandoffClaimHost {
 		return fmt.Errorf("portable stop: adoption %s/%s: %w", row.State, row.ClaimHostID, ErrStopOwned)
+	}
+	if f := request.Fence; f != nil && (row.Epoch != f.Epoch || row.UpdatedAt != f.UpdatedAt) {
+		return fmt.Errorf("portable stop: handoff moved to epoch %d: %w", row.Epoch, ErrStopOwned)
 	}
 	return nil
 }

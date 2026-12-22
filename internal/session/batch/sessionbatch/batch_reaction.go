@@ -768,7 +768,7 @@ func (s *BatchStore) batchRecoverRoot(ctx context.Context, listed db.BatchNode) 
 		}
 		sequence++
 		now := time.Now().Unix()
-		out.Interrupted, err = q.BatchRecoveryInterrupt(ctx, db.BatchRecoveryInterruptParams{RootID: r.RootID, Owner: r.OwnerSessionID, Host: r.HostID, Sequence: sequence, Now: now})
+		out.Interrupted, err = batchRecoveryInterrupt(ctx, q, db.BatchRecoveryInterruptParams{RootID: r.RootID, Owner: r.OwnerSessionID, Host: r.HostID, Sequence: sequence, Now: now})
 		if err != nil {
 			return BatchRecoveryOutcome{}, err
 		}

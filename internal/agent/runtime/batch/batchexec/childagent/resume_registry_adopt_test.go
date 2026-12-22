@@ -61,3 +61,21 @@ func TestAdoptedRegistryMissIsNotFreshStart(t *testing.T) {
 	require.Equal(t, ProbeReady, pverdict)
 	require.NotNil(t, psnap)
 }
+
+// A never-started node of an adopted root may start fresh, until it parks.
+func TestAdoptedRootLetsFreshNodesStart(t *testing.T) {
+	r := NewResumeRegistry()
+	require.NoError(t, r.AdoptRoot("r1", adoptedLeaves(), "r1.b"))
+	ref := ResumeRef{Owner: "owner", Root: "r1", Node: "r1.b"}
+	_, verdict := r.Resolve(ref, 5)
+	require.Equal(t, ResumeNone, verdict)
+
+	r.Register(ResumeEntry{Owner: "owner", Root: "r1", Node: "r1.b", ChildSessionID: "c", Scope: NewScope()})
+	_, verdict = r.Resolve(ref, 6)
+	require.Equal(t, ResumeUse, verdict)
+	delete(r.entries, keyOf("r1", "r1.b")) // consumed and removed
+	_, verdict = r.Resolve(ref, 7)
+	require.Equal(t, ResumeStale, verdict, "a node that parked is sealed again")
+
+	require.Error(t, r.AdoptRoot("r1", adoptedLeaves(), "r1.a"), "a parked leaf is not fresh")
+}

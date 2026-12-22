@@ -529,7 +529,8 @@ func resolveReadOnlyTools(tools []string) []string {
 	// involved) unable to pause a turn on a question nobody is waiting to
 	// answer. A sub-agent acting as a *worker* does get it, layered on top of
 	// this list by buildToolsAgentConfig in internal/agent/coordinator.go,
-	// together with the question round-trip that makes it useful. See
+	// together with the question round-trip that makes it useful; so does the
+	// delegated agent of a durable batch, where a person answers. See
 	// docs/plans/2026-07-26-orchestrator-worker-e2e.md (BUG-2, phase 3).
 	readOnlyTools := []string{"git_read", "glob", "grep", "ls", "sourcegraph", "view", "fs_list", "fs_find", "fs_grep", "fs_read"}
 	// filter to only include tools that are in allowedtools (include mode)

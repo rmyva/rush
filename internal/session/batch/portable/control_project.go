@@ -13,7 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
-// settled states, mirroring the engine's causeState (engine_logic.go:868);
+// settled states, mirroring the engine's causeState (jobbatch/engine.go);
 // D1's stop intent latches 'stop' unless a cause was already recorded.
 func causeTerminalState(cause string) string {
 	switch jobbatch.Cause(cause) {
@@ -58,24 +58,17 @@ func causeTerminalState(cause string) string {
 // adoption is released ONLY by a stop of the whole root; a subtree
 // settlement leaves it claimed so the rest of the root stays parked,
 // handed off, claimable and stoppable. ONE transaction on the caller's
-// *sql.DB, same pattern as StopParkedRoot. Dormant: no production caller,
-// no command, no flag.
+// *sql.DB, same pattern as StopParkedRoot. Its one production path is the
+// handoff expiry (expire.go); no command, no flag.
 func ProjectStoppedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (StopReceipt, error) {
-	if err := validStopRequest(request); err != nil {
-		return StopReceipt{}, err
-	}
-	if conn == nil {
-		return StopReceipt{}, fmt.Errorf("portable stop: nil conn: %w", resume.ErrValidation)
-	}
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return StopReceipt{}, err
-	}
-	defer tx.Rollback()
-	q := db.New(tx)
-	if err := q.BatchRetentionWriter(ctx); err != nil {
-		return StopReceipt{}, err
-	}
+	return inStopTx(ctx, conn, request, func(ctx context.Context, q *db.Queries, request StopRequest) (StopReceipt, error) {
+		return projectStoppedRootTx(ctx, q, request, false)
+	})
+}
+
+// projectStoppedRootTx is ProjectStoppedRoot inside the caller's
+// transaction; expired marks the outcome of an unclaimed handoff.
+func projectStoppedRootTx(ctx context.Context, q *db.Queries, request StopRequest, expired bool) (StopReceipt, error) {
 	root, err := q.GetBatchStopRoot(ctx, db.GetBatchStopRootParams{
 		RootID: request.RootID, OwnerSessionID: request.OwnerSessionID,
 	})
@@ -147,7 +140,7 @@ func ProjectStoppedRoot(ctx context.Context, conn *sql.DB, request StopRequest) 
 		AnswerCode: row.AnswerCode, AnswerSequence: row.AnswerSequence.Int64,
 		AnsweredAt: row.AnsweredAt.Int64,
 	}
-	done, err := projectStoppedSubtree(ctx, q, request, root)
+	done, err := projectStoppedSubtree(ctx, q, request, root, expired)
 	if err != nil {
 		return StopReceipt{}, err
 	}
@@ -169,9 +162,6 @@ func ProjectStoppedRoot(ctx context.Context, conn *sql.DB, request StopRequest) 
 			return StopReceipt{}, fmt.Errorf("portable stop: adoption %s/%s: %w",
 				adoption.State, adoption.ClaimHostID, ErrStopOwned)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return StopReceipt{}, err
 	}
 	return receipt, nil
 }
@@ -246,7 +236,7 @@ func loadSubtree(ctx context.Context, q *db.Queries, request StopRequest) ([]sub
 // transition, root and subtree targets alike), the node projections, the
 // selected notices, then the park deltas. It reports whether the target's
 // subtree was ALREADY fully settled (a replay: the caller writes nothing).
-func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopRequest, root db.GetBatchStopRootRow) (bool, error) {
+func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopRequest, root db.GetBatchStopRootRow, expired bool) (bool, error) {
 	nodes, err := loadSubtree(ctx, q, request)
 	if err != nil {
 		return false, err
@@ -309,12 +299,20 @@ func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopReque
 		// batchNodeUpdate over the settled view): state = causeState(cause),
 		// control pair cleared to none, outcome preserved verbatim (the
 		// engine never writes an outcome on a stop settle), envelope and
-		// child session COALESCEd, fresh projection sequence.
+		// child session COALESCEd, fresh projection sequence. An expiry is
+		// the exception: it names itself in an empty outcome.
+		outcomeState, outcomeCode, outcomeSummary := e.OutcomeState, e.OutcomeCode, e.OutcomeSummary
+		if expired && outcomeCode == "" {
+			outcomeCode, outcomeSummary = ExpiredOutcomeCode, expiredOutcomeSummary
+			if state := finalState[e.NodeID]; state != string(jobbatch.StateSkipped) {
+				outcomeState = state // The column excludes 'skipped'.
+			}
+		}
 		wrote, err := q.ProjectBatchNode(ctx, db.ProjectBatchNodeParams{
 			NodeID: e.NodeID, State: finalState[e.NodeID], Cause: cause,
 			Token: e.Token, Attempts: e.Attempts,
 			ControlState: string(jobbatch.ControlNone), ControlError: "", ControlPending: 0,
-			OutcomeState: e.OutcomeState, OutcomeCode: e.OutcomeCode, OutcomeSummary: e.OutcomeSummary,
+			OutcomeState: outcomeState, OutcomeCode: outcomeCode, OutcomeSummary: outcomeSummary,
 			ResponseEnvelopeRef: sql.NullString{}, ResponseEnvelope: sql.NullString{},
 			ChildSessionID: sql.NullString{},
 			Sequence:       sequence, UpdatedAt: request.Now,
@@ -329,7 +327,7 @@ func projectStoppedSubtree(ctx context.Context, q *db.Queries, request StopReque
 				e.NodeID, sequence, resume.ErrValidation)
 		}
 	}
-	if err := selectProjectNotices(ctx, q, request, root, byID, finalState, finalCause, sequence); err != nil {
+	if err := selectProjectNotices(ctx, q, request, root, byID, finalState, finalCause, sequence, expired); err != nil {
 		return false, err
 	}
 	if len(parkRows) > 0 {
@@ -362,7 +360,7 @@ type noticePlan struct {
 // (batch_store.go:461-468).
 func selectProjectNotices(ctx context.Context, q *db.Queries, request StopRequest,
 	root db.GetBatchStopRootRow, byID map[string]subtreeEntry,
-	finalState, finalCause map[string]string, sequence int64,
+	finalState, finalCause map[string]string, sequence int64, expired bool,
 ) error {
 	byParent := make(map[string][]string, len(byID))
 	for _, e := range byID {
@@ -506,7 +504,8 @@ func selectProjectNotices(ctx context.Context, q *db.Queries, request StopReques
 		return err
 	}
 	wake := int64(1)
-	if fenced != 0 {
+	// Expiry is maintenance: like recovery, it never wakes a paid turn.
+	if fenced != 0 || expired {
 		wake = 0
 	}
 	for i, plan := range plans {

@@ -10,16 +10,30 @@ package appbatch
 // this App (CLI, server, SDK): it runs at composition, not behind the
 // web-only recheck ticker. Recovery semantics are the store's: only a
 // (Dead, nil probe error) verdict writes, each root commits separately,
-// and recovery never wakes a paid turn (wake=0).
+// and recovery never wakes a paid turn (wake=0). The same pass then closes
+// questions left open on settled nodes, fails parked steps whose question
+// passed its deadline, and expires handoffs nobody took
+// (portable.ExpireHandoffs).
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
 // MaintenanceBounds is a value snapshot of the limits used by batch
@@ -67,6 +81,7 @@ type batchMaintenanceLoop struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 	cursor  session.BatchRecoveryCursor
+	expiry  string // portable.ExpireHandoffs cursor
 	stop    chan struct{}
 	done    chan struct{}
 }
@@ -107,9 +122,10 @@ func StartBatchMaintenance(p BatchCLIParams) {
 	}()
 }
 
-// BatchMaintenancePass is ONE bounded recovery pass: a fresh timeout on
-// the loop's cancelable base context, at most the provider's MaxRoots
-// root attempts, probing each distinct host at most once, with the keyset
+// BatchMaintenancePass is ONE bounded recovery pass, then question upkeep and
+// handoff expiry.
+// Recovery takes a fresh timeout on the loop's cancelable base context, at
+// most the provider's MaxRoots root attempts, probing each distinct host at most once, with the keyset
 // cursor carried across passes. A failed or expired pass leaves the
 // cursor resumable — the next pass continues where this one stopped.
 // Best-effort: the pass never fails its caller.
@@ -137,6 +153,153 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	if err != nil {
 		slog.Debug("app: batch maintenance pass finished with errors", "err", err)
 	}
+	// Each later step has its own budget so an earlier one cannot starve it.
+	questionCtx, cancelQuestions := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelQuestions()
+	if err := maintainQuestions(questionCtx, p, time.Now().Unix(), limits.MaxRoots); err != nil {
+		slog.Debug("app: batch question maintenance finished with errors", "err", err)
+	}
+	expiryCtx, cancelExpiry := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelExpiry()
+	loop.expiry, err = portable.ExpireHandoffs(expiryCtx, CutoverWriter(p), time.Now().Unix(),
+		session.AsyncDataRetentionAge, loop.expiry, limits.MaxRoots)
+	if err != nil {
+		slog.Debug("app: batch handoff expiry finished with errors", "err", err)
+	}
+}
+
+// maintainQuestions closes questions left open on settled nodes and fails the
+// parked steps of this Runner whose question passed its deadline. The row is
+// decided first, so only one of answer and expiry wins; node, slot and park
+// then settle through the engine, retried next pass if it refuses.
+func maintainQuestions(ctx context.Context, p BatchCLIParams, now int64, limit int) error {
+	conn := CutoverWriter(p)
+	_, closeErr := resume.CloseSettledQuestions(ctx, conn, now, limit)
+	if p.BatchInstall == nil || p.BatchInstall() == nil || p.BatchInstall().Runner == nil {
+		return closeErr
+	}
+	install := p.BatchInstall()
+	host, runner := install.BatchIdentity()
+	due, err := resume.ExpireDueQuestions(ctx, conn, host, runner, now, limit)
+	errs := []error{closeErr, err}
+	for _, d := range due {
+		if err := deliverQuestionExpiry(ctx, install, d.Owner, d.Ref); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// deliverQuestionExpiry settles one parked step as timed out, through the engine.
+func deliverQuestionExpiry(ctx context.Context, install *agent.BatchInstall, owner string, ref resume.QuestionRef) error {
+	if err := install.Runner.DeliverParkEvent(ctx, jobbatch.Event{
+		Type: jobbatch.EventQuestionExpired, Node: jobbatch.ID(ref.NodeID),
+		Token: uint64(ref.Token), Seq: uint64(ref.Sequence),
+	}); err != nil {
+		return fmt.Errorf("expire question of %s: %w", ref.NodeID, err)
+	}
+	if registry := install.ParkResumeRegistry(); registry != nil {
+		registry.Remove(childagent.ResumeRef{Owner: owner, Root: ref.RootID, Node: ref.NodeID})
+	}
+	return nil
+}
+
+// endClosedQuestions ends every parked step of one claimed root whose question
+// time has closed: unanswered past its deadline, or answered and past resume-by
+// (the answer stays stored). Maintenance skips claimed roots, so the claimant
+// does this itself. The row is decided first and only the engine settles the
+// node, so a crash in between is repeated by the next resume. It returns the
+// nodes it ended.
+func endClosedQuestions(ctx context.Context, p BatchCLIParams, owner, root string, now int64) (map[string]bool, error) {
+	conn := CutoverWriter(p)
+	images, err := db.New(conn).ReadBatchParkImages(ctx, owner, root)
+	if err != nil {
+		return nil, fmt.Errorf("question expiry: park images: %w", err)
+	}
+	latest := make(map[string]db.BatchParkImageRow, len(images))
+	for _, image := range images {
+		latest[image.NodeID] = image
+	}
+	ended := map[string]bool{}
+	for _, node := range slices.Sorted(maps.Keys(latest)) {
+		image := latest[node]
+		if image.State.Phase != string(park.PhaseWaiting) {
+			continue
+		}
+		ref := resume.QuestionRef{RootID: root, NodeID: node, Token: image.State.QuestionToken, Sequence: image.Seq}
+		closed, err := closeDueQuestion(ctx, conn, ref, now)
+		if err != nil {
+			return ended, fmt.Errorf("question expiry of %s: %w", node, err)
+		}
+		if !closed {
+			continue
+		}
+		err = deliverQuestionExpiry(ctx, p.BatchInstall(), owner, ref)
+		if errors.Is(err, jobbatch.ErrTerminal) {
+			continue
+		}
+		if err != nil {
+			return ended, err
+		}
+		ended[node] = true
+	}
+	return ended, nil
+}
+
+// closeDueQuestion reports whether time has closed the question, writing the
+// row first when its deadline has only now passed.
+func closeDueQuestion(ctx context.Context, conn *sql.DB, ref resume.QuestionRef, now int64) (bool, error) {
+	row, err := db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if err != nil {
+		return false, err
+	}
+	deadline := effectiveLocalDeadline(row.ExpiresAt.Int64, row.HardDeadline.Int64, row.HardDeadline.Valid)
+	switch {
+	case row.Phase == resume.PhaseExpired,
+		row.Phase == resume.PhaseAnswered && row.DispositionReason == "resume_unavailable":
+		return true, nil
+	case row.Phase == resume.PhaseWaiting && deadline > 0 && now >= deadline:
+	case row.Phase == resume.PhaseAnswered && row.ResumeBy.Valid && now >= row.ResumeBy.Int64:
+	default:
+		return false, nil
+	}
+	_, err = resume.ExpireQuestion(ctx, conn, ref, now)
+	// An answer or another writer got there first: the next pass rereads.
+	if errors.Is(err, resume.ErrNotWaiting) || errors.Is(err, resume.ErrRouteStale) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// unusedAnswers lists, best effort, the steps of root whose accepted answer
+// can no longer be delivered. The answer row is kept.
+func unusedAnswers(ctx context.Context, conn *sql.DB, root string) []string {
+	rows, err := conn.QueryContext(ctx, `SELECT DISTINCT q.node_id FROM batch_questions q
+		JOIN batch_answers a ON a.root_id = q.root_id AND a.node_id = q.node_id
+			AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+		WHERE q.root_id = ? AND q.disposition_reason = 'resume_unavailable' AND a.consumed_message_id IS NULL
+		ORDER BY q.node_id`, root)
+	if err != nil {
+		slog.Warn("app: batch unused answers unreadable", "root", root, "err", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var node string
+		if err := rows.Scan(&node); err != nil {
+			slog.Warn("app: batch unused answers unreadable", "root", root, "err", err)
+			return nil
+		}
+		out = append(out, node)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("app: batch unused answers unreadable", "root", root, "err", err)
+		return nil
+	}
+	return out
 }
 
 // StopBatchMaintenance signals the periodic pass goroutine, cancels any

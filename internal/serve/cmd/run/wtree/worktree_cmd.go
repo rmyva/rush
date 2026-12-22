@@ -13,6 +13,7 @@ import (
 	"sync"
 	"text/tabwriter"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtland"
@@ -150,7 +151,7 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 	}
 
 	if !force {
-		dirty, dirtyErr := worktreeIsDirty(ctx, plan.Path)
+		dirty, dirtyErr := gitcmd.IsDirty(ctx, plan.Path)
 		if dirtyErr != nil {
 			return dirtyErr
 		}
@@ -438,16 +439,6 @@ func lockStems(dataDir string) ([]string, error) {
 	return stems, nil
 }
 
-// worktreeIsDirty reports whether `git status --porcelain` in wtPath
-// prints anything.
-func worktreeIsDirty(ctx context.Context, wtPath string) (bool, error) {
-	out, err := GitIn(ctx, wtPath, "status", "--porcelain")
-	if err != nil {
-		return false, err
-	}
-	return out != "", nil
-}
-
 // worktreeSlugOf returns the slug of a rush-managed worktree: slug when
 // path sits directly in <mainRoot>/worktrees, ok=false otherwise.
 func worktreeSlugOf(mainRoot, path string) (string, bool) {
@@ -569,7 +560,7 @@ func pruneDeps() wtprune.Deps {
 			}
 			return live.SessionID, nil
 		},
-		IsDirty: worktreeIsDirty,
+		IsDirty: gitcmd.IsDirty,
 	}
 }
 

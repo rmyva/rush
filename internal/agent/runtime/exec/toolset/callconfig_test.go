@@ -15,11 +15,13 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeHost satisfies CallPolicyPort for the filter functions: only the
@@ -466,4 +468,23 @@ func TestFolderScopeOpForToolFreshCopy(t *testing.T) {
 		t.Fatal("FolderScopeOpForTool leaked the underlying map")
 	}
 	readOnlyCheck(t)
+}
+
+// Fails if ApplyChildAsk ignores disabled_tools, the sub-agent flag or the
+// durable mark, or appends into the configured agent's slice.
+func TestBuildToolsAgentConfigForCallDurableChildAsk(t *testing.T) {
+	durable := batchmeta.WithChildAsk(context.Background())
+	configured := append(make([]string, 0, 4), tools.ViewToolName)
+	agent := config.Agent{AllowedTools: configured}
+	build := func(ctx context.Context, cfg *config.Config, isSubAgent bool) []string {
+		return BuildToolsAgentConfigForCall(&fakeHost{}, ctx, cfg, agent, isSubAgent).AllowedTools
+	}
+	plain := &config.Config{Options: &config.Options{}}
+	disabled := &config.Config{Options: &config.Options{DisabledTools: []string{tools.AskQuestionToolName}}}
+
+	require.Equal(t, []string{tools.ViewToolName, tools.AskQuestionToolName}, build(durable, plain, true))
+	require.Empty(t, configured[:2][1], "the configured slice is not appended to")
+	require.Equal(t, []string{tools.ViewToolName}, build(context.Background(), plain, true))
+	require.Equal(t, []string{tools.ViewToolName}, build(durable, plain, false))
+	require.Equal(t, []string{tools.ViewToolName}, build(durable, disabled, true))
 }

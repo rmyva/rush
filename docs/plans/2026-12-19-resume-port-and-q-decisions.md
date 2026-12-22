@@ -14,19 +14,31 @@ enabling step; a decision can still be revised before that step.
    handed-off root. `portable-handoff` is never a real host id (those are
    UUIDs), so the row always means "handed off, not yet taken". A writer
    version fence against older binaries is still required before RELEASE.
-2. **Which roots are portable.** Both conditions together: the root carries
-   the root profile stamp (it was started as resumable), and every live task
+2. **Which roots are portable (revised 2026-12-22).** The root carries the
+   root profile stamp (it was started as resumable), at least one live task
    leaf of its subtree is parked on a question with a quiesced, uncharged
-   park image. Anything else keeps the legacy behaviour on host loss
-   (interrupt the live nodes).
+   park image, and every other live task leaf is parked the same way or never
+   started (state pending, no attempts, no token, no child session). A leaf
+   that started and is not parked forbids the handoff. A running host also
+   refuses while a never-started leaf could still start without an answer
+   (only capacity holds it). After the answer the resuming host starts the
+   never-started leaves by the ordinary rules: sequential order, `needs` and
+   `if` are evaluated then. Anything else keeps the legacy behaviour on host
+   loss (interrupt the live nodes).
 3. **Question deadlines.** Deadlines stay wall-clock and keep running while
    a root is handed off. A question whose deadline passed is reported as
    `expired` on resume and the ordinary timeout policy applies. No pause.
    Reconciliation belongs to PORT-D.
-4. **Retention.** A handed-off root follows the ordinary retention period,
-   counted from the handoff (`batch_adoptions.updated_at`). When it expires
-   unclaimed, it is treated as lost the legacy way (interrupt, then purge).
-   Until then, diagnostics show it as handed off and unclaimed. PORT-D.
+4. **Expiry of an unclaimed handoff (revised 2026-12-22).** A root handed off
+   and not taken for the ordinary retention period (7 days), counted from
+   `batch_adoptions.updated_at`, is expired by the maintenance pass: deadlines
+   are reconciled, then the driverless stop and projection run in one
+   transaction fenced on the observed epoch and `updated_at`, so exactly one of
+   a claim and the expiry wins. Nodes end `cancelled` with cause `stop` and
+   outcome code `handoff_expired`; no paid turn is woken. An accepted, unused
+   answer is never written off, so such a root stays until manual cleanup.
+   Showing a root as handed off and unclaimed in diagnostics is not built yet.
+   PORT-D4.
 5. **What blocks a handoff.** Only the root's own subtree: a node that is
    starting, running a non-parked step, cancelling, a live delegated child,
    or a pending control request. Other roots of the same owner session do

@@ -90,18 +90,17 @@ type Item struct {
 	// dependency, no gate); design §2 makes a present `needs` a nonempty
 	// array, so an explicitly empty (non-nil, len==0) slice is rejected by
 	// Bind with a typed diagnostic instead of being silently normalized.
-	Needs           []string
-	If              *string
-	Path            string
-	Sequential      bool
-	ContinueOnError bool
-	Timeout         bool
-	Matrix          bool
-	MatrixBind      bool
-	Env             bool
-	Inputs          bool
-	Outputs         bool
-	Exports         bool
+	Needs      []string
+	If         *string
+	Path       string
+	Sequential bool
+	Timeout    bool
+	Matrix     bool
+	MatrixBind bool
+	Env        bool
+	Inputs     bool
+	Outputs    bool
+	Exports    bool
 }
 
 // Edge is one normalized, deduplicated dependency edge.

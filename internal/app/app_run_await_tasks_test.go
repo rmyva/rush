@@ -8,6 +8,7 @@ package app
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -290,10 +291,9 @@ func TestRunLoop_AwaitTasksMaxWait_WakesHungTask(t *testing.T) {
 // launch clears the sleep and CANCELS the pending once schedule, so the run
 // ends promptly with no once schedule left open.
 //
-// REVERT CHECK: dropping the CancelWakeSchedule call inside
-// coordinator.clearSleepAll (internal/agent/coordinator_await_tasks.go) leaves
-// the once schedule ACTIVE -- OnceWakeOpen keeps the run open for the full 60s
-// and this test's deadline (and the cancelled-row assertion) go red.
+// REVERT CHECK: dropping the cancel inside coordinator.clearSleepAll
+// (internal/agent/batch_runtime.go) leaves the timer to the loop's close-time
+// cancel, whose envelope warning fails the last assertion.
 func TestRunLoop_AwaitTasksMaxWait_TaskFinishesFirst_ScheduleCancelled(t *testing.T) {
 	defer agent.SetDrainPacingForTest(100*time.Millisecond, 50*time.Millisecond, 0)()
 	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
@@ -336,6 +336,8 @@ func TestRunLoop_AwaitTasksMaxWait_TaskFinishesFirst_ScheduleCancelled(t *testin
 	for _, row := range rows {
 		require.Equal(t, "cancelled", row.State, "the max_wait schedule is cancelled by the clear")
 	}
+	require.NotContains(t, strings.Join(res.Warnings, "\n"), "max_wait timer(s) cancelled",
+		"the Drain launch cancels the timer, not the close-time sweep")
 }
 
 // TestRunLoop_AwaitTasksAll_ChildQuestionBreaksSleep: a child question is

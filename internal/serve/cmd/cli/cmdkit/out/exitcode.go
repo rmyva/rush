@@ -53,7 +53,7 @@ func apiExitCode(err error) (int, bool) {
 		return 0, false
 	}
 	switch coded.code {
-	case 0, 1, 2, 3, 4, 5, 6, 130:
+	case 0, 1, 2, 3, 4, 5, 6, 7, 8, 130:
 		return coded.code, true
 	default:
 		return 0, false

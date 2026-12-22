@@ -1,14 +1,10 @@
-// Git plumbing for the `wtsync` worktree sync feature: listing worktrees,
-// resolving the main checkout root, live session probing, and the low-level
-// index/staging helpers the conflict strategies use.
+// Git plumbing for the `wtsync` worktree sync feature: live session probing
+// and the low-level index/staging helpers the conflict strategies use.
 package wtsync
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -16,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // WorktreeDirName is the subdirectory of the main checkout holding all
@@ -46,209 +42,6 @@ var windowsReservedNames = map[string]bool{
 // isWindowsHost reports whether rush is running on Windows.
 func isWindowsHost() bool {
 	return runtime.GOOS == "windows"
-}
-
-// WorktreeEntry is one record of `git worktree list --porcelain`.
-type WorktreeEntry struct {
-	Path     string // Absolute native-separator cleaned path.
-	Head     string // Commit sha, when present.
-	Branch   string // Short branch name (no refs/heads/ prefix); "" when detached/bare.
-	Bare     bool
-	Detached bool
-}
-
-// stripHookGitEnv removes the hook-exported git environment variables
-// (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE) from the
-// child command's environment. Rush is often launched from inside a git
-// hook, and a stale GIT_DIR would redirect every git invocation in this
-// package to the wrong repository.
-func stripHookGitEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
-}
-
-// envWithoutGitHookVars filters the hook-exported git environment
-// variables out of env, for commands that take an explicit env slice
-// instead of an exec.Cmd.
-func envWithoutGitHookVars(env []string) []string {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	return filtered
-}
-
-// GitIn runs one git command in dir, strips the hook-exported git
-// variables from its environment, and returns the trimmed stdout. On
-// failure the error names the git arguments and includes stderr.
-func GitIn(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return "", fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-// gitCombined runs one git command in dir and returns the trimmed
-// combined stdout+stderr. The error keeps the underlying exec error so
-// gitExitCode can inspect the exit status.
-func gitCombined(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	out, err := cmd.CombinedOutput()
-	outStr := strings.TrimSpace(string(out))
-	if err != nil {
-		if outStr != "" {
-			return "", fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, outStr, err)
-		}
-		return "", fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return outStr, nil
-}
-
-// gitInBytes runs one git command in dir and returns the RAW (untrimmed)
-// stdout bytes. On failure the error names the git arguments and includes
-// the trimmed stderr.
-func gitInBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return nil, fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return nil, fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return out, nil
-}
-
-// gitExitCode extracts the exit code of a finished git command. It
-// returns ok=false when the process could not be started or the error is
-// not an exit-status error.
-func gitExitCode(err error) (int, bool) {
-	var exitErr *exec.ExitError
-	if ok := errors.As(err, &exitErr); !ok {
-		return 0, false
-	}
-	return exitErr.ExitCode(), true
-}
-
-// cleanGitPath converts a slash path reported by git into a cleaned
-// absolute native path relative to dir.
-func cleanGitPath(dir, p string) string {
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(dir, filepath.FromSlash(p))
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Clean(p)
-	}
-	return filepath.Clean(filepath.FromSlash(p))
-}
-
-// ListGitWorktrees parses `git worktree list --porcelain` output.
-// Records are separated by blank lines; attribute lines are "worktree
-// <path>", "HEAD <sha>", "branch refs/heads/<name>", "detached", "bare",
-// and "locked ..." (locked lines are ignored). Git prints forward
-// slashes on Windows, so each path is converted to a cleaned absolute
-// native path relative to dir.
-func ListGitWorktrees(ctx context.Context, dir string) ([]WorktreeEntry, error) {
-	out, err := GitIn(ctx, dir, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	var entries []WorktreeEntry
-	var cur *WorktreeEntry
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			cur = nil
-			continue
-		}
-		attr, value, _ := strings.Cut(line, " ")
-		switch attr {
-		case "worktree":
-			entries = append(entries, WorktreeEntry{})
-			cur = &entries[len(entries)-1]
-			cur.Path = cleanGitPath(dir, value)
-		case "HEAD":
-			if cur != nil {
-				cur.Head = value
-			}
-		case "branch":
-			if cur != nil {
-				cur.Branch = strings.TrimPrefix(value, "refs/heads/")
-			}
-		case "detached":
-			if cur != nil {
-				cur.Detached = true
-			}
-		case "bare":
-			if cur != nil {
-				cur.Bare = true
-			}
-		}
-	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("git worktree list returned no records in %s", dir)
-	}
-	return entries, nil
-}
-
-// MainCheckoutRoot returns the path of the main (first) worktree of the
-// repository containing startDir. `git worktree list` always reports the
-// main checkout first, so this works when rush itself runs inside a
-// linked worktree too. A bare main repository is rejected: rush needs a
-// checkout to host the worktrees directory.
-func MainCheckoutRoot(ctx context.Context, startDir string) (string, error) {
-	entries, err := ListGitWorktrees(ctx, startDir)
-	if err != nil {
-		return "", fmt.Errorf("not a git repository (git worktree list failed in %s): %w",
-			startDir, err)
-	}
-	main := entries[0]
-	if main.Bare {
-		return "", fmt.Errorf("main repository at %s is bare; rush needs a non-bare checkout",
-			main.Path)
-	}
-	return main.Path, nil
 }
 
 // ValidateWorktreeSlug rejects slugs that cannot name a directory under
@@ -312,7 +105,7 @@ type syncPlan struct {
 
 // planSyncWorktree resolves the registered worktree to sync for a slug,
 // guarding that the target really sits under <mainRoot>/worktrees.
-func planSyncWorktree(entries []WorktreeEntry, mainRoot, slug string) (syncPlan, error) {
+func planSyncWorktree(entries []gitcmd.Worktree, mainRoot, slug string) (syncPlan, error) {
 	target, err := worktreeTargetPath(mainRoot, slug)
 	if err != nil {
 		return syncPlan{}, err
@@ -340,30 +133,19 @@ func planSyncWorktree(entries []WorktreeEntry, mainRoot, slug string) (syncPlan,
 		slug, filepath.Join(mainRoot, WorktreeDirName))
 }
 
-// syncWorktreeIsDirty reports whether `git status --porcelain` in wtPath
-// prints anything.
-func syncWorktreeIsDirty(ctx context.Context, wtPath string) (bool, error) {
-	out, err := GitIn(ctx, wtPath, "status", "--porcelain")
-	if err != nil {
-		return false, err
-	}
-	return out != "", nil
-}
-
 // mergeInProgress reports whether a merge is in progress in wtPath, by
 // running `git rev-parse --verify --quiet MERGE_HEAD`. Exit 0 means a
 // merge is in progress, exit 1 means none, and anything else (including
 // a command that could not start) is an error.
 func mergeInProgress(ctx context.Context, wtPath string) (bool, error) {
-	out, err := gitCombined(ctx, wtPath, "rev-parse", "--verify", "--quiet", "MERGE_HEAD")
+	_, err := gitcmd.Combined(ctx, wtPath, "rev-parse", "--verify", "--quiet", "MERGE_HEAD")
 	if err == nil {
 		return true, nil
 	}
-	if code, ok := gitExitCode(err); ok {
+	if code, ok := gitcmd.ExitCode(err); ok {
 		if code == 1 {
 			return false, nil
 		}
-		_ = out
 		return false, fmt.Errorf("merge-in-progress probe exited %d in %s: %w",
 			code, wtPath, err)
 	}
@@ -371,23 +153,10 @@ func mergeInProgress(ctx context.Context, wtPath string) (bool, error) {
 		wtPath, err)
 }
 
-// isAncestor reports whether commit a is an ancestor of commit b in dir,
-// via `git merge-base --is-ancestor`. Exit 0 means yes, exit 1 means no,
-// and anything else is an error.
-func isAncestor(ctx context.Context, dir, a, b string) (bool, error) {
-	if _, err := GitIn(ctx, dir, "merge-base", "--is-ancestor", a, b); err != nil {
-		if code, ok := gitExitCode(err); ok && code == 1 {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
 // stageEntry finds one index stage of a conflicted path. An empty object means
 // the index has no such stage: that side deleted the file.
 func stageEntry(ctx context.Context, dir, path string, stage int) (mode, object string, err error) {
-	entries, err := gitInBytes(ctx, dir, "--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path)
+	entries, err := gitcmd.Bytes(ctx, dir, "--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path)
 	if err != nil {
 		return "", "", err
 	}
@@ -409,7 +178,7 @@ func readStage(ctx context.Context, dir, path string, stage int) (data []byte, e
 	if err != nil || object == "" {
 		return nil, false, err
 	}
-	data, err = gitInBytes(ctx, dir, "cat-file", "blob", object)
+	data, err = gitcmd.Bytes(ctx, dir, "cat-file", "blob", object)
 	return data, err == nil, err
 }
 
@@ -422,19 +191,19 @@ func takeSide(ctx context.Context, dir, path string, stage int) error {
 		return err
 	}
 	if object == "" {
-		_, err = GitIn(ctx, dir, "--literal-pathspecs", "rm", "-q", "-f", "--", path)
+		_, err = gitcmd.In(ctx, dir, "--literal-pathspecs", "rm", "-q", "-f", "--", path)
 		return err
 	}
-	if _, err := GitIn(ctx, dir, "update-index", "--add", "--cacheinfo", mode+","+object+","+path); err != nil {
+	if _, err := gitcmd.In(ctx, dir, "update-index", "--add", "--cacheinfo", mode+","+object+","+path); err != nil {
 		return err
 	}
-	_, err = GitIn(ctx, dir, "checkout-index", "-q", "-f", "-u", "--", path)
+	_, err = gitcmd.In(ctx, dir, "checkout-index", "-q", "-f", "-u", "--", path)
 	return err
 }
 
 // isMergeCommit reports whether HEAD in dir has a second parent.
 func isMergeCommit(ctx context.Context, dir string) (bool, error) {
-	parents, err := GitIn(ctx, dir, "rev-list", "--parents", "-n", "1", "HEAD")
+	parents, err := gitcmd.In(ctx, dir, "rev-list", "--parents", "-n", "1", "HEAD")
 	return len(strings.Fields(parents)) > 2, err
 }
 
@@ -442,7 +211,7 @@ func isMergeCommit(ctx context.Context, dir string) (bool, error) {
 // parses each record into a SyncFile. Rename/copy records keep both
 // paths as "old -> new". The result is never nil.
 func syncNameStatus(ctx context.Context, dir, from, to string) []SyncFile {
-	out, err := gitInBytes(ctx, dir, "diff", "--name-status", "-z", from, to)
+	out, err := gitcmd.Bytes(ctx, dir, "diff", "--name-status", "-z", from, to)
 	if err != nil {
 		return []SyncFile{}
 	}
@@ -463,14 +232,12 @@ func syncNameStatus(ctx context.Context, dir, from, to string) []SyncFile {
 // staged differences in dir: exit 0 means nothing staged, exit 1 means
 // something is staged, and anything else is an error.
 func hasStagedChanges(ctx context.Context, dir string) (bool, error) {
-	cmd := platform.Command(ctx, "git", "diff", "--cached", "--quiet")
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
+	cmd := gitcmd.Command(ctx, dir, "diff", "--cached", "--quiet")
 	_, err := cmd.Output()
 	if err == nil {
 		return false, nil
 	}
-	if code, ok := gitExitCode(err); ok {
+	if code, ok := gitcmd.ExitCode(err); ok {
 		if code == 1 {
 			return true, nil
 		}
@@ -482,7 +249,7 @@ func hasStagedChanges(ctx context.Context, dir string) (bool, error) {
 // stageGitPaths stages each path in dir with `git add -A -- <path>`.
 func stageGitPaths(ctx context.Context, dir string, paths []string) error {
 	for _, path := range paths {
-		if _, err := GitIn(ctx, dir, "--literal-pathspecs", "add", "-A", "--", path); err != nil {
+		if _, err := gitcmd.In(ctx, dir, "--literal-pathspecs", "add", "-A", "--", path); err != nil {
 			return fmt.Errorf("failed to stage %s in %s: %w", path, dir, err)
 		}
 	}
@@ -521,7 +288,7 @@ func splitRemoteRef(ctx context.Context, dir, base string) (remote, ref string, 
 // for the repository at dir. On any git failure the remote is reported
 // unconfigured so no fetch is attempted.
 func remoteConfigured(ctx context.Context, dir, name string) bool {
-	out, err := GitIn(ctx, dir, "remote")
+	out, err := gitcmd.In(ctx, dir, "remote")
 	if err != nil {
 		return false
 	}
@@ -544,7 +311,7 @@ const syncFetchTimeout = 30 * time.Second
 func fetchRemoteRef(ctx context.Context, dir, remote, ref string) error {
 	fetchCtx, cancel := context.WithTimeout(ctx, syncFetchTimeout)
 	defer cancel()
-	if _, err := GitIn(fetchCtx, dir, "fetch", "--no-tags", remote, ref); err != nil {
+	if _, err := gitcmd.In(fetchCtx, dir, "fetch", "--no-tags", remote, ref); err != nil {
 		return fmt.Errorf("could not fetch ref %s from remote %s before syncing the worktree: %w",
 			ref, remote, err)
 	}
@@ -552,8 +319,8 @@ func fetchRemoteRef(ctx context.Context, dir, remote, ref string) error {
 }
 
 // verifyRef checks that ref resolves to a commit in the repository at
-// dir; the GitIn error is returned when it does not.
+// dir; the git error is returned when it does not.
 func verifyRef(ctx context.Context, dir, ref string) error {
-	_, err := GitIn(ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	_, err := gitcmd.In(ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	return err
 }

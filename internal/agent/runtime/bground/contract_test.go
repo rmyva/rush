@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -404,4 +406,54 @@ func TestAwaitIdleSecondsUsesTrackerAndClamps(t *testing.T) {
 	if got, ok := awaitIdleSeconds("idle-future", now.Add(time.Hour)); !ok || got != 0 {
 		t.Fatalf("future started idle = %d, %v, want ok and clamped 0", got, ok)
 	}
+}
+
+// settlingSource lists its live rows once, then settles them: later live reads
+// no longer name the root.
+type settlingSource struct {
+	*mutableSource
+	settled []db.BatchNode
+	lists   atomic.Int32
+}
+
+func (s *settlingSource) BatchLiveNodesForOwners(ctx context.Context, owners []string) ([]db.BatchNode, error) {
+	if s.lists.Add(1) > 1 {
+		return nil, nil
+	}
+	rows, err := s.mutableSource.BatchLiveNodesForOwners(ctx, owners)
+	s.set(s.settled)
+	return rows, err
+}
+
+// Revert: assign the retaken capture instead of captured.Extend(it) -> the
+// root that settled meanwhile is dropped and the wait refuses "nothing is
+// running".
+func TestBatchWorkerAwaitRetakeKeepsARootThatSettledMeanwhile(t *testing.T) {
+	src := &settlingSource{
+		mutableSource: &mutableSource{rows: []db.BatchNode{
+			batchRow("r1", "r1", "", "batch", "", "running", "call-1"),
+			batchRow("t1", "r1", "r1", "task", "bash", "running", ""),
+		}},
+		settled: []db.BatchNode{
+			batchRow("r1", "r1", "", "batch", "", "completed", "call-1"),
+			batchRow("t1", "r1", "r1", "task", "bash", "completed", ""),
+		},
+	}
+	reader := readerOver(src)
+	var probes atomic.Int32
+	reader.IsOwnHost = func(string) bool { return false }
+	reader.ProbeHost = func(string, string) (sessionhosts.HostLockStatus, error) {
+		if probes.Add(1) == 1 {
+			return session.HostStatusUnknown, nil // the first capture is incomplete
+		}
+		return session.HostStatusAlive, nil
+	}
+	res, err := BatchWorkerAwait(context.Background(), "s", "all", 0, BatchWorkerAwaitDeps{
+		Live:         reader,
+		PollInterval: 10 * time.Millisecond,
+		WaitCap:      2 * time.Second,
+	})
+	require.NoError(t, err)
+	require.False(t, res.TimedOut)
+	require.Equal(t, 1, res.FinishedCount)
 }

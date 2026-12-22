@@ -69,8 +69,17 @@ api task|task "prompt"
 api|api
 batch add|--spec|f|string|-
 batch add|add <root-or-parent>
+batch answer|--json||bool|false
+batch answer|--route-revision||string|
+batch answer|--sequence||string|
+batch answer|--stdin||bool|false
+batch answer|--token||string|
+batch answer|answer <root-id> <node-id>
+batch resume|--json||bool|false
+batch resume|resume <root-id|prefix>
 batch run|--detach||bool|false
 batch run|--json||bool|false
+batch run|--questions||string|
 batch run|--session||string|
 batch run|--spec|f|string|-
 batch run|run

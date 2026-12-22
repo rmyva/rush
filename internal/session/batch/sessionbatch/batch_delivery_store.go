@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -671,6 +672,11 @@ func batchProjectParkTx(ctx context.Context, q *db.Queries, host, runner string,
 	}
 	if len(records) == 0 && len(terminal) == 0 {
 		return nil
+	}
+	if len(terminal) > 0 { // a settled node closes its question in this transaction
+		if _, err := resume.CloseSettledQuestionsTx(ctx, q, root, time.Now().Unix(), 0); err != nil {
+			return err
+		}
 	}
 	attempts := make(map[string]park.Attempt, len(records)+len(terminal))
 	preTok := make(map[string]uint64, len(records)+len(terminal))

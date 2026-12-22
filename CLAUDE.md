@@ -259,30 +259,26 @@ Remotes:
 
 - `origin` = `PHPCraftdream/rush`: our repository and the authoritative
   `main` ("upstream" in this document). Pull requests are merged here.
-- `rmyva` = `rmyva/rush`: the CI validation fork. CI runs there first, on
-  a `validation/<slug>` branch (`workflow_dispatch`), for as long as the
-  guard allows it. Its `main` is kept level with `origin/main` by
-  fast-forward only, never forced. The guard can refuse a push for two
-  hours after a CI run there; do not work around a refusal. While it
-  refuses, CI runs on `origin` instead.
-- CI also runs on `origin` itself (since 2026-12-09): the fallback while
-  the fork refuses, and the run for a head that touches the workflows.
-  Only the `ci` workflow is enabled there; the reusable workflows it
-  calls through `uses` run while disabled. A dispatch defaults to the
-  affected tier (`full=false`, run name `ci [quick]`); a full run
-  (`full=true` or the `full-ci` label) is reserved for the end of a
-  feature chain.
+- `rmyva` = `rmyva/rush`: the CI validation fork. **For now CI runs only
+  there** (operator's rule, 2026-12-22), on a `validation/<slug>` branch
+  (`workflow_dispatch`). Its `main` is kept level by fast-forward only,
+  never forced. The guard can refuse a push for two hours after a CI run
+  there; do not work around a refusal: wait or ask the operator.
+- `origin` starts a run by itself for a pull request and for a push to
+  `main`: cancel your own runs there. A dispatch on the fork defaults to
+  the affected tier (`full=false`, run name `ci [quick]`); a full run
+  (`full=true`) is for a train and for the last head before a deploy.
 - `charmbracelet/crush` is not a remote and is never fetched.
 
 Workflow for a change:
 
 1. Work on a lane branch in its own worktree under `worktrees/`.
-2. Push the branch to `origin` and open its pull request at once. The
-   pull request's own CI run on that head is the validation run; do not
-   dispatch a second one. (`rmyva` stays available as a fallback runner:
-   `gh workflow run ci.yml --repo rmyva/rush --ref validation/<slug>`.)
-3. On a green run of that exact head, merge with
-   `--merge --match-head-commit <sha>`. If `origin/main` moved and
+2. Push the head to `rmyva` as `validation/<slug>` and run
+   `gh workflow run ci.yml --repo rmyva/rush --ref validation/<slug>`.
+3. On a green run of that exact head, push the branch to `origin`, open
+   its pull request and merge it there with
+   `--merge --match-head-commit <sha>`. Read the job list, not only the
+   failures: when `checks` fails, `tests` is skipped and proves nothing. If `origin/main` moved and
    shares a file with the pull request, merge `origin/main` into the
    branch and validate again.
 4. Delete the worktree, the local branch, the `origin` branch and any

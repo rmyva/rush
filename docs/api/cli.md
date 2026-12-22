@@ -46,6 +46,8 @@ These apply to every `rush api` command.
 - `4`: not found.
 - `5`: timeout.
 - `6`: run paused for a human decision.
+- `7`: `batch answer` only: the question is stale or conflicting.
+- `8`: `batch answer` only: the server cannot take the answer.
 - `130`: interrupted (Ctrl+C). For `run` the remote run is cancelled best effort first.
 
 ## Commands
@@ -185,7 +187,7 @@ Print the output of every task node of a batch, or of one node. The wire respons
 
 ### rush api batch answer
 
-Answer the question a node is held on. The answer continues the node's existing execution rather than starting another one. Exit 4 when the batch or node is unknown, exit 1 when the node has no current question.
+Answer the question a node is held on. The answer continues the node's existing execution rather than starting another one. Exit 4 when the batch or node is unknown, exit 1 when the node has no current question, exit 7 when the question is stale or conflicting (including one that cannot be answered now), exit 8 when the server cannot take the answer (`503`).
 
 ### rush api runs
 
@@ -239,7 +241,7 @@ Deny one request.
 
 ### rush batch run
 
-Local command (not a remote API operation): run a batch spec file or stdin in this process and wait for it. The JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf carries `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present in JSON: `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is gone. Text output keeps the legacy `node state code=… summary=… output=…` line and appends ` output_status=<value>` only for `not_started` and `expired` (whose output is always empty). Task leaves may declare P1 logic — an author `id`, a nonempty `needs` array of sibling ids and an `if` predicate string; an unmet predicate leaves the leaf `skipped`. This command belongs to the local batch CLI; it is documented here only as a cross-reference and is not served by `rush api`. The served intake (`rush api batch run` / `POST /batches`) does not yet accept `id`/`needs`/`if` and refuses them.
+Local command (not a remote API operation): run a batch spec file or stdin in this process and wait for it. The JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf carries `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present in JSON: `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is gone. Text output keeps the legacy `node state code=… summary=… output=…` line and appends ` output_status=<value>` only for `not_started` and `expired` (whose output is always empty). Task leaves may declare P1 logic — an author `id`, a nonempty `needs` array of sibling ids and an `if` predicate string; an unmet predicate leaves the leaf `skipped`. A leaf with `continue_on_error: true` whose ordinary failure was covered is `completed` with `outcome_state: "failed"` and `tolerated: true`. This command belongs to the local batch CLI; it is documented here only as a cross-reference and is not served by `rush api`. The served intake (`rush api batch run` / `POST /batches`) does not yet accept `id`/`needs`/`if` and refuses them.
 
 ### rush batch validate
 

@@ -151,11 +151,7 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		e.parkSettleLeaf(n, t) // K disposition + charge mirror before terminal.
 		e.generation[n.task.Group]++
 		n.view.Outcome = Outcome{State: ev.Result.State, Code: ev.Result.Code, Summary: ev.Result.Summary}
-		state := ev.Result.State
-		if n.view.Cause != CauseNone {
-			state = causeState(n.view.Cause)
-		}
-		e.terminal(n, state, t)
+		e.terminal(n, settledState(n, ev.Result), t)
 	case EventControlReported:
 		n.view.ControlPending = false
 		n.view.ControlError = ev.Code
@@ -803,63 +799,44 @@ func (e *Engine) selectNotices(t *coreTransition) {
 	}
 }
 
-// View returns a detached view of an unreleased node (payload-free).
-func (e *Engine) View(id ID) (NodeView, bool) {
-	n, ok := e.nodes[id]
-	if !ok {
-		return NodeView{}, false
+func causeState(c Cause) State {
+	switch c {
+	case CauseStop:
+		return StateCancelled
+	case CauseTimeout:
+		return StateTimedOut
+	case CauseHostClosing:
+		return StateInterrupted
+	case CauseStopOnFail:
+		return StateSkipped
 	}
-	return n.view, true
+	return StateFailed
 }
 
-func (e *Engine) Snapshot(id ID) (BatchView, bool) {
-	n, ok := e.nodes[id]
-	if !ok || n.task != nil {
-		return BatchView{}, false
-	}
-	v := BatchView{Sequence: e.sequence, Node: n.view, Counts: e.counts(n)}
-	var walk func(*treeNode)
-	walk = func(p *treeNode) {
-		for _, c := range p.children {
-			v.Descendants = append(v.Descendants, c.view)
-			e.parkSnapshotRef(&v, c)
-			walk(c)
-		}
-	}
-	walk(n)
-	return v, true
+// faultCodes are settled failures that report a stop, a panic, an unknown
+// effect or a start or contract fault, not the task's own failure. The
+// literals are the executors' codes.
+var faultCodes = map[string]bool{
+	CodeInvalid: true, CodeExecutorInvalidState: true, CodeEffectUnknown: true,
+	"stopped": true, "tool_panic": true,
+	"bad_payload": true, "unknown_kind": true, "tool_unavailable": true, "binding_unavailable": true,
 }
 
-func (e *Engine) counts(n *treeNode) Counts {
-	var counts Counts
-	var walk func(*treeNode)
-	walk = func(p *treeNode) {
-		if p.task == nil {
-			for _, c := range p.children {
-				walk(c)
-			}
-			return
-		}
-		switch p.view.State {
-		case StatePending:
-			counts.Pending++
-		case StateStarting, StateRunning, StateCancelling:
-			counts.Active++
-		case StateCompleted:
-			counts.Completed++
-		case StateFailed:
-			counts.Failed++
-		case StateCancelled:
-			counts.Cancelled++
-		case StateTimedOut:
-			counts.TimedOut++
-		case StateInterrupted:
-			counts.Interrupted++
-		case StateSkipped:
-			counts.Skipped++
-		}
-		parkCounts(p.park, &counts)
+// settledState is the effective state of an accepted executor report. A
+// latched cause wins; continue_on_error covers only an ordinary failure.
+func settledState(n *treeNode, r Result) State {
+	switch {
+	case n.view.Cause != CauseNone:
+		return causeState(n.view.Cause)
+	case r.State == StateFailed && n.task.ContinueOnError && !r.Fault && !faultCodes[r.Code]:
+		return StateCompleted
 	}
-	walk(n)
-	return counts
+	return r.State
+}
+
+// Tolerated reports a leaf whose failure continue_on_error covered: its
+// effective state is completed while its outcome stays failed. Nothing else
+// settles completed over a failed outcome, so stored rows derive it.
+func Tolerated[S ~string](state, outcome S) bool {
+	return string(state) == string(StateCompleted) && string(outcome) == string(StateFailed)
 }

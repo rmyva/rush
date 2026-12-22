@@ -750,7 +750,8 @@ func (s *BatchStore) BatchNextQuestionSequence(ctx context.Context, owner, root,
 		if attemptOrdinal != 1 {
 			return 0, fmt.Errorf("%w: absent attempt must have ordinal 1", ErrBatchQuestionIdentity)
 		}
-		return 1, nil
+		high, herr := resume.NodeQuestionHighWater(ctx, db.New(s.writer), root, node)
+		return high + 1, herr
 	}
 	if err != nil {
 		return 0, err

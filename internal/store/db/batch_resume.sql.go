@@ -210,6 +210,8 @@ WHERE n.root_id = ?1 AND n.owner_session_id = ?2
     SELECT 1 FROM batch_nodes gc
     WHERE gc.root_id = n.root_id AND gc.parent_id = n.node_id
   )
+  AND NOT (n.state = 'pending' AND n.attempts = 0 AND n.token = 0
+    AND COALESCE(n.child_session_id, '') = '')
   AND COALESCE((
     SELECT CASE WHEN pi.quiesced = 1 AND pi.charged = 0 THEN 1 ELSE 0 END
     FROM batch_park_images pi
@@ -227,8 +229,10 @@ type CountBatchStopUnparkedLeavesParams struct {
 
 // Containment proof: live task leaves of the stop subtree whose ONE latest
 // park image (the engine's order: projection_sequence DESC, rowid DESC) is
-// not quiesced=1 and charged=0, or that have none. Any such leaf means the
-// subtree is not parked on confirmed questions and the stop refuses.
+// not quiesced=1 and charged=0, or that have none. A never-started leaf
+// (resume.ClassifyLeaf) has nothing to contain and is not counted. Any other
+// such leaf means the subtree is not parked on confirmed questions and the
+// stop refuses.
 func (q *Queries) CountBatchStopUnparkedLeaves(ctx context.Context, arg CountBatchStopUnparkedLeavesParams) (int64, error) {
 	row := q.queryRow(ctx, q.countBatchStopUnparkedLeavesStmt, countBatchStopUnparkedLeaves, arg.RootID, arg.OwnerSessionID, arg.NodeID)
 	var count int64

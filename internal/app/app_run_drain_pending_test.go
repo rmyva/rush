@@ -118,17 +118,26 @@ func TestExecuteRun_WaitsForLocalOwnerAfterDrainReturns(t *testing.T) {
 	require.NoError(t, application.Sessions.EnqueueRunQueueEntry(t.Context(), "pending-row", sessionID,
 		[]byte(`{"SessionID":"`+sessionID+`","Prompt":"PENDING_ROW_MARKER"}`)))
 	time.AfterFunc(1500*time.Millisecond, func() { close(releaseOwner) })
+	// Revert-check: runGateParams at ExecuteRun's drain (no Stderr) leaves
+	// both wait lines out.
+	origFirst := cliWaitNoticeFirst
+	cliWaitNoticeFirst = 10 * time.Millisecond
+	t.Cleanup(func() { cliWaitNoticeFirst = origFirst })
+	var stdout, stderr syncBuffer
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	res, err := application.ExecuteRun(ctx, RunRequest{
 		Prompt: "FRESH_TURN_MARKER", Mode: RunModeJSON, ContinueSessionID: sessionID,
-		Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+		Stdout: &stdout, Stderr: &stderr, HideSpinner: true,
 	})
 	require.NoError(t, err, "the run must wait for the local owner, not report queued")
 	require.NotNil(t, res)
 	require.Equal(t, "end_turn", res.ExitReason)
 	require.True(t, freshDone.Load(), "the run's own turn must execute")
+	require.Contains(t, stderr.String(), "for another turn of this process to release the session")
+	require.Contains(t, stderr.String(), "done waiting after")
+	require.NotContains(t, stdout.String(), "waiting after")
 
 	select {
 	case o := <-outcomes:

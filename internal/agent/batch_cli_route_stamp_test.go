@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
@@ -38,7 +39,7 @@ func routeStampIngressSetup(t *testing.T) (*coordinator, *batchWorkIngress) {
 	caps := NewDiskProviderRegistry()
 	registries := NewBatchLeafRegistryStore()
 	caps.setRegistryDrop(registries.Delete)
-	ingress := &batchWorkIngress{registries: registries, diskBindings: caps}
+	ingress := &batchWorkIngress{registries: registries, diskBindings: caps, caps: caps}
 	prevProcess := processBatchBinding.Load()
 	t.Cleanup(func() {
 		fixtureCoordinatorBatchBindings.Delete(coord)
@@ -79,4 +80,63 @@ func TestBatchCLIBuilderServedStampSetsQuestionRoute(t *testing.T) {
 	route, ok := decoded["question_route"].(bool)
 	require.True(t, ok, "question_route key must be present")
 	require.True(t, route)
+}
+
+// A leaf stored by one process must find its exact toolset in the next one:
+// under the stored identity, with the stored tool names, and owned until
+// release.
+func TestBatchCLIBuilderRestoresStoredRegistry(t *testing.T) {
+	coord, ingress := routeStampIngressSetup(t)
+	var stored batchexec.LeafPayload
+	require.NoError(t, json.Unmarshal(routeStampTranslate(t, coord, ingress, true), &stored))
+	require.Equal(t, "view", stored.Policy.RestrictedToolset, "the leaf stores the toolset fingerprint the continuation check compares")
+	_, err := ingress.Registry(stored.RegistryID)
+	require.Error(t, err, "the old process is gone and so is its registry")
+
+	builder, err := NewBatchCLIBuilder(coord, ingress)
+	require.NoError(t, err)
+	release, err := builder.RestoreRegistry(t.Context(), "owner", stored.RegistryID, stored.Policy)
+	require.NoError(t, err)
+	registry, err := ingress.Registry(stored.RegistryID)
+	require.NoError(t, err)
+	require.True(t, registry.HasToolset(stored.Policy.RestrictedToolset))
+	_, err = ingress.ResolveLeaf(stored.RegistryID, "view")
+	require.NoError(t, err)
+	exec := diskOwnerKey{kind: diskOwnerExecution, instance: "run-1", registryID: stored.RegistryID}
+	require.NoError(t, ingress.caps.acquire(exec), "an execution can own the restored toolset")
+	ingress.caps.release(exec)
+	_, err = builder.RestoreRegistry(t.Context(), "owner", stored.RegistryID, stored.Policy)
+	require.ErrorIs(t, err, ErrStoredToolsetUnavailable, "a pinned identity is never replaced")
+	_, err = ingress.Registry(stored.RegistryID)
+	require.NoError(t, err, "the refused second restore leaves the first one in place")
+
+	release()
+	release()
+	_, err = ingress.Registry(stored.RegistryID)
+	require.Error(t, err)
+	owners, constructions := ingress.caps.ownerCounts()
+	require.Zero(t, owners)
+	require.Zero(t, constructions)
+}
+
+func TestBatchCLIBuilderRestoreRefusesChangedToolset(t *testing.T) {
+	coord, ingress := routeStampIngressSetup(t)
+	var stored batchexec.LeafPayload
+	require.NoError(t, json.Unmarshal(routeStampTranslate(t, coord, ingress, true), &stored))
+	builder, err := NewBatchCLIBuilder(coord, ingress)
+	require.NoError(t, err)
+	custom := *stored.Policy
+	custom.DiskBindingID = "binding-of-the-old-process"
+	coder := coord.cfg.Config().Agents[config.AgentCoder]
+	coder.AllowedTools = []string{"view", "ls"}
+	coord.cfg.Config().Agents[config.AgentCoder] = coder
+	for name, policy := range map[string]*batchexec.PolicyContext{"changed_tools": stored.Policy, "custom_disk": &custom, "no_policy": nil} {
+		t.Run(name, func(t *testing.T) {
+			_, err := builder.RestoreRegistry(t.Context(), "owner", stored.RegistryID, policy)
+			require.ErrorIs(t, err, ErrStoredToolsetUnavailable)
+			owners, constructions := ingress.caps.ownerCounts()
+			require.Zero(t, owners, "a refusal leaves nothing pinned")
+			require.Zero(t, constructions)
+		})
+	}
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
@@ -149,4 +151,74 @@ func TestBatchStopReportsASettledDeadHostRoot(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, `"state":"settled"`)
 	require.Contains(t, out, `"cause":"host_lost"`)
+}
+
+// TestBatchToleratedFailureRunsNextStepThroughCobra drives `batch run` and
+// `batch show`: a failed first step with continue_on_error neither stops the
+// sequence nor fails the root, and stays visible as failed and tolerated.
+func TestBatchToleratedFailureRunsNextStepThroughCobra(t *testing.T) {
+	dataDir := c3cSetupBatchProject(t)
+	failing := map[string]any{"program": "sh", "args": []string{"-c", "exit 3"}}
+	if runtime.GOOS == "windows" {
+		failing = map[string]any{"program": "cmd", "args": []string{"/c", "exit", "3"}}
+	}
+	spec, err := json.Marshal(map[string]any{"mode": "sequential", "items": []map[string]any{
+		{"id": "first", "tool": "run_command", "input": failing, "continue_on_error": true},
+		{"id": "second", "needs": []string{"first"}, "tool": "run_command", "input": batchRunOKLeafInput()},
+	}})
+	require.NoError(t, err)
+
+	out, err := runBatchRunDefaultTree(t, dataDir, []string{"--json", "--spec", "-"}, string(spec))
+	require.NoError(t, err, out)
+	var run batchRunResult
+	require.NoError(t, json.NewDecoder(strings.NewReader(out)).Decode(&run), out)
+	require.Equal(t, "completed", run.State)
+	require.Len(t, run.Leaves, 2)
+	leaves := map[string]batchRunLeafResult{}
+	for _, leaf := range run.Leaves {
+		leaves[leaf.NodeID] = leaf
+	}
+	first, second := leaves[run.RootID+".1"], leaves[run.RootID+".2"]
+	require.Equal(t, "completed", first.State)
+	require.Equal(t, "failed", first.OutcomeState)
+	require.True(t, first.Tolerated)
+	require.NotEmpty(t, first.Code)
+	require.Equal(t, "completed", second.State)
+	require.False(t, second.Tolerated)
+	require.Empty(t, second.OutcomeState)
+
+	// The declaration is stored, so another process can resume it.
+	conn, err := db.Connect(t.Context(), dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.ReleaseConn(conn) })
+	var version int
+	require.NoError(t, conn.QueryRowContext(t.Context(),
+		`SELECT definition_version FROM batch_logic_definitions WHERE node_id = ?`, run.RootID+".1").Scan(&version))
+	require.Equal(t, db.BatchLogicContinueOnErrorVersion, version)
+
+	show := func(args ...string) string {
+		cmd := NewBatchCmd()
+		showCmd, _, findErr := cmd.Find([]string{"show"})
+		require.NoError(t, findErr)
+		ensureRootFlagStandIns(showCmd, dataDir)
+		showCmd.Flags().String("cwd", "", "")
+		cmd.SetArgs(append([]string{"show", run.RootID}, args...))
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		require.NoError(t, cmd.Execute(), buf.String())
+		return buf.String()
+	}
+	text := show()
+	require.Contains(t, text, run.RootID+".1 task completed outcome_state=failed tolerated=true\n")
+	require.Contains(t, text, run.RootID+".2 task completed\n")
+	var tree batchShowTree
+	require.NoError(t, json.Unmarshal([]byte(show("--json")), &tree))
+	shown := map[string]batchShowNode{}
+	for _, node := range tree.Nodes {
+		shown[node.NodeID] = node
+	}
+	require.Equal(t, "failed", shown[run.RootID+".1"].OutcomeState)
+	require.True(t, shown[run.RootID+".1"].Tolerated)
+	require.False(t, shown[run.RootID+".2"].Tolerated)
 }

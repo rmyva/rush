@@ -168,6 +168,8 @@ type BatchParkResumeWiring struct {
 	Endpoint      childagent.ResumeEndpoint
 	RouteRevision int64
 	Registry      *childagent.ResumeRegistry
+	Principal     resume.RoutePrincipal              // first question assignee; zero = owner session
+	ParkOwner     func(context.Context, string) bool // whose leaves park; nil = every owner
 }
 
 // BatchInstallDeps carries everything one flagged install needs. All fields
@@ -292,6 +294,7 @@ type BatchInstall struct {
 	parkResumeConsume  func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error)
 	parkResumeRegistry *childagent.ResumeRegistry
 	parkResumeRevision int64
+	parkQuestionHuman  resume.RoutePrincipal
 	cliAccepted        map[string]int64
 	// cli is the CLI component (runtime/batch/batchcli) installed over this
 	// install's ports; the exported CLI methods below are thin wrappers
@@ -469,6 +472,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		}
 		deps.AgentDeps.Park, deps.AgentDeps.ParkRegistry, deps.AgentDeps.ConsumeChildAnswer = parkResumePort, deps.ParkResume.Registry, parkResumeConsume // PORT-A: one tuple, mutant-visible.
 		deps.AgentDeps.ParkResumeAttached, deps.AgentDeps.ParkRouteRevision = true, deps.ParkResume.RouteRevision
+		deps.AgentDeps.ParkPrincipal, deps.AgentDeps.ParkOwner = deps.ParkResume.Principal, deps.ParkResume.ParkOwner
 	}
 	if deps.AgentDeps.Runs != nil {
 		deps.AgentDeps.QuestionPublisher = batchCoordinatorQuestionPublisher{store: deps.Store, wake: deps.QuestionWake}
@@ -536,6 +540,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		parkResumeConsume:  deps.AgentDeps.ConsumeChildAnswer, // record reads back the STAMPED deps (mutant-visible).
 		parkResumeRegistry: deps.AgentDeps.ParkRegistry,
 		parkResumeRevision: deps.AgentDeps.ParkRouteRevision,
+		parkQuestionHuman:  deps.AgentDeps.ParkPrincipal,
 		runnerCfg:          runnerCfg,
 	}
 	if withRunner {
@@ -676,7 +681,7 @@ func (e *batchAgentExecution) parkAckFailureImpl(ctx context.Context, perr error
 		}
 		e.scope.state.ReleaseHeld(sequence)
 	}
-	e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: perr.Error()}, report)
+	e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: perr.Error(), Fault: true}, report)
 }
 
 func (e *batchAgentExecution) parkAskImpl(ctx context.Context, depth int, question string) error {
@@ -691,6 +696,7 @@ func (e *batchAgentExecution) parkAskImpl(ctx context.Context, depth int, questi
 			},
 			AssistantMessage: tools.GetMessageFromContext(ctx),
 			RouteRevision:    e.deps.ParkRouteRevision, // PORT-A: 0 keeps the first-attempt value 1.
+			Principal:        e.deps.ParkPrincipal,
 		}, batchQuestionPersistenceTimeout)
 }
 

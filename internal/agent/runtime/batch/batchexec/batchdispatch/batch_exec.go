@@ -179,6 +179,7 @@ func ResultFromResponse(resp fantasy.ToolResponse, err error, cancelled bool) jo
 		r.State = jobbatch.StateCancelled
 	case err != nil:
 		r.State, r.Code = jobbatch.StateFailed, "tool_run_error"
+		r.Fault = errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 		r.Summary = fmt.Sprintf("%v", err)
 	case resp.IsError:
 		r.State, r.Code = jobbatch.StateFailed, "tool_error"

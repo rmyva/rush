@@ -13,7 +13,7 @@ func newAPICmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "api",
 		Short:   "Connect to a configured Rush API remote",
-		Long:    "Manage configured Rush API remotes and use their REST API. This command does not initialize local application state.\n\nExit codes: 0 success, 1 failure, 2 usage/configuration error, 3 authentication/scope refused, 4 not found, 5 timeout, 6 paused, 130 interrupted.",
+		Long:    "Manage configured Rush API remotes and use their REST API. This command does not initialize local application state.\n\nExit codes: 0 success, 1 failure, 2 usage/configuration error, 3 authentication/scope refused, 4 not found, 5 timeout, 6 paused, 7 stale question and 8 answer not taken (batch answer only), 130 interrupted.",
 		Example: "rush api remote list",
 		Args: func(cmd *cobra.Command, args []string) error {
 			return remotectl.RejectAPITokenArguments(cmd, args)

@@ -219,6 +219,8 @@ type LogicDefinitionRecord struct {
 	// predicate from an explicit empty one.
 	If    string
 	HasIf bool
+	// ContinueOnError is the leaf's tolerance declaration.
+	ContinueOnError bool
 }
 
 // LogicDecisionRecord is the durable snapshot of one closed decision: the
@@ -269,6 +271,9 @@ type TaskSpec struct {
 	Group   string          `json:"group,omitempty"`   // Empty: the default group "".
 	Payload json.RawMessage `json:"payload,omitempty"` // Opaque to the engine; read-only once accepted.
 	Timeout time.Duration   `json:"timeout,omitempty"` // Zero means no item timeout.
+	// ContinueOnError makes the leaf's own ordinary failure settle completed;
+	// the outcome stays failed.
+	ContinueOnError bool `json:"continue_on_error,omitempty"`
 
 	// logic is the internal decision definition; nil for legacy leaves. It
 	// is never serialized and never part of any view.
@@ -826,6 +831,9 @@ type Result struct {
 	Code    string          `json:"code,omitempty"`    // Short machine code; safe to journal.
 	Summary string          `json:"summary,omitempty"` // For explicit inspection only; never journaled.
 	Details json.RawMessage `json:"details,omitempty"` // Opaque; never logged automatically.
+	// Fault marks an interruption, timeout or host fault reported as failed:
+	// continue_on_error never covers it. Never serialized.
+	Fault bool `json:"-"`
 }
 
 // Launch is one admission attempt of a leaf. It is read-only shared data: an

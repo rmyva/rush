@@ -8,6 +8,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
+	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -19,6 +20,7 @@ type fakeReactionHost struct {
 	hints    fakeReactionHints
 	debt     bool
 	workOpen bool
+	pending  bool
 	once     []db.WakeSchedule
 }
 
@@ -28,7 +30,7 @@ func (f *fakeReactionHost) StartRecheckTicker()                      {}
 func (f *fakeReactionHost) Notices() ReactionNoticeStore             { return nil }
 func (f *fakeReactionHost) DriverMarkers() ReactionMarkerStore       { return nil }
 func (f *fakeReactionHost) PersistentMode() bool                     { return false }
-func (f *fakeReactionHost) BackgroundPendingCompletions(string) bool { return false }
+func (f *fakeReactionHost) BackgroundPendingCompletions(string) bool { return f.pending }
 func (f *fakeReactionHost) OpenOnceWakeSchedules(context.Context, string) ([]db.WakeSchedule, error) {
 	return f.once, nil
 }
@@ -89,5 +91,35 @@ func TestReactionComponentFakeHost(t *testing.T) {
 	}
 	if state.Drain != DebtNone {
 		t.Fatalf("Drain = %v, want DebtNone for a debt-free scope", state.Drain)
+	}
+}
+
+// An await_tasks max_wait timer counts as open work only while something can
+// still run; a model-owned once schedule always does.
+func TestCLIScopeAwaitMaxWaitTimerNeedsLiveWork(t *testing.T) {
+	timer := db.WakeSchedule{ID: "max-wait", NextRunAt: 7, Message: sessionwake.AwaitTasksMaxWaitPrefix + " 1 task(s)"}
+	model := db.WakeSchedule{ID: "model", NextRunAt: 42, Message: "reminder"}
+	for _, tc := range []struct {
+		name          string
+		live, pending bool
+		once          []db.WakeSchedule
+		wantWake      string
+	}{
+		{name: "nothing live", once: []db.WakeSchedule{timer}},
+		{name: "running work", live: true, once: []db.WakeSchedule{timer}, wantWake: "max-wait"},
+		{name: "completion in flight", pending: true, once: []db.WakeSchedule{timer}, wantWake: "max-wait"},
+		{name: "model schedule beside it", once: []db.WakeSchedule{timer, model}, wantWake: "model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &fakeReactionHost{arb: &Arbiter{}, workOpen: tc.live, pending: tc.pending, once: tc.once}
+			state, err := (&ReactionComponent{Port: host}).CLIScope(context.Background(), "s")
+			if err != nil {
+				t.Fatalf("CLIScope: %v", err)
+			}
+			open := tc.live || tc.pending || tc.wantWake != ""
+			if state.WorkOpen != open || state.OnceWakeOpen != (tc.wantWake != "") || state.OnceWakeID != tc.wantWake {
+				t.Fatalf("CLIScope = %+v; want work open %v, once wake %q", state, open, tc.wantWake)
+			}
+		})
 	}
 }

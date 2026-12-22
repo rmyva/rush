@@ -416,6 +416,41 @@ func TestReconcileOfflineWaitExpires(t *testing.T) {
 	require.EqualValues(t, 1, eventCount(t, ctx, conn, ref, "question_expired"))
 }
 
+// TestReconcileResumeWindow: a new answer is resumable for 72 hours; a
+// stored resume-by (here an older 24-hour one) is honoured, never rewritten.
+func TestReconcileResumeWindow(t *testing.T) {
+	t.Parallel()
+	const hour, acceptedAt = int64(3600), int64(200)
+	accepted := func(t *testing.T) (*sql.DB, context.Context, QuestionRef) {
+		t.Helper()
+		conn, ctx, ref, _ := resumeFixture(t)
+		_, err := Accept(ctx, conn, acceptInput(ref, "8080", "answerer"))
+		require.NoError(t, err)
+		return conn, ctx, ref
+	}
+	conn, ctx, ref := accepted(t)
+	for _, step := range []struct {
+		now  int64
+		open bool
+	}{{acceptedAt + 48*hour, true}, {acceptedAt + 72*hour, false}} {
+		open, err := ReconcileRootDeadlines(ctx, conn, "root1", "owner", step.now)
+		require.NoError(t, err)
+		require.Equal(t, step.open, open)
+		_, disposition, _, _, resumeBy, _ := questionRow(t, ctx, conn, ref)
+		require.Equal(t, acceptedAt+72*hour, resumeBy)
+		require.Equal(t, !step.open, disposition == "resume_unavailable")
+	}
+
+	conn, ctx, ref = accepted(t)
+	_, err := conn.ExecContext(ctx, `UPDATE batch_questions SET resume_by=? WHERE root_id='root1'`, acceptedAt+24*hour)
+	require.NoError(t, err)
+	open, err := ReconcileRootDeadlines(ctx, conn, "root1", "owner", acceptedAt+48*hour)
+	require.NoError(t, err)
+	require.False(t, open)
+	_, _, _, _, resumeBy, _ := questionRow(t, ctx, conn, ref)
+	require.Equal(t, acceptedAt+24*hour, resumeBy)
+}
+
 // TestReconcileRepeatIsNoOp: a second pass rewrites no stored deadline and
 // appends no second event, for both a waiting and an answered question.
 func TestReconcileRepeatIsNoOp(t *testing.T) {

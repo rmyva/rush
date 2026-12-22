@@ -91,3 +91,49 @@ func classifyBatchQuestionListError(err error) error {
 	}
 	return fmt.Errorf("sdk: list batch questions: %w", errors.Join(ErrBatchQuestionStoreUnavailable, err))
 }
+
+// ErrClientResumeOnly is returned by Run and RunWithCredentials on a Client
+// opened with Options.BatchAnswerer: its batch questions end the asking turn
+// and wait, so it drives paused batches only. PREVIEW: may change until the
+// enabling step.
+var ErrClientResumeOnly = errors.New("sdk: client opened to resume batches does not run turns")
+
+// Reasons of a BatchResumeRefusal that a host can act on. Other reasons use
+// the vocabulary `rush batch resume` prints. PREVIEW: may change until the
+// enabling step.
+const (
+	// BatchResumeReasonNotEnabled: the Client was opened without
+	// Options.BatchAnswerer.
+	BatchResumeReasonNotEnabled = "not_enabled"
+	// BatchResumeReasonUnknownRoot: no such root in the scope's session.
+	BatchResumeReasonUnknownRoot = "unknown_root"
+	// BatchResumeReasonFinished: the batch already ended.
+	BatchResumeReasonFinished = "finished"
+	// BatchResumeReasonNotPaused: the batch is not paused.
+	BatchResumeReasonNotPaused = "not_handed_off"
+	// BatchResumeReasonAlreadyDriven: a live process is running the batch.
+	BatchResumeReasonAlreadyDriven = "already_driven"
+	// BatchResumeReasonPausedHere: a Client of this process paused the batch
+	// and is still open. Close it and resume with a new Client, or resume
+	// from another process.
+	BatchResumeReasonPausedHere = "host_self"
+	// BatchResumeReasonBusy: the Client is already driving a batch.
+	BatchResumeReasonBusy = "runner_busy"
+)
+
+// BatchResumeRefusal is why ResumeBatch did not continue a batch. PREVIEW: may
+// change until the enabling step.
+type BatchResumeRefusal struct {
+	Reason string
+	cause  error
+}
+
+func (r *BatchResumeRefusal) Error() string {
+	if r.cause != nil {
+		return "sdk: resume batch refused: " + r.Reason + ": " + r.cause.Error()
+	}
+	return "sdk: resume batch refused: " + r.Reason
+}
+
+// Unwrap returns the underlying error, so errors.Is sees a cancelled context.
+func (r *BatchResumeRefusal) Unwrap() error { return r.cause }

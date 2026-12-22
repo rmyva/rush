@@ -592,24 +592,23 @@ func TestResumeLocalRootPausedAgainReturnsQuestionData(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("%d", c.seq), q.Sequence)
 }
 
-func TestResumeLocalRootExpiredAnswerReconcilesDeadlines(t *testing.T) {
+// Fails if ResumeLocalRoot stops reporting the unused answers.
+func TestResumeLocalRootAnswerPastResumeByIsKeptAndReported(t *testing.T) {
 	t.Parallel()
 	c := newResumeCase(t)
 	answerConn := openSeedDB(t, c.dir)
 	resumeAccept(t, answerConn, c, 100, "8080")
-	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 86500 })
+	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 100 + resume.ResumeWindowSeconds })
 	require.NoError(t, err)
-	require.Equal(t, LocalResumeExpired, res.Outcome)
-	require.Equal(t, portable.GateAllExpired, res.Verdict)
-	require.Equal(t, jobbatch.StateRunning, res.State)
+	require.Equal(t, LocalResumeFinished, res.Outcome)
+	require.Equal(t, jobbatch.StateFailed, res.State)
+	require.Equal(t, []string{c.leaf}, res.UnusedAnswers)
 	require.Zero(t, c.exec.startCount())
 	phase, reason := driveQuestionPhase(t, c.host.conn, c.root)
 	require.Equal(t, "answered", phase)
 	require.Equal(t, "resume_unavailable", reason)
-	var events int
-	require.NoError(t, c.host.conn.QueryRowContext(t.Context(),
-		`SELECT count(*) FROM batch_resume_events WHERE root_id=? AND kind='resume_unavailable'`, c.root).Scan(&events))
-	require.Equal(t, 1, events)
+	require.Equal(t, 1, driveEventCount(t, c.host.conn, c.root, "resume_unavailable"))
+	require.Equal(t, "8080", driveAnswer(t, c.host.conn, c.root, c.leaf, c.token, c.seq).AnswerText)
 }
 
 func TestResumeLocalRootRefusalsWriteNothing(t *testing.T) {

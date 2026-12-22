@@ -142,8 +142,8 @@ func (r *Runner) dispatchStart(l Launch) {
 	// PORT-C2 freeze (dormant): a start of the frozen root queued inside the
 	// handoff window must not become a rejected/failed leaf; refuse and thaw
 	// the handoff instead, then dispatch normally. Because handoffRefusal
-	// refuses while any leaf of the frozen root could still EVER be admitted
-	// (including a consumed answer latched for resume), a frozen start with
+	// refuses while any leaf of the frozen root could be admitted without an
+	// answer (including a consumed one latched for resume), a frozen start with
 	// no live commit is an invariant failure; both branches thaw, answer the
 	// caller and resolve any closing deferred behind the handoff.
 	if a.root != "" && r.handoffFrozenRoot(a.root) != "" {

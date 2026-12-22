@@ -70,7 +70,9 @@ type BatchAwaitResult struct {
 type BatchAwaitParams struct {
 	Mode           string // "any" or "all"
 	MaxWaitSeconds int    // 0 = omitted
-	// Capture reads every nonterminal root of the session scope ONCE.
+	// Capture reads every nonterminal root of the session scope. While the
+	// result is incomplete it is called again at every evaluation, and it must
+	// keep the refs it already returned (BatchCapturedRoots.Extend).
 	Capture func(context.Context) session.BatchCapturedRoots
 	// Levels rereads only the captured refs (BatchCapturedLevel contract).
 	Levels func(context.Context) session.BatchCapturedLevels
@@ -127,20 +129,12 @@ func BatchAwaitWorker(ctx context.Context, p BatchAwaitParams) (BatchAwaitResult
 		return BatchAwaitResult{}, errors.New("batch await: capture, levels and notify-mode deps are required")
 	}
 	captured := p.Capture(ctx)
-	refs := captured.Refs()
 	// A complete read with zero refs proves absence; refuse like the old
-	// path. An INCOMPLETE capture with zero refs must NOT refuse: the read
-	// may have lagged, so waiting conservatively is correct.
-	if captured.Complete() && len(refs) == 0 {
+	// path. An INCOMPLETE capture must NOT refuse: it is taken again below.
+	if captured.Complete() && len(captured.Refs()) == 0 {
 		return BatchAwaitResult{}, errors.New(batchAwaitRefusal)
 	}
-	targets := make([]batchAwaitTarget, 0, len(refs))
-	for _, ref := range refs {
-		targets = append(targets, batchAwaitTarget{
-			ref:       ref,
-			notifyAll: p.NotifyModeOf(ref) != batchNotifyEach,
-		})
-	}
+	targets := batchAwaitTargets(captured.Refs(), p.NotifyModeOf)
 	pollInterval := p.PollInterval
 	if pollInterval <= 0 {
 		pollInterval = batchAwaitPollInterval
@@ -174,21 +168,34 @@ func BatchAwaitWorker(ctx context.Context, p BatchAwaitParams) (BatchAwaitResult
 	// with the refusal error — a worker must never block in-tool on a
 	// question it must answer. The refusal beats the deadline's TimedOut
 	// report (the deadline arm sets outErr before breaking).
+	// readErr is the store failure behind the latest evaluation.
+	var readErr error
 	evaluate := func() ([]BatchAwaitUnit, []BatchAwaitUnit, error) {
 		if p.DurableQuestionCheck != nil {
 			if err := p.DurableQuestionCheck(ctx); err != nil {
 				return nil, nil, fmt.Errorf("%w: %w", batchlife.ErrBatchAwaitHeldQuestion, err)
 			}
 		}
-		fin, rem := batchAwaitEvaluateFor(p.Mode, targets, p.Levels(ctx))
+		// Level reads of an incomplete capture never complete: take it again.
+		var idle error
+		if !captured.Complete() {
+			captured = p.Capture(ctx)
+			targets = batchAwaitTargets(captured.Refs(), p.NotifyModeOf)
+			if captured.Complete() && len(targets) == 0 {
+				idle = errors.New(batchAwaitRefusal)
+			}
+		}
+		levels := p.Levels(ctx)
+		readErr = levels.Err
+		fin, rem := batchAwaitEvaluateFor(p.Mode, targets, levels)
 		if p.HeldQuestions == nil {
-			return fin, rem, nil
+			return fin, rem, idle
 		}
 		routes, herr := p.HeldQuestions(ctx)
 		if herr != nil || len(routes) > 0 {
 			return fin, rem, batchlife.HeldQuestionAwaitError(routes)
 		}
-		return fin, rem, nil
+		return fin, rem, idle
 	}
 	// Exactly ONE return for the whole wait: every branch breaks to it.
 loop:
@@ -219,8 +226,8 @@ loop:
 			outErr = ctx.Err()
 			break loop
 		case <-hintCh:
-			// Hint: re-evaluate captured levels only. New roots are not
-			// captured (BatchCapturedLevel rereads captured refs alone).
+			// Hint: re-evaluate captured levels. A complete capture is never
+			// retaken, so later roots are not added to it.
 			var herr error
 			out.Finished, out.Remaining, herr = evaluate()
 			if herr != nil {
@@ -244,6 +251,12 @@ loop:
 				outErr = herr
 				break loop
 			}
+			// Work that could not be read at the deadline is a store
+			// failure, not a timeout.
+			if readErr != nil {
+				outErr = fmt.Errorf("batch await: live work unreadable: %w", readErr)
+				break loop
+			}
 			out.TimedOut = true
 			out.Mode = p.Mode
 			out.FinishedCount = len(out.Finished)
@@ -259,6 +272,14 @@ loop:
 	out.FinishedCount = len(out.Finished)
 	stopHints()
 	return out, outErr
+}
+
+func batchAwaitTargets(refs []session.BatchLiveRef, mode func(session.BatchLiveRef) string) []batchAwaitTarget {
+	targets := make([]batchAwaitTarget, 0, len(refs))
+	for _, ref := range refs {
+		targets = append(targets, batchAwaitTarget{ref: ref, notifyAll: mode(ref) != batchNotifyEach})
+	}
+	return targets
 }
 
 // batchAwaitSatisfied reports whether the wait may break. A disappeared root

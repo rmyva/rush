@@ -853,11 +853,11 @@ func (r *Runner) handoffRefusal(root ID) error {
 }
 
 // handoffJoined reports whether the root's attempts and handles are quiet:
-// every remaining attempt is retired and every handle is terminated at zero
-// pins with no stop in flight.
+// every attempt is retired (or returned for a parked leaf) and every handle
+// is terminated at zero pins with no stop in flight.
 func (r *Runner) handoffJoined(root ID) bool {
 	for token := range r.attemptsByRoot[root] {
-		if a := r.attempts[token]; a != nil && !a.retired {
+		if a := r.attempts[token]; a != nil && !a.retired && !(a.startReturned && a.physicalReport && r.engine.parkDriverDone(a.launch.ID)) {
 			return false
 		}
 	}

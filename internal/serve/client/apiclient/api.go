@@ -15,16 +15,18 @@ import (
 
 // BatchNode is one node of a batch tree as the API reports it.
 type BatchNode struct {
-	ID             string  `json:"id"`
-	ParentID       string  `json:"parent_id,omitempty"`
-	Kind           string  `json:"kind"`
-	Ordinal        int64   `json:"ordinal"`
-	State          string  `json:"state"`
-	Cause          string  `json:"cause,omitempty"`
-	Tool           string  `json:"tool,omitempty"`
-	OutcomeState   string  `json:"outcome_state,omitempty"`
-	OutcomeCode    string  `json:"outcome_code,omitempty"`
-	OutcomeSummary string  `json:"outcome_summary,omitempty"`
+	ID             string `json:"id"`
+	ParentID       string `json:"parent_id,omitempty"`
+	Kind           string `json:"kind"`
+	Ordinal        int64  `json:"ordinal"`
+	State          string `json:"state"`
+	Cause          string `json:"cause,omitempty"`
+	Tool           string `json:"tool,omitempty"`
+	OutcomeState   string `json:"outcome_state,omitempty"`
+	OutcomeCode    string `json:"outcome_code,omitempty"`
+	OutcomeSummary string `json:"outcome_summary,omitempty"`
+	// Tolerated marks a completed leaf whose outcome_state stays failed.
+	Tolerated      bool    `json:"tolerated,omitempty"`
 	ChildSessionID string  `json:"child_session_id,omitempty"`
 	Output         *string `json:"output,omitempty"`
 	OutputStatus   string  `json:"output_status,omitempty"`
@@ -183,6 +185,10 @@ func (c *Client) StopBatch(ctx context.Context, root, node string) (BatchControl
 	}
 	return accepted, nil
 }
+
+// BatchNoQuestionDetail is the 409 detail of an answer to a node that has no
+// current question; any other 409 is a stale or conflicting one.
+const BatchNoQuestionDetail = "the node has no current question to answer"
 
 // AnswerBatchQuestion answers the question a node is held on.
 func (c *Client) AnswerBatchQuestion(ctx context.Context, root, node, text string) error {

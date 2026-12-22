@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
 )
@@ -98,11 +99,11 @@ func runPush(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	if err != nil {
 		return err
 	}
-	mainRoot, err := mainCheckoutRoot(ctx, startDir)
+	mainRoot, err := gitcmd.MainCheckoutRoot(ctx, startDir)
 	if err != nil {
 		return err
 	}
-	entries, err := listGitWorktrees(ctx, mainRoot)
+	entries, err := gitcmd.ListWorktrees(ctx, mainRoot)
 	if err != nil {
 		return err
 	}
@@ -122,7 +123,7 @@ func runPush(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	if err := requireBranchAllowed(policy, branch, "push", slug); err != nil {
 		return err
 	}
-	dirty, err := worktreeIsDirty(ctx, lane.Path)
+	dirty, err := gitcmd.IsDirty(ctx, lane.Path)
 	if err != nil {
 		return err
 	}

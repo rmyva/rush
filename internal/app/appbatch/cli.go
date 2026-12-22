@@ -13,6 +13,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -165,6 +166,56 @@ func BatchCLISpecWithQuestionRoute(p BatchCLIParams, ctx context.Context, owner,
 		return jobbatch.Spec{}, nil, err
 	}
 	return b.TranslateSpec(ctx, owner, messageID, spec)
+}
+
+// OwnsBatchRoot reports whether root is exactly a batch root of the owner
+// session.
+func OwnsBatchRoot(ctx context.Context, conn *sql.DB, owner, root string) (bool, error) {
+	var stored string
+	err := conn.QueryRowContext(ctx,
+		`SELECT owner_session_id FROM batch_nodes WHERE node_id = ? AND root_id = ?`, root, root).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && stored == owner, err
+}
+
+// QuestionActor is who lists and answers the owner's questions of root: the
+// declared operator for a root the owner holds that was stamped for that
+// operator, else the owner session. A zero operator declares nobody.
+func QuestionActor(ctx context.Context, conn *sql.DB, operator resume.RoutePrincipal, owner, root string) (resume.RoutePrincipal, error) {
+	session := resume.RoutePrincipal{Kind: "session", ID: owner}
+	if operator == (resume.RoutePrincipal{}) {
+		return session, nil
+	}
+	owned, err := OwnsBatchRoot(ctx, conn, owner, root)
+	if err != nil || !owned {
+		return session, err
+	}
+	profile, found, err := resume.ReadRootProfileTx(ctx, db.New(conn), root)
+	if err != nil || !found || profile.PrincipalKind != operator.Kind || profile.PrincipalID != operator.ID {
+		return session, err
+	}
+	return operator, nil
+}
+
+// QuestionAnswerable is false only under the served profile, for a waiting
+// question whose step is not parked yet: its row is written before the park.
+func QuestionAnswerable(profile ParkResumeInstall, install *agent.BatchInstall, owner string, q LocalQuestion) bool {
+	if !profile.Enable || !profile.ServiceOwnersOnly || q.Phase != resume.PhaseWaiting {
+		return true
+	}
+	token, terr := resume.ParsePositiveDecimal(q.Token)
+	sequence, serr := resume.ParsePositiveDecimal(q.Sequence)
+	registry := install.ParkResumeRegistry()
+	return terr == nil && serr == nil && registry != nil && registry.Parked(owner, q.RootID, q.NodeID, token, sequence)
+}
+
+// BatchOwnerAnswerExact is BatchActorAnswerExact with the owner session as the
+// actor.
+func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
+	return BatchActorAnswerExact(ctx, conn, resume.RoutePrincipal{Kind: "session", ID: owner}, owner,
+		rootID, nodeID, token, sequence, routeRevision, text, nil)
 }
 
 func BatchAutoApproveOwner(p BatchCLIParams, owner string) {
@@ -337,6 +388,31 @@ completed:
 	return snapshot.Root, nil
 }
 
+// BatchWaitDurable is BatchWait for a durable root: it also ends when every
+// unfinished leaf waits for a human answer. The root is then handed off and
+// paused carries its stored result.
+func BatchWaitDurable(p BatchCLIParams, ctx context.Context, owner, root string) (db.BatchNode, *LocalResumeResult, error) {
+	if p.BatchInstall() == nil || p.BatchInstall().Runner == nil {
+		return db.BatchNode{}, nil, errors.New("batch runtime unavailable")
+	}
+	if p.BatchInstall().CLIOwner(jobbatch.ID(root)) != owner {
+		return db.BatchNode{}, nil, errors.New("batch CLI: root is not owned by this session")
+	}
+	paused, err := waitRootOrPause(ctx, p, owner, root, nil)
+	if err != nil || paused != nil {
+		return db.BatchNode{}, paused, err
+	}
+	fac, err := NewBatchCLIStore(p)
+	if err != nil {
+		return db.BatchNode{}, nil, err
+	}
+	snapshot, err := fac.Store.Read(ctx, owner, root)
+	if err != nil {
+		return db.BatchNode{}, nil, err
+	}
+	return snapshot.Root, nil, nil
+}
+
 func BatchAdd(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec) error {
 	return batchAddRoute(p, ctx, root, node, items, false, true)
 }
@@ -410,6 +486,9 @@ func batchAddRoute(p BatchCLIParams, ctx context.Context, root, node string, ite
 			return ref
 		}
 		route = inherited
+		if inherited { // Only a durable root inherits a route.
+			ctx = batchmeta.WithChildAsk(ctx)
+		}
 	}
 	// Keep the caller-selected question route while retaining owner-process Add checks.
 	b, err := agent.NewBatchCLIBuilderWithQuestionRoute(p.Coord(), p.BatchWorkIngress(), route)
@@ -640,9 +719,8 @@ type DurableBatchCapabilities interface {
 	LeafBindings(ctx context.Context, spec jobbatch.Spec) *CapabilityRefusal
 }
 
-// refusingDurableCaps is the production-default port value: every capability
-// is refused with park_unavailable. No production path reaches
-// BatchSubmitDurable with anything else.
+// refusingDurableCaps is the port of an App without the park-resume profile:
+// every capability is refused with park_unavailable.
 type refusingDurableCaps struct{}
 
 func (refusingDurableCaps) DurableStore(context.Context) (*sql.DB, *CapabilityRefusal) {
@@ -661,7 +739,7 @@ func (refusingDurableCaps) LeafBindings(context.Context, jobbatch.Spec) *Capabil
 	return newCapabilityRefusal(CapsReasonParkUnavailable, nil)
 }
 
-// ProductionDurableCapabilities is THE production-default port value.
+// ProductionDurableCapabilities is the fail-closed default port value.
 var ProductionDurableCapabilities DurableBatchCapabilities = refusingDurableCaps{}
 
 // durableScopeKey derives the durable scope key from the authenticated local
@@ -682,10 +760,36 @@ func durableScopeKey(dataDir string) (string, error) {
 	return hex.EncodeToString(sum[:16]), nil
 }
 
+// CheckDurableCapabilities refuses, before anything is written, a batch that
+// could not be saved for a resume. The refusal is a *CapabilityRefusal.
+func CheckDurableCapabilities(ctx context.Context, spec jobbatch.Spec, caps DurableBatchCapabilities) error {
+	if caps == nil {
+		caps = ProductionDurableCapabilities
+	}
+	if _, ref := caps.DurableStore(ctx); ref != nil {
+		return ref
+	}
+	if _, ref := caps.CompatibleWriters(ctx); ref != nil {
+		return ref
+	}
+	ports, ref := caps.ParkRestore(ctx)
+	if ref != nil {
+		return ref
+	}
+	if ports.Park == nil {
+		return newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+	}
+	if ports.Consume == nil {
+		return newCapabilityRefusal(CapsReasonRestoreUnavailable, nil)
+	}
+	if ref := caps.LeafBindings(ctx, spec); ref != nil {
+		return ref
+	}
+	return nil
+}
+
 // BatchSubmitDurable is the stamped durable submit behind the fail-closed
-// capability port (LOCAL-Q durable lane). caps are a PARAMETER: production
-// never calls this with a capable implementation, and the production-default
-// port value refuses everything with park_unavailable. Gate order: owner
+// capability port: nil caps refuse with park_unavailable. Gate order: owner
 // runtime and batch-root checks, identity, scope key, every capability
 // method, translation with the question route enabled, stamp composition,
 // stamped submit. A refusal at any gate happens BEFORE translation and
@@ -705,27 +809,8 @@ func BatchSubmitDurable(p BatchCLIParams, ctx context.Context, owner string, spe
 	if err != nil {
 		return "", newCapabilityRefusal(CapsReasonScopeUnavailable, err)
 	}
-	if caps == nil {
-		caps = ProductionDurableCapabilities
-	}
-	if _, ref := caps.DurableStore(ctx); ref != nil {
-		return "", ref
-	}
-	if _, ref := caps.CompatibleWriters(ctx); ref != nil {
-		return "", ref
-	}
-	ports, ref := caps.ParkRestore(ctx)
-	if ref != nil {
-		return "", ref
-	}
-	if ports.Park == nil {
-		return "", newCapabilityRefusal(CapsReasonParkUnavailable, nil)
-	}
-	if ports.Consume == nil {
-		return "", newCapabilityRefusal(CapsReasonRestoreUnavailable, nil)
-	}
-	if ref := caps.LeafBindings(ctx, spec); ref != nil {
-		return "", ref
+	if err := CheckDurableCapabilities(ctx, spec, caps); err != nil {
+		return "", err
 	}
 	createdAt := time.Now().Unix()
 	stamp := jobbatch.AdmissionStamp{
@@ -736,7 +821,7 @@ func BatchSubmitDurable(p BatchCLIParams, ctx context.Context, owner string, spe
 		ProfileVersion: jobbatch.StampProfileVersionV1,
 		CreatedAt:      createdAt,
 	}
-	translated, release, err := BatchCLISpecWithQuestionRoute(p, ctx, owner, uuid.NewString(), spec, true)
+	translated, release, err := BatchCLISpecWithQuestionRoute(p, batchmeta.WithChildAsk(ctx), owner, uuid.NewString(), spec, true)
 	if err != nil {
 		return "", err
 	}

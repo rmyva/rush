@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -86,7 +87,9 @@ func (r *PolicyLeafRegistry) CloneLeaves(transform func(name string, tool fantas
 	return clone
 }
 
-func (r *PolicyLeafRegistry) toolsetFingerprint() string {
+// ToolsetFingerprint names the pinned leaves. It is what HasToolset compares:
+// a build's final tool list also carries the batch controls added afterwards.
+func (r *PolicyLeafRegistry) ToolsetFingerprint() string {
 	if r == nil {
 		return ""
 	}
@@ -99,7 +102,26 @@ func (r *PolicyLeafRegistry) toolsetFingerprint() string {
 }
 
 func (r *PolicyLeafRegistry) HasToolset(fingerprint string) bool {
-	return r != nil && fingerprint != "" && fingerprint == r.toolsetFingerprint()
+	return r != nil && fingerprint != "" && fingerprint == r.ToolsetFingerprint()
+}
+
+// ToolsetChange says which tools a stored fingerprint and the current one do
+// not share.
+func ToolsetChange(stored, current string) string {
+	was, now := strings.Split(stored, ","), strings.Split(current, ",")
+	only := func(names, other []string) string {
+		var out []string
+		for _, name := range names {
+			if name != "" && !slices.Contains(other, name) {
+				out = append(out, name)
+			}
+		}
+		if len(out) == 0 {
+			return "none"
+		}
+		return strings.Join(out, ", ")
+	}
+	return "missing now: " + only(was, now) + "; new: " + only(now, was)
 }
 
 func (r *PolicyLeafRegistry) Resolve(name string) (fantasy.AgentTool, error) {

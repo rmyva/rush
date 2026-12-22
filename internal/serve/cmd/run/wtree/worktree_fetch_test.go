@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -148,7 +149,7 @@ func TestPrepareWorktreeFetchFailureRefuses(t *testing.T) {
 		"fetch argv must be exactly `fetch --no-tags <remote> <ref>`")
 	_, statErr := os.Stat(filepath.Join(main, WorktreeDirName, "lane-bad"))
 	require.True(t, os.IsNotExist(statErr), "nothing may be created on fetch failure")
-	exists, err := LocalBranchExists(context.Background(), main, "lane-bad")
+	exists, err := gitcmd.BranchExists(context.Background(), main, "lane-bad")
 	require.NoError(t, err)
 	require.False(t, exists, "no branch may be created on fetch failure")
 }
@@ -179,7 +180,7 @@ func TestPrepareWorktreeFetchStaleOriginRefuses(t *testing.T) {
 		"fetch argv must be exactly `fetch --no-tags <remote> <ref>`")
 	_, statErr := os.Stat(filepath.Join(main, WorktreeDirName, "lane-stale"))
 	require.True(t, os.IsNotExist(statErr), "nothing may be created when the fetch refuses")
-	exists, err := LocalBranchExists(context.Background(), main, "lane-stale")
+	exists, err := gitcmd.BranchExists(context.Background(), main, "lane-stale")
 	require.NoError(t, err)
 	require.False(t, exists)
 }

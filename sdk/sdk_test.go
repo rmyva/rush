@@ -223,3 +223,17 @@ func TestOpenRunsWithWorkingDirDifferentFromProcessCwd(t *testing.T) {
 	envelope := *res2
 	require.Equal(t, res2.SessionID, envelope.SessionID)
 }
+
+// Fails if Open accepts Options.BatchAnswerer in library mode (no resume without
+// a data directory) or an unknown value.
+func TestOpenRefusesUnsupportedBatchAnswerer(t *testing.T) {
+	t.Parallel()
+	for _, options := range []sdk.Options{
+		{Mode: sdk.ModeLibrary, BatchAnswerer: sdk.BatchAnswererLocalOperator},
+		{WorkingDir: t.TempDir(), BatchAnswerer: "somebody"},
+	} {
+		client, err := sdk.Open(context.Background(), options)
+		require.ErrorContains(t, err, "BatchAnswerer")
+		require.Nil(t, client)
+	}
+}

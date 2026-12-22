@@ -50,6 +50,10 @@ type GateParams struct {
 	RetryPause               time.Duration                             // old root var cliDBRetryPause
 	SleepOrCtxDone           func(context.Context, time.Duration) bool // old root sleepOrCtxDone; nil ⇒ child default copy
 	ReviewerScopeOpenRetries int                                       // old root const reviewerPassScopeOpenRetries
+	// Stderr receives the lines of an in-process wait (nil: silent);
+	// WaitNoticeFirst delays the first one (0: the WaitNoticeFirst const).
+	Stderr          io.Writer
+	WaitNoticeFirst time.Duration
 }
 
 // sleepOrCtxDone sleeps for d, or returns false early if ctx is done first.
@@ -536,21 +540,91 @@ func DrainPendingBeforeRun(p GateParams, ctx context.Context, sessionID string) 
 	return fmt.Errorf("run: pending durable work remains after %d drain attempts", drainPendingMaxAttempts)
 }
 
+// WaitNoticeFirst is how long an in-process wait stays silent before its first
+// stderr line; the gap then doubles, up to 20 times this.
+const WaitNoticeFirst = 30 * time.Second
+
+// WaitNotice reports a wait that would otherwise be silent. It never ends or
+// shortens the wait.
+type WaitNotice struct {
+	Out       io.Writer // nil: silent
+	SessionID string
+	What      string           // completes "waiting ... for <What>"
+	First     time.Duration    // 0: WaitNoticeFirst
+	Now       func() time.Time // nil: time.Now
+
+	since, next time.Time
+	gap         time.Duration
+	printed     bool
+}
+
+func (n *WaitNotice) now() time.Time {
+	if n.Now != nil {
+		return n.Now()
+	}
+	return time.Now()
+}
+
+// Tick is called on every poll of the wait; the first call starts its clock.
+func (n *WaitNotice) Tick() {
+	if n.Out == nil {
+		return
+	}
+	first := n.First
+	if first <= 0 {
+		first = WaitNoticeFirst
+	}
+	now := n.now()
+	if n.since.IsZero() {
+		n.since, n.next, n.gap = now, now.Add(first), first
+		return
+	}
+	if now.Before(n.next) {
+		return
+	}
+	fmt.Fprintf(n.Out, "rush run: session %q: still waiting after %s for %s\n",
+		n.SessionID, now.Sub(n.since).Round(time.Second), n.What)
+	n.printed = true
+	n.gap = min(2*n.gap, 20*first)
+	n.next = now.Add(n.gap)
+}
+
+// End closes the wait, with one line if Tick printed any; the next Tick starts
+// a new one. A non-nil cause means the wait was abandoned.
+func (n *WaitNotice) End(cause error) {
+	if n.printed {
+		waited := n.now().Sub(n.since).Round(time.Second)
+		if cause == nil {
+			fmt.Fprintf(n.Out, "rush run: session %q: done waiting after %s for %s\n", n.SessionID, waited, n.What)
+		} else {
+			fmt.Fprintf(n.Out, "rush run: session %q: stopped waiting after %s for %s (%v)\n", n.SessionID, waited, n.What, cause)
+		}
+	}
+	n.since, n.printed = time.Time{}, false
+}
+
 // WaitLocalOwnerReleased waits until this process no longer owns the session.
 func WaitLocalOwnerReleased(p GateParams, ctx context.Context, sessionID string) error {
 	if p.Env.Coord() == nil || !p.Env.Coord().IsSessionBusy(sessionID) {
 		return nil
 	}
 	slog.Info("run: waiting for this process's current turn on the session to finish", "session_id", sessionID)
+	notice := WaitNotice{
+		Out: p.Stderr, SessionID: sessionID, First: p.WaitNoticeFirst,
+		What: "another turn of this process to release the session",
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for p.Env.Coord().IsSessionBusy(sessionID) {
+		notice.Tick()
 		select {
 		case <-ctx.Done():
+			notice.End(ctx.Err())
 			return ctx.Err()
 		case <-ticker.C:
 		}
 	}
+	notice.End(nil)
 	return nil
 }
 

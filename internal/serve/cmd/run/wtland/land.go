@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
 )
@@ -24,7 +25,7 @@ var landShaRE = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 // landDefaultBranch resolves the repository default branch from
 // refs/remotes/<remote>/HEAD; ok=false on any failure.
 func landDefaultBranch(ctx context.Context, mainRoot, remoteName string) (string, bool) {
-	out, err := gitIn(ctx, mainRoot,
+	out, err := gitcmd.In(ctx, mainRoot,
 		"symbolic-ref", "--short", "refs/remotes/"+remoteName+"/HEAD")
 	if err != nil {
 		return "", false
@@ -241,11 +242,11 @@ func runLand(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	if err != nil {
 		return err
 	}
-	mainRoot, err := mainCheckoutRoot(ctx, startDir)
+	mainRoot, err := gitcmd.MainCheckoutRoot(ctx, startDir)
 	if err != nil {
 		return err
 	}
-	entries, err := listGitWorktrees(ctx, mainRoot)
+	entries, err := gitcmd.ListWorktrees(ctx, mainRoot)
 	if err != nil {
 		return err
 	}
@@ -265,7 +266,7 @@ func runLand(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	if err := requireBranchAllowed(policy, branch, "land", slug); err != nil {
 		return err
 	}
-	dirty, err := worktreeIsDirty(ctx, lane.Path)
+	dirty, err := gitcmd.IsDirty(ctx, lane.Path)
 	if err != nil {
 		return err
 	}

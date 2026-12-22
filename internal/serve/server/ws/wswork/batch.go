@@ -346,6 +346,7 @@ func buildBatchWorkSnapshotWith(ctx context.Context, a *appPkg.App, sessionID st
 				NoticeSelected: n.NoticeSelected > 0,
 				NoticeState:    n.NoticeState.String,
 				HeldQuestion:   heldQuestion(question, held),
+				Tolerated:      jobbatch.Tolerated(n.State, n.OutcomeState),
 			}
 			if item, ok := definitions[n.NodeID]; ok {
 				node.ItemID = item.Name

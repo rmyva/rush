@@ -19,11 +19,14 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -401,6 +404,14 @@ func (w *ReactionComponent) CLIScope(ctx context.Context, sessionID string) (CLI
 	once, err := w.Port.OpenOnceWakeSchedules(ctx, sessionID)
 	if err != nil {
 		return CLIScopeState{}, err
+	}
+	// await_tasks' max_wait bounds a wait and is not work of its own. A wait
+	// can end with no Drain launch to cancel the timer (dead-host recovery and
+	// other wake=0 settlements, a deferred debt), so it holds nothing alone.
+	if !workOpen && !pending {
+		once = slices.DeleteFunc(once, func(row db.WakeSchedule) bool {
+			return strings.HasPrefix(row.Message, sessionwake.AwaitTasksMaxWaitPrefix)
+		})
 	}
 	for _, row := range once {
 		at := time.Unix(row.NextRunAt, 0).UTC()

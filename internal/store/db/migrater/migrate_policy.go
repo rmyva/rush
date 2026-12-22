@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -222,6 +223,21 @@ func OpenWriter(ctx context.Context, dbPath string) (*sql.DB, error) {
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+// Writer fence. A build opens a store whose schema is merely newer than its
+// own, but every build that ever opened this store refuses one that also lacks
+// a migration it carries (SchemaDivergedError), before writing anything. The
+// fence produces that state: the initial migration's row is renamed to a
+// version no build embeds, and this build reads it back as the initial one.
+const (
+	initialVersion     int64 = 20261022000001
+	writerFenceVersion int64 = 99999999999999
+)
+
+// FenceOlderWritersSQL shuts older builds out of the store. Run it in the
+// transaction that writes the first state they would damage; a repeat is a
+// no-op.
+const FenceOlderWritersSQL = "UPDATE goose_db_version SET version_id = 99999999999999 WHERE version_id = 20261022000001"
+
 // SchemaDivergedError reports applied unknown versions combined with pending versions.
 type SchemaDivergedError struct {
 	Unknown []int64
@@ -313,7 +329,12 @@ func migrate(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, opts 
 				return fmt.Errorf("pre-migration check %d failed: %w", i+1, err)
 			}
 		}
-		upProvider, err := newMigrationProvider(conn, fsys, goose.WithAllowOutofOrder(true))
+		upOpts := []goose.ProviderOption{goose.WithAllowOutofOrder(true)}
+		if !slices.Contains(pending, initialVersion) {
+			// A fenced store has no row under this version; goose must not run it again.
+			upOpts = append(upOpts, goose.WithExcludeVersions([]int64{initialVersion}))
+		}
+		upProvider, err := newMigrationProvider(conn, fsys, upOpts...)
 		if err != nil {
 			return fmt.Errorf("failed to initialize goose provider: %w", err)
 		}
@@ -389,6 +410,9 @@ func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider
 		var v int64
 		if err := rows.Scan(&v); err != nil {
 			return nil, fmt.Errorf("failed to read applied migration versions: %w", err)
+		}
+		if v == writerFenceVersion {
+			v = initialVersion
 		}
 		add(v)
 	}

@@ -6,10 +6,9 @@ package review
 import (
 	"context"
 	"io"
-	"os"
 	"strings"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // ReadGitSnapshot reads the working tree at dir. A missing git binary, a
@@ -66,9 +65,8 @@ func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 func EvidenceGit(ctx context.Context, dir string, args ...string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, reviewEvidenceGitTimeout)
 	defer cancel()
-	cmd := platform.Command(runCtx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = evidenceGitEnv()
+	cmd := gitcmd.Command(runCtx, dir, args...)
+	cmd.Env = evidenceGitEnv(cmd.Env)
 	var out strings.Builder
 	cmd.Stdout = &out
 	// Stderr must not reach the porcelain parser; on failure it stays unsurfaced.
@@ -79,12 +77,11 @@ func EvidenceGit(ctx context.Context, dir string, args ...string) (string, error
 	return out.String(), nil
 }
 
-// evidenceGitEnv inherits the process environment and forces
+// evidenceGitEnv returns env and forces
 // GIT_OPTIONAL_LOCKS=0 unless the operator already set it: a read-only status
 // must not be able to refresh .git/index (and leave an index.lock behind) in
 // a tree several agents share. Same reasoning as shell.go's A8 fix.
-func evidenceGitEnv() []string {
-	env := os.Environ()
+func evidenceGitEnv(env []string) []string {
 	const marker = "GIT_OPTIONAL_LOCKS"
 	for _, entry := range env {
 		if entry == marker || strings.HasPrefix(entry, marker+"=") {

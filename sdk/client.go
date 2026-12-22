@@ -14,9 +14,11 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/projects"
 	"github.com/PHPCraftdream/rush/internal/config"
 	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -27,6 +29,8 @@ type Client struct {
 	app    *app.App
 	stdout io.Writer
 	stderr io.Writer
+	// resumeOnly: opened with Options.BatchAnswerer.
+	resumeOnly bool
 	// outputMu serializes writes made through the Options-level stdout and
 	// stderr defaults. Request-level writers are deliberately not routed
 	// through this mutex because they remain caller-owned.
@@ -99,6 +103,9 @@ type Client struct {
 // owner. Open is the library equivalent of internal/cmd's setupApp, minus
 // os.Chdir, unconditional logging setup, and cobra.
 func Open(ctx context.Context, o Options) (*Client, error) {
+	if o.BatchAnswerer != "" && (o.BatchAnswerer != BatchAnswererLocalOperator || o.Mode != ModeApplication) {
+		return nil, fmt.Errorf("sdk: Options.BatchAnswerer %q: only BatchAnswererLocalOperator in ModeApplication is supported", o.BatchAnswerer)
+	}
 	switch o.Mode {
 	case ModeApplication:
 		return openApplication(ctx, o)
@@ -144,6 +151,15 @@ func openApplication(ctx context.Context, o Options) (*Client, error) {
 		return nil, err
 	}
 
+	var appOpts []app.Option
+	if o.BatchAnswerer == BatchAnswererLocalOperator {
+		profile, err := appbatch.LocalParkResume()
+		if err != nil {
+			return nil, fmt.Errorf("sdk: local operator: %w", err)
+		}
+		appOpts = append(appOpts, app.WithBatchParkResume(profile))
+	}
+
 	store, err := config.Init(workDir, o.DataDir, o.Debug, config.WithCLIModels(cliprovider.AvailableCLIModels))
 	if err != nil {
 		return nil, fmt.Errorf("sdk: failed to load config for %q: %w", workDir, err)
@@ -187,11 +203,8 @@ func openApplication(ctx context.Context, o Options) (*Client, error) {
 		return nil, fmt.Errorf("sdk: failed to connect database in %q: %w", cfg.Options.DataDirectory, err)
 	}
 
-	var mcpOpts []app.Option
-	if o.MCP == MCPAll {
-		mcpOpts = nil
-	} else {
-		mcpOpts = []app.Option{app.RestrictMCPToCLI()}
+	if o.MCP != MCPAll {
+		appOpts = append(appOpts, app.RestrictMCPToCLI())
 	}
 
 	// Application mode owns an MCP lifecycle for this client. The first
@@ -211,9 +224,9 @@ func openApplication(ctx context.Context, o Options) (*Client, error) {
 		}
 		return nil, fmt.Errorf("sdk: failed to acquire MCP owner: %w", err)
 	}
-	mcpOpts = append(mcpOpts, app.WithMCPOwner(mcpOwner))
+	appOpts = append(appOpts, app.WithMCPOwner(mcpOwner))
 
-	application, err := app.New(ctx, conn, store, mcpOpts...)
+	application, err := app.New(ctx, conn, store, appOpts...)
 	if err != nil {
 		slog.Error("sdk: failed to create app instance", "error", err)
 		if closeErr := mcpOwner.Close(context.Background()); closeErr != nil {
@@ -230,7 +243,7 @@ func openApplication(ctx context.Context, o Options) (*Client, error) {
 		return nil, fmt.Errorf("sdk: failed to create app instance: %w", err)
 	}
 
-	return &Client{app: application, stdout: o.Stdout, stderr: o.Stderr}, nil
+	return &Client{app: application, stdout: o.Stdout, stderr: o.Stderr, resumeOnly: o.BatchAnswerer != ""}, nil
 }
 
 // Run executes one non-interactive agent turn and returns the typed
@@ -269,6 +282,9 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		return nil, ErrClientClosed
 	}
 	defer c.release()
+	if c.resumeOnly {
+		return nil, ErrClientResumeOnly
+	}
 	if req.Stdout == nil && c.stdout != nil {
 		req.Stdout = c.defaultWriter(c.stdout)
 	}
@@ -347,6 +363,9 @@ func (c *Client) RunWithCredentials(ctx context.Context, req RunRequest, creds C
 		return nil, ErrClientClosed
 	}
 	defer c.release()
+	if c.resumeOnly {
+		return nil, ErrClientResumeOnly
+	}
 	creds = creds.Clone()
 	if req.Stdout == nil && c.stdout != nil {
 		req.Stdout = c.defaultWriter(c.stdout)
@@ -571,6 +590,11 @@ type BatchQuestionAnswerReceipt struct {
 // ctx bounds only the store call; the method neither requests nor obeys
 // the batch's own cancellation. PREVIEW: may change until the enabling
 // step. Returns ErrClientClosed once Close has started.
+//
+// On a Client opened with Options.BatchAnswerer, a root of the scope's session
+// that was paused for the local operator is listed, and answered by
+// AnswerBatchQuestion, as that operator (the questions of `rush batch run
+// --questions durable`). Without the option such a root lists nothing.
 func (c *Client) ListBatchQuestions(ctx context.Context, scope BatchQuestionScope, rootID string) ([]BatchQuestion, bool, error) {
 	if !c.admit() {
 		return nil, false, ErrClientClosed
@@ -583,6 +607,10 @@ func (c *Client) ListBatchQuestions(ctx context.Context, scope BatchQuestionScop
 	if err != nil {
 		return nil, false, classifyBatchQuestionListError(err)
 	}
+	return batchQuestions(qs), truncated, nil
+}
+
+func batchQuestions(qs []appbatch.LocalQuestion) []BatchQuestion {
 	out := make([]BatchQuestion, 0, len(qs))
 	for _, q := range qs {
 		out = append(out, BatchQuestion{
@@ -591,7 +619,7 @@ func (c *Client) ListBatchQuestions(ctx context.Context, scope BatchQuestionScop
 			Options: q.Options, Deadline: q.Deadline, Actionable: q.Actionable, ReadOnly: q.ReadOnly,
 		})
 	}
-	return out, truncated, nil
+	return out
 }
 
 // AnswerBatchQuestion accepts one exact served answer for the question the
@@ -625,4 +653,92 @@ func (c *Client) AnswerBatchQuestion(ctx context.Context, scope BatchQuestionSco
 	return BatchQuestionAnswerReceipt{
 		AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision, Replayed: receipt.Replayed,
 	}, nil
+}
+
+// BatchResumeOutcome is how one ResumeBatch call left the batch. PREVIEW: may
+// change until the enabling step.
+type BatchResumeOutcome string
+
+const (
+	// BatchResumeFinished: the batch ended; State says how.
+	BatchResumeFinished BatchResumeOutcome = "finished"
+	// BatchResumePaused: the batch waits again. Answer Questions, then resume
+	// with a new Client. No Questions means only another resume is left.
+	BatchResumePaused BatchResumeOutcome = "paused"
+)
+
+// BatchStep is one task of a resumed batch. OutputStatus is "available",
+// "not_started" or "expired"; Tolerated marks a failure that
+// continue_on_error covers. PREVIEW: may change until the enabling step.
+type BatchStep struct {
+	NodeID       string
+	State        string
+	Code         string
+	Summary      string
+	Output       string
+	OutputStatus string
+	Tolerated    bool
+}
+
+// BatchResumeResult is the state a ResumeBatch call left the batch in.
+// PREVIEW: may change until the enabling step.
+type BatchResumeResult struct {
+	RootID    string
+	Outcome   BatchResumeOutcome
+	State     string
+	Steps     []BatchStep
+	Questions []BatchQuestion
+	// UnusedAnswers: steps that timed out because their accepted answer waited
+	// too long for a resume. The answers stay stored.
+	UnusedAnswers []string
+}
+
+// ResumeBatch continues a paused durable batch of the scope's session in this
+// process: each answered sub-agent goes on with its answer as the result of
+// its ask_question call. It returns when the batch ends or waits again.
+//
+// The Client must be opened with Options.BatchAnswerer on the workspace and
+// data directory of the batch. The host supplies the scope; rootID is the
+// exact root id. Tool calls of the batch's session run without permission
+// prompts, as with `rush batch resume`.
+//
+// A call that reaches no outcome returns a *BatchResumeRefusal with a Reason.
+// ctx bounds this call only: ending it early does not stop a batch already
+// running in this Client, Close does. PREVIEW: may change until the enabling
+// step. Returns ErrClientClosed once Close has started.
+func (c *Client) ResumeBatch(ctx context.Context, scope BatchQuestionScope, rootID string) (BatchResumeResult, error) {
+	if !c.admit() {
+		return BatchResumeResult{}, ErrClientClosed
+	}
+	defer c.release()
+	if scope.IsZero() {
+		return BatchResumeResult{}, errors.New("sdk: resume batch: empty scope")
+	}
+	if !c.resumeOnly {
+		return BatchResumeResult{}, &BatchResumeRefusal{Reason: BatchResumeReasonNotEnabled}
+	}
+	res, err := c.app.BatchResumeOwned(ctx, scope.id, rootID)
+	if err != nil {
+		var refusal *appbatch.ResumeRefusal
+		if errors.As(err, &refusal) {
+			return BatchResumeResult{}, &BatchResumeRefusal{Reason: refusal.Reason, cause: refusal.Cause}
+		}
+		return BatchResumeResult{}, fmt.Errorf("sdk: resume batch: %w", err)
+	}
+	out := BatchResumeResult{RootID: res.Root, State: string(res.State), Questions: batchQuestions(res.Questions), UnusedAnswers: res.UnusedAnswers}
+	out.Outcome = BatchResumeFinished
+	if res.Outcome == appbatch.LocalResumePaused {
+		out.Outcome = BatchResumePaused
+	}
+	for _, node := range res.Nodes {
+		if node.Kind != "task" {
+			continue
+		}
+		out.Steps = append(out.Steps, BatchStep{
+			NodeID: node.NodeID, State: node.State, Code: node.OutcomeCode, Summary: node.OutcomeSummary,
+			Output: res.Outputs[node.NodeID], OutputStatus: res.Statuses[node.NodeID],
+			Tolerated: jobbatch.Tolerated(node.State, node.OutcomeState),
+		})
+	}
+	return out, nil
 }

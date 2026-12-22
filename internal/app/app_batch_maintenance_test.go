@@ -8,8 +8,10 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
@@ -241,4 +243,33 @@ func TestBatchMaintenance_InstallArmsAndShutdownDisarms(t *testing.T) {
 	require.False(t, res.Forced, "graceful shutdown of an idle installed App must not be forced")
 	ok = a.batchOwnerHandle().MaintenanceLoopRegistered()
 	require.False(t, ok, "releaseResources must disarm the maintenance loop before the drain gate releases the writer (app_lifecycle.go StopBatchMaintenance call site)")
+}
+
+// TestBatchMaintenance_ExpiresUnclaimedHandoff pins the expiry call of the
+// maintenance pass: a week-old handoff is stopped, a fresh one is kept.
+func TestBatchMaintenance_ExpiresUnclaimedHandoff(t *testing.T) {
+	a, conn, _ := newBatchMaintenanceApp(t)
+	handoff := func(callID string, updatedAt int64) string {
+		root := seedBatchMaintenanceRoot(t, a, conn, "sess-expiry", callID, "maint-gone-host", "running")
+		// No live task leaf: the stop needs no park image.
+		_, err := conn.ExecContext(t.Context(), `UPDATE batch_nodes SET state = 'completed' WHERE root_id = ? AND kind = 'task'`, root)
+		require.NoError(t, err)
+		_, err = conn.ExecContext(t.Context(), `INSERT INTO batch_adoptions
+			(root_id, epoch, claim_host_id, state, dispatch_host_id, dispatch_epoch, created_at, updated_at)
+			VALUES (?, 1, ?, 'claimed', '', 0, ?, ?)`, root, resume.PortableOwner, updatedAt, updatedAt)
+		require.NoError(t, err)
+		return root
+	}
+	old := handoff("call-old", time.Now().Add(-session.AsyncDataRetentionAge-time.Hour).Unix())
+	fresh := handoff("call-fresh", time.Now().Add(-session.AsyncDataRetentionAge+time.Hour).Unix())
+
+	a.startBatchMaintenance()
+	t.Cleanup(a.stopBatchMaintenance)
+
+	state, outcome := batchMaintenanceRootState(t, conn, old)
+	require.Equal(t, "cancelled", state)
+	require.Equal(t, "handoff_expired", outcome)
+	state, outcome = batchMaintenanceRootState(t, conn, fresh)
+	require.Equal(t, "running", state)
+	require.Empty(t, outcome)
 }

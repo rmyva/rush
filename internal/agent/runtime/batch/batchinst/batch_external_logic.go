@@ -13,13 +13,13 @@ import (
 // batch_external_logic.go is the CLI-LOGIC lane gate over the shared
 // external parser. The whole-batch and Add-fragment CLI intakes call
 // ParseBatchExternalSpecJSONWithLogic, which enables the P1 structural
-// members `id`, `needs` and `if` on task leaves; every other entry point
+// members `id`, `needs`, `if` and `continue_on_error` on task leaves; every other entry point
 // (the served REST intake, legacy callers) keeps the plain parser, whose
 // walker rejects those members with a typed not_yet_available diagnostic.
 // Sharing the translator therefore never implicitly enables the new fields
 // on a not-yet-ready ingress (lane 12 gates served admission itself).
 //
-// Later-lane spellings (continue_on_error, timeout, matrix, outputs,
+// Later-lane spellings (timeout, matrix, outputs,
 // inputs, env, answers) are rejected on BOTH entries with the same typed
 // diagnostic, so a future lane cannot silently start accepting its wire
 // shape through this parser. Duplicate P1 logic members are rejected by a
@@ -29,23 +29,22 @@ import (
 
 // laterExternalLogicFields maps the later-lane wire spellings to the typed
 // feature label carried by their not_yet_available diagnostic. The labels
-// mirror logic.Bind exactly (continue_on_error labels itself, matrix_bind
-// labels itself; exports shares the outputs feature).
+// mirror logic.Bind exactly (matrix_bind labels itself; exports shares the
+// outputs feature).
 var laterExternalLogicFields = map[string]string{
-	"continue_on_error": "continue_on_error",
-	"timeout":           "timeout",
-	"matrix":            "matrix",
-	"matrix_bind":       "matrix_bind",
-	"outputs":           "outputs",
-	"inputs":            "inputs",
-	"env":               "env",
-	"answers":           "answers",
-	"exports_answer":    "exports_answer",
-	"answer_id":         "answer_id",
+	"timeout":        "timeout",
+	"matrix":         "matrix",
+	"matrix_bind":    "matrix_bind",
+	"outputs":        "outputs",
+	"inputs":         "inputs",
+	"env":            "env",
+	"answers":        "answers",
+	"exports_answer": "exports_answer",
+	"answer_id":      "answer_id",
 }
 
-// logicExternalFields are the P1 structural members this lane introduces.
-var logicExternalFields = map[string]bool{"id": true, "needs": true, "if": true}
+// logicExternalFields are the leaf-only logic members.
+var logicExternalFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true}
 
 // canonicalExternalKeys is every schema member name this walker knows:
 // structural fields, P1 logic members and later-lane spellings. A raw key
@@ -254,7 +253,7 @@ func emptyLogicValueCode(key string, value []byte) string {
 
 // logicMemberTypeOK reports whether an explicitly present, nonempty P1
 // member has the right raw JSON type: id and if must be strings, needs must
-// be an array of strings. For needs it returns the index of the first
+// be an array of strings, continue_on_error a boolean. For needs it returns the index of the first
 // non-string member (so the diagnostic can name needs[i]); -1 means the
 // offending value is the member itself. Decoding is bounded to the value's
 // own raw bytes; `input` payloads are never inspected.
@@ -266,6 +265,9 @@ func logicMemberTypeOK(key string, value []byte) (ok bool, badMember int) {
 	switch key {
 	case "id", "if":
 		_, ok = probe.(string)
+		return ok, -1
+	case "continue_on_error":
+		_, ok = probe.(bool)
 		return ok, -1
 	case "needs":
 		members, isArray := probe.([]any)

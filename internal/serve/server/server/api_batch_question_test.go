@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,11 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/client/apiclient"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -114,6 +117,10 @@ func TestAPIBatchQuestion_AnswerContinuesExistingIncarnation(t *testing.T) {
 
 	delivered := f.do(t, token, http.MethodPost, answerPath, map[string]any{"text": "8080"})
 	require.Equal(t, http.StatusAccepted, delivered.Status, string(delivered.Body))
+	// Without the exact-questions option the response is the original one.
+	require.Equal(t, `{"node_id":"`+held.ID+`","delivered":true}`+"\n", string(delivered.Body))
+	require.Empty(t, delivered.Header.Get("Deprecation"))
+	require.Empty(t, delivered.Header.Get("Link"))
 
 	done := f.waitBatchDone(t, token, accepted.RootID)
 	require.Equal(t, "completed", done.State, "the same execution continued after the answer")
@@ -712,4 +719,100 @@ func TestAPIBatchAnswerExactRefAndDeliveryStatus(t *testing.T) {
 	require.Equal(t, missing.Body, unknown.Body)
 	_, err = f.apiClient(t, stranger).GetBatchAnswerExact(clientContext(t), accepted.RootID, leaf.NodeID, first.Ref)
 	require.True(t, apiclient.IsNotFound(err), "%v", err)
+}
+
+// TestAPIBatchParkedQuestion_AnswerResumesAndReportsDelivered runs the served
+// park path end to end: the question is stored, the exact answer continues the
+// same child in this process and delivery is reported.
+func TestAPIBatchParkedQuestion_AnswerResumesAndReportsDelivered(t *testing.T) {
+	// Not parallel: the fixture uses t.Setenv.
+	var (
+		mu       sync.Mutex
+		children [][]byte
+	)
+	inner := questionProvider()
+	provider := func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("an agent for Rush")) {
+			mu.Lock()
+			children = append(children, body)
+			mu.Unlock()
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		inner(w, r)
+	}
+	f := newBatchFixtureWith(t, provider, nil,
+		appPkg.WithBatchExactQuestions(), appPkg.WithBatchParkResume(appbatch.ServedParkResume()))
+	f.grantChildQuestionTools(t)
+	token := f.token(t, "park", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	accepted := f.do(t, token, http.MethodPost, "/tasks", map[string]any{"prompt": "ask me something"}).accepted(t)
+	root := accepted.RootID
+	f.stopOnCleanup(t, token, root)
+
+	client := f.apiClient(t, token)
+	question := f.waitListed(t, client, root)
+	require.True(t, question.Actionable)
+	require.Equal(t, "waiting_for_answer", question.Phase)
+	var childSession string
+	for _, node := range f.do(t, token, http.MethodGet, "/batches/"+root, nil).batch(t).Nodes {
+		if node.ID == question.NodeID {
+			childSession = node.ChildSessionID
+		}
+	}
+	require.NotEmpty(t, childSession)
+
+	path := "/batches/" + root + "/nodes/" + question.NodeID + "/answer-exact"
+	answer := func(text string) map[string]any {
+		return map[string]any{"token": question.Token, "sequence": question.Sequence, "route_revision": question.RouteRevision, "text": text}
+	}
+	// A listed question is answerable: one attempt, no retry on 409.
+	response := f.do(t, token, http.MethodPost, path+"?wait=15", answer("8080"))
+	receipt := decodeExactReceipt(t, response, http.StatusOK)
+	require.True(t, receipt.Delivered)
+	require.Greater(t, receipt.ConsumedRevision, int64(0))
+
+	done := f.waitBatchDone(t, token, root)
+	require.Equal(t, "completed", done.State)
+	var leaf apiBatchNode
+	for _, node := range done.Nodes {
+		if node.ID == question.NodeID {
+			leaf = node
+		}
+	}
+	require.Equal(t, childSession, leaf.ChildSessionID, "the same child continued")
+	require.NotNil(t, leaf.Output)
+	require.Contains(t, *leaf.Output, "child finished: 8080")
+
+	status, err := client.GetBatchAnswerExact(clientContext(t), root, question.NodeID, receipt.Ref)
+	require.NoError(t, err)
+	require.Equal(t, "delivered", status.State)
+	listed, err := client.ListBatchQuestions(clientContext(t), root)
+	require.NoError(t, err)
+	require.Len(t, listed.Questions, 1)
+	require.Equal(t, "consumed", listed.Questions[0].Phase)
+
+	mu.Lock()
+	requests := slices.Clone(children)
+	mu.Unlock()
+	require.Len(t, requests, 2, "one ask and one continuation")
+	var resumed struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    any    `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(requests[1], &resumed))
+	var results []string
+	for _, message := range resumed.Messages {
+		if message.Role == "tool" {
+			content, _ := message.Content.(string)
+			results = append(results, message.ToolCallID+"="+content)
+		}
+	}
+	require.Equal(t, []string{"call-ask=8080"}, results)
+
+	replay := decodeExactReceipt(t, f.do(t, token, http.MethodPost, path, answer("8080")), http.StatusOK)
+	require.True(t, replay.Replayed)
+	require.Equal(t, http.StatusConflict, f.do(t, token, http.MethodPost, path, answer("9090")).Status)
 }

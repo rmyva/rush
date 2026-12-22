@@ -71,6 +71,8 @@ type ParkPublication struct {
 	// PORT-A (task #480): the attached park-resume profile's real route
 	// revision stamped into the P frame; 0 keeps the first-attempt value 1.
 	RouteRevision int64
+	// Principal is the first assignee of the question; zero keeps the owner session.
+	Principal resume.RoutePrincipal
 }
 
 // AskWithParkPublication applies the ask guards, holds, publishes, discards on failure.
@@ -106,6 +108,9 @@ func PublishParkQuestion(ctx context.Context, scope *Scope, publisher QuestionPu
 		p.AssistantMessage, p.ToolCallID, p.Request.Token, p.CallPosition, p.Question, p.Options)
 	if p.RouteRevision > 0 { // PORT-A: real revision, never the constant 1.
 		ask.RouteRevision = p.RouteRevision
+	}
+	if p.Principal != (resume.RoutePrincipal{}) {
+		ask.RoutePrincipalKind, ask.RoutePrincipalID = p.Principal.Kind, p.Principal.ID
 	}
 	err := scope.PublishQuestionExact(func() (uint64, error) {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)

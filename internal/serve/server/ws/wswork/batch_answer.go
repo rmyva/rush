@@ -67,6 +67,8 @@ type batchNodeWire struct {
 	NoticeSelected bool               `json:"noticeSelected"`
 	NoticeState    string             `json:"noticeState,omitempty"`
 	Question       *BatchQuestionWire `json:"question,omitempty"`
+	// Tolerated marks a completed leaf whose raw outcome is failed.
+	Tolerated bool `json:"tolerated,omitempty"`
 }
 
 // batchRootWire is one live (nonterminal) root of the requested session's

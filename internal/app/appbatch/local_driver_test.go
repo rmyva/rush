@@ -17,11 +17,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -150,6 +153,8 @@ func newLocalHostExec(t *testing.T, dir, ownerSession, registryID string, exec j
 		BatchWorkIngress:    func() agent.BatchWorkIngress { return ingress },
 		BatchTimeoutWake:    func() *TimeoutWakeDispatcher { return wake },
 		SetBatchTimeoutWake: func(w *TimeoutWakeDispatcher) { wake = w },
+		// Fixture questions are dated 1970: only an explicit pass may expire them.
+		MaintenanceBounds: func() MaintenanceBounds { return MaintenanceBounds{Interval: time.Hour} },
 	}
 	params := InstallParams{
 		CLI: cli,
@@ -175,7 +180,11 @@ func newLocalHostExec(t *testing.T, dir, ownerSession, registryID string, exec j
 		InstallDepsHook: func(deps *agent.BatchInstallDeps) {
 			deps.Registries = agent.NewBatchLeafRegistryStore()
 			if registryID != "" {
-				_ = registryID // registries stay empty: attach never dispatches
+				// The fixture host has no coordinator, so its toolset is pre-pinned.
+				leaf := fantasy.NewAgentTool("view", "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					return fantasy.NewTextResponse("ok"), nil
+				})
+				_ = deps.Registries.Register(registryID, toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves)
 			}
 			deps.Executor = exec
 		},
@@ -333,7 +342,8 @@ func seedLocalParkedRoot(t *testing.T, dir string, seedConn *sql.DB, owner, chil
 			"SELECT root_sequence FROM batch_nodes WHERE node_id = ?", root).Scan(&seq))
 		_, err = resume.CommitHandoff(ctx, seedConn, resume.Handoff{
 			RootID: root, Owner: owner, Host: oldHost, Runner: oldRunner,
-			ObservedRevision: seq, Now: 50,
+			// Fresh: the host's maintenance pass expires week-old handoffs.
+			ObservedRevision: seq, Now: nowUnix(),
 		})
 		require.NoError(t, err)
 	}

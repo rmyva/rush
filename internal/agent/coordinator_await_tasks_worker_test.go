@@ -6,6 +6,10 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -343,3 +347,86 @@ func TestAwaitTasksWorkerCapAppliesWithoutMaxWait(t *testing.T) {
 // (LiveJob/RootLiveWork are removed session symbols). The batch await's
 // identity contract is pinned over BatchCapturedRoots by
 // coordinator_await_tasks_identity_test.go and the batchflow.BatchAwaitWorker tests.
+
+// awtFlakyStore fails the first `fails` live-read transactions.
+type awtFlakyStore struct {
+	db    *sql.DB
+	fails atomic.Int32
+}
+
+func (f *awtFlakyStore) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if f.fails.Add(-1) >= 0 {
+		return nil, errors.New("injected live read failure")
+	}
+	return f.db.BeginTx(ctx, opts)
+}
+
+// awtLevelSignal closes read at the first level read, which only happens once
+// a capture has returned at least one root.
+type awtLevelSignal struct {
+	session.BatchLiveSource
+	once sync.Once
+	read chan struct{}
+}
+
+func (s *awtLevelSignal) BatchLevelNodes(ctx context.Context, p db.BatchLevelNodesParams) ([]db.BatchNode, error) {
+	rows, err := s.BatchLiveSource.BatchLevelNodes(ctx, p)
+	s.once.Do(func() { close(s.read) })
+	return rows, err
+}
+
+// Revert-check: not retaking an incomplete capture in BatchAwaitWorker leaves
+// the wait with no roots, so no level is ever read.
+func TestAwaitTasksWorkerRetakesFailedCapture(t *testing.T) {
+	awtShrinkPoll(t, 10*time.Millisecond)
+	awtShrinkBlockCap(t, 10*time.Second)
+	env, c := newAwaitWorkerEnv(t)
+	child := childSession(t, env, "call-child-7", "parent-1")
+	awtBindControls(t, env, c)
+	root, seedChild := awtSeedLiveWork(t, env.conn, child, "call-1")
+	live := coordinatorBatchBindingFor(c).live
+	store := &awtFlakyStore{db: env.conn}
+	store.fails.Store(2)
+	live.TxStarter = store
+	signal := &awtLevelSignal{BatchLiveSource: live.Source, read: make(chan struct{})}
+	live.Source = signal
+
+	type result struct {
+		res tools.AwaitTasksResult
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, err := c.AwaitTasks(context.Background(), child, "any", 0)
+		done <- result{res, err}
+	}()
+	select {
+	case <-signal.read:
+	case r := <-done:
+		t.Fatalf("AwaitTasks returned before the work finished: %+v err=%v", r.res, r.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the failed capture was never taken again")
+	}
+	awtFinishWork(t, env.conn, child, root, seedChild)
+	r := <-done
+	require.NoError(t, r.err)
+	require.False(t, r.res.TimedOut)
+	require.Equal(t, 1, r.res.FinishedCount)
+}
+
+// Revert-check: dropping the readErr branch at BatchAwaitWorker's deadline
+// reports a plain timeout with no error.
+func TestAwaitTasksWorkerUnreadableStoreEndsWithError(t *testing.T) {
+	awtShrinkPoll(t, 10*time.Millisecond)
+	awtShrinkBlockCap(t, 100*time.Millisecond)
+	env, c := newAwaitWorkerEnv(t)
+	child := childSession(t, env, "call-child-8", "parent-1")
+	awtBindControls(t, env, c)
+	awtSeedLiveWork(t, env.conn, child, "call-1")
+	store := &awtFlakyStore{db: env.conn}
+	store.fails.Store(math.MaxInt32)
+	coordinatorBatchBindingFor(c).live.TxStarter = store
+
+	_, err := c.AwaitTasks(context.Background(), child, "any", 0)
+	require.ErrorContains(t, err, "injected live read failure")
+}

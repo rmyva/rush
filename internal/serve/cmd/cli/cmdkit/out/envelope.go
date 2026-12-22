@@ -12,12 +12,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/app"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // resolveEnvelopePath turns a reference (session id or file path) into
@@ -63,9 +62,7 @@ func envelopeMainCheckoutRoot() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot determine the working directory: %w", err)
 	}
-	cmd := platform.Command(context.Background(), "git", "rev-parse", "--git-common-dir")
-	cmd.Dir = dir
-	stripWorktreeEnv(cmd)
+	cmd := gitcmd.Command(context.Background(), dir, "rev-parse", "--git-common-dir")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("cannot locate the main checkout (git rev-parse --git-common-dir failed: %w); pass an explicit envelope file path", err)
@@ -92,25 +89,6 @@ func mainRootFromCommonDirOutput(dir, out string) (string, error) {
 		return "", fmt.Errorf("git common dir is %s; cannot derive the main checkout root from it; pass an explicit envelope file path", p)
 	}
 	return filepath.Dir(p), nil
-}
-
-// stripWorktreeEnv removes the GIT_* variables git exports to hooks so
-// the probe observes the real repository, not the hook's view. Local
-// copy of the unexported helper in internal/config/domains/datadir/datadir.go.
-func stripWorktreeEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
 }
 
 // loadEnvelope reads an envelope file and parses it both as a generic

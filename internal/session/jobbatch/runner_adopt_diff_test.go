@@ -786,3 +786,22 @@ func TestAdoptedDispatchEnableGate(t *testing.T) {
 	runtimeTestWait(t, s.ctx, b)
 	runtimeTestClose(t, s.ctx, s.r)
 }
+
+// A sequential successor counts as admittable only while the head can settle
+// without an answer.
+func TestHasAdmittableWorkBehindSequentialHead(t *testing.T) {
+	t.Parallel()
+	e := coreTestEngine(t, 4)
+	coreTestSubmit(t, e, "r", coreTestBatch(ModeSequential, 0,
+		coreTestBatch(ModeParallel, 0, coreTestTask("")), coreTestTask("")))
+	require.True(t, e.HasAdmittableWork("r"), "a running head clears the order gate by itself")
+	leaf, ok := e.View("r.1.1")
+	require.True(t, ok)
+	coreTestApply(t, e, Event{Type: EventStarted, Node: leaf.ID, Token: leaf.Token})
+	for _, typ := range []EventType{EventParkPublished, EventParkAcknowledged} {
+		coreTestApply(t, e, Event{Type: typ, Node: leaf.ID, Token: leaf.Token, Seq: 1})
+	}
+	require.False(t, e.HasAdmittableWork("r"), "a parked head holds the successor")
+	coreTestApply(t, e, Event{Type: EventAnswerAccepted, Node: leaf.ID, Token: leaf.Token, Seq: 1})
+	require.False(t, e.HasAdmittableWork("r"), "an unconsumed answer still holds it")
+}

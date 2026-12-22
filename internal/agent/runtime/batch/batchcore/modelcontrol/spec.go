@@ -77,7 +77,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			// Logic members are leaf controls: on a nested batch container
 			// they are a typed placement error, mirroring the external
 			// walker's invalid_placement diagnostic.
-			if it.ID != nil || it.Needs != nil || it.If != nil {
+			if it.ID != nil || it.Needs != nil || it.If != nil || it.ContinueOnError {
 				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: fmt.Sprintf("items[%s%d]", path, index), Feature: "logic"}
 			}
 			nestedCap := inherited
@@ -102,6 +102,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 		if err != nil {
 			return jobbatch.Spec{}, err
 		}
+		task.ContinueOnError = it.ContinueOnError
 		if it.ID != nil || it.Needs != nil || it.If != nil {
 			// Logic-bearing model leaf: compile the predicate with the
 			// declared needs through the same typed P1 ingress the CLI uses
@@ -137,6 +138,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			// model-only item timeout all stay exactly as built above; only
 			// the internal decision definition is added.
 			t.Payload, t.Kind, t.Group, t.Timeout = task.Payload, task.Kind, task.Group, task.Timeout
+			t.ContinueOnError = task.ContinueOnError
 			// The logic leaf joins the ordered Batch.Items exactly like a plain
 			// leaf: returning it whole here would drop every later sibling from
 			// the submitted tree and yield a task-shaped root the engine's

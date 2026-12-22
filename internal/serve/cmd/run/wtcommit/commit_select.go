@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 )
 
@@ -404,7 +405,7 @@ func lastRunSelection(
 		}
 		seen[rel] = true
 		abs := filepath.Join(wt, filepath.FromSlash(rel))
-		ignored, err := isGitIgnored(ctx, wt, abs)
+		ignored, err := gitcmd.IsIgnored(ctx, wt, abs)
 		if err != nil {
 			return nil, err
 		}
@@ -473,7 +474,7 @@ func pathsSelection(ctx context.Context, wt string, rawPaths []string, globs []e
 	var selected []string
 	for _, rel := range validated {
 		abs := filepath.Join(wt, filepath.FromSlash(rel))
-		ignored, err := isGitIgnored(ctx, wt, abs)
+		ignored, err := gitcmd.IsIgnored(ctx, wt, abs)
 		if err != nil {
 			return nil, err
 		}

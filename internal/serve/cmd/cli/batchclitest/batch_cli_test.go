@@ -510,7 +510,7 @@ var _ io.Reader = (*bytes.Buffer)(nil)
 
 // ---- CLIOfflineRoundTrip/CLI/answer: the offline, store-only `batch answer`
 // command through REAL subprocesses on the true cli.Execute exit path
-// (batchCLIAnswerExecEnv). Seeding is direct: the question route principal is
+// (batchCLIExecEnv). Seeding is direct: the question route principal is
 // THE local operator human (appbatch.LocalOperatorPrincipal), the canonical
 // child_question marker is inserted armed, and a first process holds the
 // store open while a second, provider-less process answers.
@@ -599,7 +599,7 @@ func runBatchAnswerProcessEnv(t *testing.T, dir, stdinData string, stdinFile *os
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	cmd := platform.Command(ctx, exe, "-test.run=^TestBatchCLIAnswerProductionExec$")
+	cmd := platform.Command(ctx, exe, "-test.run=^$") // TestMain exits before any test.
 	// The password gate (settingsPasswordPreRun -> config.CheckPasswordAgainstDisk)
 	// reads the GLOBAL DATA slot (RUSH_GLOBAL_DATA/rush.json), so a locked
 	// fixture dir is pinned there as well as in the config slot.
@@ -607,7 +607,7 @@ func runBatchAnswerProcessEnv(t *testing.T, dir, stdinData string, stdinFile *os
 		globalConfigDir = t.TempDir()
 	}
 	cmd.Env = append(os.Environ(),
-		batchCLIAnswerExecEnv+"=1", "R14_BATCH_CLI_ARGS="+string(encoded),
+		batchCLIExecEnv+"=1", "R14_BATCH_CLI_ARGS="+string(encoded),
 		"RUSH_GLOBAL_DATA="+globalConfigDir, "RUSH_GLOBAL_CONFIG="+globalConfigDir)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

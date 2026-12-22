@@ -1426,7 +1426,7 @@ four slots. Missing keys are a no-op.
 - `rush projects` — list project directories
 - `rush roles list|show|set|remove` — custom model roles (see docs/custom-roles.md)
 - `rush system-prompt` — print the system prompt that would be sent to the model
-- `rush batch` — run and inspect durable job batches ([docs/jobbatch.md](docs/jobbatch.md),
+- `rush batch` — run and inspect durable job batches, and `answer`/`resume` one paused on a question ([docs/jobbatch.md](docs/jobbatch.md),
   [batch spec formats](docs/batch-spec-formats.md)); `rush queue` — persistent task queue for batched `rush run` lanes (`queue add --worktree/--base/--branch`, `queue run --concurrent/--retries`, states `waiting_retry`/`waiting_quota`, see [Queueing lanes](#queueing-lanes-rush-queue) above)
 
 `rush roles set <name> <provider/model[@effort]> [--tools '<json>']` defines

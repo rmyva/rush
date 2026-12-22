@@ -17,7 +17,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
@@ -420,8 +419,6 @@ func linkedWorktreeInfo(wtRoot string) *datadir.LinkedWorktree {
 func probeLinkedWorktree(wtRoot string) *datadir.LinkedWorktree {
 	return datadir.ProbeLinkedWorktree(wtRoot)
 }
-
-func stripGitWorktreeEnv(cmd *exec.Cmd) { datadir.StripGitWorktreeEnv(cmd) }
 
 func SharedWorkspaceMarkerPath(mainDataDir, wsRoot string) string {
 	return datadir.SharedWorkspaceMarkerPath(mainDataDir, wsRoot)

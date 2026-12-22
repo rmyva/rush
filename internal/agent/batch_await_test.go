@@ -266,8 +266,9 @@ func TestBatchAwaitIncompleteZeroCaptureWaits(t *testing.T) {
 	p := h.params("any", 0)
 	p.WaitCap = 20 * time.Millisecond
 	res, err := batchflow.BatchAwaitWorker(context.Background(), p)
-	require.NoError(t, err, "incomplete capture with zero refs must not refuse")
-	require.True(t, res.TimedOut)
+	require.ErrorContains(t, err, "injected owners failure",
+		"a store that never answers ends the wait with its error, not the refusal")
+	require.False(t, res.TimedOut)
 	require.Empty(t, res.Finished)
 	require.Empty(t, res.Remaining)
 }

@@ -259,6 +259,9 @@ func batchNoticeText(row session.BatchNoticeRow) string {
 	if row.OutcomeCode != "" || row.OutcomeSummary != "" {
 		fmt.Fprintf(&b, " outcome %s %s", row.OutcomeCode, row.OutcomeSummary)
 	}
+	if row.Tolerated {
+		b.WriteString(" tolerated (outcome failed)")
+	}
 	fmt.Fprintf(&b, " counts pending=%d active=%d completed=%d failed=%d cancelled=%d timed_out=%d interrupted=%d skipped=%d",
 		row.Pending, row.Active, row.Completed, row.Failed, row.Cancelled, row.TimedOut, row.Interrupted, row.Skipped)
 	return b.String()

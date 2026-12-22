@@ -37,7 +37,7 @@
   "paths": {
     "/batches": {
       "post": {
-        "description": "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics.",
+        "description": "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic) and the boolean continue_on_error (an ordinary executor failure then counts as success while outcome_state stays failed and the node reports tolerated). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics.",
         "operationId": "createBatch",
         "parameters": [
           {
@@ -452,7 +452,7 @@
     },
     "/batches/{root}/nodes/{node}/add": {
       "post": {
-        "description": "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs and if controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings).",
+        "description": "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if and continue_on_error controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings).",
         "operationId": "addBatchItems",
         "parameters": [
           {
@@ -597,6 +597,7 @@
     },
     "/batches/{root}/nodes/{node}/answer": {
       "post": {
+        "description": "Answer the question a node is held on by text only. A server that stores exact questions resolves the node's single waiting question, marks the route with the Deprecation header and a Link to its successor and reports delivered only when the consumption is recorded. 409: no current question, or the question cannot be answered now.",
         "operationId": "answerBatchQuestion",
         "parameters": [
           {

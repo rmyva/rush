@@ -108,6 +108,9 @@ type PolicyContext struct {
 	// executor's job; the ID flows into the canonical spec payload hash.
 	DiskBindingID     string `json:"disk_binding_id,omitempty"`
 	RestrictedToolset string `json:"restricted_toolset"`
+	// ChildAsk marks a leaf of a durable batch: a restored toolset gives its
+	// delegated agent ask_question as the first build did.
+	ChildAsk bool `json:"child_ask,omitempty"`
 	// WriteScope is the compiled write-scope spec of the enclosing run
 	// (nil = unrestricted). It rides the durable payload so a rebuilt leaf
 	// re-attaches the same scope to its CallOptions.

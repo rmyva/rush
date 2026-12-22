@@ -3,12 +3,17 @@ package appbatch
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"modernc.org/sqlite"
 )
 
@@ -313,4 +318,113 @@ func BatchCommitSafeFaultText(err error) string {
 		return fault.Error()
 	}
 	return "jobbatch: commit failed: unknown"
+}
+
+// collectLocalAttachRequirements validates every stored disk requirement
+// against THIS install's registered bindings and loads the persisted session
+// execution requirements of the owner and children. No env var, config,
+// provider or ambient credential is read.
+func collectLocalAttachRequirements(ctx context.Context, p BatchCLIParams, install *agent.BatchInstall, owner string, scope *LocalResumeScope, payloads []localAttachPayload) error {
+	bindings := install.DiskBindings
+	checkBinding := func(id string) error {
+		if bindings == nil {
+			return ErrLocalAttachRequirement
+		}
+		if _, err := bindings.Lookup(id); err != nil {
+			return fmt.Errorf("%w: %v", ErrLocalAttachRequirement, err)
+		}
+		return nil
+	}
+	bindingSet := map[string]bool{}
+	addBinding := func(id string) {
+		if !bindingSet[id] {
+			bindingSet[id] = true
+			scope.DiskBindings = append(scope.DiskBindings, id)
+		}
+	}
+	for _, entry := range payloads {
+		policy := entry.payload.Policy
+		if policy == nil {
+			continue
+		}
+		if policy.DiskBindingID != "" {
+			if err := checkBinding(policy.DiskBindingID); err != nil {
+				return err
+			}
+			addBinding(policy.DiskBindingID)
+			continue
+		}
+		if policy.DiskProvider || policy.CustomDisk != "" {
+			return ErrLocalAttachRequirement
+		}
+	}
+
+	var sessions coresession.Service
+	if p.Sessions != nil {
+		sessions = p.Sessions()
+	}
+	reqStore, ok := sessions.(coresession.SessionExecutionRequirementStore)
+	if !ok || reqStore == nil {
+		return nil
+	}
+	ids := []string{owner}
+	ids = append(ids, scope.ChildSessions...)
+	sort.Strings(ids)
+	for _, sid := range ids {
+		req, err := reqStore.LoadSessionExecutionRequirement(ctx, sid)
+		if err != nil {
+			return ErrLocalAttachRequirement
+		}
+		if req == nil {
+			continue
+		}
+		if req.BindingID == "" {
+			return ErrLocalAttachRequirement
+		}
+		if err := checkBinding(req.BindingID); err != nil {
+			return err
+		}
+		addBinding(req.BindingID)
+		scope.Requirements[sid] = req
+		if sid == owner {
+			scope.ProviderRequirement = req
+		}
+	}
+	return nil
+}
+
+// restoreLocalRegistries rebuilds in this process the toolsets the unfinished
+// leaves were admitted with. It writes nothing durable; the returned release
+// drops everything it registered.
+func restoreLocalRegistries(ctx context.Context, p BatchCLIParams, owner string, policies map[string]*batchexec.PolicyContext) (func(), error) {
+	ids := make([]string, 0, len(policies))
+	for id := range policies {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var releases []func()
+	release := func() {
+		for _, r := range releases {
+			r()
+		}
+	}
+	ingress := p.BatchWorkIngress()
+	for _, id := range ids {
+		if ingress != nil {
+			if _, err := ingress.Registry(id); err == nil {
+				continue // Already pinned here.
+			}
+		}
+		builder, err := agent.NewBatchCLIBuilder(p.Coord(), ingress)
+		if err == nil {
+			var r func()
+			if r, err = builder.RestoreRegistry(ctx, owner, id, policies[id]); err == nil {
+				releases = append(releases, r)
+				continue
+			}
+		}
+		release()
+		return nil, fmt.Errorf("%w: %w", ErrLocalAttachTools, err)
+	}
+	return release, nil
 }

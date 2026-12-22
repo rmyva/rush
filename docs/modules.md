@@ -43,6 +43,7 @@ Registry layout notes (verified this pass):
 `internal/kit/sys/shell/shexec` | 7 | Embedded sh interpreter exec handlers, process-group isolation | `ProcessGroupExecHandler`, `CoreUtilsExecHandler`, `UseGoCoreUtils`, `IsolateProcess`, `KillRetainedProcess` | kit
 `internal/kit/sys/shell/shpolicy` | 4 | Shell command policy/blocking rules | `ArgumentsBlocker`, `CommandsBlocker`, `BannedCommands`, `CanonicalBlockFuncs`, `ParseCommandCandidates`, `CommandBlocked` | kit
 `internal/kit/sys/env` | 1 | Environment variable abstraction | `Env`, `New`, `NewFromMap`, `NewOverlay` | kit
+`internal/kit/sys/gitcmd` | 2 | Git child processes of the `rush worktree` commands (hook-env stripping, output capture, exit codes, worktree listing, repository queries) | `Command`, `In`, `Bytes`, `Combined`, `Output`, `ExitCode`, `StripHookEnv`, `WithoutHookEnv`, `ListWorktrees`, `MainCheckoutRoot`, `IsIgnored`, `BranchExists`, `IsAncestor`, `IsDirty` | kit
 `internal/kit/sys/dns` | 1 | Android DNS workaround wiring | internal init hook (`android.go`, no exported API) | kit
 `internal/kit/diag` | 0 | Diagnostics family: logging, audit, version | aggregates sub-packages below | kit
 `internal/kit/diag/log` | 6 | slog-based logging, HTTP logging transport, goroutine dumps | `NewLogger`, `Initialized`, `RecoverPanic`, `NewHTTPClient`, `DumpGoroutines`, `WriteGoroutineDump`, `RetryTransport` | kit

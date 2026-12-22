@@ -511,9 +511,9 @@ func TestCLIOfflineAnswerWrongPasswordRefusedByGate(t *testing.T) {
 	require.Contains(t, accept.stdout, "replayed=false")
 }
 
-// TestBatchResumeAbsentFromDefaultBatchTree pins that the default batch
-// command tree carries no resume subcommand (LOCAL-Q-D stays dormant).
-func TestBatchResumeAbsentFromDefaultBatchTree(t *testing.T) {
+// TestBatchAnswerAndResumeInDefaultBatchTree pins the registered command set.
+// Fails if NewBatchCmd stops adding `answer` or `resume`.
+func TestBatchAnswerAndResumeInDefaultBatchTree(t *testing.T) {
 	root := cli.NewRootCmd()
 	var batch *cobra.Command
 	for _, c := range root.Commands() {
@@ -522,13 +522,9 @@ func TestBatchResumeAbsentFromDefaultBatchTree(t *testing.T) {
 		}
 	}
 	require.NotNil(t, batch)
-	if found, _, err := batch.Find([]string{"resume"}); err == nil && found != nil && found.Name() == "resume" {
-		t.Fatal("resume must not be registered under the default batch command")
-	}
 	names := make([]string, 0)
 	for _, c := range batch.Commands() {
 		names = append(names, c.Name())
 	}
-	require.NotContains(t, names, "resume")
-	require.ElementsMatch(t, []string{"run", "show", "add", "stop", "validate"}, names)
+	require.ElementsMatch(t, []string{"run", "show", "add", "stop", "validate", "answer", "resume"}, names)
 }

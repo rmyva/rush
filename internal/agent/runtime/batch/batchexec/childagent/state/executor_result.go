@@ -33,6 +33,7 @@ func ScopeResult(response fantasy.ToolResponse, declared jobbatch.Outcome, turnE
 		r.State = jobbatch.StateCancelled
 	case turnErr != nil:
 		r.State, r.Code = jobbatch.StateFailed, "agent_run_error"
+		r.Fault = errors.Is(turnErr, context.Canceled) || errors.Is(turnErr, context.DeadlineExceeded)
 		r.Summary = fmt.Sprintf("%v", turnErr)
 	case response.IsError:
 		r.State, r.Code = jobbatch.StateFailed, "agent_error"

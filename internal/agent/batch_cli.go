@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -42,6 +43,7 @@ type BatchCLITask struct {
 type batchCLIBinding struct {
 	registry     *toolwrap.PolicyLeafRegistry
 	id           string
+	toolset      string
 	session      string
 	message      string
 	images       bool
@@ -138,7 +140,7 @@ func (b *BatchCLIBuilder) bind(ctx context.Context, sessionID, messageID string)
 		folder = &copy
 	}
 	return batchCLIBinding{
-		registry: built.Leaves, id: id, session: sessionID, message: messageID,
+		registry: built.Leaves, id: id, toolset: built.Leaves.ToolsetFingerprint(), session: sessionID, message: messageID,
 		allow: allow, scope: scope, folder: folder, roleContract: cloneRoleContractForCall(parentRoleContractFrom(ctx)), config: cfg,
 	}, nil
 }
@@ -202,7 +204,7 @@ func (b *BatchCLIBuilder) translate(ctx context.Context, bind batchCLIBinding, s
 		}
 		payload, err := json.Marshal(batchLeafPayload{
 			Tool: task.Tool, ToolCallID: uuid.NewString(), SessionID: bind.session, Input: task.Input, RegistryID: bind.id,
-			Policy:               &batchLeafPolicyContext{RegistryID: bind.id, MessageID: bind.message, SupportsImages: bind.images, ModelName: bind.model, FolderScope: bind.folder, RunAllowlist: bind.allow, RestrictedToolset: bind.id, RoleContract: cloneRoleContractForCall(bind.roleContract)},
+			Policy:               &batchLeafPolicyContext{RegistryID: bind.id, MessageID: bind.message, SupportsImages: bind.images, ModelName: bind.model, FolderScope: bind.folder, RunAllowlist: bind.allow, RestrictedToolset: bind.toolset, RoleContract: cloneRoleContractForCall(bind.roleContract), ChildAsk: batchmeta.ChildAskFrom(ctx)},
 			SelectedRoleContract: selectedRoleContract,
 			QuestionRoute:        b.questionRoute,
 			AgentDepth:           &depth,

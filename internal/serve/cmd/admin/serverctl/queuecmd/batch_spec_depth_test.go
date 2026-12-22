@@ -314,11 +314,11 @@ func TestResumeIntakeShapes(t *testing.T) {
 		}
 	})
 
-	// The DEFAULT NewBatchCmd tree registers no --questions flag anywhere.
-	t.Run("default tree has no questions flag", func(t *testing.T) {
+	// In the DEFAULT NewBatchCmd tree only run takes --questions.
+	t.Run("only run has the questions flag", func(t *testing.T) {
 		t.Parallel()
 		root := NewBatchCmd()
-		for _, name := range []string{"run", "validate", "add"} {
+		for _, name := range []string{"validate", "add"} {
 			child := queueChild(t, root, name)
 			require.Nil(t, child.Flags().Lookup("questions"),
 				"the default %s command must not register --questions", name)

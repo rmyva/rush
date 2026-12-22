@@ -65,6 +65,32 @@ func TestRevertTrackedRestoredToHEAD(t *testing.T) {
 	require.Equal(t, "original\n", string(got))
 }
 
+// Rush may be launched from a git hook of another repository. With that hook's
+// GIT_DIR the path looks absent from the commit, and Revert would delete it.
+//
+// Revert-check: os.Environ() in gitRaw deletes mine.txt.
+func TestRevertIgnoresGitHookEnv(t *testing.T) {
+	root := initRepo(t, t.TempDir())
+	other := initRepo(t, t.TempDir())
+	put(t, root, "mine.txt", "original\n")
+	git(t, root, "add", "mine.txt")
+	git(t, root, "commit", "-m", "mine")
+	put(t, root, "mine.txt", "changed\n")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	reverted, refused := Revert(t.Context(), root, "HEAD", []Violation{
+		{Path: "mine.txt", Status: "modified"},
+	}, nil)
+
+	require.Empty(t, refused)
+	require.Equal(t, []string{"mine.txt"}, reverted)
+	got, err := os.ReadFile(filepath.Join(root, "mine.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "original\n", string(got))
+}
+
 func TestRevertUntrackedRemoved(t *testing.T) {
 	t.Parallel()
 

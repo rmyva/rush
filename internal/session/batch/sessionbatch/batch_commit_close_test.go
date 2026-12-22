@@ -10,7 +10,9 @@ import (
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
@@ -363,4 +365,49 @@ func TestBatchCommitStartRejectedControlReportedStopRequested(t *testing.T) {
 	a2.report(jobbatch.Result{State: jobbatch.StateCancelled})
 	commitHookWait(t, ctx2, b2)
 	require.NoError(t, r2.Close(ctx2))
+}
+
+// Dead-host interruption closes the root's questions in its own transaction.
+// An unanswered one no longer holds the root; an accepted unused answer keeps
+// its bytes and its root. Fails without the close in batchRecoveryInterrupt.
+func TestDeadHostInterruptionClosesQuestions(t *testing.T) {
+	for name, answered := range map[string]bool{"waiting": false, "answered": true} {
+		t.Run(name, func(t *testing.T) {
+			fx := newChildResumeFx(t, false)
+			r9Announce(t, fx.conn, fx.ctx, fx.root)
+			ref := fx.publishExact(t, fx.node, "call-1", 1)
+			if answered {
+				childResumeAccept(t, fx.conn, fx.ctx, ref, "8080")
+			}
+			_, err := fx.conn.ExecContext(fx.ctx, "UPDATE batch_questions SET expires_at=?", time.Now().Unix()+3600)
+			require.NoError(t, err)
+
+			_, err = fx.a.BatchRecoverDeadHost(fx.ctx, "host", func(string) (sessionhosts.HostLockStatus, error) {
+				return sessionhosts.HostStatusDead, nil
+			})
+			require.NoError(t, err)
+
+			var phase string
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx,
+				"SELECT phase || '/' || disposition_reason FROM batch_questions").Scan(&phase))
+			outstanding, err := resume.HasOutstandingQuestionForOwner(fx.ctx, fx.conn, "owner")
+			require.NoError(t, err)
+			require.False(t, outstanding)
+			// The root notice is delivered; only question debt could keep it.
+			_, err = fx.conn.ExecContext(fx.ctx, "UPDATE batch_nodes SET delivery='void', wake=0 WHERE node_id=?", fx.root)
+			require.NoError(t, err)
+			_, err = fx.a.BatchPurgeExpired(fx.ctx, time.Now().Unix()+10)
+			require.NoError(t, err)
+			nodes := commitHookCount(t, fx.conn, "SELECT count(*) FROM batch_nodes")
+			if !answered {
+				require.Equal(t, "cancelled/stop_requested", phase)
+				require.Zero(t, nodes, "an unanswered closed question does not block retention")
+				return
+			}
+			require.Equal(t, "answered/resume_unavailable", phase)
+			require.EqualValues(t, 2, nodes)
+			require.EqualValues(t, 1, commitHookCount(t, fx.conn,
+				"SELECT count(*) FROM batch_answers WHERE answer_text='8080' AND consumed_message_id IS NULL"))
+		})
+	}
 }

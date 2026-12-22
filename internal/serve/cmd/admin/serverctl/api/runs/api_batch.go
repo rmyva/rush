@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -233,6 +234,11 @@ func newAPIBatchShowCmd() *cobra.Command {
 func apiBatchNodeRows(batch *apiclient.Batch) []apiclient.BatchNode {
 	rows := append([]apiclient.BatchNode(nil), batch.Nodes...)
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Ordinal < rows[j].Ordinal })
+	for i := range rows {
+		if rows[i].Tolerated {
+			rows[i].State += " (failed, tolerated)"
+		}
+	}
 	return rows
 }
 
@@ -293,10 +299,10 @@ func newAPIBatchOutputCmd() *cobra.Command {
 }
 
 func newAPIBatchAnswerCmd() *cobra.Command {
-	return &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. Exit code 4 when the batch or node is unknown, 1 when the node has no current question." + apisessions.APILeafHelp, Example: `rush api batch answer 8d409841 8d409841.1 "yes, use the staging database"`, Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
+	return &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. Exit code 4 when the batch or node is unknown, 1 when the node has no current question, 7 when the question is stale or conflicting, 8 when the server cannot take the answer." + apisessions.APILeafHelp, Example: `rush api batch answer 8d409841 8d409841.1 "yes, use the staging database"`, Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
 		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			if err := c.AnswerBatchQuestion(ctx, args[0], args[1], args[2]); err != nil {
-				return apisessions.APIClientError(err)
+				return apiBatchAnswerError(err)
 			}
 			if apisessions.APIJSON(cmd) {
 				return apisessions.PrintAPIJSON(cmd, map[string]any{"node_id": args[1], "delivered": true})
@@ -305,4 +311,19 @@ func newAPIBatchAnswerCmd() *cobra.Command {
 			return err
 		})
 	}}
+}
+
+// apiBatchAnswerError adds the codes of the local batch answer: 7 for a stale
+// or conflicting question, 8 when the answer cannot be taken.
+func apiBatchAnswerError(err error) error {
+	var apiErr *apiclient.APIError
+	if errors.As(err, &apiErr) {
+		switch {
+		case apiErr.Status == http.StatusServiceUnavailable:
+			return cliout.NewExitCodeError(8, err)
+		case apiErr.Status == http.StatusConflict && apiErr.Detail != apiclient.BatchNoQuestionDetail:
+			return cliout.NewExitCodeError(7, err)
+		}
+	}
+	return apisessions.APIClientError(err)
 }

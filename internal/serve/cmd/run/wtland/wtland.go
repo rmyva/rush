@@ -10,13 +10,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
@@ -109,7 +109,7 @@ func resolveRemote(
 			"rush worktree push: pass --remote <name>: %s.remotes allows several remotes (%s)",
 			publishPolicyKey, allowed)
 	case len(policy.Remotes) > 1:
-		configured, cfgErr := gitIn(ctx, mainRoot, "remote")
+		configured, cfgErr := gitcmd.In(ctx, mainRoot, "remote")
 		if cfgErr != nil {
 			return "", "", cfgErr
 		}
@@ -136,7 +136,7 @@ func resolveRemote(
 			command, publishPolicyKey)
 	}
 
-	rawURL, urlErr := gitIn(ctx, mainRoot, "remote", "get-url", name)
+	rawURL, urlErr := gitcmd.In(ctx, mainRoot, "remote", "get-url", name)
 	if urlErr != nil {
 		return "", "", fmt.Errorf(
 			"rush worktree %s: remote %q is not configured in this repository: %w",
@@ -357,7 +357,7 @@ func runProcess(
 	cmd := platform.Command(ctx, program, args...)
 	cmd.Dir = dir
 	if program == "git" {
-		stripHookGitEnv(cmd)
+		gitcmd.StripHookEnv(cmd)
 	}
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -368,21 +368,10 @@ func runProcess(
 	if err == nil {
 		return stdout, stderr, 0, nil
 	}
-	var exitErr *exec.ExitError
-	if ok := isExitError(err, &exitErr); ok {
-		return stdout, stderr, exitErr.ExitCode(), nil
+	if code, ok := gitcmd.ExitCode(err); ok {
+		return stdout, stderr, code, nil
 	}
 	return stdout, stderr, 0, fmt.Errorf("cannot start %s: %w", program, err)
-}
-
-// isExitError is a tiny errors.As wrapper kept separate so the exec
-// import in this file stays type-only.
-func isExitError(err error, target **exec.ExitError) bool {
-	_, ok := err.(*exec.ExitError)
-	if ok {
-		*target = err.(*exec.ExitError)
-	}
-	return ok
 }
 
 // writeJSON writes v as a single JSON line followed by a newline.

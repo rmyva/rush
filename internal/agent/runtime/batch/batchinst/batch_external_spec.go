@@ -32,6 +32,8 @@ type BatchExternalSpec struct {
 	ID    *string  `json:"id,omitempty"`
 	Needs []string `json:"needs,omitempty"`
 	If    *string  `json:"if,omitempty"`
+	// ContinueOnError is the leaf-only tolerance declaration.
+	ContinueOnError bool `json:"continue_on_error,omitempty"`
 	// Resumable is a dormant root-level mode declaration. The walker accepts
 	// it only at the top-level batch root; specAt stamps it only there.
 	Resumable bool `json:"resumable,omitempty"`
@@ -96,6 +98,7 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 		if err != nil {
 			return jobbatch.Spec{}, err
 		}
+		base.ContinueOnError = x.ContinueOnError
 		if x.ID != nil || x.Needs != nil || x.If != nil {
 			// Logic-bearing leaf: compile the predicate with the declared
 			// needs through the typed P1 ingress. Graph resolution (unknown
@@ -112,7 +115,7 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 			if err != nil {
 				return jobbatch.Spec{}, err
 			}
-			leafSpec.Task.Payload = base.Payload
+			leafSpec.Task.Payload, leafSpec.Task.ContinueOnError = base.Payload, base.ContinueOnError
 			return leafSpec, nil
 		}
 		return jobbatch.Spec{Task: base}, nil
@@ -301,13 +304,14 @@ func ParseTimeoutParam(toolName, input string) (*TimeoutIntent, error) {
 // TaskSpec shape plus the P1 id/needs/if members a struct decode would
 // silently drop.
 type typedLogicTask struct {
-	Kind    string          `json:"kind"`
-	Group   string          `json:"group,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-	Timeout time.Duration   `json:"timeout,omitempty"`
-	ID      *string         `json:"id,omitempty"`
-	Needs   []string        `json:"needs,omitempty"`
-	If      *string         `json:"if,omitempty"`
+	Kind            string          `json:"kind"`
+	Group           string          `json:"group,omitempty"`
+	Payload         json.RawMessage `json:"payload,omitempty"`
+	Timeout         time.Duration   `json:"timeout,omitempty"`
+	ID              *string         `json:"id,omitempty"`
+	Needs           []string        `json:"needs,omitempty"`
+	If              *string         `json:"if,omitempty"`
+	ContinueOnError bool            `json:"continue_on_error,omitempty"`
 }
 
 // ParseTypedLogicTask validates one typed task object (P1 fields, later-lane
@@ -341,5 +345,6 @@ func ParseTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
 		logic.Task.Kind, logic.Task.Group, logic.Task.Payload, logic.Task.Timeout = task.Kind, task.Group, task.Payload, task.Timeout
 		spec = logic
 	}
+	spec.Task.ContinueOnError = task.ContinueOnError
 	return spec, nil
 }

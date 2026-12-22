@@ -15,4 +15,6 @@
 - `rush wait <session>...`, `rush ci wait <pr|run|sha>`, `rush sessions verify <session>`.
 - `rush run --write-scope`, `--write-deny`, `--scope-revert`; `--until-review-pass` with `--max-attempts`; repeatable `--prompt-file` and `--system-prompt-include`; `--out` and `--err`; `--verify-row` and `--verify-wrap`.
 - `rush whatsnew`.
+- Durable local batches: `"resumable": true` or `rush batch run --questions durable` pauses on a sub-agent's question (exit 6); `rush batch answer` and `rush batch resume` finish it.
 - A runaway stream of tool-call arguments is cut and retried once (`exit_reason: "runaway_tool_input"`).
+- A batch task may declare `continue_on_error: true`: its ordinary failure no longer stops the sequence or fails the root, and stays visible as `tolerated`.

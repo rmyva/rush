@@ -257,7 +257,7 @@ func TestLoad_Classification_NoRedirection(t *testing.T) {
 // into hook environments; pre-push runs this very test suite) must not
 // change the linked-worktree classification.
 //
-// Revert-check: remove stripGitWorktreeEnv from the probe commands and
+// Revert-check: build the probe commands without gitcmd.Command and
 // the garbage-env subtests fail.
 func TestProbe_IgnoresGitHookEnv(t *testing.T) {
 	if _, err := platform.Command(context.Background(), "git", "version").Output(); err != nil {

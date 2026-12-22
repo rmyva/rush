@@ -491,6 +491,11 @@ func (s *APIBatchService) read(ctx context.Context, tokenID, root string) (apiBa
 		if exact, _, exactErr := s.app.BatchOwnerQuestions(ctx, owner, root); exactErr == nil {
 			view.HeldExact = make(map[string]appbatch.LocalQuestion, len(exact))
 			for _, question := range exact {
+				// Not parked yet: the node does not await an answer so far.
+				if !s.app.BatchQuestionAnswerable(owner, question) {
+					delete(view.Held, question.NodeID)
+					continue
+				}
 				view.HeldExact[question.NodeID] = question
 			}
 		}

@@ -120,6 +120,8 @@ type cliLoop struct {
 	// iteration began (see afterDrain); flushQueuedUsage adds what the session
 	// spent since.
 	queuedMark *usageMark
+	// queuedWait reports a run of Drains queued behind another turn.
+	queuedWait apprun.WaitNotice
 	// lastOpenScopeNotice paces the wait heartbeat across the WHOLE run, not
 	// per nextStep call (which restarts after every Drain).
 	lastOpenScopeNotice time.Time
@@ -536,6 +538,7 @@ func (l *cliLoop) run() (*RunResult, error) {
 		}
 		phase = transition(phase, res.ev)
 	}
+	l.queuedWait.End(l.ctx.Err())
 	return res.final, res.err
 }
 
@@ -610,14 +613,36 @@ func (l *cliLoop) decidePhase() cliStepResult {
 	case step == stepExit:
 		// Stage 5a: the close is the one exit that cancels the session's loop
 		// schedules -- before the exit flush, so the warning lands in the
-		// envelope. Once schedules never reach here (WorkOpen).
+		// envelope. Model once schedules never reach here (WorkOpen).
 		l.cancelLoopSchedulesAtClose()
+		l.cancelAwaitTimersAtClose()
 		if l.todoNudgeDue() {
 			return cliStepResult{ev: evTodosNudge}
 		}
 		return cliStepResult{ev: evScopeClosed}
 	}
 	return cliStepResult{ev: evScopeDrain}
+}
+
+// cancelAwaitTimersAtClose cancels the await_tasks max_wait timers a closed
+// scope left active: a later host would fire them with nothing to wait for.
+func (l *cliLoop) cancelAwaitTimersAtClose() {
+	store := l.env.WakeStore()
+	if store == nil || l.sessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), cleanupTimeout)
+	defer cancel()
+	n, err := store.CancelAwaitTasksMaxWait(ctx, l.sessionID, time.Now())
+	if err != nil {
+		fmt.Fprintf(l.errOut(), "rush run: session %q: cancelling the await_tasks max_wait timers at run end failed: %v\n", l.sessionID, err)
+	}
+	if n == 0 {
+		return
+	}
+	text := fmt.Sprintf("%d await_tasks max_wait timer(s) cancelled at run end: nothing was left to wait for", n)
+	fmt.Fprintf(l.errOut(), "rush run: session %q: %s\n", l.sessionID, text)
+	l.tot.extraWarnings = append(l.tot.extraWarnings, text)
 }
 
 // drainPhase runs one Drain iteration: the pre-launch checks, the turn, the
@@ -631,6 +656,10 @@ func (l *cliLoop) drainPhase() cliStepResult {
 	l.flushQueuedUsage(usageBefore)
 	if cliLoopBeforeDrainSeam != nil {
 		cliLoopBeforeDrainSeam()
+	}
+	// The other turn released the session: say so before this Drain runs.
+	if coord := l.env.Coord(); coord != nil && !coord.IsSessionBusy(l.sessionID) {
+		l.queuedWait.End(nil)
 	}
 	result, buffered, err := l.runTurn(false)
 	if l.ctx.Err() != nil {
@@ -660,7 +689,11 @@ func (l *cliLoop) afterDrain(result *RunResult, err error, buffered *bytes.Buffe
 	if errors.As(err, &stopped) {
 		return true, err
 	}
-	switch verdict := classifyDrainOutcome(result, err); verdict {
+	verdict := classifyDrainOutcome(result, err)
+	if verdict != drainQueued {
+		l.queuedWait.End(nil)
+	}
+	switch verdict {
 	case drainQueued:
 		// It queued behind another owner (or the Drain found nothing visible to
 		// react to): no turn of ours to account for the debt -- the owner's loop
@@ -671,6 +704,7 @@ func (l *cliLoop) afterDrain(result *RunResult, err error, buffered *bytes.Buffe
 		if l.queuedMark == nil {
 			l.queuedMark = &usageBefore
 		}
+		l.tickQueuedWait()
 		l.source.WaitForHint(l.ctx, l.sessionID, time.Now().Add(cliQueuedDrainPause))
 		return false, nil
 	case drainRefused, drainSetupFailed:
@@ -802,7 +836,11 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 			fmt.Fprintf(l.errOut(), "rush run: %s\n", chainText)
 			l.tot.extraWarnings = append(l.tot.extraWarnings, chainText)
 		}
-		switch classifyScope(state) {
+		action := classifyScope(state)
+		if action != scopeActDrain {
+			l.queuedWait.End(nil)
+		}
+		switch action {
 		case scopeActDrain:
 			return stepDrain, "", nil
 		case scopeActWaitPaced:

@@ -453,3 +453,31 @@ func TestAPICLIBatchOutputDistinguishesEveryStatus(t *testing.T) {
 		t.Fatalf("a running node prints no output: code=%d stdout=%q", code, stdout)
 	}
 }
+
+// The answer command keeps the codes of the local batch answer.
+func TestAPICLIBatchAnswerExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		detail string
+		want   int
+	}{
+		{"stale or conflicting", http.StatusConflict, "the question identity is stale", 7},
+		{"no current question", http.StatusConflict, apiclient.BatchNoQuestionDetail, 1},
+		{"cannot be taken", http.StatusServiceUnavailable, "", 8},
+		{"unknown", http.StatusNotFound, "batch not found", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"type":"about:blank","status":%d,"detail":%q}`, tc.status, tc.detail)
+			}))
+			t.Cleanup(server.Close)
+			code, _, stderr := runInProcess(t, server.URL, "batch", "answer", "r1", "r1.1", "8080")
+			if code != tc.want {
+				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.want, stderr)
+			}
+		})
+	}
+}

@@ -100,6 +100,7 @@ func handoffRunnerHelper(t *testing.T) {
 	b, err := r.Submit(ctx, jobbatch.SubmitRequest{Root: "r1", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: "x"})})
 	require.NoError(t, err)
 	st := <-e.starts
+	handoffAwaitRunning(t, r, st.launch.ID)
 	if mode == "before" {
 		// The handoff is STARTED before READY: its join never quiets, so the
 		// owner is killed frozen — no handoff row, legacy recovery interrupts
@@ -505,18 +506,6 @@ func handoffInFlightClosing(t *testing.T, byHostContext bool) {
 	require.NoError(t, <-closeDone, "closing completes after the commit resolved")
 }
 
-// handoffAwaitStart receives the executor's next leaf start, bounded by ctx.
-func handoffAwaitStart(t *testing.T, ctx context.Context, e *handoffExec) handoffStart {
-	t.Helper()
-	select {
-	case st := <-e.starts:
-		return st
-	case <-ctx.Done():
-		t.Fatal("the executor never started the expected leaf")
-		return handoffStart{}
-	}
-}
-
 // handoffRunnerConfig builds a quiet runner around e (PORT-C2 handoff lane).
 func handoffRunnerConfig(t *testing.T, ctx context.Context, e *handoffExec, limit int, hook func(context.Context, jobbatch.Transition) error) *jobbatch.Runner {
 	t.Helper()
@@ -529,28 +518,6 @@ func handoffRunnerConfig(t *testing.T, ctx context.Context, e *handoffExec, limi
 	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	t.Cleanup(func() { _ = r.Close(closeCtx); cancel() })
 	return r
-}
-
-// handoffAwaitFreeze polls (ticker-bounded, no sleeps) until a handoff of
-// SOME root is installed: a probe handoff of an unknown root is refused with
-// ErrHandoffBusy once any handoff holds the loop.
-func handoffAwaitFreeze(t *testing.T, ctx context.Context, r *jobbatch.Runner) {
-	t.Helper()
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		perr := r.Handoff(probeCtx, "zz", func(uint64) error { return nil })
-		if errors.Is(perr, jobbatch.ErrHandoffBusy) {
-			return
-		}
-		select {
-		case <-ticker.C:
-		case <-probeCtx.Done():
-			t.Fatal("the handoff freeze never installed")
-		}
-	}
 }
 
 // TestHandoffRefusedWhileLeafAdmittable (PORT-C2, round 4): a root with a
@@ -578,6 +545,7 @@ func TestHandoffRefusedWhileLeafAdmittable(t *testing.T) {
 	require.NoError(t, err)
 	sb := <-e.starts
 	require.Equal(t, "rb.1.1", string(sb.launch.ID), "rb's first leaf holds the second slot")
+	handoffAwaitRunning(t, r, sb.launch.ID)
 	// rb.1.2 is Pending only because capacity is full: admittable work.
 	hctx, hcancel := context.WithTimeout(ctx, 3*time.Second)
 	defer hcancel()
@@ -620,6 +588,7 @@ func TestHandoffLeavesSiblingsFree(t *testing.T) {
 	_, err := r.Submit(ctx, jobbatch.SubmitRequest{Root: "fa", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: "x"})})
 	require.NoError(t, err)
 	sa := <-e.starts
+	handoffAwaitRunning(t, r, sa.launch.ID)
 	entered, release := make(chan struct{}), make(chan struct{})
 	hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
 	defer hcancel()
@@ -694,6 +663,7 @@ func TestHandoffAbandonRetractsCommit(t *testing.T) {
 	b, err := r.Submit(ctx, jobbatch.SubmitRequest{Root: "ab", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: "x"})})
 	require.NoError(t, err)
 	st := <-e.starts
+	handoffAwaitRunning(t, r, st.launch.ID)
 	hctx, hcancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer hcancel()
 	hdone := make(chan error, 1)

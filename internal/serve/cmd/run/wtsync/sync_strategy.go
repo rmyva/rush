@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/bmatcuk/doublestar/v4"
@@ -445,7 +446,7 @@ func matchRuleIndex(rules []SyncRule, path string) int {
 // delete-modify (DD, AU, UA, DU, UD), and content (UU). Paths are
 // read NUL-separated: git quotes unusual names otherwise.
 func syncConflictsFromStatus(ctx context.Context, dir string) ([]SyncConflict, error) {
-	out, err := gitInBytes(ctx, dir, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames")
+	out, err := gitcmd.Bytes(ctx, dir, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames")
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +558,7 @@ func writeResolvedFile(dir, path string, data []byte) error {
 
 // stageResolved stages one resolved path with `git add -A -- <path>`.
 func stageResolved(ctx context.Context, dir, path string) error {
-	if _, err := GitIn(ctx, dir, "--literal-pathspecs", "add", "-A", "--", path); err != nil {
+	if _, err := gitcmd.In(ctx, dir, "--literal-pathspecs", "add", "-A", "--", path); err != nil {
 		return fmt.Errorf("failed to stage resolved path %s in %s: %w", path, dir, err)
 	}
 	return nil
@@ -678,7 +679,7 @@ func runCmdDriver(
 		basePath, oursPath, theirsPath, outPath)
 	c := platform.Command(ctx, rule.Cmd[0], argv...)
 	c.Dir = dir
-	stripHookGitEnv(c)
+	gitcmd.StripHookEnv(c)
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -711,7 +712,7 @@ func runRulePost(ctx context.Context, dir string, rule SyncRule, stderr io.Write
 	if err := shell.Run(ctx, shell.RunOptions{
 		Command: rule.Post,
 		Cwd:     dir,
-		Env:     envWithoutGitHookVars(os.Environ()),
+		Env:     gitcmd.WithoutHookEnv(os.Environ()),
 		Stdout:  w,
 		Stderr:  w,
 	}); err != nil {

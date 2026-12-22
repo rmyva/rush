@@ -76,6 +76,7 @@
 | internal/agent/tools/mcp/resources.go | internal/agent/tools/mcp/tools.go (in-place same-package fold; source file deleted) | #598 | 2026-12-06 |
 | internal/agent/tools/mcp/trusted_ui.go | internal/agent/tools/mcp/mutation_fallback.go (in-place same-package fold; source file deleted) | #598 | 2026-12-06 |
 | internal/agent/tools/mcp/uncertainty.go | internal/agent/tools/mcp/admission.go (in-place same-package fold; source file deleted) | #598 | 2026-12-06 |
+| internal/serve/cmd/run/{wtree,wtsync,wtcommit,wtland,wthooks,wtprune} (duplicated git helpers) | internal/kit/sys/gitcmd/ (`gitcmd.go`, `query.go`; new package, no source file deleted; #510) | — | 2026-12-22 |
 
 Sprint 0 PRs with **no path moves** (verified from `git diff -M --name-status <merge>^1 <merge>`): #593 (machinelockfix, merged 2026-12-03 — behavior fix only). PR #596 (mltracker, merged 2026-12-05) is now recorded as the idle-extraction row above (new `idle.go` + in-place `lock.go` edit), so it is no longer counted as a no-move PR. PR #598 (mcpfold, merged 2026-12-06) had no package/split moves but did fold five source files in place into existing neighbors within `internal/agent/tools/mcp` (rows above). PR #594 is NOT in this list: its first-parent diff shows `D internal/agent/finalization_wiring.go` plus additions in `internal/agent/runtime/batch/batchcore/finalize/` (row above).
 

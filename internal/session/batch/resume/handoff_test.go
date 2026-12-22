@@ -372,3 +372,15 @@ func TestHandoffClaimRebind(t *testing.T) {
 	require.Equal(t, 1, n, "r2's own checkpoint row untouched")
 	require.Equal(t, 0, countFKViolations(t, ctx, conn), "FK integrity clean after the rebind")
 }
+
+// TestPauseHandoffNotPausedWritesNothing: a stamped root without parked leaves
+// is refused as not portable and the root CAS rolls back with it.
+func TestPauseHandoffNotPausedWritesNothing(t *testing.T) {
+	t.Parallel()
+	conn, ctx, _ := claimFixture(t)
+	stampHandoffRoot(t, ctx, conn, "r1")
+	before := dumpAll(t, ctx, conn)
+	err := CommitPauseHandoff(ctx, conn, handoffFor(11, 50))
+	require.ErrorIs(t, err, ErrHandoffNotPortable)
+	require.Equal(t, before, dumpAll(t, ctx, conn))
+}

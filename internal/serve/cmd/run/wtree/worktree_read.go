@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
@@ -49,26 +49,16 @@ func gitReadOnly(ctx context.Context, dir string, args ...string) (string, error
 	callCtx, cancel := context.WithTimeout(ctx, worktreeReadTimeout)
 	defer cancel()
 	full := append([]string{"--no-pager", "--no-optional-locks"}, args...)
-	cmd := platform.Command(callCtx, "git", full...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
+	cmd := gitcmd.Command(callCtx, dir, full...)
 	cmd.Env = append(cmd.Env,
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_PAGER=cat",
 		"PAGER=cat",
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, err := gitcmd.Output(cmd, args)
 	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return "", fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
+		return "", err
 	}
 	return string(out), nil
 }

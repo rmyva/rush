@@ -722,11 +722,10 @@ func TestBatchCLIShowExactShapeTextAndJSON(t *testing.T) {
 // subprocess runs compare byte-for-byte after id normalization.
 var batchCLIUUIDPattern = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 
-// TestBatchCLIRunDefaultTreeResumableSpecStaysUnattended: the DEFAULT tree
-// (no --questions flag) submits a resumable:true spec unattended — output
-// bytes identical to a non-resumable run, and zero durable profile or
-// resume-root rows in the data directory.
-func TestBatchCLIRunDefaultTreeResumableSpecStaysUnattended(t *testing.T) {
+// TestBatchCLIRunResumableSpecIsDurable: a resumable:true spec submits a
+// durable root (one profile row, one resume root) with the output bytes of an
+// ordinary run when nobody asks. Fails if batchRun ignores the declaration.
+func TestBatchCLIRunResumableSpecIsDurable(t *testing.T) {
 	dir := t.TempDir()
 	writeBatchCLISpec(t, dir, batchRunCommandForOutput("UNATTENDED-BASELINE"))
 	resumable, err := json.Marshal(map[string]any{
@@ -746,16 +745,16 @@ func TestBatchCLIRunDefaultTreeResumableSpecStaysUnattended(t *testing.T) {
 	plain := runBatchCLIRunSubprocessArgs(t, plainDir, []string{"batch", "run", "-f", plainDir + string(os.PathSeparator) + "spec.json"})
 	require.Empty(t, plain.Error, plain.Output)
 	require.Equal(t, batchCLIUUIDPattern.ReplaceAllString(plain.Output, "UUID"),
-		batchCLIUUIDPattern.ReplaceAllString(run.Output, "UUID"), "today's unattended output bytes are unchanged")
+		batchCLIUUIDPattern.ReplaceAllString(run.Output, "UUID"), "a durable run that asks nothing prints the same bytes")
 
-	for _, dataDir := range []string{dir, plainDir} {
+	for dataDir, want := range map[string]int{dir: 1, plainDir: 0} {
 		conn, err := db.Connect(context.Background(), dataDir)
 		require.NoError(t, err)
 		var n int
 		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_local_question_profiles`).Scan(&n))
-		require.Zero(t, n, "unattended submit writes no durable profile")
+		require.Equal(t, want, n, "durable profile rows")
 		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT count(*) FROM batch_resume_roots`).Scan(&n))
-		require.Zero(t, n)
+		require.Equal(t, want, n, "resume roots")
 		require.NoError(t, db.ReleaseConn(conn))
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,7 +21,7 @@ import (
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 )
 
@@ -280,14 +279,11 @@ func probeLinkedWorktree(wtRoot string) *linkedWorktree {
 }
 
 // revParseGitDirs returns the resolved git dir and common git dir for
-// dir. Git exports GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE
-// into hook environments; they are stripped so a hook-invoked rush sees
-// the real repository geometry, not the hook's.
+// dir. gitcmd strips the hook variables, so a hook-invoked rush sees the
+// real repository geometry, not the hook's.
 func revParseGitDirs(dir string) (string, string, error) {
-	cmd := platform.Command(context.Background(),
-		"git", "rev-parse", "--git-dir", "--git-common-dir")
-	cmd.Dir = dir
-	stripGitWorktreeEnv(cmd)
+	cmd := gitcmd.Command(context.Background(), dir,
+		"rev-parse", "--git-dir", "--git-common-dir")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", "", err
@@ -305,10 +301,8 @@ func revParseGitDirs(dir string) (string, string, error) {
 // manually and slash paths are converted; bare main repositories are
 // rejected (`bare` line), as is any probe error.
 func mainWorktreeRoot(dir string) (string, error) {
-	cmd := platform.Command(context.Background(),
-		"git", "worktree", "list", "--porcelain")
-	cmd.Dir = dir
-	stripGitWorktreeEnv(cmd)
+	cmd := gitcmd.Command(context.Background(), dir,
+		"worktree", "list", "--porcelain")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -346,25 +340,6 @@ func canonicalGitPath(cmdDir, p string) string {
 		p = filepath.Join(cmdDir, p)
 	}
 	return canonicalConfigPath(p)
-}
-
-// stripGitWorktreeEnv removes the GIT_* variables git exports to hooks
-// (pre-push runs the test suite, which loads config) so probes observe
-// the real repository instead of the hook's view.
-func stripGitWorktreeEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
 }
 
 // checkMainRootOwner rejects a main checkout whose owner differs from
@@ -604,9 +579,6 @@ func LinkedWorktreeInfo(wtRoot string) *linkedWorktree { return linkedWorktreeIn
 
 // ProbeLinkedWorktree forwards probeLinkedWorktree (white-box test seam).
 func ProbeLinkedWorktree(wtRoot string) *linkedWorktree { return probeLinkedWorktree(wtRoot) }
-
-// StripGitWorktreeEnv forwards stripGitWorktreeEnv (white-box test seam).
-func StripGitWorktreeEnv(cmd *exec.Cmd) { stripGitWorktreeEnv(cmd) }
 
 // LinkedWorktree is the exported alias of the unexported linkedWorktree
 // classification type, for the white-box test forwarders only.

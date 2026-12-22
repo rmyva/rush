@@ -815,3 +815,63 @@ func withPolicyWriteScope(ctx context.Context, policy *batchLeafPolicyContext) c
 func promptHash(prompt string) string {
 	return sessionowner.PromptHash(prompt)
 }
+
+// ErrStoredToolsetUnavailable reports that this process cannot rebuild the
+// exact toolset a stored batch leaf was admitted with.
+var ErrStoredToolsetUnavailable = errors.New("batch CLI: stored toolset cannot be rebuilt")
+
+// RestoreRegistry rebuilds the toolset of stored leaves under their stored
+// registry identity, which only the process that admitted them had in memory.
+// The stored role ceiling, allowlist and folder scope shape the build, and a
+// different set of tool names refuses. release drops the identity.
+func (b *BatchCLIBuilder) RestoreRegistry(ctx context.Context, sessionID, registryID string, policy *batchexec.PolicyContext) (release func(), err error) {
+	if b == nil || registryID == "" || policy == nil {
+		return nil, fmt.Errorf("%w: stored policy is missing", ErrStoredToolsetUnavailable)
+	}
+	if policy.DiskBindingID != "" || policy.DiskProvider || policy.CustomDisk != "" {
+		return nil, fmt.Errorf("%w: a custom disk provider does not outlive its process", ErrStoredToolsetUnavailable)
+	}
+	ingress, ok := b.ingress.(*batchWorkIngress)
+	if !ok || ingress.registries == nil || ingress.caps == nil {
+		return nil, fmt.Errorf("%w: installed runtime is missing", ErrStoredToolsetUnavailable)
+	}
+	if policy.RoleContract != nil {
+		ctx = toolwrap.WithRoleToolContract(ctx, policy.RoleContract)
+		ctx = WithCallRoleContract(ctx, policy.RoleContract)
+	}
+	if policy.RunAllowlist != nil {
+		ctx = WithRunAllowlistSpec(ctx, policy.RunAllowlist)
+	}
+	if policy.FolderScope != nil {
+		ctx = WithFolderScopeSpec(ctx, policy.FolderScope)
+	}
+	if policy.ChildAsk {
+		ctx = batchmeta.WithChildAsk(ctx)
+	}
+	bind, err := b.bind(ctx, sessionID, policy.MessageID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStoredToolsetUnavailable, err)
+	}
+	if !bind.registry.HasToolset(policy.RestrictedToolset) {
+		bind.scope.Close()
+		return nil, fmt.Errorf("%w: the available tools changed since the work was started (%s)",
+			ErrStoredToolsetUnavailable, toolwrap.ToolsetChange(policy.RestrictedToolset, bind.toolset))
+	}
+	if err := ingress.registries.Register(registryID, bind.registry); err != nil {
+		bind.scope.Close()
+		return nil, fmt.Errorf("%w: %w", ErrStoredToolsetUnavailable, err)
+	}
+	key := diskOwnerKey{kind: diskOwnerConstruction, instance: uuid.NewString(), registryID: registryID}
+	if err := ingress.caps.acquireConstruction("", registryID, key.instance); err != nil {
+		ingress.registries.Delete(registryID)
+		bind.scope.Close()
+		return nil, fmt.Errorf("%w: %w", ErrStoredToolsetUnavailable, err)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			ingress.caps.release(key)
+			bind.scope.Close()
+		})
+	}, nil
+}

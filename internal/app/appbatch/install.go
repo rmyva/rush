@@ -12,10 +12,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
+	"github.com/PHPCraftdream/rush/internal/kit/diag/version"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
 )
@@ -50,6 +52,125 @@ type ParkResumeInstall struct {
 	Enable        bool
 	Endpoint      childagent.ResumeEndpoint
 	RouteRevision int64 // must be > 1: the constant 1 is the first-attempt value.
+	// Principal is the human who answers parked questions; zero keeps the owner session.
+	Principal resume.RoutePrincipal
+	// NoOwnerTurns stops batch events from starting model turns of owner
+	// sessions: the questions go to a person, not to the owner's model.
+	NoOwnerTurns bool
+	// ServiceOwnersOnly parks only leaves owned by an API service session;
+	// every other session keeps the live hold.
+	ServiceOwnersOnly bool
+}
+
+// parkRouteRevision is the route fence of a parked question under the built-in
+// profiles; 1 is the first-attempt value.
+const parkRouteRevision = 2
+
+// LocalParkResume is the profile of a one-shot CLI process that runs or resumes
+// a durable batch: the local operator answers.
+func LocalParkResume() (ParkResumeInstall, error) {
+	principal, err := LocalOperatorPrincipalChecked()
+	if err != nil {
+		return ParkResumeInstall{}, newCapabilityRefusal(CapsReasonIdentityUnavailable, err)
+	}
+	return ParkResumeInstall{
+		Enable: true,
+		Endpoint: childagent.ResumeEndpoint{
+			Kind: jobbatch.StampEndpointInvokingProcess, Address: "local", Authenticated: true,
+		},
+		RouteRevision: parkRouteRevision,
+		Principal:     principal,
+		NoOwnerTurns:  true,
+	}, nil
+}
+
+// ServedParkResume is the profile of a server process. Only batches of API
+// service sessions park: the token holder answers, as that session, and no
+// model turn runs for it (the default of apiServiceOwner).
+func ServedParkResume() ParkResumeInstall {
+	return ParkResumeInstall{
+		Enable: true,
+		Endpoint: childagent.ResumeEndpoint{
+			Kind: jobbatch.StampEndpointInvokingProcess, Address: "local", Authenticated: true,
+		},
+		RouteRevision:     parkRouteRevision,
+		ServiceOwnersOnly: true,
+	}
+}
+
+// DurableCapabilities is the durable-batch port of one App: real with the
+// park-resume profile attached, refusing without it.
+func DurableCapabilities(p BatchCLIParams) DurableBatchCapabilities {
+	if p.BatchInstall == nil || p.BatchInstall() == nil || p.BatchInstall().ParkResumeRegistry() == nil {
+		return ProductionDurableCapabilities
+	}
+	return attachedDurableCaps{p}
+}
+
+type attachedDurableCaps struct{ p BatchCLIParams }
+
+func (c attachedDurableCaps) DurableStore(ctx context.Context) (*sql.DB, *CapabilityRefusal) {
+	writer, hs := CutoverWriter(c.p), BatchHostStore(c.p)
+	if DataDirectory(c.p) == "" || writer == nil || hs == nil {
+		return nil, newCapabilityRefusal(CapsReasonStoreNotPersistent, nil)
+	}
+	// A handoff names this host; without its lock file nothing can take over.
+	if _, err := hs.EnsureHost(ctx); err != nil {
+		return nil, newCapabilityRefusal(CapsReasonStoreNotPersistent, err)
+	}
+	return writer, nil
+}
+
+// Host labels in async_hosts. Older builds register unfencedHostLabel, so a
+// running one is told apart from a build that obeys the writer fence.
+const (
+	unfencedHostLabel = "app"
+	appHostLabel      = "app/fenced"
+)
+
+// CompatibleWriters refuses while a process of an older build runs on the data
+// directory: it passed its store check before any fence existed. One started
+// after the first durable batch is refused by the store itself
+// (migrater.FenceOlderWritersSQL).
+func (c attachedDurableCaps) CompatibleWriters(ctx context.Context) ([]string, *CapabilityRefusal) {
+	writer, ref := c.DurableStore(ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	hosts, err := db.New(writer).ListAsyncHostRows(ctx)
+	if err != nil {
+		return nil, newCapabilityRefusal(CapsReasonWritersIncompatible, err)
+	}
+	probe := session.BatchSharedHostProbe(DataDirectory(c.p))
+	for _, h := range hosts {
+		if h.Label != unfencedHostLabel {
+			continue
+		}
+		// An unreadable lock counts as running.
+		if status, _ := probe(h.ID); status != sessionhosts.HostStatusDead {
+			return nil, newCapabilityRefusal(CapsReasonWritersIncompatible, fmt.Errorf(
+				"a process of an older Rush build (pid %d) uses this data directory; stop it and retry", h.Pid))
+		}
+	}
+	return []string{version.Version}, nil
+}
+
+func (c attachedDurableCaps) ParkRestore(context.Context) (DurableParkRestore, *CapabilityRefusal) {
+	port := c.p.BatchInstall().ParkResumePort()
+	if port == nil {
+		return DurableParkRestore{}, newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+	}
+	return DurableParkRestore{Park: port, Consume: resume.Consume}, nil
+}
+
+func (c attachedDurableCaps) LeafBindings(ctx context.Context, spec jobbatch.Spec) *CapabilityRefusal {
+	if c.p.Coord == nil || c.p.Coord() == nil {
+		return newCapabilityRefusal(CapsReasonBindingsUnavailable, errors.New("no agent coordinator"))
+	}
+	if _, err := agent.AdmitBatchRoleContracts(ctx, c.p.Coord(), spec); err != nil {
+		return newCapabilityRefusal(CapsReasonBindingsUnavailable, err)
+	}
+	return nil
 }
 
 // ErrParkResumeIncomplete is the typed refusal for an incomplete attached
@@ -171,7 +292,11 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 	// is NOT a delivery authority — the durable selected notice stays
 	// the only fact; the wake only schedules the reaction turn.
 	p.CLI.BatchTimeoutWake().SetRootOwner(CompletionRootOwner(p.CLI))
-	p.CLI.BatchTimeoutWake().setSkipOwner(apiServiceOwner(p.CLI))
+	skipOwner := apiServiceOwner(p.CLI)
+	if p.ParkResume.Enable && p.ParkResume.NoOwnerTurns {
+		skipOwner = func(context.Context, string) bool { return true }
+	}
+	p.CLI.BatchTimeoutWake().setSkipOwner(skipOwner)
 	factory.wake = p.CLI.BatchTimeoutWake().Wake
 	factory.Deps.CompletionWake = p.CLI.BatchTimeoutWake().WakeCompletion
 	factory.Deps.QuestionWake = p.CLI.BatchTimeoutWake().Wake
@@ -191,6 +316,9 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 	}
 	if factory.Deps.Registries == nil {
 		factory.Deps.Registries = agent.NewBatchLeafRegistryStore()
+	}
+	if p.ParkResume.Enable {
+		factory.Deps.AgentDeps.ReadParkAnswer, factory.Deps.AgentDeps.ReadParkImages = parkReaders(CutoverWriter(p.CLI))
 	}
 	rt, install, err := factory.Build(ctx)
 	if err != nil {
@@ -521,12 +649,19 @@ func applyParkResumeWiring(p InstallParams, deps *agent.BatchInstallDeps) error 
 	if p.ParkResume.Endpoint.Kind == "" || p.ParkResume.Endpoint.Address == "" || !p.ParkResume.Endpoint.Authenticated || p.ParkResume.RouteRevision <= 1 {
 		return fmt.Errorf("%w: authenticated endpoint and route revision above 1 are required", ErrParkResumeIncomplete)
 	}
+	if pr := p.ParkResume.Principal; pr != (resume.RoutePrincipal{}) && (pr.Kind != "human" || pr.ID == "") {
+		return fmt.Errorf("%w: question principal must be an identified human", ErrParkResumeIncomplete)
+	}
 	if deps.ParkResume.Registry != nil {
 		return errors.New("batch install: park-resume registry already set")
 	}
 	deps.ParkResume = agent.BatchParkResumeWiring{
 		Enable: true, Endpoint: p.ParkResume.Endpoint,
 		RouteRevision: p.ParkResume.RouteRevision, Registry: childagent.NewResumeRegistry(),
+		Principal: p.ParkResume.Principal,
+	}
+	if p.ParkResume.ServiceOwnersOnly {
+		deps.ParkResume.ParkOwner = apiServiceOwner(p.CLI)
 	}
 	return nil
 }
@@ -564,6 +699,7 @@ func newExactCapableSink(writer *sql.DB, runner batchlife.BatchInjectRunner, dep
 		return nil, errors.New("batch exact answer: store or writer unavailable")
 	}
 	store := deps.Store
+	_, readImages := parkReaders(writer)
 	return batchlife.NewBatchHeldAnswerSinkExact(writer, runner, batchlife.ExactAnswerDeps{
 		Accept: func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
 			return store.BatchAcceptChildAnswerExact(ctx, owner, in)
@@ -586,9 +722,7 @@ func newExactCapableSink(writer *sql.DB, runner batchlife.BatchInjectRunner, dep
 			}
 			return ans, true, nil
 		},
-		ReadImages: func(ctx context.Context, owner, root string) ([]db.BatchParkImageRow, error) {
-			return db.New(writer).ReadBatchParkImages(ctx, owner, root)
-		},
+		ReadImages: readImages,
 		StopProbe: func(ctx context.Context, owner, host, root, node string) (bool, error) {
 			rows, err := store.PendingControls(ctx, owner, host, root)
 			if err != nil {
@@ -602,6 +736,72 @@ func newExactCapableSink(writer *sql.DB, runner batchlife.BatchInjectRunner, dep
 			return false, nil
 		},
 		Host: deps.Host, Park: deps.AgentDeps.Park, Registry: deps.AgentDeps.ParkRegistry,
-		Wait: deps.AgentDeps.ParkRetryWait,
+		Wait: deps.AgentDeps.ParkRetryWait, DurableOnly: deps.ParkResume.ParkOwner != nil,
 	})
+}
+
+// exactAnswerer is the coordinator's exact answer of one parked question.
+type exactAnswerer interface {
+	AnswerBatchQuestionExact(context.Context, string, agent.ExactQuestionAddress, string) (agent.ExactAnswerResult, error)
+}
+
+const answerDriveTimeout = 30 * time.Second
+
+// DrivenAccept is the accept of a serving App: the installed exact answer,
+// which also continues the parked leaf in this process. Nil keeps the
+// store-only accept: under any other profile the answered root is paused, and
+// only a resume runs it.
+func DrivenAccept(profile ParkResumeInstall, coord agent.Coordinator) AnswerAccept {
+	exact, ok := coord.(exactAnswerer)
+	if !profile.Enable || !profile.ServiceOwnersOnly || !ok {
+		return nil
+	}
+	return func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
+		// A caller that hangs up must not strand an accepted answer.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), answerDriveTimeout)
+		defer cancel()
+		res, err := exact.AnswerBatchQuestionExact(ctx, owner, agent.ExactQuestionAddress{
+			Kind: agent.ExactQuestionParked, Ref: in.Ref, ChildSessionID: in.ChildSessionID,
+			Depth: int(in.Depth), RouteRevision: in.RouteRevision,
+		}, in.Text)
+		return res.Receipt, typedAnswerError(err)
+	}
+}
+
+// typedAnswerError gives the sink's refusals the store sentinels that callers
+// already map.
+func typedAnswerError(err error) error {
+	for _, m := range []struct{ sink, store error }{
+		{batchlife.ErrBatchExactNotReady, resume.ErrNotWaiting}, // not parked yet or gone: retry reads again
+		{batchlife.ErrBatchExactStaleAddress, resume.ErrRouteStale},
+		{batchlife.ErrBatchExactAnswerStopPending, resume.ErrStopRequested},
+	} {
+		if errors.Is(err, m.sink) {
+			return fmt.Errorf("%w: %w", m.store, err)
+		}
+	}
+	return err
+}
+
+// parkReaders are the read-only answer and park-image reads of an answer drive.
+func parkReaders(writer *sql.DB) (
+	func(context.Context, resume.QuestionRef) (db.BatchAnswer, bool, error),
+	func(context.Context, string, string) ([]db.BatchParkImageRow, error),
+) {
+	answer := func(ctx context.Context, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
+		row, err := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+			RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return db.BatchAnswer{}, false, nil
+		}
+		if err != nil {
+			return db.BatchAnswer{}, false, err
+		}
+		return row, true, nil
+	}
+	images := func(ctx context.Context, owner, root string) ([]db.BatchParkImageRow, error) {
+		return db.New(writer).ReadBatchParkImages(ctx, owner, root)
+	}
+	return answer, images
 }

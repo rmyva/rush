@@ -389,6 +389,8 @@ func TestParkResumeInstallComposition(t *testing.T) {
 		{"unauthenticated endpoint", ParkResumeInstall{Enable: true, Endpoint: childagent.ResumeEndpoint{Kind: "k", Address: "a"}, RouteRevision: 7}},
 		{"revision 0", ParkResumeInstall{Enable: true, Endpoint: endpoint}},
 		{"revision exactly 1", ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 1}},
+		{"session principal", ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 7, Principal: resume.RoutePrincipal{Kind: "session", ID: "owner"}}},
+		{"human without id", ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 7, Principal: resume.RoutePrincipal{Kind: "human"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := run(t, tc.pr)
@@ -400,7 +402,8 @@ func TestParkResumeInstallComposition(t *testing.T) {
 	}
 	// Full composition: the install succeeds and the wiring hook observes the
 	// shared registry, the real revision and the endpoint.
-	res := run(t, ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 7})
+	human := resume.RoutePrincipal{Kind: "human", ID: "operator-1"}
+	res := run(t, ParkResumeInstall{Enable: true, Endpoint: endpoint, RouteRevision: 7, Principal: human})
 	require.NoError(t, res.err)
 	require.NotNil(t, res.rt)
 	require.NotNil(t, res.inst)
@@ -411,6 +414,7 @@ func TestParkResumeInstallComposition(t *testing.T) {
 	require.NotNil(t, res.wiring.ParkResume.Registry, "ONE shared resume registry")
 	require.Equal(t, int64(7), res.wiring.ParkResume.RouteRevision)
 	require.True(t, res.wiring.ParkResume.Endpoint.Authenticated)
+	require.Equal(t, human, res.wiring.ParkResume.Principal, "the human assignee reaches the install")
 	require.Len(t, res.sinks, 1, "the exact-capable sink is bound under the attached profile")
 	_, onExact := any(res.sinks[0]).(interface {
 		AnswerExact(context.Context, string, batchlife.ExactQuestionAddress, string) (batchlife.ExactAnswerResult, error)

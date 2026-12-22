@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -26,6 +29,8 @@ const (
 	batchAnswerWaitCap = 30
 	// batchAnswerWaitPoll is the fallback store poll interval of the wait.
 	batchAnswerWaitPoll = 100 * time.Millisecond
+	// textAnswerDeprecation dates the text-only answer route (RFC 9745).
+	textAnswerDeprecation = "@1797897600"
 )
 
 // listBatchQuestionsRoute is the dormant opt-in route declaration appended to
@@ -95,12 +100,49 @@ func (s *APIBatchService) listQuestions(ctx context.Context, tokenID, root strin
 	if err != nil {
 		return nil, false, fmtUnavailable(err)
 	}
+	questions = slices.DeleteFunc(questions, func(q appbatch.LocalQuestion) bool {
+		return !s.app.BatchQuestionAnswerable(owner, q)
+	})
 	return questions, truncated, nil
 }
 
 // fmtUnavailable marks a store fault as the 503-class batch failure.
 func fmtUnavailable(cause error) error {
 	return errors.Join(errBatchUnavailable, cause)
+}
+
+// deprecateTextAnswer marks the text-only answer route and links its
+// successor; only where the exact route exists.
+func deprecateTextAnswer(w http.ResponseWriter, root, node string) {
+	successor := apiBasePath + "/batches/" + url.PathEscape(root) + "/nodes/" + url.PathEscape(node) + "/answer-exact"
+	w.Header().Set("Deprecation", textAnswerDeprecation)
+	w.Header().Set("Link", "<"+successor+`>; rel="successor-version"`)
+}
+
+// answerParked answers, by its exact identity, the question the node's step
+// is parked on. parked is false when the node has none: a live hold keeps the
+// text-only delivery.
+func (s *APIBatchService) answerParked(ctx context.Context, tokenID, root, node, text string) (delivered, parked bool, err error) {
+	if s.app == nil || !s.app.BatchExactQuestions() || s.app.DB == nil {
+		return false, false, nil
+	}
+	question, found, err := resume.OpenNodeQuestion(ctx, s.app.DB(), ServiceSessionID(tokenID), root, node)
+	switch {
+	case err != nil:
+		return false, true, fmtUnavailable(err)
+	case !found:
+		return false, false, nil
+	case question.Phase != resume.PhaseWaiting: // already answered
+		return false, true, errBatchNoQuestion
+	}
+	receipt, err := s.answerExact(ctx, tokenID, root, node, question.Token, question.Sequence, question.RouteRevision, text)
+	if err != nil {
+		return false, true, err
+	}
+	// The answer is committed: a failed or cut wait only leaves delivery unclaimed.
+	status, _ := s.waitAnswerStatus(ctx, tokenID, root, node, receipt.Ref,
+		appbatch.BatchOwnerAnswerStatus{Delivered: receipt.Delivered}, batchAnswerWaitCap*time.Second)
+	return status.Delivered, true, nil
 }
 
 // SubmitWithPrincipalForTest runs the production intake with an explicit
@@ -265,7 +307,12 @@ func (s *APIBatchService) answerExact(ctx context.Context, tokenID, root, node s
 // answerExactFailure maps the exact answer refusals onto the wire codes: a
 // store error is never a 200 or 202.
 func answerExactFailure(w http.ResponseWriter, r *http.Request, err error) {
+	conflict := func(detail string) {
+		WriteAPIProblem(w, r, http.StatusConflict, "Conflict", detail, "", nil)
+	}
 	switch {
+	case errors.Is(err, errBatchNoQuestion):
+		apiBatchFailure(w, r, err)
 	case errors.Is(err, errBatchNotFound), errors.Is(err, resume.ErrUnknownQuestion):
 		apiNotFound(w, r, "batch")
 	case errors.Is(err, resume.ErrNotOriginalActor),
@@ -273,12 +320,18 @@ func answerExactFailure(w http.ResponseWriter, r *http.Request, err error) {
 		errors.Is(err, resume.ErrRouteUnauthorized):
 		WriteAPIProblem(w, r, http.StatusForbidden, "Forbidden", "the answer is refused for this question's route", "", nil)
 	case errors.Is(err, resume.ErrRouteStale),
-		errors.Is(err, resume.ErrConflict),
-		errors.Is(err, resume.ErrNotWaiting),
-		errors.Is(err, resume.ErrExpired),
-		errors.Is(err, resume.ErrStopRequested),
 		errors.Is(err, sessionbatch.ErrBatchChildAnswerStaleQuestion):
-		WriteAPIProblem(w, r, http.StatusConflict, "Conflict", "the answer conflicts with the question's current state", "", nil)
+		conflict("the question identity is stale; list the questions again")
+	case errors.Is(err, resume.ErrNotWaiting):
+		conflict("the question cannot be answered now: its step is not parked yet or the question is closed; list the questions again")
+	case errors.Is(err, resume.ErrExpired), errors.Is(err, resume.ErrRouteExpired):
+		conflict("the question expired")
+	case errors.Is(err, resume.ErrStopRequested),
+		errors.Is(err, session.ErrBatchControlStale),
+		errors.Is(err, session.ErrBatchControlTerminal):
+		conflict("the step is stopping or has ended")
+	case errors.Is(err, resume.ErrConflict):
+		conflict("the answer conflicts with the question's current state")
 	case errors.Is(err, resume.ErrValidation):
 		WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid answer", "", nil)
 	default:

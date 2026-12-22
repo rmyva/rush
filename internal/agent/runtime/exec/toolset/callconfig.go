@@ -26,6 +26,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -162,7 +163,8 @@ func ReviewerReadOnlyToolNames() []string { return slices.Clone(reviewerReadOnly
 // implements the port).
 
 // BuildToolsAgentConfigForCall shapes agent.AllowedTools for THIS call:
-// depth stripping, worker toolset layering, orchestrator stripping.
+// depth stripping, durable-batch ask, worker toolset layering, orchestrator
+// stripping.
 func BuildToolsAgentConfigForCall(h CallPolicyPort, ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
 	if remaining, err := delegation.MaxAgentDepthFrom(ctx); err != nil || remaining == 0 {
 		stripped := make([]string, 0, len(agent.AllowedTools))
@@ -173,6 +175,7 @@ func BuildToolsAgentConfigForCall(h CallPolicyPort, ctx context.Context, cfg *co
 		}
 		agent.AllowedTools = stripped
 	}
+	agent = batchmeta.ApplyChildAsk(ctx, cfg, agent, isSubAgent)
 	if !h.WorkerSubAgentActiveForCall(ctx, cfg) {
 		return agent
 	}

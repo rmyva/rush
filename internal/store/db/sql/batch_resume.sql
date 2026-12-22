@@ -212,8 +212,10 @@ WHERE root_id = @root_id AND batch_nodes.node_id = batch_nodes.root_id
 -- name: CountBatchStopUnparkedLeaves :one
 -- Containment proof: live task leaves of the stop subtree whose ONE latest
 -- park image (the engine's order: projection_sequence DESC, rowid DESC) is
--- not quiesced=1 and charged=0, or that have none. Any such leaf means the
--- subtree is not parked on confirmed questions and the stop refuses.
+-- not quiesced=1 and charged=0, or that have none. A never-started leaf
+-- (resume.ClassifyLeaf) has nothing to contain and is not counted. Any other
+-- such leaf means the subtree is not parked on confirmed questions and the
+-- stop refuses.
 WITH RECURSIVE stop_subtree(node_id) AS (
     SELECT n2.node_id FROM batch_nodes n2
     WHERE n2.root_id = @root_id AND n2.node_id = @node_id
@@ -232,6 +234,8 @@ WHERE n.root_id = @root_id AND n.owner_session_id = @owner_session_id
     SELECT 1 FROM batch_nodes gc
     WHERE gc.root_id = n.root_id AND gc.parent_id = n.node_id
   )
+  AND NOT (n.state = 'pending' AND n.attempts = 0 AND n.token = 0
+    AND COALESCE(n.child_session_id, '') = '')
   AND COALESCE((
     SELECT CASE WHEN pi.quiesced = 1 AND pi.charged = 0 THEN 1 ELSE 0 END
     FROM batch_park_images pi

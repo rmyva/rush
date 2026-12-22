@@ -788,3 +788,22 @@ func maxInt64(a, b int64) int64 {
 	}
 	return b
 }
+
+// OpenQuestion is the identity of a question not yet consumed or closed.
+type OpenQuestion struct {
+	Token, Sequence, RouteRevision int64
+	Phase                          string
+}
+
+// OpenNodeQuestion reads the waiting or answered question of one node of a
+// root owner holds; the schema allows a node one.
+func OpenNodeQuestion(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string) (OpenQuestion, bool, error) {
+	var q OpenQuestion
+	err := conn.QueryRowContext(ctx, `SELECT logical_token, question_seq, route_revision, phase
+		FROM batch_questions WHERE root_id=? AND node_id=? AND owner_session_id=? AND phase IN (?, ?)`,
+		rootID, nodeID, owner, PhaseWaiting, PhaseAnswered).Scan(&q.Token, &q.Sequence, &q.RouteRevision, &q.Phase)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OpenQuestion{}, false, nil
+	}
+	return q, err == nil, err
+}

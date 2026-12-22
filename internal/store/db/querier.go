@@ -195,8 +195,10 @@ type Querier interface {
 	CountBatchQuestionsWithDebt(ctx context.Context, rootID string) (int64, error)
 	// Containment proof: live task leaves of the stop subtree whose ONE latest
 	// park image (the engine's order: projection_sequence DESC, rowid DESC) is
-	// not quiesced=1 and charged=0, or that have none. Any such leaf means the
-	// subtree is not parked on confirmed questions and the stop refuses.
+	// not quiesced=1 and charged=0, or that have none. A never-started leaf
+	// (resume.ClassifyLeaf) has nothing to contain and is not counted. Any other
+	// such leaf means the subtree is not parked on confirmed questions and the
+	// stop refuses.
 	CountBatchStopUnparkedLeaves(ctx context.Context, arg CountBatchStopUnparkedLeavesParams) (int64, error)
 	CountMessagesBySession(ctx context.Context, sessionID string) (int64, error)
 	// Assistant rows in a session that carry no usage at all. Reported alongside

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
@@ -245,7 +246,7 @@ func runWorktreeExec(cmd *cobra.Command, args []string) error {
 	c.Stderr = cmd.ErrOrStderr()
 	c.Stdin = cmd.InOrStdin()
 	if worktreeExecNormalizeProgram(program) == "git" {
-		stripHookGitEnv(c)
+		gitcmd.StripHookEnv(c)
 	}
 	if err := c.Run(); err != nil {
 		var exitErr *os.PathError
@@ -254,7 +255,7 @@ func runWorktreeExec(cmd *cobra.Command, args []string) error {
 				program, err)
 			return &WorktreeExecExitError{Code: 127}
 		}
-		code, ok := gitExitCode(err)
+		code, ok := gitcmd.ExitCode(err)
 		if !ok {
 			fmt.Fprintf(cmd.ErrOrStderr(), "rush worktree exec: cannot start %s: %v\n",
 				program, err)

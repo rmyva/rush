@@ -38,6 +38,8 @@ type (
 		ID    *string  `json:"id,omitempty"`
 		Needs []string `json:"needs,omitempty"`
 		If    *string  `json:"if,omitempty"`
+		// ContinueOnError is the leaf-only tolerance declaration.
+		ContinueOnError bool `json:"continue_on_error,omitempty"`
 	}
 	Control[I any] interface {
 		Run(context.Context, I, *toolwrap.PolicyLeafRegistry, Spec) (jobbatch.ID, error)
@@ -100,7 +102,7 @@ func NewTools[I any](c Control[I], reg *toolwrap.PolicyLeafRegistry, atCall func
 		})
 	}
 	return []fantasy.AgentTool{
-		mk("batch_run", "Run explicit recursive batch spec: {mode,on_fail,notify,max_parallel,items}; item is {tool,input,timeout} or {batch:{...}}. A task item may carry sibling-logic members: an optional author id (unique among siblings of the same batch), an optional nonempty needs array of sibling ids, and an optional if predicate string, e.g. {\"id\":\"guide\",\"tool\":\"view\",\"input\":{...}},{\"needs\":[\"guide\"],\"if\":\"failure()\",\"tool\":\"view\",\"input\":{...}} — the second item waits for guide and runs only if it fails; with needs and no if the predicate is success(), and the named siblings must exist and be admitted even when the predicate is statically false. Omitted notify defaults all; each is explicit. Tool names resolve only in this calling toolset.", func(ctx context.Context, p Params, call fantasy.ToolCall) (any, error) {
+		mk("batch_run", "Run explicit recursive batch spec: {mode,on_fail,notify,max_parallel,items}; item is {tool,input,timeout} or {batch:{...}}. A task item may carry sibling-logic members: an optional author id (unique among siblings of the same batch), an optional nonempty needs array of sibling ids, and an optional if predicate string, e.g. {\"id\":\"guide\",\"tool\":\"view\",\"input\":{...}},{\"needs\":[\"guide\"],\"if\":\"failure()\",\"tool\":\"view\",\"input\":{...}} — the second item waits for guide and runs only if it fails; with needs and no if the predicate is success(), and the named siblings must exist and be admitted even when the predicate is statically false. A task item with continue_on_error: true counts its own ordinary failure as success for needs, sequential order and the root; its outcome stays failed (stop, timeout and start faults are never covered). Omitted notify defaults all; each is explicit. Tool names resolve only in this calling toolset.", func(ctx context.Context, p Params, call fantasy.ToolCall) (any, error) {
 			callInv, _, err := atCall(ctx, call)
 			if err != nil {
 				return nil, err

@@ -522,14 +522,16 @@ func TestBatchWorkInventoryParkOldDriverYJoin(t *testing.T) {
 func TestBatchInstallParkResumeWiringStampsAgentDeps(t *testing.T) {
 	endpoint := childagent.ResumeEndpoint{Kind: "runner-process", Address: "127.0.0.1:48002", Authenticated: true}
 	env := newBatchInventoryEnv(t, "view", func(deps *BatchInstallDeps) {
-		deps.ParkResume = BatchParkResumeWiring{Enable: true, Endpoint: endpoint, RouteRevision: 7, Registry: childagent.NewResumeRegistry()}
+		deps.ParkResume = BatchParkResumeWiring{Enable: true, Endpoint: endpoint, RouteRevision: 7, Registry: childagent.NewResumeRegistry(), Principal: resume.RoutePrincipal{Kind: "human", ID: "operator-1"}}
 	})
 	require.NotNil(t, env.install.parkResumePort, "the P half is bound")
 	require.NotNil(t, env.install.parkResumeRegistry, "the registry half is bound")
 	require.NotNil(t, env.install.parkResumeConsume, "the C half is bound")
 	require.True(t, env.install.parkResumeRegistry.Len() == 0, "nothing registered yet")
 	require.Equal(t, int64(7), env.install.parkResumeRevision, "the install records the REAL wiring revision stamped into deps.AgentDeps, never 1")
+	require.Equal(t, resume.RoutePrincipal{Kind: "human", ID: "operator-1"}, env.install.parkQuestionHuman, "the question assignee reaches deps.AgentDeps")
 	off := newBatchInventoryEnv(t, "view")
+	require.Zero(t, off.install.parkQuestionHuman)
 	require.Zero(t, off.install.parkResumeRevision, "the OFF profile records no revision")
 }
 

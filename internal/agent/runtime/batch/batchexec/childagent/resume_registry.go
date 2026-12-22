@@ -2,6 +2,7 @@ package childagent
 
 import (
 	"errors"
+	"slices"
 	"sync"
 )
 
@@ -129,6 +130,8 @@ type ResumeRegistry struct {
 	mu      sync.Mutex
 	entries map[resumeScopeKey]*ResumeEntry
 	adopted map[string]bool
+	// fresh: never-started leaves of adopted roots, exempt from the seal.
+	fresh map[resumeScopeKey]bool
 }
 
 // resumeScopeKey keys ONE parked leaf: (root, node). The OWNER is carried
@@ -155,6 +158,7 @@ func (r *ResumeRegistry) Register(entry ResumeEntry) {
 		r.entries = make(map[resumeScopeKey]*ResumeEntry)
 	}
 	r.entries[keyOf(entry.Root, entry.Node)] = &entry
+	delete(r.fresh, keyOf(entry.Root, entry.Node))
 }
 
 // Resolve resolves one resumed Start probe against the exact parked scope.
@@ -166,7 +170,7 @@ func (r *ResumeRegistry) Resolve(probe ResumeRef, token uint64) (*ResumeEntry, R
 	defer r.mu.Unlock()
 	entry, ok := r.entries[keyOf(probe.Root, probe.Node)]
 	if !ok {
-		if r.adopted[probe.Root] {
+		if r.adopted[probe.Root] && !r.fresh[keyOf(probe.Root, probe.Node)] {
 			// An adopted (imported resting) root is sealed: a Start probe that
 			// misses the registry fails closed — never a fresh Start.
 			return nil, ResumeStale
@@ -220,11 +224,12 @@ type AdoptedLeaf struct {
 // AdoptRoot reconstructs and seals the scoped continuation registry of ONE
 // imported resting root: each stored parked leaf is registered with an armed
 // park hold at its depth, and the root is marked adopted so a later Start
-// probe that misses the registry fails closed (never a fresh Start). It is
+// probe that misses the registry fails closed, except for the fresh nodes:
+// they never started, so their first Start is an ordinary one. It is
 // atomic and idempotent: identical repeated calls change nothing and return
 // nil; a conflicting existing entry or an invalid leaf returns an error and
 // writes nothing.
-func (r *ResumeRegistry) AdoptRoot(root string, leaves []AdoptedLeaf) error {
+func (r *ResumeRegistry) AdoptRoot(root string, leaves []AdoptedLeaf, fresh ...string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.entries == nil {
@@ -247,6 +252,11 @@ func (r *ResumeRegistry) AdoptRoot(root string, leaves []AdoptedLeaf) error {
 			if leaves[j].Node == leaf.Node {
 				return errors.New("resume registry: conflicting adopted leaf")
 			}
+		}
+	}
+	for _, node := range fresh {
+		if node == "" || slices.ContainsFunc(leaves, func(l AdoptedLeaf) bool { return l.Node == node }) {
+			return errors.New("resume registry: invalid fresh node")
 		}
 	}
 	entries := make([]*ResumeEntry, 0, len(leaves))
@@ -284,6 +294,14 @@ func (r *ResumeRegistry) AdoptRoot(root string, leaves []AdoptedLeaf) error {
 		r.entries[keyOf(entry.Root, entry.Node)] = entry
 	}
 	r.adopted[root] = true
+	if r.fresh == nil {
+		r.fresh = make(map[resumeScopeKey]bool)
+	}
+	for _, node := range fresh {
+		if _, parked := r.entries[keyOf(root, node)]; !parked {
+			r.fresh[keyOf(root, node)] = true
+		}
+	}
 	return nil
 }
 
@@ -334,6 +352,19 @@ type ProbeSnapshot struct {
 	ParkDepth  int
 	ParkArmed  bool
 	ToolCallID string
+}
+
+// Parked reports that the exact question is registered with its hold armed,
+// so an answer can drive it.
+func (r *ResumeRegistry) Parked(owner, root, node string, token, seq int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entries[keyOf(root, node)]
+	if !ok || entry.Owner != owner || entry.QuestionToken != token || entry.Seq != seq || entry.Scope == nil {
+		return false
+	}
+	_, armed := entry.Scope.HeldDepth()
+	return armed
 }
 
 // Probe compares the presented exact address against the registry entry

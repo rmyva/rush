@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
@@ -220,75 +221,6 @@ func TestPlanWorktreeRemoval(t *testing.T) {
 	require.Contains(t, err.Error(), "not a rush-managed worktree")
 }
 
-// TestListGitWorktreesAndMainRoot exercises the porcelain parser and the
-// main-root resolution against a real repository, including a subdir and
-// a linked worktree.
-func TestListGitWorktreesAndMainRoot(t *testing.T) {
-	// Revert-check: break the porcelain record parsing and the worktree
-	// registry loses branch attribution or the main root.
-	root := makeWorktreeTestRepo(t)
-	ctx := context.Background()
-
-	mainRoot, err := MainCheckoutRoot(ctx, root)
-	require.NoError(t, err)
-	require.Equal(t, root, mainRoot)
-
-	sub := filepath.Join(root, "subdir")
-	require.NoError(t, os.MkdirAll(sub, 0o755))
-	mainRoot, err = MainCheckoutRoot(ctx, sub)
-	require.NoError(t, err)
-	require.Equal(t, root, mainRoot)
-
-	wtPath := filepath.Join(filepath.Dir(root), "wt")
-	wtTestGitRun(t, root, "worktree", "add", "-q", wtPath, "-b", "feature")
-
-	entries, err := ListGitWorktrees(ctx, root)
-	require.NoError(t, err)
-	require.Len(t, entries, 2)
-	require.Equal(t, root, entries[0].Path)
-	require.False(t, entries[0].Detached)
-	require.True(t, sameWorktreePath(wtPath, entries[1].Path))
-	require.Equal(t, "feature", entries[1].Branch)
-}
-
-// TestMainCheckoutRootFromLinkedWorktree verifies that the main checkout
-// is found even when rush itself runs inside a linked worktree.
-func TestMainCheckoutRootFromLinkedWorktree(t *testing.T) {
-	// Revert-check: resolve the main root from GIT_DIR instead of the
-	// first worktree record and linked-worktree runs lose the shared
-	// worktrees directory.
-	root := makeWorktreeTestRepo(t)
-	wtPath := filepath.Join(filepath.Dir(root), "wt")
-	wtTestGitRun(t, root, "worktree", "add", "-q", wtPath, "-b", "feature")
-
-	got, err := MainCheckoutRoot(context.Background(), wtPath)
-	require.NoError(t, err)
-	require.Equal(t, root, got)
-}
-
-// TestIsGitIgnored covers the exit-code mapping of check-ignore plus the
-// not-a-repository error path.
-func TestIsGitIgnored(t *testing.T) {
-	// Revert-check: treat exit 1 as an error and every unignored path
-	// makes worktree planning fail; skip the strip of GIT_DIR and a
-	// hook-exported environment redirects the check to another repo.
-	root := makeWorktreeTestRepo(t)
-	ctx := context.Background()
-
-	ignored, err := IsGitIgnored(ctx, root, filepath.Join(root, WorktreeDirName, "x"))
-	require.NoError(t, err)
-	require.False(t, ignored)
-
-	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"),
-		[]byte(WorktreeDirName+"/\n"), 0o644))
-	ignored, err = IsGitIgnored(ctx, root, filepath.Join(root, WorktreeDirName, "x"))
-	require.NoError(t, err)
-	require.True(t, ignored)
-
-	_, err = IsGitIgnored(ctx, t.TempDir(), filepath.Join(root, "x"))
-	require.Error(t, err)
-}
-
 // TestLocalBranchExistsAndRemoveBranch covers the show-ref exit codes
 // and the -d/-D branch removal distinction.
 func TestLocalBranchExistsAndRemoveBranch(t *testing.T) {
@@ -298,11 +230,11 @@ func TestLocalBranchExistsAndRemoveBranch(t *testing.T) {
 	ctx := context.Background()
 	wtTestGitRun(t, root, "branch", "feature") // Points at main HEAD, merged.
 
-	exists, err := LocalBranchExists(ctx, root, "feature")
+	exists, err := gitcmd.BranchExists(ctx, root, "feature")
 	require.NoError(t, err)
 	require.True(t, exists)
 
-	exists, err = LocalBranchExists(ctx, root, "missing")
+	exists, err = gitcmd.BranchExists(ctx, root, "missing")
 	require.NoError(t, err)
 	require.False(t, exists)
 
@@ -318,7 +250,7 @@ func TestLocalBranchExistsAndRemoveBranch(t *testing.T) {
 	wtTestGitRun(t, root, "checkout", "-q", defBranch)
 	require.Error(t, removeGitBranch(ctx, root, "feature", false))
 	require.NoError(t, removeGitBranch(ctx, root, "feature", true))
-	exists, err = LocalBranchExists(ctx, root, "feature")
+	exists, err = gitcmd.BranchExists(ctx, root, "feature")
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -534,7 +466,7 @@ func TestPrepareWorktreeUnresolvableDefaultBaseTypedRefusal(t *testing.T) {
 	require.Contains(t, err.Error(), "no-such-ref")
 	_, statErr := os.Stat(filepath.Join(main, WorktreeDirName, "lane-bad"))
 	require.True(t, os.IsNotExist(statErr))
-	exists, err := LocalBranchExists(ctx, main, "lane-bad")
+	exists, err := gitcmd.BranchExists(ctx, main, "lane-bad")
 	require.NoError(t, err)
 	require.False(t, exists)
 }

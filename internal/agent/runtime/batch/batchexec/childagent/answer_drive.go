@@ -35,6 +35,8 @@ package childagent
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -99,6 +101,24 @@ func YCallbackParkPort(port ParkPort, onY func()) ParkPort {
 		return err
 	})
 }
+
+// DriveOnAck drives the parked question once its park is acknowledged: an
+// answer accepted before that has nothing else to deliver it. Without both
+// readers the port is returned unchanged.
+func DriveOnAck(port ParkPort, d ExactDriveDeps, parked func() ExactDriveAddress) ParkPort {
+	if d.ReadAnswer == nil || d.ReadImages == nil {
+		return port
+	}
+	return YCallbackParkPort(port, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), driveOnAckTimeout)
+		defer cancel()
+		if _, err := DriveExactAnswer(ctx, d, parked()); err != nil {
+			slog.Warn("batch park: drive after acknowledgement failed", "err", err)
+		}
+	})
+}
+
+const driveOnAckTimeout = 10 * time.Second
 
 // parkEventRefusal classifies one engine refusal: terminal/released leaves
 // must never start work; every other refusal is the retryable "answer

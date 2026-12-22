@@ -20,6 +20,9 @@ package jobbatch
 // a parked leaf with charged or nonquiesced attempt data is refused before the
 // seed path, rather than converted into a fabricated interrupted outcome.
 //
+// Logic definitions carried by the specs are rebound; started leaves keep their
+// latched decision and never-started ones are evaluated by the ordinary rules.
+//
 // Sequence floors are seeded at imported values, so new transitions and
 // tokens are strictly above the corresponding floors; a floor at the counter
 // limit is refused (the next transition would wrap). Child ids must be the
@@ -27,6 +30,7 @@ package jobbatch
 // Receipts of terminal leaves are history: never validated, never seeding floors.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -77,6 +81,11 @@ type AdoptedNode struct {
 	// accepted but unconsumed A (Running); phase alone cannot do so.
 	ResumePending bool
 	Announced     bool
+	// ParkSeqFloor and ProjectionFloor are this node's own floors for its park
+	// receipt; zero uses the root's. Question sequences are per node, and a
+	// sibling settling later moves only the root-wide projection.
+	ParkSeqFloor    uint64
+	ProjectionFloor uint64
 }
 
 // AdoptedRoot is the complete import image of one adopted root.
@@ -370,7 +379,10 @@ func (r *Runner) validateAdopted(image *AdoptedRoot) error {
 		if n.ResumePending && n.Park.Image.Phase != park.PhaseAnswered {
 			return fmt.Errorf("%w: invalid pending continuation %q", ErrAdoptInFlight, n.ID)
 		}
-		floor := park.AdoptFloor{Epoch: image.Epoch, Seq: image.ParkSeqFloor, Projection: image.ProjectionFloor}
+		floor := park.AdoptFloor{
+			Epoch: image.Epoch, Seq: cmp.Or(n.ParkSeqFloor, image.ParkSeqFloor),
+			Projection: cmp.Or(n.ProjectionFloor, image.ProjectionFloor),
+		}
 		if err := park.ValidateSavedImage(*n.Park, floor); err != nil {
 			return fmt.Errorf("jobbatch: adopt: node %s: %w", n.ID, err)
 		}
@@ -486,6 +498,8 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 		if s := n.Spec.Task; s != nil {
 			task := *s
 			t.task = &task
+			t.logic = cloneLogic(task.logic)
+			t.logicSubtree = t.logic != nil
 			t.view.Kind, t.view.Group = KindTask, task.Group
 		} else {
 			b := *n.Spec.Batch
@@ -555,6 +569,9 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 		}
 		t.depth = d
 	}
+	if err := r.engine.restoreLogic(byID[image.RootID]); err != nil {
+		return err
+	}
 	// Floors: seed AT the floors so the first new transition and token are
 	// strictly above every imported floor.
 	seq := max(image.SeqFloor, image.ProjectionFloor, image.RootSequence)
@@ -605,6 +622,49 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 			r.adoptParks[n.ID] = *n.Park // validated value copy, dormant.
 		}
 	}
+	return nil
+}
+
+// restoreLogic rebinds an imported tree's sibling graphs the way build does,
+// then queues the never-started leaves. A started leaf was decided before its
+// first admission, which latched the decision.
+func (e *Engine) restoreLogic(root *treeNode) error {
+	var bind func(n *treeNode) error
+	bind = func(n *treeNode) error {
+		if n.task != nil {
+			return nil
+		}
+		var direct, subtree bool
+		for _, c := range n.children {
+			if err := bind(c); err != nil {
+				return err
+			}
+			direct, subtree = direct || c.logic != nil, subtree || c.logicSubtree
+		}
+		n.logicSubtree = subtree || direct
+		_, err := e.refreshLogic(n, nil, direct)
+		return err
+	}
+	e.defBytesPending = 0
+	if err := bind(root); err != nil {
+		return fmt.Errorf("%w: logic: %w", ErrAdoptState, err)
+	}
+	e.commitDefBytes(root.view.ID)
+	var queue func(n *treeNode)
+	queue = func(n *treeNode) {
+		if n.logic != nil {
+			if n.view.State == StatePending && n.view.Attempts == 0 && n.park == nil {
+				e.queueLeaf(n)
+			} else {
+				n.decided = true
+			}
+		}
+		for _, c := range n.children {
+			queue(c)
+		}
+	}
+	queue(root)
+	e.trackLogicRoot(root)
 	return nil
 }
 

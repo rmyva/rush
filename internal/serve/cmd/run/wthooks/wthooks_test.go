@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +51,7 @@ func gitRun(t *testing.T, dir string, args ...string) string {
 	c.Dir = dir
 	c.Stdout = &out
 	c.Stderr = &out
-	stripHookGitEnv(c)
+	gitcmd.StripHookEnv(c)
 	require.NoError(t, c.Run(), "git %v in %s", args, dir)
 	return out.String()
 }
@@ -62,7 +63,7 @@ func newRepo(t *testing.T) string {
 	repo := t.TempDir()
 	c := platform.Command(context.Background(), "git", "init", repo)
 	c.Dir = repo
-	stripHookGitEnv(c)
+	gitcmd.StripHookEnv(c)
 	require.NoError(t, c.Run())
 	gitRun(t, repo, "config", "user.email", "test@example.com")
 	gitRun(t, repo, "config", "user.name", "Test")
@@ -102,7 +103,7 @@ func TestRunExecutesInDirStagesPathsAndSkipsIgnoredOrMissing(t *testing.T) {
 	c := platform.Command(context.Background(), "git", "ls-files", "--error-unmatch", "ignored.txt")
 	c.Dir = repo
 	c.Stderr = &lsErr
-	stripHookGitEnv(c)
+	gitcmd.StripHookEnv(c)
 	require.Error(t, c.Run())
 	require.FileExists(t, filepath.Join(repo, "ignored.txt"))
 	require.Contains(t, out.String(), "true")

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wthooks"
 	"github.com/spf13/cobra"
@@ -110,11 +111,11 @@ func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	}
 	defer func() { _ = os.Chdir(prevWd) }()
 
-	mainRoot, err := MainCheckoutRoot(ctx, startDir)
+	mainRoot, err := gitcmd.MainCheckoutRoot(ctx, startDir)
 	if err != nil {
 		return err
 	}
-	entries, err := ListGitWorktrees(ctx, mainRoot)
+	entries, err := gitcmd.ListWorktrees(ctx, mainRoot)
 	if err != nil {
 		return err
 	}
@@ -152,7 +153,7 @@ func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 		return fmt.Errorf("worktree %s has a merge in progress in %s; finish it "+
 			"or run `git merge --abort` first", slug, plan.Path)
 	}
-	dirty, err := syncWorktreeIsDirty(ctx, plan.Path)
+	dirty, err := gitcmd.IsDirty(ctx, plan.Path)
 	if err != nil {
 		return err
 	}
@@ -184,7 +185,7 @@ func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 		from = base
 		cameFromOption = true
 	} else {
-		if _, err := GitIn(ctx, mainRoot, "rev-parse", "--verify", "--quiet",
+		if _, err := gitcmd.In(ctx, mainRoot, "rev-parse", "--verify", "--quiet",
 			"origin/main^{commit}"); err != nil {
 			return fmt.Errorf("no --from given, options.worktree.default_base is " +
 				"unset, and origin/main does not exist; pass --from <ref> or set " +
@@ -210,7 +211,7 @@ func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	}
 
 	// Up to date: nothing to merge, nothing runs at all.
-	anc, err := isAncestor(ctx, plan.Path, from, "HEAD")
+	anc, err := gitcmd.IsAncestor(ctx, plan.Path, from, "HEAD")
 	if err != nil {
 		return err
 	}
@@ -242,15 +243,15 @@ func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 // runSyncMerge performs the real merge, applies conflict strategies when
 // the merge conflicts, and finishes as merged or conflicted.
 func runSyncMerge(cmd *cobra.Command, ctx context.Context, params syncMergeParams) error {
-	pre, err := GitIn(ctx, params.lanePath, "rev-parse", "HEAD")
+	pre, err := gitcmd.In(ctx, params.lanePath, "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
-	_, mergeErr := gitCombined(ctx, params.lanePath, "merge", "--no-edit", params.from)
+	_, mergeErr := gitcmd.Combined(ctx, params.lanePath, "merge", "--no-edit", params.from)
 	if mergeErr == nil {
 		return finishSyncMerged(cmd, ctx, params, pre)
 	}
-	code, ok := gitExitCode(mergeErr)
+	code, ok := gitcmd.ExitCode(mergeErr)
 	if !ok || code != 1 {
 		// A genuine git failure (not a conflict exit).
 		return undoMerge(ctx, params, mergeErr)
@@ -289,7 +290,7 @@ func runSyncMerge(cmd *cobra.Command, ctx context.Context, params syncMergeParam
 	}
 
 	// Every conflict was resolved by a strategy: finalize the merge.
-	if _, err := GitIn(ctx, params.lanePath, "commit", "--no-edit"); err != nil {
+	if _, err := gitcmd.In(ctx, params.lanePath, "commit", "--no-edit"); err != nil {
 		return undoMerge(ctx, params, fmt.Errorf("could not finalize the resolved merge commit in %s: %w",
 			params.lanePath, err))
 	}
@@ -321,7 +322,7 @@ func undoMerge(ctx context.Context, params syncMergeParams, cause error) error {
 		return cause
 	}
 	if err == nil {
-		_, err = GitIn(ctx, params.lanePath, "merge", "--abort")
+		_, err = gitcmd.In(ctx, params.lanePath, "merge", "--abort")
 	}
 	if err != nil {
 		return fmt.Errorf("%w; the merge could not be undone, run git merge --abort in %s: %w", cause, params.lanePath, err)
@@ -355,12 +356,12 @@ func finishSyncMerged(
 		if merge {
 			args = []string{"commit", "--amend", "--no-edit"}
 		}
-		if _, err := GitIn(ctx, params.lanePath, args...); err != nil {
+		if _, err := gitcmd.In(ctx, params.lanePath, args...); err != nil {
 			return fmt.Errorf("could not commit staged hook/post changes in "+
 				"%s: %w", params.lanePath, err)
 		}
 	}
-	head, err := GitIn(ctx, params.lanePath, "rev-parse", "HEAD")
+	head, err := gitcmd.In(ctx, params.lanePath, "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
@@ -409,7 +410,7 @@ func handleSyncConflict(
 		return nil
 	}
 
-	if _, abortErr := GitIn(ctx, params.lanePath, "merge", "--abort"); abortErr != nil {
+	if _, abortErr := gitcmd.In(ctx, params.lanePath, "merge", "--abort"); abortErr != nil {
 		return fmt.Errorf("sync conflicted and `git merge --abort` failed: %w "+
 			"(the conflict in %s is still in place)", abortErr, params.lanePath)
 	}

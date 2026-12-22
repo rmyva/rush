@@ -5,18 +5,16 @@ package wtprune
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
 )
@@ -259,40 +257,19 @@ func wouldDecision(decision string) string {
 	return "would_skip"
 }
 
-// stripPruneGitEnv removes hook-exported git env vars from cmd, like
-// wtree's stripHookGitEnv, so a stale GIT_DIR cannot redirect a call.
-func stripPruneGitEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
-}
-
 // pruneGitExit runs git in dir and returns trimmed stdout plus the exit
 // code, so exit 1 (e.g. merge-base's "not an ancestor") is
 // distinguishable from real failures.
 func pruneGitExit(ctx context.Context, dir string, args ...string) (string, int, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripPruneGitEnv(cmd)
+	cmd := gitcmd.Command(ctx, dir, args...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err == nil {
 		return strings.TrimSpace(string(out)), 0, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return strings.TrimSpace(string(out)), exitErr.ExitCode(), nil
+	if code, ok := gitcmd.ExitCode(err); ok {
+		return strings.TrimSpace(string(out)), code, nil
 	}
 	return "", -1, fmt.Errorf("git %s in %s could not run: %w",
 		strings.Join(args, " "), dir, err)

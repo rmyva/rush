@@ -35,7 +35,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -455,14 +455,12 @@ func resultStatusOfXY(x, y byte) string {
 }
 
 // resultGit runs one bounded, non-locking git read command in dir, same
-// spawn pattern as review.EvidenceGit (platform.Command, GIT_OPTIONAL_LOCKS=0).
+// spawn pattern as review.EvidenceGit (gitcmd.Command, GIT_OPTIONAL_LOCKS=0).
 func resultGit(ctx context.Context, dir string, args ...string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, resultReconstructTimeout)
 	defer cancel()
-	cmd := platform.Command(runCtx, "git", args...)
-	cmd.Dir = dir
-	env := os.Environ()
-	cmd.Env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	cmd := gitcmd.Command(runCtx, dir, args...)
+	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
 	var outBuf strings.Builder
 	cmd.Stdout = &outBuf
 	cmd.Stderr = io.Discard

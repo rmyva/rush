@@ -19,6 +19,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
 // ErrUnknownRootMode reports a stored batch_resume_roots row whose mode is
@@ -241,6 +242,12 @@ func RecordRootModeTx(ctx context.Context, q *db.Queries, rootID string, mode Ro
 		RootID: rootID, Mode: string(mode), SpecHash: specHash, CreatedAt: time.Now().Unix(),
 	}); err != nil {
 		return fmt.Errorf("resume: root mode record: %w", err)
+	}
+	if mode == ModeResumable {
+		// From here on an older build would damage this store.
+		if _, err := q.PdbBatchRawExec(ctx, migrater.FenceOlderWritersSQL); err != nil {
+			return fmt.Errorf("resume: fence older writers: %w", err)
+		}
 	}
 	return nil
 }

@@ -237,7 +237,6 @@ type laterFieldFlag struct {
 // slice is stack-sized and rebuilt per item, bounded by MaxItems iterations.
 func laterFieldFlags(it *Item) []laterFieldFlag {
 	return []laterFieldFlag{
-		{"continue_on_error", "continue_on_error", it.ContinueOnError},
 		{"timeout", "timeout", it.Timeout},
 		{"matrix", "matrix", it.Matrix},
 		{"matrix_bind", "matrix_bind", it.MatrixBind},

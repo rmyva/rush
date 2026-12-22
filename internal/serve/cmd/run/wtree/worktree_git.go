@@ -1,21 +1,18 @@
-// Git plumbing for the `rush run --worktree` feature: listing worktrees,
-// resolving the main checkout root, and removing worktrees and branches
-// with the Windows-safe retry policy.
+// Git plumbing for the `rush run --worktree` feature: preparing worktrees
+// and removing them and their branches with the Windows-safe retry policy.
 package wtree
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // worktreeRemoveAttempts is how many times removeGitWorktree retries a
@@ -28,189 +25,21 @@ const worktreeRemoveAttempts = 5
 const worktreeRemoveRetryDelay = 300 * time.Millisecond
 
 // WorktreeEntry is one record of `git worktree list --porcelain`.
-type WorktreeEntry struct {
-	Path     string // Absolute native-separator cleaned path.
-	Head     string // Commit sha, when present.
-	Branch   string // Short branch name (no refs/heads/ prefix); "" when detached/bare.
-	Bare     bool
-	Detached bool
-}
+type WorktreeEntry = gitcmd.Worktree
 
-// stripHookGitEnv removes the hook-exported git environment variables
-// (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE) from the
-// child command's environment. Rush is often launched from inside a git
-// hook, and a stale GIT_DIR would redirect every git invocation in this
-// file to the wrong repository. This mirrors config.stripGitWorktreeEnv;
-// cmd must not import config, so the filter is reimplemented locally.
-func stripHookGitEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
-}
-
-// GitIn runs one git command in dir, strips the hook-exported git
-// variables from its environment, and returns the trimmed stdout. On
-// failure the error names the git arguments and includes stderr.
+// GitIn is gitcmd.In, exported for this package's users.
 func GitIn(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return "", fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return strings.TrimSpace(string(out)), nil
+	return gitcmd.In(ctx, dir, args...)
 }
 
-// gitExitCode extracts the exit code of a finished git command. It
-// returns ok=false when the process could not be started or the error is
-// not an exit-status error.
-func gitExitCode(err error) (int, bool) {
-	var exitErr *exec.ExitError
-	if ok := errors.As(err, &exitErr); !ok {
-		return 0, false
-	}
-	return exitErr.ExitCode(), true
-}
-
-// ListGitWorktrees parses `git worktree list --porcelain` output.
-// Records are separated by blank lines; attribute lines are "worktree
-// <path>", "HEAD <sha>", "branch refs/heads/<name>", "detached", "bare",
-// and "locked ..." (locked lines are ignored). Git prints forward
-// slashes on Windows, so each path is converted with filepath.FromSlash,
-// made absolute relative to dir, and cleaned.
+// ListGitWorktrees is gitcmd.ListWorktrees, exported for this package's users.
 func ListGitWorktrees(ctx context.Context, dir string) ([]WorktreeEntry, error) {
-	out, err := GitIn(ctx, dir, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	var entries []WorktreeEntry
-	var cur *WorktreeEntry
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			cur = nil
-			continue
-		}
-		attr, value, _ := strings.Cut(line, " ")
-		switch attr {
-		case "worktree":
-			entries = append(entries, WorktreeEntry{})
-			cur = &entries[len(entries)-1]
-			cur.Path = cleanGitPath(dir, value)
-		case "HEAD":
-			if cur != nil {
-				cur.Head = value
-			}
-		case "branch":
-			if cur != nil {
-				cur.Branch = strings.TrimPrefix(value, "refs/heads/")
-			}
-		case "detached":
-			if cur != nil {
-				cur.Detached = true
-			}
-		case "bare":
-			if cur != nil {
-				cur.Bare = true
-			}
-		}
-	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("git worktree list returned no records in %s", dir)
-	}
-	return entries, nil
+	return gitcmd.ListWorktrees(ctx, dir)
 }
 
-// cleanGitPath converts a slash path reported by git into a cleaned
-// absolute native path relative to dir.
-func cleanGitPath(dir, p string) string {
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(dir, filepath.FromSlash(p))
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Clean(p)
-	}
-	return filepath.Clean(filepath.FromSlash(p))
-}
-
-// MainCheckoutRoot returns the path of the main (first) worktree of the
-// repository containing startDir. `git worktree list` always reports the
-// main checkout first, so this works when rush itself runs inside a
-// linked worktree too. A bare main repository is rejected: rush needs a
-// checkout to host the worktrees directory.
+// MainCheckoutRoot is gitcmd.MainCheckoutRoot, exported likewise.
 func MainCheckoutRoot(ctx context.Context, startDir string) (string, error) {
-	entries, err := ListGitWorktrees(ctx, startDir)
-	if err != nil {
-		return "", fmt.Errorf("not a git repository (git worktree list failed in %s): %w",
-			startDir, err)
-	}
-	main := entries[0]
-	if main.Bare {
-		return "", fmt.Errorf("main repository at %s is bare; rush needs a non-bare checkout",
-			main.Path)
-	}
-	return main.Path, nil
-}
-
-// IsGitIgnored reports whether absPath is matched by the repository's
-// ignore rules, by running `git check-ignore -q -- <absPath>` with the
-// command rooted in dir. Exit 0 means ignored, exit 1 means not
-// ignored, and anything else is an error.
-func IsGitIgnored(ctx context.Context, dir, absPath string) (bool, error) {
-	cmd := platform.Command(ctx, "git", "check-ignore", "-q", "--", absPath)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	_, err := cmd.Output()
-	if err == nil {
-		return true, nil
-	}
-	if code, ok := gitExitCode(err); ok {
-		if code == 1 {
-			return false, nil
-		}
-		return false, fmt.Errorf("git check-ignore exited %d for %s", code, absPath)
-	}
-	return false, fmt.Errorf("git check-ignore could not start: %w", err)
-}
-
-// LocalBranchExists reports whether refs/heads/<branch> resolves in the
-// repository at dir. Exit 0 means the branch exists, exit 1 means it
-// does not, and anything else is an error.
-func LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
-	cmd := platform.Command(ctx, "git", "show-ref", "--verify", "--quiet",
-		"refs/heads/"+branch)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	_, err := cmd.Output()
-	if err == nil {
-		return true, nil
-	}
-	if code, ok := gitExitCode(err); ok {
-		if code == 1 {
-			return false, nil
-		}
-		return false, fmt.Errorf("git show-ref exited %d for refs/heads/%s", code, branch)
-	}
-	return false, fmt.Errorf("git show-ref could not start: %w", err)
+	return gitcmd.MainCheckoutRoot(ctx, startDir)
 }
 
 // removeGitBranch deletes a local branch with `git branch -d` (or `-D`
@@ -541,7 +370,7 @@ func PrepareWorktree(
 			return err == nil
 		},
 		func(b string) bool {
-			ok, err := LocalBranchExists(ctx, mainRoot, b)
+			ok, err := gitcmd.BranchExists(ctx, mainRoot, b)
 			return err == nil && ok
 		})
 	if err != nil {
@@ -589,7 +418,7 @@ func PrepareWorktree(
 		}
 	}
 
-	if ignored, err := IsGitIgnored(ctx, mainRoot, plan.Path); err == nil && !ignored {
+	if ignored, err := gitcmd.IsIgnored(ctx, mainRoot, plan.Path); err == nil && !ignored {
 		fmt.Fprintf(stderr, "warning: %s is not ignored by git — add %q to .gitignore to keep worktrees out of git status\n",
 			filepath.Join(mainRoot, WorktreeDirName)+string(os.PathSeparator), WorktreeDirName+"/")
 	}

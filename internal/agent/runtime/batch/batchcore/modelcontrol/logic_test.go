@@ -103,10 +103,16 @@ func TestModelRawGateDiagnostics(t *testing.T) {
 			code: "wrong_case_field", path: "items[0].ID", feature: "logic", offset: 1,
 		},
 		{
-			name: "later-lane continue_on_error",
+			name: "non-boolean continue_on_error",
 			tool: "batch_run",
-			raw:  `{"spec":{"mode":"parallel","items":[{"tool":"view","continue_on_error":true,"input":{}}]}}`,
-			code: "not_yet_available", path: "items[0].continue_on_error", feature: "continue_on_error", offset: 15,
+			raw:  `{"spec":{"mode":"parallel","items":[{"tool":"view","continue_on_error":"true","input":{}}]}}`,
+			code: "invalid_type", path: "items[0].continue_on_error", feature: "logic", offset: 15,
+		},
+		{
+			name: "continue_on_error on a nested batch container",
+			tool: "batch_run",
+			raw:  `{"spec":{"mode":"parallel","items":[{"continue_on_error":true,"batch":{"mode":"parallel","items":[{"tool":"view","input":{}}]}}]}}`,
+			code: "invalid_placement", path: "items[0].continue_on_error", feature: "logic", offset: 1,
 		},
 		{
 			name: "later-lane matrix alias on nested batch",
@@ -821,4 +827,21 @@ func TestAccessOutputRunningStatusListsJobsAgeIdleAndCancel(t *testing.T) {
 		t.Fatal("unobserved leaf n3 must omit top-level idle_seconds")
 	}
 	require.NotContains(t, out3["message"], "idle")
+}
+
+// continue_on_error reaches the built leaf, and an attach retry derives the
+// same stored definition rows the original Submit wrote.
+func TestModelContinueOnErrorBuildsAndAttaches(t *testing.T) {
+	raw := Spec{Mode: "parallel", Items: []Item{
+		{Tool: "view", Input: json.RawMessage(`{}`), ContinueOnError: true},
+		{Tool: "view", Input: json.RawMessage(`{}`), ID: strPtr("b"), ContinueOnError: true},
+	}}
+	spec, err := BuildSpec(raw, 2, modelLogicSpecDeps(t))
+	require.NoError(t, err)
+	require.True(t, spec.Batch.Items[0].Task.ContinueOnError)
+	require.True(t, spec.Batch.Items[1].Task.ContinueOnError)
+	require.Equal(t, []db.BatchLogicDefinitionRow{
+		{NodeID: "R.1", NeedsJSON: "[]", DefinitionVersion: db.BatchLogicContinueOnErrorVersion},
+		{NodeID: "R.2", Name: "b", NeedsJSON: "[]", DefinitionVersion: db.BatchLogicContinueOnErrorVersion},
+	}, requestedSubmitLogicDefs("R", raw))
 }

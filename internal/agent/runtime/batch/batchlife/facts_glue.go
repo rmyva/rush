@@ -92,6 +92,19 @@ func (s *exactCapableSink) AnswerExact(ctx context.Context, owner string, addr E
 	return s.exact.AnswerExact(ctx, owner, addr, text)
 }
 
+// DurableOnly reports that live holds keep their child-only answer.
+func (s *exactCapableSink) DurableOnly() bool { return s.exact.deps.DurableOnly }
+
+// ExactOnly reports that every held question is answered by its exact address
+// only: an exact answerer is installed and it does not leave live holds alone.
+func ExactOnly(exact BatchExactQuestionAnswerer) bool {
+	if exact == nil {
+		return false
+	}
+	scoped, ok := exact.(interface{ DurableOnly() bool })
+	return !ok || !scoped.DurableOnly()
+}
+
 // NewBatchHeldAnswerSinkExact builds the production sink plus the exact
 // answerer as ONE binding value. Nil required exact deps fail closed (the
 // caller then installs the legacy sink alone); the legacy half is built

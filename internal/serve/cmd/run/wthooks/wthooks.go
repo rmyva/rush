@@ -4,14 +4,13 @@ package wthooks
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
@@ -53,7 +52,7 @@ func Run(ctx context.Context, dir, key string, hooks []Hook, stdout, stderr io.W
 		c.Dir = dir
 		c.Stdout = out
 		c.Stderr = errOut
-		stripHookGitEnv(c)
+		gitcmd.StripHookEnv(c)
 		if err := c.Run(); err != nil {
 			return fmt.Errorf("%s[%d].cmd (%s) failed in %s: %w", key, i, h.Cmd[0], dir, err)
 		}
@@ -86,9 +85,7 @@ func stagePath(ctx context.Context, dir, rel string) error {
 	if ignored {
 		return nil
 	}
-	c := platform.Command(ctx, "git", "add", "--", rel)
-	c.Dir = dir
-	stripHookGitEnv(c)
+	c := gitcmd.Command(ctx, dir, "add", "--", rel)
 	out, err := c.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git add -- %s in %s failed: %s: %w", rel, dir, strings.TrimSpace(string(out)), err)
@@ -119,39 +116,13 @@ func validateRelPath(dir, rel string) (string, error) {
 // isIgnored reports whether git check-ignore matches the path. Exit 1
 // means the path is not ignored.
 func isIgnored(ctx context.Context, dir, rel string) (bool, error) {
-	c := platform.Command(ctx, "git", "check-ignore", "-q", "--", rel)
-	c.Dir = dir
-	stripHookGitEnv(c)
+	c := gitcmd.Command(ctx, dir, "check-ignore", "-q", "--", rel)
 	err := c.Run()
 	if err == nil {
 		return true, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		if code := exitErr.ExitCode(); code == 1 {
-			return false, nil
-		}
+	if code, ok := gitcmd.ExitCode(err); ok && code == 1 {
+		return false, nil
 	}
 	return false, fmt.Errorf("git check-ignore -- %s in %s failed: %w", rel, dir, err)
-}
-
-// stripHookGitEnv removes the hook-exported git environment variables
-// (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE) from the
-// child command's environment. Rush is often launched from inside a git
-// hook, and a stale GIT_DIR would redirect every git invocation here to
-// the wrong repository.
-func stripHookGitEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
 }

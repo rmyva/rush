@@ -304,7 +304,23 @@ type Options struct {
 	// from here instead of any config file. Ignored (may be nil) in
 	// application mode. See OpenMode and LibraryConfig.
 	LibraryConfig *LibraryConfig
+	// BatchAnswerer, when set, opens the Client to continue paused durable
+	// batches (ResumeBatch) and states who answers their questions. The only
+	// value is BatchAnswererLocalOperator; the zero value changes nothing.
+	// Application mode only. Such a Client runs no turns: Run and
+	// RunWithCredentials return ErrClientResumeOnly. PREVIEW: may change
+	// until the enabling step.
+	BatchAnswerer BatchAnswerer
 }
+
+// BatchAnswerer names who answers the questions of a durable batch. PREVIEW:
+// may change until the enabling step.
+type BatchAnswerer string
+
+// BatchAnswererLocalOperator: the person or program behind this host answers
+// as the local operator, the OS user that runs this process. It must be the OS
+// user that started the batch. PREVIEW: may change until the enabling step.
+const BatchAnswererLocalOperator BatchAnswerer = "local_operator"
 
 // Close shuts the client down (agent cancellation, run-queue pump stop,
 // bounded cleanup, DB release) and returns a CloseResult describing how

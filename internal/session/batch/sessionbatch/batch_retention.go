@@ -6,8 +6,20 @@ import (
 	"errors"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
+
+// batchRecoveryInterrupt interrupts a dead host's live nodes and closes their
+// questions in the same transaction.
+func batchRecoveryInterrupt(ctx context.Context, q *db.Queries, p db.BatchRecoveryInterruptParams) (int64, error) {
+	n, err := q.BatchRecoveryInterrupt(ctx, p)
+	if err != nil {
+		return 0, err
+	}
+	_, err = resume.CloseSettledQuestionsTx(ctx, q, p.RootID, p.Now, 0)
+	return n, err
+}
 
 // Use the same explicit cutoff for dry-run and purge to avoid clock drift.
 func (s *BatchStore) BatchCountExpired(ctx context.Context, cutoff int64) (int64, error) {

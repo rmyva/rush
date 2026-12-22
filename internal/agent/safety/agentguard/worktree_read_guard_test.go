@@ -144,6 +144,9 @@ func TestGuardRefusesParentOnlyCommands(t *testing.T) {
 		{"rush", "ci", "wait", "1"},
 		{"rush", "sessions", "verify", "task-a", "--verify", "echo"},
 		{"rush", "whatsnew"},
+		// The answer is the person's, and a resume drives paid turns.
+		{"rush", "batch", "answer", "r1", "r1.1", "--stdin"},
+		{"rush", "batch", "resume", "r1"},
 	} {
 		line := strings.Join(argv, " ")
 		t.Run(line, func(t *testing.T) {

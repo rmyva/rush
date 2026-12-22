@@ -29,6 +29,19 @@ func ptrOrNull(v sql.NullString) *string {
 	return &s
 }
 
+// BatchLogicContinueOnErrorVersion is the definition_version of a version-1
+// definition that also declares continue_on_error. A reader that knows only
+// version 1 refuses it rather than dropping the declaration.
+const BatchLogicContinueOnErrorVersion = 2
+
+// BatchLogicDefinitionVersion is the definition_version of one definition.
+func BatchLogicDefinitionVersion(continueOnError bool) int64 {
+	if continueOnError {
+		return BatchLogicContinueOnErrorVersion
+	}
+	return 1
+}
+
 // BatchLogicDefinitionRow is one durable logic leaf definition: the exact
 // accepted name, declared needs (as a compact JSON array, "[]" when absent)
 // and predicate source. NodeID is the engine-derived ordinal path and must

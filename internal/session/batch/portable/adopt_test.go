@@ -359,6 +359,39 @@ func TestBuildAdoptedRootAndImport(t *testing.T) {
 	require.NoError(t, rB.Close(ctx))
 }
 
+// The stored tolerance of a never-started leaf survives the rebuild: the
+// receiving Runner settles that leaf's ordinary failure as completed.
+func TestAdoptedLeafKeepsContinueOnError(t *testing.T) {
+	t.Parallel()
+	conn, ctx := adoptFixture(t, adoptFixtureOpts{stamp: true, transition: "pending"})
+	_, err := conn.ExecContext(ctx, `INSERT INTO batch_logic_definitions
+(node_id, root_id, owner_session_id, item_name, needs_json, if_source, definition_version)
+VALUES ('r1.3', 'r1', 'owner', '', '[]', NULL, ?)`, db.BatchLogicContinueOnErrorVersion)
+	require.NoError(t, err)
+	img, err := BuildAdoptedRoot(ctx, conn, "owner", "r1")
+	require.NoError(t, err)
+	e := &handoffExec{starts: make(chan handoffStart, 4)}
+	r, err := jobbatch.NewRunner(ctx, jobbatch.RunnerConfig{
+		Limits:   jobbatch.Limits{MaxConcurrent: 4, MaxDepth: 8, MaxNodes: 32},
+		Executor: e, ControlTimeout: time.Second, RecordRetention: 32,
+	})
+	require.NoError(t, err)
+	_, err = r.ImportAdopted(ctx, img)
+	require.NoError(t, err)
+	require.NoError(t, r.CapacityAvailable(ctx, ""))
+	st := <-e.starts
+	require.Equal(t, jobbatch.ID("r1.3"), st.launch.ID)
+	st.report(jobbatch.Result{State: jobbatch.StateFailed, Code: "exit_1"})
+	require.Eventually(t, func() bool {
+		v, err := r.View(ctx, "r1.3")
+		return err == nil && v.State.Terminal()
+	}, 10*time.Second, 10*time.Millisecond)
+	v := mustView(t, r, ctx, "r1.3")
+	require.Equal(t, jobbatch.StateCompleted, v.State)
+	require.Equal(t, jobbatch.StateFailed, v.Outcome.State)
+	require.NoError(t, r.Close(ctx))
+}
+
 func mustView(t *testing.T, r *jobbatch.Runner, ctx context.Context, id jobbatch.ID) jobbatch.NodeView {
 	t.Helper()
 	v, err := r.View(ctx, id)

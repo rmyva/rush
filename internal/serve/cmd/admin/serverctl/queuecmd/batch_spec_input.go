@@ -150,10 +150,7 @@ func resolveQuestionsProfile(flagValue string, flagChanged bool, decl batchSpecR
 }
 
 // resolveBatchQuestionsProfile wires the pure resolver into a command:
-// commands without the fixture-only --questions flag (the default tree)
-// resolve nothing and change nothing. The returned durable flag is recorded
-// ONLY into the fixture's result struct by the callers — nothing here
-// changes submission, routing or execution.
+// commands without the --questions flag (validate) resolve nothing.
 func resolveBatchQuestionsProfile(cmd *cobra.Command, decl batchSpecResumable) (bool, error) {
 	f := cmd.Flags().Lookup("questions")
 	if f == nil {

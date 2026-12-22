@@ -1,22 +1,20 @@
 package appbatch
 
 // PORT-F gate tests: the GateBeforeDispatch integration of DriveLocalRoot.
-// They pin the typed GateAllExpired result, the byte-identical refusal paths
+// They pin the timeout of closed questions, the byte-identical refusal paths
 // (clock rollback, not claimed), and the isolation between the imported root
 // and non-imported roots submitted to the same Runner.
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -94,40 +92,58 @@ func driveParkProbe(t *testing.T, c *driveCase) {
 
 // ---- tests --------------------------------------------------------------------
 
-func TestLocalDriveGateAllExpiredZeroStartsTypedResult(t *testing.T) {
+// Fails if driveLocalRoot returns early on GateAllExpired, or if
+// closeDueQuestion stops treating resume_unavailable as closed.
+func TestLocalDriveAnswerPastResumeByEndsStepTimedOut(t *testing.T) {
 	t.Parallel()
 	c := newDriveCase(t)
 	c.accept(t, 100, "8080")
-	phase, _ := driveQuestionPhase(t, c.host.conn, c.root)
-	require.Equal(t, "answered", phase)
-	fingerprint := driveFingerprint(t, c.host.conn, "r1")
-	res, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 86500 })
+	res, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 100 + resume.ResumeWindowSeconds })
 	require.NoError(t, err)
 	require.Equal(t, portable.GateAllExpired, res.Verdict)
-	require.False(t, res.Enabled)
-	require.False(t, res.Completed)
-	require.Equal(t, jobbatch.StateRunning, res.RootState)
-	require.Zero(t, res.Returns)
+	require.True(t, res.Completed)
+	require.Equal(t, jobbatch.StateFailed, res.RootState)
+	require.Equal(t, 1, res.Returns)
+	require.Equal(t, "timed_out", driveNodeState(t, c.host.conn, c.root, c.leaf))
 	require.Zero(t, c.exec.startCount())
 	phase, reason := driveQuestionPhase(t, c.host.conn, c.root)
 	require.Equal(t, "answered", phase)
 	require.Equal(t, "resume_unavailable", reason)
 	require.Equal(t, 1, driveEventCount(t, c.host.conn, c.root, "resume_unavailable"))
-	require.Equal(t, fingerprint, driveFingerprint(t, c.host.conn, "r1"), "no ordinary timeout policy applied")
-	view, verr := c.host.install.Runner.View(t.Context(), jobbatch.ID(c.leaf))
-	require.NoError(t, verr)
-	require.Equal(t, jobbatch.StateRunning, view.State)
-	require.Equal(t, uint64(c.token), view.Token)
-	requireRunnerIdle(t, c.host)
+	answer := driveAnswer(t, c.host.conn, c.root, c.leaf, c.token, c.seq)
+	require.Equal(t, "8080", answer.AnswerText)
+	require.False(t, answer.ConsumedMessageID.Valid)
+}
 
-	driveParkProbe(t, c)
-	require.Zero(t, c.exec.startCount())
+// A process dies after the gate expired the row and before the engine saw it.
+// Fails if reconstructLocalResumeScope refuses an expired question row.
+func TestLocalDriveCrashBeforeExpiryLeavesRootResumable(t *testing.T) {
+	t.Parallel()
+	c := newDriveCase(t)
+	clock := func() int64 { return 20 + resume.RouteTTLSeconds }
+	restore := setLocalAttachTestHook(c.dir, "r1", func(stage string) error {
+		if stage == "drive_before_expiry" {
+			return errLocalDriveCrash
+		}
+		return nil
+	})
+	_, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", clock)
+	require.ErrorIs(t, err, errLocalDriveCrash)
+	restore()
+	phase, _ := driveQuestionPhase(t, c.host.conn, c.root)
+	require.Equal(t, "expired", phase)
+	require.Equal(t, "running", driveNodeState(t, c.host.conn, c.root, c.leaf))
 
-	res2, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 86501 })
+	require.NoError(t, BatchHostStore(c.host.cli).SimulateCrashForTest())
+	host2, exec2 := newDriveTestHost(t, c.dir, "owner")
+	_, err = AttachLocalRoot(t.Context(), host2.cli, "owner", "r1")
 	require.NoError(t, err)
-	require.Equal(t, portable.GateAllExpired, res2.Verdict)
-	require.False(t, res2.Enabled)
-	require.Zero(t, c.exec.startCount())
+	res, err := DriveLocalRoot(t.Context(), host2.cli, "owner", "r1", clock)
+	require.NoError(t, err)
+	require.True(t, res.Completed)
+	require.Equal(t, jobbatch.StateFailed, res.RootState)
+	require.Equal(t, "timed_out", driveNodeState(t, host2.conn, c.root, c.leaf))
+	require.Zero(t, exec2.startCount())
 }
 
 func TestLocalDriveRefusalLeavesStoreByteIdentical(t *testing.T) {
@@ -268,23 +284,4 @@ func TestLocalDriveImportedRootDoesNotAffectNonImportedRoot(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "completed", driveNodeState(t, c.host.conn, "r3", "r3"))
 	require.Equal(t, "completed", driveNodeState(t, c.host.conn, c.root, c.root))
-}
-
-// driveFingerprint renders the committed node rows of one root for
-// byte-comparison; any extra write would change the string.
-func driveFingerprint(t *testing.T, conn *sql.DB, root string) string {
-	t.Helper()
-	rows, err := conn.QueryContext(t.Context(),
-		"SELECT node_id, state, token, attempts, cause, outcome_state, outcome_code, outcome_summary, root_sequence FROM batch_nodes WHERE root_id = ? ORDER BY node_id", root)
-	require.NoError(t, err)
-	defer rows.Close()
-	var b strings.Builder
-	for rows.Next() {
-		var nodeID, state, cause, outcomeState, outcomeCode, outcomeSummary string
-		var token, attempts, rootSequence int64
-		require.NoError(t, rows.Scan(&nodeID, &state, &token, &attempts, &cause, &outcomeState, &outcomeCode, &outcomeSummary, &rootSequence))
-		fmt.Fprintf(&b, "%s|%s|%d|%d|%s|%s|%s|%s|%d\n", nodeID, state, token, attempts, cause, outcomeState, outcomeCode, outcomeSummary, rootSequence)
-	}
-	require.NoError(t, rows.Err())
-	return b.String()
 }

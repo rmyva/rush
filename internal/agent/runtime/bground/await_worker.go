@@ -130,7 +130,7 @@ func BatchWorkerAwait(ctx context.Context, sessionID, mode string, maxWaitSecond
 	result, err := batchflow.BatchAwaitWorker(ctx, batchflow.BatchAwaitParams{
 		Mode: mode, MaxWaitSeconds: maxWaitSeconds,
 		Capture: func(ctx context.Context) session.BatchCapturedRoots {
-			captured = d.Live.BatchCaptured(ctx, []string{sessionID})
+			captured = captured.Extend(d.Live.BatchCaptured(ctx, []string{sessionID}))
 			levels := d.Live.BatchCapturedLevel(ctx, captured)
 			if !capturedHook {
 				capturedHook = true

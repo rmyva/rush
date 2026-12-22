@@ -50,7 +50,7 @@ func TestTypedLogicValidationPreservesTaskSpecTimeout(t *testing.T) {
 	require.NoError(t, ValidateTypedControlItem([]byte(`{"task":{"kind":"controlled","id":"a","needs":["b"],"if":"always()"}}`)))
 
 	// Later-lane-only members remain unavailable on typed task inputs.
-	for _, field := range []string{`"matrix":{}`, `"continue_on_error":true`} {
+	for _, field := range []string{`"matrix":{}`, `"inputs":{}`} {
 		unsupported := []byte(`{"kind":"controlled","payload":{},` + field + `}`)
 		d := logicDiagnostic(t, ValidateTypedLogicRaw(unsupported))
 		require.Equal(t, "not_yet_available", d.Code)
@@ -91,7 +91,7 @@ func TestExternalLogicRefusesLaterLaneFields(t *testing.T) {
 	for _, tc := range []struct {
 		raw, feature string
 	}{
-		{`{"mode":"parallel","items":[{"id":"a","continue_on_error":true,"tool":"view","input":{}}]}`, "continue_on_error"},
+		{`{"mode":"parallel","items":[{"id":"a","outputs":{},"tool":"view","input":{}}]}`, "outputs"},
 		{`{"mode":"parallel","items":[{"id":"a","timeout":"45s","tool":"view","input":{}}]}`, "timeout"},
 		{`{"mode":"parallel","items":[{"id":"a","matrix":{"lines":[1]},"tool":"view","input":{}}]}`, "matrix"},
 		{`{"mode":"parallel","items":[{"id":"a","env":{"x":"y"},"tool":"view","input":{}}]}`, "env"},
@@ -189,11 +189,11 @@ func TestExternalLogicRejectsBadPredicate(t *testing.T) {
 }
 
 func TestExternalLogicNestedDiagnosticPath(t *testing.T) {
-	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","continue_on_error":true,"tool":"view","input":{}}]}]}`
+	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","env":{},"tool":"view","input":{}}]}]}`
 	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
 	d := logicDiagnostic(t, err)
 	require.Equal(t, "not_yet_available", d.Code)
-	require.Contains(t, d.Path, "items[1].items[1].continue_on_error")
+	require.Contains(t, d.Path, "items[1].items[1].env")
 	require.Greater(t, d.Offset, 0, "byte offset relative to the enclosing object")
 }
 
@@ -480,4 +480,54 @@ func TestTypedControlItemTaskLeafKeepsLogicValidation(t *testing.T) {
 	err := ValidateTypedControlItem([]byte(`{"task":{"kind":"controlled","payload":{},"matrix":{}}}`))
 	d := logicDiagnostic(t, err)
 	require.Equal(t, "not_yet_available", d.Code)
+}
+
+func TestExternalContinueOnErrorIntake(t *testing.T) {
+	const leaf = `{"tool":"view","input":{}`
+	parse := func(item string) (jobbatch.Spec, error) {
+		return ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[` + item + `]}`))
+	}
+	for _, item := range []string{leaf + `,"continue_on_error":true}`, leaf + `,"id":"a","continue_on_error":true}`} {
+		spec, err := parse(item)
+		require.NoError(t, err, item)
+		require.True(t, spec.Batch.Items[0].Task.ContinueOnError, item)
+	}
+	plain, err := parse(leaf + `}`)
+	require.NoError(t, err)
+	off, err := parse(leaf + `,"continue_on_error":false}`)
+	require.NoError(t, err)
+	on, err := parse(leaf + `,"continue_on_error":true}`)
+	require.NoError(t, err)
+	bytesOf := func(spec jobbatch.Spec) string {
+		raw, err := json.Marshal(spec)
+		require.NoError(t, err)
+		return string(raw)
+	}
+	require.Equal(t, bytesOf(plain), bytesOf(off))
+	require.NotContains(t, bytesOf(plain), "continue_on_error")
+	require.Contains(t, bytesOf(on), `"continue_on_error":true`)
+
+	for item, code := range map[string]string{
+		leaf + `,"continue_on_error":null}`:                                    "invalid_null",
+		leaf + `,"continue_on_error":"true"}`:                                  "invalid_type",
+		leaf + `,"continue_on_error":1}`:                                       "invalid_type",
+		leaf + `,"continue_on_error":true,"continue_on_error":false}`:          "duplicate_field",
+		leaf + `,"Continue_On_Error":true}`:                                    "wrong_case_field",
+		`{"mode":"parallel","continue_on_error":true,"items":[` + leaf + `}]}`: "invalid_placement",
+	} {
+		_, err := parse(item)
+		require.Equal(t, code, logicDiagnostic(t, err).Code, item)
+	}
+	_, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"parallel","items":[` + leaf + `,"continue_on_error":true}]}`))
+	require.Equal(t, "not_yet_available", logicDiagnostic(t, err).Code)
+
+	typed := []byte(`{"kind":"controlled","continue_on_error":true}`)
+	spec, err := ParseTypedLogicTask(typed)
+	require.NoError(t, err)
+	require.True(t, spec.Task.ContinueOnError)
+	spec, err = ParseTypedLogicTask([]byte(`{"kind":"controlled","id":"a","continue_on_error":true}`))
+	require.NoError(t, err)
+	require.True(t, spec.Task.ContinueOnError)
+	d := logicDiagnostic(t, ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","continue_on_error":true,"items":[]}}`)))
+	require.Equal(t, "invalid_placement", d.Code)
 }

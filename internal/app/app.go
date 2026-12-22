@@ -252,6 +252,9 @@ type App struct {
 	// batchExactQuestions is the dormant opt-in for the served exact-questions
 	// route (GET /batches/{root}/questions). Off by default; no config key.
 	batchExactQuestions bool
+
+	// batchParkResume is the park-resume profile of the batch runtime; zero = off.
+	batchParkResume appbatch.ParkResumeInstall
 }
 
 // Option configures New's behavior. See SkipAgentSetup.
@@ -265,6 +268,7 @@ type newOptions struct {
 	batchFaultOutput    io.Writer
 	batchFaultSessionID string
 	batchExactQuestions bool
+	batchParkResume     appbatch.ParkResumeInstall
 }
 
 // SkipAgentSetup builds the App without recoverInterruptedTurns,
@@ -329,6 +333,15 @@ func WithMCPOwner(owner *mcp.Owner) Option {
 // exact-questions route. Off by default; there is no config key or env var.
 func WithBatchExactQuestions() Option {
 	return func(o *newOptions) { o.batchExactQuestions = true }
+}
+
+// WithBatchParkResume attaches the park-resume profile to the batch runtime: a
+// question of a batch leaf is stored and the turn ends until it is answered. It
+// refuses asks beside other tool calls (and, under LocalParkResume, asks below
+// the leaf), so only a process that drives durable batches may set it. Under
+// ServedParkResume only leaves of API service sessions park.
+func WithBatchParkResume(profile appbatch.ParkResumeInstall) Option {
+	return func(o *newOptions) { o.batchParkResume = profile }
 }
 
 // MCPOwner returns the MCP lifecycle owner this App routes its MCP
@@ -448,6 +461,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	}
 
 	app.batchExactQuestions = o.batchExactQuestions
+	app.batchParkResume = o.batchParkResume
 
 	if o.batchFaultOutput != nil {
 		app.batchFaultWriter = appbatch.NewFaultEnvelopeWriter(o.batchFaultOutput, batchFaultRunResult)

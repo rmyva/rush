@@ -15,6 +15,7 @@ import (
 	"sync"
 	"text/tabwriter"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 )
@@ -318,7 +319,7 @@ func collectWorktreeStatus(ctx context.Context, slug, wtPath, base string) (work
 
 	branchOut, err := gitReadOnly(ctx, wtPath, "symbolic-ref", "--short", "-q", "HEAD")
 	if err != nil {
-		if code, ok := gitExitCode(err); ok && code == 1 {
+		if code, ok := gitcmd.ExitCode(err); ok && code == 1 {
 			report.Detached = true
 		} else {
 			return report, err
@@ -405,7 +406,7 @@ func collectWorktreeStatus(ctx context.Context, slug, wtPath, base string) (work
 	// Merge in progress: MERGE_HEAD resolves; exit 1 means it does not.
 	if _, err := gitReadOnly(ctx, wtPath, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); err == nil {
 		report.MergeInProgress = true
-	} else if code, ok := gitExitCode(err); ok && code == 1 {
+	} else if code, ok := gitcmd.ExitCode(err); ok && code == 1 {
 		report.MergeInProgress = false
 	} else {
 		return report, err

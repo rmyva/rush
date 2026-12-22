@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // RevertRefusal says why a violating path was not reverted.
@@ -117,9 +117,8 @@ func Revert(
 // gitRaw runs a git command in root and returns its stdout unchanged.
 func gitRaw(ctx context.Context, root string, args ...string) (string, error) {
 	// Paths are passed literally: a file name may contain glob characters.
-	cmd := platform.Command(ctx, "git", append([]string{"--literal-pathspecs"}, args...)...)
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd := gitcmd.Command(ctx, root, append([]string{"--literal-pathspecs"}, args...)...)
+	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
 
 	var stdout, stderr bytes.Buffer
 

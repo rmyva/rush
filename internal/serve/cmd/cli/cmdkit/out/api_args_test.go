@@ -16,7 +16,7 @@ func TestAPIExitCodeMapping(t *testing.T) {
 		code int
 		want int
 	}{
-		{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {130, 130},
+		{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {7, 7}, {8, 8}, {130, 130},
 	} {
 		err := cliout.NewExitCodeError(tc.code, errors.New("fixture"))
 		got, ok := cliout.TokensExitCode([]string{"api", "models"}, err)

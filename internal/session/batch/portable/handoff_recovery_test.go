@@ -398,6 +398,38 @@ func TestPortableRecoverNoLiveLeafIsLegacy(t *testing.T) {
 	require.Zero(t, adoptions, "no handoff row for a root with nothing parked")
 }
 
+// A never-started sibling does not block the handoff of a dead host's parked
+// root; a started, unparked one does.
+func TestPortableRecoverDeadHostUnstartedLeaf(t *testing.T) {
+	t.Parallel()
+	for name, token := range map[string]int64{"never_started": 0, "started": 3} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn, ctx, dir := recoveryDB(t)
+			seedParkedRoot(t, ctx, conn, recoveryFixtureOpts{})
+			announceRoot(t, ctx, conn, "r1")
+			seedRecoveryNode(t, ctx, db.New(conn), db.ReserveBatchNodeParams{
+				NodeID: "r1.b", RootID: "r1", OwnerSessionID: "owner", HostID: "host-old",
+				RunnerID: "runner-old", ParentID: nullStr("r1"), Ordinal: 2, Kind: "task",
+				State: "pending", Token: token, TaskKind: nullStr("agent"), CreatedAt: 1, UpdatedAt: 1,
+			})
+			before := dumpNodeTables(t, ctx, conn)
+
+			out, err := sessionbatch.NewBatchStore(conn).
+				BatchRecoverDeadHost(ctx, "host-old", sessionbatch.BatchSharedHostProbe(dir))
+			require.NoError(t, err)
+			if token != 0 {
+				require.EqualValues(t, 3, out.Interrupted)
+				return
+			}
+			require.Equal(t, sessionbatch.BatchRecoveryOutcome{}, out)
+			require.Equal(t, before, dumpNodeTables(t, ctx, conn))
+			claim, _ := readAdoption(t, ctx, conn, "r1")
+			require.Equal(t, resume.PortableOwner, claim)
+		})
+	}
+}
+
 // ---- D: real-process epoch race ---------------------------------------------
 
 const portableHelperEnv = "RUSH_PORTABLE_HELPER_PROCESS"

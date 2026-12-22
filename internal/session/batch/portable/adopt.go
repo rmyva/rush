@@ -4,8 +4,8 @@
 // portable is refused with a typed NotPortableError naming the exact cause,
 // reusing the portability definition of C1's recovery
 // (resume.RecoverPortableRootTx): no root profile stamp; a live task leaf
-// whose latest park image is not an uncharged, quiesced waiting/answered
-// image; a node starting or cancelling; a pending control request. Any
+// that started and is not parked (resume.ClassifyLeaf); a node starting or
+// cancelling; a pending control request. Any
 // unreadable part fails the whole build; a partial image is never returned.
 package portable
 
@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -119,10 +120,9 @@ func checkPortable(img *Image, ledger []db.BatchParkImageRow) error {
 		if n.Kind != "task" || n.State != "pending" && n.State != "running" || hasChildren[n.NodeID] {
 			continue
 		}
-		r, ok := latest[n.NodeID]
-		if !ok || r.Seq == 0 ||
-			(r.State.Phase != "waiting_for_answer" && r.State.Phase != "answered") ||
-			r.State.Charged || !r.State.Quiesced {
+		r := latest[n.NodeID] // zero Seq: no park history.
+		if resume.ClassifyLeaf(n.State, n.Attempts, n.Token, n.ChildSessionID.String,
+			r.State, r.Seq) == resume.LeafBlocks {
 			return &NotPortableError{Reason: NotPortableLiveLeaf, Node: n.NodeID}
 		}
 	}
@@ -178,15 +178,19 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			out.ProjectionFloor = uint64(r.ProjectionSequence)
 		}
 	}
+	nodeSeq := make(map[string]uint64, len(latest))
 	for _, qu := range img.Questions {
-		if uint64(qu.QuestionSeq) > out.ParkSeqFloor {
-			out.ParkSeqFloor = uint64(qu.QuestionSeq)
-		}
+		nodeSeq[qu.NodeID] = max(nodeSeq[qu.NodeID], uint64(qu.QuestionSeq))
 	}
 	for _, r := range ledger {
-		if uint64(r.Seq) > out.ParkSeqFloor {
-			out.ParkSeqFloor = uint64(r.Seq)
-		}
+		nodeSeq[r.NodeID] = max(nodeSeq[r.NodeID], uint64(r.Seq))
+	}
+	for _, seq := range nodeSeq {
+		out.ParkSeqFloor = max(out.ParkSeqFloor, seq)
+	}
+	defs := make(map[string]Requirement, len(img.Requirements))
+	for _, d := range img.Requirements {
+		defs[d.NodeID] = d
 	}
 	live := make(map[string]bool, len(img.Nodes))
 	for _, n := range img.Nodes {
@@ -195,6 +199,10 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 	out.Nodes = make([]jobbatch.AdoptedNode, 0, len(img.Nodes))
 	for i := range img.Nodes {
 		n := &img.Nodes[i]
+		spec, err := adoptSpec(n, defs)
+		if err != nil {
+			return nil, err
+		}
 		an := jobbatch.AdoptedNode{
 			ID:      jobbatch.ID(n.NodeID),
 			Parent:  jobbatch.ID(n.ParentID.String),
@@ -210,7 +218,7 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			ControlError:   n.ControlError,
 			ControlPending: n.ControlPending == 1,
 			Announced:      n.Announced == 1,
-			Spec:           adoptSpec(n),
+			Spec:           spec,
 		}
 		if live[n.NodeID] && n.Kind == "task" {
 			p, err := adoptPark(img, latest[n.NodeID], cursors[n.NodeID], ad)
@@ -220,6 +228,7 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			if p != nil {
 				an.Park = p
 				an.ResumePending = an.State == jobbatch.StatePending
+				an.ParkSeqFloor, an.ProjectionFloor = nodeSeq[n.NodeID], uint64(n.ProjectionSequence)
 			}
 		}
 		out.Nodes = append(out.Nodes, an)
@@ -227,22 +236,52 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 	return out, nil
 }
 
-// adoptSpec rebuilds the stored specification verbatim.
-func adoptSpec(n *NodeImage) jobbatch.Spec {
-	if n.Kind == "task" {
-		var payload json.RawMessage
-		if n.TaskPayload.Valid && n.TaskPayload.String != "" {
-			payload = json.RawMessage(n.TaskPayload.String)
-		}
-		return jobbatch.Spec{Task: &jobbatch.TaskSpec{
-			Kind: n.TaskKind.String, Group: n.TaskGroup,
-			Payload: payload, Timeout: nsDuration(n.TimeoutNs),
-		}}
+// adoptSpec rebuilds the stored specification verbatim; a leaf with a stored
+// logic definition gets its needs/if gate back.
+func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error) {
+	if n.Kind != "task" {
+		return jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+			Mode: jobbatch.Mode(n.Mode.String), OnFail: jobbatch.OnFail(n.OnFail.String),
+			Notify: jobbatch.Notify(n.Notify.String), MaxParallel: int(n.MaxParallel),
+		}}, nil
 	}
-	return jobbatch.Spec{Batch: &jobbatch.BatchSpec{
-		Mode: jobbatch.Mode(n.Mode.String), OnFail: jobbatch.OnFail(n.OnFail.String),
-		Notify: jobbatch.Notify(n.Notify.String), MaxParallel: int(n.MaxParallel),
-	}}
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
+	if d, ok := defs[n.NodeID]; ok {
+		var err error
+		if spec, err = adoptLogicLeaf(d); err != nil {
+			return jobbatch.Spec{}, &CorruptError{Part: "logic", Detail: n.NodeID + ": " + err.Error()}
+		}
+	}
+	if n.TaskPayload.Valid && n.TaskPayload.String != "" {
+		spec.Task.Payload = json.RawMessage(n.TaskPayload.String)
+	}
+	spec.Task.Kind, spec.Task.Group = n.TaskKind.String, n.TaskGroup
+	spec.Task.Timeout = nsDuration(n.TimeoutNs)
+	return spec, nil
+}
+
+func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
+	tolerant := d.DefinitionVersion == db.BatchLogicContinueOnErrorVersion
+	if d.DefinitionVersion != 1 && !tolerant {
+		return jobbatch.Spec{}, fmt.Errorf("definition version %d", d.DefinitionVersion)
+	}
+	needs, err := db.BatchLogicDefinitionRow{NeedsJSON: d.NeedsJSON}.NeedsList()
+	if err != nil {
+		return jobbatch.Spec{}, err
+	}
+	source := ""
+	if d.IfSource != nil {
+		source = *d.IfSource
+	}
+	// A tolerance-only row is a plain leaf, as it was in the live engine.
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
+	if !tolerant || d.Name != "" || len(needs) > 0 || source != "" {
+		if spec, err = jobbatch.LogicLeaf(d.Name, source, needs...); err != nil {
+			return jobbatch.Spec{}, err
+		}
+	}
+	spec.Task.ContinueOnError = tolerant
+	return spec, nil
 }
 
 func nsDuration(ns int64) time.Duration { return time.Duration(ns) }

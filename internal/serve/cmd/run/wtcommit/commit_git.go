@@ -1,21 +1,18 @@
-// Git plumbing for `rush worktree commit`: spawning git in the lane
-// worktree with the hook-exported environment stripped, parsing worktree
-// listings, and the staging/commit primitives the command flow drives.
+// Git plumbing for `rush worktree commit`: lane resolution and the
+// staging/commit primitives the command flow drives.
 package wtcommit
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // laneWorktreeDirName is the subdirectory of the main checkout holding all
@@ -79,162 +76,17 @@ func isWindowsHost() bool {
 	return runtime.GOOS == "windows"
 }
 
-// stripHookGitEnv removes the hook-exported git environment variables
-// (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_INDEX_FILE) from the
-// child command's environment. Rush is often launched from inside a git
-// hook, and a stale GIT_DIR would redirect every git invocation in this
-// package to the wrong repository. It is applied to EVERY git spawn.
-func stripHookGitEnv(cmd *exec.Cmd) {
-	stripped := map[string]bool{
-		"GIT_DIR": true, "GIT_WORK_TREE": true,
-		"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
-	}
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if i := strings.IndexByte(entry, '='); i > 0 && stripped[entry[:i]] {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	cmd.Env = filtered
-}
-
-// gitIn runs one git command in dir, strips the hook-exported git
-// variables from its environment, and returns the trimmed stdout. On
-// failure the error names the git arguments and includes stderr.
-func gitIn(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return "", fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-// gitExitCode extracts the exit code of a finished git command. It
-// returns ok=false when the process could not be started or the error is
-// not an exit-status error.
-func gitExitCode(err error) (int, bool) {
-	var exitErr *exec.ExitError
-	if ok := errors.As(err, &exitErr); !ok {
-		return 0, false
-	}
-	return exitErr.ExitCode(), true
-}
-
 // gitCombined runs one git command in dir with the hook-exported git
 // variables stripped, feeds it stdin when given, and returns the raw
 // combined output. Callers distinguish start failures from exit-status
-// errors themselves via gitExitCode.
+// errors themselves via gitcmd.ExitCode.
 func gitCombined(ctx context.Context, dir string, stdin io.Reader, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
+	cmd := gitcmd.Command(ctx, dir, args...)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
-}
-
-// laneWorktreeEntry is one record of `git worktree list --porcelain`.
-type laneWorktreeEntry struct {
-	Path     string
-	Head     string
-	Branch   string
-	Bare     bool
-	Detached bool
-}
-
-// listGitWorktrees parses `git worktree list --porcelain` output.
-// Records are separated by blank lines; attribute lines are "worktree
-// <path>", "HEAD <sha>", "branch refs/heads/<name>", "detached", "bare",
-// and "locked ..." (locked lines are ignored). Git prints forward
-// slashes on Windows, so each path is converted with filepath.FromSlash,
-// made absolute relative to dir, and cleaned.
-func listGitWorktrees(ctx context.Context, dir string) ([]laneWorktreeEntry, error) {
-	out, err := gitIn(ctx, dir, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	var entries []laneWorktreeEntry
-	var cur *laneWorktreeEntry
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			cur = nil
-			continue
-		}
-		attr, value, _ := strings.Cut(line, " ")
-		switch attr {
-		case "worktree":
-			entries = append(entries, laneWorktreeEntry{})
-			cur = &entries[len(entries)-1]
-			cur.Path = cleanGitPath(dir, value)
-		case "HEAD":
-			if cur != nil {
-				cur.Head = value
-			}
-		case "branch":
-			if cur != nil {
-				cur.Branch = strings.TrimPrefix(value, "refs/heads/")
-			}
-		case "detached":
-			if cur != nil {
-				cur.Detached = true
-			}
-		case "bare":
-			if cur != nil {
-				cur.Bare = true
-			}
-		}
-	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("git worktree list returned no records in %s", dir)
-	}
-	return entries, nil
-}
-
-// cleanGitPath converts a slash path reported by git into a cleaned
-// absolute native path relative to dir.
-func cleanGitPath(dir, p string) string {
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(dir, filepath.FromSlash(p))
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Clean(p)
-	}
-	return filepath.Clean(filepath.FromSlash(p))
-}
-
-// mainCheckoutRoot returns the path of the main (first) worktree of the
-// repository containing startDir. `git worktree list` always reports the
-// main checkout first, so this works when rush itself runs inside a
-// linked worktree too. A bare main repository is rejected: rush needs a
-// checkout to host the worktrees directory.
-func mainCheckoutRoot(ctx context.Context, startDir string) (string, error) {
-	entries, err := listGitWorktrees(ctx, startDir)
-	if err != nil {
-		return "", fmt.Errorf("not a git repository (git worktree list failed in %s): %w",
-			startDir, err)
-	}
-	main := entries[0]
-	if main.Bare {
-		return "", fmt.Errorf("main repository at %s is bare; rush needs a non-bare checkout",
-			main.Path)
-	}
-	return main.Path, nil
 }
 
 // laneTarget describes the resolved rush-managed worktree a commit will
@@ -255,11 +107,11 @@ func resolveLane(ctx context.Context, startDir, slug string) (laneTarget, error)
 	if err := ValidateWorktreeSlug(slug); err != nil {
 		return laneTarget{}, err
 	}
-	mainRoot, err := mainCheckoutRoot(ctx, startDir)
+	mainRoot, err := gitcmd.MainCheckoutRoot(ctx, startDir)
 	if err != nil {
 		return laneTarget{}, err
 	}
-	entries, err := listGitWorktrees(ctx, mainRoot)
+	entries, err := gitcmd.ListWorktrees(ctx, mainRoot)
 	if err != nil {
 		return laneTarget{}, err
 	}
@@ -288,7 +140,7 @@ func resolveLane(ctx context.Context, startDir, slug string) (laneTarget, error)
 // rebase-apply directory, or REBASE_HEAD). Any other inspection error
 // propagates so callers fail closed.
 func mergeOrRebaseInProgress(ctx context.Context, wt, slug string) error {
-	gitDir, err := gitIn(ctx, wt, "rev-parse", "--absolute-git-dir")
+	gitDir, err := gitcmd.In(ctx, wt, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return err
 	}
@@ -305,44 +157,17 @@ func mergeOrRebaseInProgress(ctx context.Context, wt, slug string) error {
 	return nil
 }
 
-// isGitIgnored reports whether absPath is matched by the repository's
-// ignore rules, by running `git check-ignore -q -- <absPath>` with the
-// command rooted in dir. check-ignore refuses the global
-// --literal-pathspecs option ("pathspec magic not supported by this
-// command"), and a single `--` path argument is literal by nature, so
-// none is passed. Exit 0 means ignored, exit 1 means not ignored, and
-// anything else is an error.
-func isGitIgnored(ctx context.Context, dir, absPath string) (bool, error) {
-	cmd := platform.Command(ctx, "git",
-		"check-ignore", "-q", "--", absPath)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	_, err := cmd.Output()
-	if err == nil {
-		return true, nil
-	}
-	if code, ok := gitExitCode(err); ok {
-		if code == 1 {
-			return false, nil
-		}
-		return false, fmt.Errorf("git check-ignore exited %d for %s", code, absPath)
-	}
-	return false, fmt.Errorf("git check-ignore could not start: %w", err)
-}
-
 // isTracked reports whether relSlash is tracked in the lane worktree's
 // index, via `git --literal-pathspecs ls-files --error-unmatch`. Exit 0
 // means tracked, exit 1 means not tracked, anything else is an error.
 func isTracked(ctx context.Context, wt, relSlash string) (bool, error) {
-	cmd := platform.Command(ctx, "git", "--literal-pathspecs",
+	cmd := gitcmd.Command(ctx, wt, "--literal-pathspecs",
 		"ls-files", "--error-unmatch", "-z", "--", relSlash)
-	cmd.Dir = wt
-	stripHookGitEnv(cmd)
 	_, err := cmd.Output()
 	if err == nil {
 		return true, nil
 	}
-	if code, ok := gitExitCode(err); ok {
+	if code, ok := gitcmd.ExitCode(err); ok {
 		if code == 1 {
 			return false, nil
 		}
@@ -351,27 +176,11 @@ func isTracked(ctx context.Context, wt, relSlash string) (bool, error) {
 	return false, fmt.Errorf("git ls-files could not start: %w", err)
 }
 
-// gitRaw runs one git command in dir with the hook-exported git
-// variables stripped and returns the RAW stdout, with no whitespace
-// trimming: NUL-separated consumers (porcelain -z) depend on every
-// byte, including the leading space of a status token.
+// gitRaw returns untrimmed stdout: NUL-separated consumers (porcelain -z)
+// depend on every byte, including the leading space of a status token.
 func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
-	cmd.Dir = dir
-	stripHookGitEnv(cmd)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("git %s in %s failed: %s: %w",
-				strings.Join(args, " "), dir, msg, err)
-		}
-		return "", fmt.Errorf("git %s in %s failed: %w",
-			strings.Join(args, " "), dir, err)
-	}
-	return string(out), nil
+	out, err := gitcmd.Bytes(ctx, dir, args...)
+	return string(out), err
 }
 
 // statusCandidates runs `git status --porcelain=v1 -z
@@ -421,7 +230,7 @@ func statusCandidates(ctx context.Context, wt string) ([]string, error) {
 // ignored by .gitignore with `git add -A -- .`. It never passes -f, so
 // ignored files are never staged.
 func addAll(ctx context.Context, wt string) error {
-	_, err := gitIn(ctx, wt, "add", "-A", "--", ".")
+	_, err := gitcmd.In(ctx, wt, "add", "-A", "--", ".")
 	return err
 }
 
@@ -488,7 +297,7 @@ type commitPath struct {
 // (M/T/...) collapses to M. Paths are reported in git's order, as git
 // prints them (forward slashes).
 func stagedDiffStatus(ctx context.Context, wt string) ([]commitPath, error) {
-	out, err := gitIn(ctx, wt, "diff", "--cached", "--name-status", "--no-renames", "-z")
+	out, err := gitcmd.In(ctx, wt, "diff", "--cached", "--name-status", "--no-renames", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -522,7 +331,7 @@ func hasStagedChanges(ctx context.Context, wt string) (bool, string, error) {
 	if err == nil {
 		return false, out, nil
 	}
-	if code, ok := gitExitCode(err); ok {
+	if code, ok := gitcmd.ExitCode(err); ok {
 		if code == 1 {
 			return true, out, nil
 		}
@@ -546,11 +355,11 @@ func commitWithMessage(ctx context.Context, wt, message string) (string, error) 
 
 // headSHA returns the commit HEAD resolves to in wt.
 func headSHA(ctx context.Context, wt string) (string, error) {
-	return gitIn(ctx, wt, "rev-parse", "HEAD")
+	return gitcmd.In(ctx, wt, "rev-parse", "HEAD")
 }
 
 // currentBranch returns the checked-out branch name of wt (the literal
 // "HEAD" when detached).
 func currentBranch(ctx context.Context, wt string) (string, error) {
-	return gitIn(ctx, wt, "rev-parse", "--abbrev-ref", "HEAD")
+	return gitcmd.In(ctx, wt, "rev-parse", "--abbrev-ref", "HEAD")
 }

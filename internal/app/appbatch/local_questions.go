@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	park "github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -254,16 +255,20 @@ func BatchOwnerAnswerRef(rootID, nodeID string, token, sequence, acceptedRevisio
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-// BatchOwnerAnswerExact is the ONE owner-scoped exact answer behind the App:
-// the owner session, the question reference and the bytes all arrive as
+// AnswerAccept commits one exact answer and returns its receipt.
+type AnswerAccept func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error)
+
+// BatchActorAnswerExact is the ONE owner-scoped exact answer behind the App:
+// the actor, the owner session, the question reference and the bytes all arrive as
 // parameters, never from request bodies. It resolves the child session and
 // the marker depth from the persisted state exactly like the offline answer
-// command, then runs the store's exact writer (BatchAcceptChildAnswerExact).
+// command, then runs the store's exact writer (BatchAcceptChildAnswerExact),
+// or driven when set, which also continues the parked leaf.
 // The receipt carries the deterministic answer ref and the consumption
 // receipt read after the accept: delivered is true only when the answer row's
 // consumed_message_id exists. Typed refusals surface the resume and
 // sessionbatch sentinels; any other error is a store fault, never a receipt.
-func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
+func BatchActorAnswerExact(ctx context.Context, conn *sql.DB, actor resume.RoutePrincipal, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string, driven AnswerAccept) (BatchOwnerAnswerReceipt, error) {
 	if conn == nil || owner == "" {
 		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: %w", resume.ErrValidation)
 	}
@@ -313,8 +318,14 @@ func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nod
 	if err != nil {
 		return BatchOwnerAnswerReceipt{}, err
 	}
-	receipt, err := sessionbatch.NewBatchStore(conn).BatchAcceptChildAnswerExact(ctx, owner, sessionbatch.BatchAcceptAnswerInput{
-		Ref: ref, ChildSessionID: question.ChildSessionID, ActorSessionID: owner, ActorKind: "session",
+	accept := AnswerAccept(sessionbatch.NewBatchStore(conn).BatchAcceptChildAnswerExact)
+	// A closed or consumed question stays with the store, which names why.
+	open := question.Phase == resume.PhaseWaiting || question.Phase == resume.PhaseAnswered
+	if open && driven != nil {
+		accept = driven
+	}
+	receipt, err := accept(ctx, owner, sessionbatch.BatchAcceptAnswerInput{
+		Ref: ref, ChildSessionID: question.ChildSessionID, ActorSessionID: actor.ID, ActorKind: actor.Kind,
 		Text: text, RouteRevision: routeRevision, Depth: depth, AcceptedAt: time.Now().Unix(),
 	})
 	if err != nil {
@@ -508,13 +519,17 @@ type LocalDriveResult struct {
 	Completed bool
 	RootState jobbatch.State
 	Returns   int
+	// Paused is set when the drive handed the paused root off.
+	Paused *LocalResumeResult
 }
 
-// localDriveState is the per-root drive memory: mutual exclusion and the
-// gate-open latch (the gate runs before the FIRST dispatch only).
+// localDriveState is the per-root drive memory: mutual exclusion, the
+// gate-open latch (the gate runs before the FIRST dispatch only) and the time
+// running on from the gate's observation.
 type localDriveState struct {
 	mu       sync.Mutex
 	gateOpen bool
+	observed func() int64
 }
 
 var (
@@ -534,10 +549,18 @@ func localDriveStateFor(key string) *localDriveState {
 }
 
 // DriveLocalRoot gates one attached root (claimant host time via clock), then
-// enables adopted dispatch, drives every parked live leaf to consumption and,
-// once the root settled, delivers the owner return points. Test hooks at the
-// drive_* stages abort on error; errLocalDriveCrash models process death.
+// enables adopted dispatch, ends the steps whose question time has closed,
+// drives every other parked live leaf to consumption and,
+// once the root settled, delivers the owner return points. A driven root that
+// pauses again is handed off. Test hooks at the drive_* stages abort on error;
+// errLocalDriveCrash models process death.
 func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, clock func() int64) (LocalDriveResult, error) {
+	return driveLocalRoot(ctx, p, owner, root, clock, false)
+}
+
+// driveLocalRoot is DriveLocalRoot; releaseUntouched also hands off a root on
+// which this drive moved no question.
+func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, clock func() int64, releaseUntouched bool) (LocalDriveResult, error) {
 	res := LocalDriveResult{Owner: owner, Root: root}
 	install := p.BatchInstall()
 	unavailable := func(detail string) error {
@@ -575,7 +598,14 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	}
 	writer := CutoverWriter(p)
 
-	// Only a root attached on THIS host by THIS runner is drivable.
+	// Per-root serialization for the whole call.
+	dir := DataDirectory(p)
+	state := localDriveStateFor(dir + "\x00" + host + "\x00" + root)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	// Only a root attached on THIS host by THIS runner is drivable. Read under
+	// the drive lock: an earlier drive may have handed the root off.
 	driver := localAttachDriverFor(host)
 	driver.mu.Lock()
 	attached := driver.attached[root]
@@ -585,12 +615,6 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		return res, fmt.Errorf("%w: %s", ErrLocalDriveNotAttached, root)
 	}
 
-	// Per-root serialization for the whole call.
-	dir := DataDirectory(p)
-	state := localDriveStateFor(dir + "\x00" + host + "\x00" + root)
-	state.mu.Lock()
-	defer state.mu.Unlock()
-
 	// Gate before the FIRST dispatch only; the clock is read exactly here.
 	if !state.gateOpen {
 		now := clock()
@@ -599,53 +623,47 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 			return res, gerr
 		}
 		res.Verdict = verdict
-		if verdict == portable.GateAllExpired {
-			// Dispatch stays disabled and NO timeout policy applies.
-			rs, rerr := localDriveRootState(ctx, writer, owner, root)
-			if rerr != nil {
-				return res, rerr
-			}
-			res.RootState = rs
-			return res, nil
-		}
 		if err := localAttachStage(dir, root, "drive_after_gate"); err != nil {
 			return res, err
 		}
 		if err := install.Runner.EnableAdoptedDispatch(ctx, jobbatch.ID(root)); err != nil {
 			return res, fmt.Errorf("batch drive: enable dispatch: %w", err)
 		}
-		state.gateOpen = true
+		started := time.Now()
+		state.gateOpen, state.observed = true, func() int64 { return now + int64(time.Since(started)/time.Second) }
+		// A never-started leaf that only capacity held back gets no other
+		// event: run the engine's ordinary scheduling pass once.
+		if len(attached.Scope.FreshLeaves) > 0 {
+			if err := install.Runner.CapacityAvailable(ctx, ""); err != nil {
+				return res, fmt.Errorf("batch drive: schedule: %w", err)
+			}
+		}
 	} else {
 		res.Verdict = portable.GateOpen
 	}
 
 	res.Enabled = true
+	if err := localAttachStage(dir, root, "drive_before_expiry"); err != nil {
+		return res, err
+	}
+	ended, err := endClosedQuestions(ctx, p, owner, root, state.observed())
+	if err != nil {
+		return res, fmt.Errorf("batch drive: %w", err)
+	}
 	if err := localAttachStage(dir, root, "drive_before_consume"); err != nil {
 		return res, err
 	}
+	readAnswer, readImages := parkReaders(writer)
 	deps := childagent.ExactDriveDeps{
-		Park:     install.ParkResumePort(),
-		Registry: install.ParkResumeRegistry(),
-		ReadAnswer: func(ctx context.Context, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
-			answer, err := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
-				RootID:       ref.RootID,
-				NodeID:       ref.NodeID,
-				LogicalToken: ref.Token,
-				QuestionSeq:  ref.Sequence,
-			})
-			if errors.Is(err, sql.ErrNoRows) {
-				return db.BatchAnswer{}, false, nil
-			}
-			if err != nil {
-				return db.BatchAnswer{}, false, err
-			}
-			return answer, true, nil
-		},
-		ReadImages: func(ctx context.Context, o, r string) ([]db.BatchParkImageRow, error) {
-			return db.New(writer).ReadBatchParkImages(ctx, o, r)
-		},
+		Park:       install.ParkResumePort(),
+		Registry:   install.ParkResumeRegistry(),
+		ReadAnswer: readAnswer,
+		ReadImages: readImages,
 	}
 	for _, leaf := range attached.Scope.LiveLeaves {
+		if ended[leaf.NodeID] {
+			continue
+		}
 		ref := resume.QuestionRef{
 			RootID: root, NodeID: leaf.NodeID,
 			Token: leaf.QuestionToken, Sequence: leaf.QuestionSeq,
@@ -666,9 +684,8 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		return res, err
 	}
 
-	// Wait only when a continuation is actually in flight: the latest park
-	// image of a live leaf shows the resumed phase and the root is not yet
-	// settled.
+	// Wait when this drive moved a question (or the caller gives the root
+	// back): the root then settles or pauses again.
 	rootState, err := localDriveRootState(ctx, writer, owner, root)
 	if err != nil {
 		return res, err
@@ -677,28 +694,35 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	if ierr != nil {
 		return res, fmt.Errorf("batch drive: park images: %w", ierr)
 	}
-	latestPhase := map[string]string{}
+	latest := map[string]db.BatchParkImageRow{}
 	for i := range images {
-		latestPhase[images[i].NodeID] = images[i].State.Phase
+		latest[images[i].NodeID] = images[i]
 	}
-	resumed := false
+	moved := false
 	for _, leaf := range attached.Scope.LiveLeaves {
-		if latestPhase[leaf.NodeID] == string(park.PhaseResumed) {
-			resumed = true
+		image := latest[leaf.NodeID]
+		if image.State.Phase != string(park.PhaseWaiting) || image.Seq != leaf.QuestionSeq {
+			moved = true
 			break
 		}
 	}
-	if !rootState.Terminal() && resumed {
-		summary, werr := attached.Batch.Wait(ctx)
+	res.RootState = rootState
+	if !rootState.Terminal() && (moved || releaseUntouched) {
+		paused, werr := waitRootOrPause(ctx, p, owner, root, state.observed)
 		if werr != nil {
 			return res, fmt.Errorf("batch drive: wait: %w", werr)
 		}
-		res.RootState = summary.State
+		if paused != nil {
+			releaseDrivenRoot(ctx, hs, driver, root, attached.Scope.ChildSessions)
+			res.RootState, res.Paused = paused.State, paused
+			return res, nil
+		}
+		if res.RootState, err = localDriveRootState(ctx, writer, owner, root); err != nil {
+			return res, err
+		}
 		if err := localAttachStage(dir, root, "drive_after_done"); err != nil {
 			return res, err
 		}
-	} else {
-		res.RootState = rootState
 	}
 
 	res.Completed = res.RootState.Terminal()
@@ -713,6 +737,19 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		}
 	}
 	return res, nil
+}
+
+// releaseDrivenRoot forgets a handed-off root. The child drivers are released
+// so the next host can claim them while this process is still alive.
+func releaseDrivenRoot(ctx context.Context, hs *sessionhosts.HostStore, driver *localAttachHostDriver, root string, children []string) {
+	driver.mu.Lock()
+	delete(driver.attached, root)
+	driver.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, child := range children {
+		_ = hs.ReleaseSessionDriver(ctx, child)
+	}
 }
 
 // localDriveRootState reads the committed root state.

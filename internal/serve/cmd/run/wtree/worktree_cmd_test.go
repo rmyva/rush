@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -80,7 +81,7 @@ func TestWorktreeRemoveHappyPath(t *testing.T) {
 	_, statErr := os.Stat(wt)
 	require.True(t, os.IsNotExist(statErr), "worktree dir must be gone")
 	require.False(t, wtWorktreeRegistered(t, main, wt))
-	exists, err := LocalBranchExists(context.Background(), main, "task-a")
+	exists, err := gitcmd.BranchExists(context.Background(), main, "task-a")
 	require.NoError(t, err)
 	require.False(t, exists, "merged branch must be deleted")
 }
@@ -96,7 +97,7 @@ func TestWorktreeRemoveKeepBranch(t *testing.T) {
 	require.Contains(t, out, "keeping branch task-a")
 	_, statErr := os.Stat(wt)
 	require.True(t, os.IsNotExist(statErr))
-	exists, err := LocalBranchExists(context.Background(), main, "task-a")
+	exists, err := gitcmd.BranchExists(context.Background(), main, "task-a")
 	require.NoError(t, err)
 	require.True(t, exists)
 }
@@ -122,7 +123,7 @@ func TestWorktreeRemoveUnmergedBranchKeptWithoutForce(t *testing.T) {
 	require.Contains(t, out, "removed worktree task-a")
 	_, statErr := os.Stat(wt)
 	require.True(t, os.IsNotExist(statErr))
-	exists, err := LocalBranchExists(context.Background(), main, "task-a")
+	exists, err := gitcmd.BranchExists(context.Background(), main, "task-a")
 	require.NoError(t, err)
 	require.True(t, exists, "unmerged branch must be kept without --force")
 }
@@ -135,7 +136,7 @@ func TestWorktreeRemoveUnmergedBranchForceDeletes(t *testing.T) {
 	wtCommitInWorktree(t, wt)
 	_, err := wtRunRemove(t, main, "task-a", map[string]string{"force": "true"})
 	require.NoError(t, err)
-	exists, err := LocalBranchExists(context.Background(), main, "task-a")
+	exists, err := gitcmd.BranchExists(context.Background(), main, "task-a")
 	require.NoError(t, err)
 	require.False(t, exists, "--force must delete the unmerged branch")
 }

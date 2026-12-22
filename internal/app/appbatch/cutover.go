@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -268,7 +269,7 @@ func BatchHostStore(p BatchCLIParams) *sessionhosts.HostStore {
 	if writer == nil {
 		return nil
 	}
-	s := sessionhosts.NewHostStore(writer, p.DataDir(), os.Getpid(), "app")
+	s := sessionhosts.NewHostStore(writer, p.DataDir(), os.Getpid(), appHostLabel)
 	actual, loaded := batchHostStores.LoadOrStore(p.Owner(), s)
 	if loaded {
 		// A concurrent caller won: one store per App.
@@ -395,6 +396,7 @@ const (
 	ResumeReasonRunnerBusy         = "runner_busy"
 	ResumeReasonDriverBusy         = "driver_busy"
 	ResumeReasonClaimLost          = "claim_lost"
+	ResumeReasonForeignWorkspace   = "foreign_workspace"
 )
 
 // ResumeRefusal is the typed refusal of one local resume: a stable reason
@@ -431,12 +433,11 @@ type LocalResumeOutcome uint8
 const (
 	LocalResumeFinished LocalResumeOutcome = iota
 	LocalResumePaused
-	LocalResumeExpired
 )
 
 // LocalResumeResult is the typed observation of one ResumeLocalRoot call:
-// finished (nodes/output/status like the batch run result), paused again
-// (the operator's questions) or expired (the gate reconciled the deadlines).
+// finished (nodes/output/status like the batch run result) or paused again
+// (the operator's questions).
 type LocalResumeResult struct {
 	Owner     string
 	Root      string
@@ -448,6 +449,10 @@ type LocalResumeResult struct {
 	Questions []LocalQuestion
 	Verdict   portable.GateVerdict
 	Returns   int
+	// Answered: paused, but no question waits any more; only a resume is left.
+	Answered bool
+	// UnusedAnswers: steps whose accepted answer can no longer be delivered.
+	UnusedAnswers []string
 }
 
 // ResumeLocalRoot drives one handed-off durable local root from THIS host:
@@ -523,18 +528,29 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	if jobbatch.State(identity.State).Terminal() {
 		return res, resumeRefuse(ResumeReasonFinished, nil)
 	}
+	if err := resumeWorkspaceGate(ctx, p, identity.Owner); err != nil {
+		return res, err
+	}
 	if err := resumeAdoptionGate(ctx, p, root, identity.Host); err != nil {
 		return res, err
 	}
+	// As `batch run` does: an unattended leaf has nobody to approve its tools.
+	BatchAutoApproveOwner(p, identity.Owner)
 	if _, err := AttachLocalRoot(ctx, p, identity.Owner, root); err != nil {
 		return res, resumeAttachRefusal(ctx, writer, root, err)
 	}
 	if clock == nil {
 		clock = func() int64 { return time.Now().Unix() }
 	}
-	drive, derr := DriveLocalRoot(ctx, p, identity.Owner, root, clock)
+	drive, derr := driveLocalRoot(ctx, p, identity.Owner, root, clock, true)
 	if derr != nil {
 		return res, resumeDriveRefusal(derr)
+	}
+	if drive.Paused != nil {
+		res = *drive.Paused
+		res.Verdict, res.Returns = drive.Verdict, drive.Returns
+		res.UnusedAnswers = unusedAnswers(ctx, writer, root)
+		return res, nil
 	}
 	nodes, outputs, statuses, rerr := resumeBatchResult(p, ctx, identity.Owner, root)
 	if rerr != nil {
@@ -543,25 +559,133 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	res = LocalResumeResult{
 		Owner: identity.Owner, Root: root, State: drive.RootState,
 		Nodes: nodes, Outputs: outputs, Statuses: statuses,
-		Verdict: drive.Verdict, Returns: drive.Returns,
+		Verdict: drive.Verdict, Returns: drive.Returns, UnusedAnswers: unusedAnswers(ctx, writer, root),
 	}
-	switch {
-	case drive.Completed:
+	if drive.Completed {
 		res.Outcome = LocalResumeFinished
 		if relErr := BatchRelease(p, ctx, identity.Owner, root); relErr != nil {
 			return res, resumeRefuse(ResumeReasonUnavailable, relErr)
 		}
-	case drive.Verdict == portable.GateAllExpired:
-		res.Outcome = LocalResumeExpired
-	default:
+	} else {
 		res.Outcome = LocalResumePaused
-		if scope, serr := LocalQuestionScopeFromOperator(principal.ID); serr == nil && !scope.IsZero() {
-			if qs, _, qerr := ReadLocalRootQuestions(ctx, writer, scope, root, resume.LocalInboxMax); qerr == nil {
-				res.Questions = qs
+	}
+	return res, nil
+}
+
+// ---- durable pause: hand off a root whose started leaves all await a human ----
+
+// batchPausePollInterval paces the pause check: parking notifies no waiter.
+const batchPausePollInterval = 200 * time.Millisecond
+
+// waitRootOrPause waits until the root settles (nil result) or every started
+// unfinished leaf waits for a human answer and no other can start without one.
+// A paused root is handed off and its stored result returned. Queued controls
+// are pumped meanwhile. A resuming process passes its time in now and ends the
+// steps whose question time closes while it waits; nil leaves that to maintenance.
+func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string, now func() int64) (*LocalResumeResult, error) {
+	install := p.BatchInstall()
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := install.WaitCLI(waitCtx, jobbatch.ID(root)); done <- err }()
+	controls := time.NewTicker(20 * time.Millisecond)
+	defer controls.Stop()
+	pause := time.NewTicker(batchPausePollInterval)
+	defer pause.Stop()
+	for {
+		select {
+		case err := <-done:
+			return nil, err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-controls.C:
+			if err := install.PumpCLIControls(ctx, owner, jobbatch.ID(root)); err != nil {
+				return nil, err
+			}
+		case <-pause.C:
+			if now != nil {
+				if _, err := endClosedQuestions(ctx, p, owner, root, now()); err != nil {
+					slog.Debug("app: batch question expiry will be retried", "err", err)
+				}
+			}
+			paused, err := handoffPausedRoot(ctx, p, owner, root)
+			if err != nil || paused != nil {
+				return paused, err
 			}
 		}
 	}
+}
+
+// handoffPausedRoot hands a paused root to the handoff owner. A nil result
+// with a nil error means the root is not quiescent yet.
+func handoffPausedRoot(ctx context.Context, p BatchCLIParams, owner, root string) (*LocalResumeResult, error) {
+	writer := CutoverWriter(p)
+	paused, err := resume.RootPaused(ctx, CutoverReader(p, writer), root, owner)
+	if err != nil || !paused {
+		return nil, err
+	}
+	if err := localAttachStage(DataDirectory(p), root, "pause_before_handoff"); err != nil {
+		return nil, err
+	}
+	// Outputs live only in the Runner: read them before it drops the root.
+	nodes, outputs, statuses, err := resumeBatchResult(p, ctx, owner, root)
+	if err != nil {
+		return nil, err
+	}
+	install := p.BatchInstall()
+	host, runner := install.BatchIdentity()
+	err = install.Runner.Handoff(ctx, jobbatch.ID(root), func(revision uint64) error {
+		return resume.CommitPauseHandoff(ctx, writer, resume.Handoff{
+			RootID: root, Owner: owner, Host: host, Runner: runner,
+			ObservedRevision: int64(revision), Now: nowUnix(),
+		})
+	})
+	if errors.Is(err, jobbatch.ErrHandoffBusy) || errors.Is(err, resume.ErrHandoffStale) ||
+		errors.Is(err, resume.ErrHandoffNotPortable) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("batch pause: hand off %s: %w", root, err)
+	}
+	res := &LocalResumeResult{
+		Owner: owner, Root: root, Outcome: LocalResumePaused,
+		Nodes: nodes, Outputs: outputs, Statuses: statuses,
+	}
+	for _, node := range nodes {
+		if node.NodeID == root {
+			res.State = jobbatch.State(node.State)
+		}
+	}
+	res.Questions, res.Answered = pausedQuestions(ctx, writer, root)
 	return res, nil
+}
+
+// pausedQuestions lists the operator's still unanswered questions (best
+// effort); answered reports that no question of the root waits any more.
+func pausedQuestions(ctx context.Context, writer *sql.DB, root string) (out []LocalQuestion, answered bool) {
+	var waiting int
+	err := writer.QueryRowContext(ctx,
+		`SELECT count(*) FROM batch_questions WHERE root_id = ? AND phase = ?`,
+		root, resume.PhaseWaiting).Scan(&waiting)
+	answered = err == nil && waiting == 0
+	principal, err := LocalOperatorPrincipalChecked()
+	if err != nil {
+		return nil, answered
+	}
+	scope, err := LocalQuestionScopeFromOperator(principal.ID)
+	if err != nil {
+		return nil, answered
+	}
+	qs, _, err := ReadLocalRootQuestions(ctx, writer, scope, root, resume.LocalInboxMax)
+	if err != nil {
+		return nil, answered
+	}
+	for _, q := range qs {
+		if q.Phase == resume.PhaseWaiting {
+			out = append(out, q)
+		}
+	}
+	return out, answered
 }
 
 // resumeBatchResult reads the stored result of a resumed root: the nodes come
@@ -587,8 +711,11 @@ func resumeBatchResult(p BatchCLIParams, ctx context.Context, owner, root string
 		case oerr == nil:
 			outputs[node.NodeID] = string(chunk.Data)
 			statuses[node.NodeID] = BatchOutputAvailable
-		case errors.Is(oerr, jobbatch.ErrNotStarted):
+		case errors.Is(oerr, jobbatch.ErrNotStarted) && node.Attempts == 0:
 			statuses[node.NodeID] = BatchOutputNotStarted
+		// Parked by an earlier process: nothing printed yet, as in that process.
+		case errors.Is(oerr, jobbatch.ErrNotStarted) && !jobbatch.State(node.State).Terminal():
+			statuses[node.NodeID] = BatchOutputAvailable
 		default:
 			statuses[node.NodeID] = BatchOutputExpired
 		}
@@ -617,6 +744,22 @@ func resumeCapabilityGate(ctx context.Context, caps DurableBatchCapabilities) er
 	}
 	if ports.Consume == nil {
 		return resumeRefuse(CapsReasonRestoreUnavailable, nil)
+	}
+	return nil
+}
+
+// resumeWorkspaceGate refuses a root of another checkout: its leaves would run
+// their tools in this process's working directory.
+func resumeWorkspaceGate(ctx context.Context, p BatchCLIParams, owner string) error {
+	if p.Sessions == nil || p.Sessions() == nil || p.ProcessHome == nil {
+		return nil
+	}
+	sess, err := p.Sessions().Get(ctx, owner)
+	if err != nil {
+		return resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	if _, err := ValidateResolvedSession(sess, owner, p.WorkspaceRoot, p.ProcessHome()); err != nil {
+		return resumeRefuse(ResumeReasonForeignWorkspace, err)
 	}
 	return nil
 }
@@ -679,6 +822,8 @@ func resumeAttachRefusal(ctx context.Context, writer *sql.DB, root string, err e
 		return resumeRefuse(ResumeReasonRunnerBusy, err)
 	case errors.Is(err, ErrLocalAttachDriver):
 		return resumeRefuse(ResumeReasonDriverBusy, err)
+	case errors.Is(err, ErrLocalAttachTools):
+		return resumeRefuse(CapsReasonBindingsUnavailable, err)
 	case errors.Is(err, ErrLocalAttachBinding):
 		return resumeRefuse(ResumeReasonProfileUnsupported, err)
 	case errors.Is(err, ErrLocalAttachScope):

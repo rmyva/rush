@@ -1,8 +1,7 @@
 package queuecmd
 
-// batch_questions.go holds the OFFLINE, store-only `batch answer` command
-// (typed fixture composition only; NEVER registered in the default command
-// tree). It saves exactly one answer from a second process and executes
+// batch_questions.go holds the OFFLINE, store-only `batch answer` command.
+// It saves exactly one answer from a second process and executes
 // nothing: it never drives or claims a model, never starts a provider, and
 // makes no delivery claim. Owner, child and marker depth are read from
 // persisted state (batch_nodes root row, batch_questions row, the persisted
@@ -79,23 +78,29 @@ func batchAnswerDataDir(cmd *cobra.Command) (string, error) {
 	return config.ResolveDataDirectory(cwd, dataDirFlag)
 }
 
-var batchAnswerCmd = &cobra.Command{
-	Use:   "answer <root-id> <node-id>",
-	Short: "Save one exact answer to a held batch question (offline, store-only)",
-	Args:  cobra.ExactArgs(2),
-}
-
-// NewBatchAnswerCmd returns the batch answer command with its flags
-// registered. It is composed into a command tree ONLY by tests; the default
-// `rush batch` tree stays unchanged.
+// NewBatchAnswerCmd returns a fresh batch answer command.
 func NewBatchAnswerCmd() *cobra.Command {
-	batchAnswerCmd.Flags().String("token", "", "Publishing logical token of the question (exact)")
-	batchAnswerCmd.Flags().String("sequence", "", "Question sequence (exact, positive)")
-	batchAnswerCmd.Flags().String("route-revision", "", "Observed route revision (fence)")
-	batchAnswerCmd.Flags().Bool("stdin", false, "Read the answer bytes from standard input (required)")
-	batchAnswerCmd.Flags().Bool("json", false, "Emit structured JSON")
-	batchAnswerCmd.RunE = batchAnswer
-	return batchAnswerCmd
+	cmd := &cobra.Command{
+		Use:   "answer <root-id> <node-id>",
+		Short: "Store one answer to a question of a durable batch",
+		Args:  cobra.ExactArgs(2),
+		RunE:  batchAnswer,
+		Long: `Store one exact answer to a question of a durable batch. The answer is read
+from standard input and nothing runs until rush batch resume <root-id>. Copy
+--token, --sequence and --route-revision from the paused command's output or
+from rush batch show. Only the local operator the question was routed to may
+answer.
+
+Exit codes: 2 malformed input, 3 denied, 4 unknown question, 7 stale or
+conflicting, 8 unavailable.`,
+		Example: `rush batch answer <root-id> <node-id> --token 1 --sequence 1 --route-revision 2 --stdin < answer.txt`,
+	}
+	cmd.Flags().String("token", "", "Publishing logical token of the question (exact)")
+	cmd.Flags().String("sequence", "", "Question sequence (exact, positive)")
+	cmd.Flags().String("route-revision", "", "Observed route revision (fence)")
+	cmd.Flags().Bool("stdin", false, "Read the answer bytes from standard input (required)")
+	cmd.Flags().Bool("json", false, "Emit structured JSON")
+	return cmd
 }
 
 type batchAnswerReceipt struct {

@@ -141,6 +141,23 @@ func (v BatchCapturedRoots) Refs() []BatchLiveRef { return append([]BatchLiveRef
 func (v BatchCapturedRoots) Complete() bool       { return v.complete }
 func (v BatchCapturedRoots) HasLive() bool        { return !v.complete || len(v.refs) > 0 }
 
+// Extend is next plus the refs v already holds: a root that settled between
+// two captures has left the live list, but its level read still reports it.
+func (v BatchCapturedRoots) Extend(next BatchCapturedRoots) BatchCapturedRoots {
+	held := make(map[BatchLiveRef]bool, len(v.refs))
+	for _, ref := range v.refs {
+		held[ref] = true
+	}
+	refs := v.Refs()
+	for _, ref := range next.refs {
+		if !held[ref] {
+			refs = append(refs, ref)
+		}
+	}
+	next.refs = refs
+	return next
+}
+
 // BatchCapturedLevels observes exactly the captured incarnations. No Done,
 // waiting, await-unit selection or durable debt is implemented here.
 type BatchCapturedLevels struct {

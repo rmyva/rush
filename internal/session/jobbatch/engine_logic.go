@@ -736,7 +736,11 @@ func logicRoot(n *treeNode) *treeNode {
 // mutation of the returned Transition can never alias engine memory or
 // change what persistence stores.
 func logicRecordOf(n *treeNode) LogicDefinitionRecord {
-	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, Name: n.logic.Name}
+	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, ContinueOnError: n.task.ContinueOnError}
+	if n.logic == nil {
+		return rec // Tolerance alone: no name, needs or predicate.
+	}
+	rec.Name = n.logic.Name
 	if n.logic.Needs != nil {
 		rec.Needs = append([]string(nil), n.logic.Needs...)
 	}
@@ -755,10 +759,12 @@ func installLogicRecords(n *treeNode, t *coreTransition) {
 	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
 		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,
 	})
-	if n.logic != nil {
+	// A tolerance declaration persists with the logic rows: resume reads it.
+	declares := n.logic != nil || n.task != nil && n.task.ContinueOnError
+	if declares {
 		t.Logic.Definitions = append(t.Logic.Definitions, logicRecordOf(n))
 	}
-	if n.logic != nil || n.logicSubtree || logicRoot(n).logicSubtree {
+	if declares || n.logicSubtree || logicRoot(n).logicSubtree {
 		t.Logic.Delta = true
 	}
 }
@@ -863,18 +869,4 @@ func (e *Engine) nodeCount(n *treeNode) int {
 		total += e.nodeCount(c)
 	}
 	return total
-}
-
-func causeState(c Cause) State {
-	switch c {
-	case CauseStop:
-		return StateCancelled
-	case CauseTimeout:
-		return StateTimedOut
-	case CauseHostClosing:
-		return StateInterrupted
-	case CauseStopOnFail:
-		return StateSkipped
-	}
-	return StateFailed
 }

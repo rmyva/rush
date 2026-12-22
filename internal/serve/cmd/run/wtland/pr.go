@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
 )
@@ -23,7 +24,7 @@ var prPullURLRE = regexp.MustCompile(`https?://[^\s]+/pull/([0-9]+)`)
 // defaultPRBase resolves the repository default branch from
 // refs/remotes/<remote>/HEAD, falling back to main.
 func defaultPRBase(ctx context.Context, mainRoot, remoteName string) string {
-	out, err := gitIn(ctx, mainRoot,
+	out, err := gitcmd.In(ctx, mainRoot,
 		"symbolic-ref", "--short", "refs/remotes/"+remoteName+"/HEAD")
 	if err != nil {
 		return "main"
@@ -151,11 +152,11 @@ func runPR(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	mainRoot, err := mainCheckoutRoot(ctx, startDir)
+	mainRoot, err := gitcmd.MainCheckoutRoot(ctx, startDir)
 	if err != nil {
 		return err
 	}
-	entries, err := listGitWorktrees(ctx, mainRoot)
+	entries, err := gitcmd.ListWorktrees(ctx, mainRoot)
 	if err != nil {
 		return err
 	}

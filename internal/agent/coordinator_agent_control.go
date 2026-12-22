@@ -223,7 +223,7 @@ func (c *coordinator) InspectAgent(ctx context.Context, callerSessionID, childSe
 			NodeID: heldRoute.NodeID, Token: heldRoute.Token,
 			Depth: heldRoute.Depth, Sequence: heldRoute.Sequence,
 		}
-		if h := insp.HeldQuestion; coordinatorExactAnswerSinkFor(c) != nil { // opt-in only: OFF output is unchanged
+		if h := insp.HeldQuestion; batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c)) { // opt-in only: OFF output is unchanged
 			h.RootID, h.RouteRevision, h.Question = heldRoute.RootID, heldRoute.RouteRevision, heldRoute.Question
 		}
 	case durableHeld:
@@ -376,7 +376,7 @@ func (c *coordinator) InjectAgent(ctx context.Context, callerSessionID, childSes
 	if err := batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
 		return "", err
 	}
-	exactInstalled := coordinatorExactAnswerSinkFor(c) != nil
+	exactInstalled := batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c))
 	if !interrupt && exactInstalled {
 		// Exact opt-in ON: the legacy child-only answer is refused ONLY when
 		// this child has an actionable held route set (same route-set test as
@@ -738,13 +738,13 @@ func (c *coordinator) AnswerBatchHeldQuestion(ctx context.Context, owner, childS
 // byte-identically; any other error — including a sink closed mid-flight —
 // is deterministic and propagates.
 func (c *coordinator) deliverBatchHeldAnswer(ctx context.Context, callerSessionID, childSessionID, msg string) (BatchHeldQuestionFact, error) {
-	// RE part B fail-closed guard: with the exact capability installed, the
+	// RE part B fail-closed guard: when answers are exact-only, the
 	// legacy child-only delivery could answer the WRONG question (latest
 	// notice of the child, not the caller's intended Q). It is refused with
 	// an explicit identity requirement — never the bridge-miss sentinel, so
 	// there is no mailbox fallback either. Without the exact capability this
 	// line never fires and the legacy path stays byte-identical.
-	if coordinatorExactAnswerSinkFor(c) != nil {
+	if batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c)) {
 		return BatchHeldQuestionFact{}, errBatchExactIdentityRequired
 	}
 	sink := coordinatorHeldAnswerSinkFor(c)
