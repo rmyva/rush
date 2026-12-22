@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app"
+	appbatch "github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/audit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/diag"
@@ -337,7 +339,18 @@ func settingsPasswordPreRun(cmd *cobra.Command, _ []string) error {
 }
 
 // webAppFactory is a test seam.
-var webAppFactory = cmdkit.SetupApp
+var webAppFactory = func(cmd *cobra.Command) (*app.App, error) {
+	return cmdkit.SetupAppWithOptions(cmd, webAppOptions(cmd))
+}
+
+// webAppOptions configures the `rush web` App: a question of a chat session's
+// sub-agent is stored, and the person on the page can answer it.
+func webAppOptions(cmd *cobra.Command) []app.Option {
+	return append(cmdkit.McpAppOptions(cmd),
+		app.WithBatchExactQuestions(),
+		app.WithBatchParkResume(appbatch.WebParkResume()),
+	)
+}
 
 func runWebMode(cmd *cobra.Command) error {
 	host, _ := cmd.Flags().GetString("host")

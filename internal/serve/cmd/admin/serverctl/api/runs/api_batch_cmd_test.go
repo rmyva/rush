@@ -222,13 +222,13 @@ func TestAPICLIBatchRunSpecErrors(t *testing.T) {
 }
 
 func TestAPICLIHeldQuestionExitsSixWithTheAnswerCommand(t *testing.T) {
-	held := batchJSON("running", false, taskNodeJSON("r1.1", 1, "running", `"awaiting_answer":true,"question":"Which port?"`))
+	held := batchJSON("running", false, taskNodeJSON("r1.1", 1, "running", `"awaiting_answer":true,"question":"Which port?","token":"1","sequence":"2","route_revision":"3"`))
 	f := newFakeBatchServer(t, held)
 	code, _, stderr := runBatchInProcess(t, f, "task", "ask me")
 	if code != 6 {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
 	}
-	for _, want := range []string{"question pending on node r1.1: Which port?", `rush api batch answer r1 r1.1 "<text>"`} {
+	for _, want := range []string{"question pending on node r1.1: Which port?", `rush api batch answer r1 r1.1 "<text>" --token 1 --sequence 2 --route-revision 3`} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("stderr %q lacks %q", stderr, want)
 		}
@@ -331,6 +331,23 @@ func TestAPICLIBatchShowOutputStopAnswer(t *testing.T) {
 	answers := f.seen(http.MethodPost, "/batches/r1/nodes/r1.1/answer")
 	if code != 0 || stdout != "answered r1.1\n" || len(answers) != 1 || answers[0].Body != `{"text":"8080"}` {
 		t.Fatalf("answer code=%d stdout=%q answers=%#v", code, stdout, answers)
+	}
+}
+
+// Matrix rows share item_id, so the table names row and values; --json keeps
+// the wire fields. Fails if apiBatchNodeRows stops renaming the row, or the
+// client type drops matrix_values.
+func TestAPICLIBatchShowTellsMatrixRowsApart(t *testing.T) {
+	f := newFakeBatchServer(t, batchJSON("completed", true,
+		taskNodeJSON("r1.1", 1, "completed", `"item_id":"scan","matrix_row":1,"matrix_values":{"lines":1}`),
+		taskNodeJSON("r1.2", 2, "completed", `"item_id":"scan","matrix_row":2,"matrix_values":{"lines":3}`)))
+	code, stdout, stderr := runBatchInProcess(t, f, "batch", "show", "r1")
+	if code != 0 || !strings.Contains(stdout, "ITEM_ID") || !strings.Contains(stdout, `scan#1 {"lines":1}`) || !strings.Contains(stdout, `scan#2 {"lines":3}`) {
+		t.Fatalf("show code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, _ = runBatchInProcess(t, f, "batch", "show", "r1", "--json")
+	if code != 0 || !strings.Contains(stdout, `"item_id":"scan"`) || !strings.Contains(stdout, `"matrix_row":2,"matrix_values":{"lines":3}`) {
+		t.Fatalf("show --json code=%d stdout=%q", code, stdout)
 	}
 }
 
@@ -464,6 +481,7 @@ func TestAPICLIBatchAnswerExitCodes(t *testing.T) {
 	}{
 		{"stale or conflicting", http.StatusConflict, "the question identity is stale", 7},
 		{"no current question", http.StatusConflict, apiclient.BatchNoQuestionDetail, 1},
+		{"answer lost with its process", http.StatusConflict, apiclient.BatchAnswerLostDetail, 8},
 		{"cannot be taken", http.StatusServiceUnavailable, "", 8},
 		{"unknown", http.StatusNotFound, "batch not found", 4},
 	} {
@@ -479,5 +497,86 @@ func TestAPICLIBatchAnswerExitCodes(t *testing.T) {
 				t.Fatalf("exit %d, want %d (stderr %q)", code, tc.want, stderr)
 			}
 		})
+	}
+}
+
+// The identity flags send the answer to the exact route, and delivered is the
+// server's own value on both routes.
+func TestAPICLIBatchAnswerReportsTheServerDelivery(t *testing.T) {
+	const lost = apiclient.BatchAnswerLostDetail
+	identity := []string{"--token", "1", "--sequence", "2", "--route-revision", "3"}
+	exactBody := `{"token":"1","sequence":"2","route_revision":"3","text":"8080"}`
+	for _, tc := range []struct {
+		name, reply, path, query, body, stdout string
+		flags                                  []string
+		delivered                              bool
+	}{
+		{"exact delivered", `{"accepted":true,"delivered":true}`, "/answer-exact", "wait=20", exactBody, "answered r1.1\n", identity, true},
+		{"exact pending", `{"accepted":true,"delivered":false}`, "/answer-exact", "wait=20", exactBody, "answer to r1.1 saved, not delivered yet\n", identity, false},
+		{"exact lost", `{"accepted":true,"delivered":false,"detail":"` + lost + `"}`, "/answer-exact", "wait=20", exactBody, "", identity, false},
+		{"text pending", `{"node_id":"r1.1","delivered":false}`, "/answer", "", `{"text":"8080"}`, "answer to r1.1 saved, not delivered yet\n", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				calls = append(calls, r.URL.Path+"?"+r.URL.RawQuery+" "+string(raw))
+				mu.Unlock()
+				writeFakeJSON(w, http.StatusAccepted, tc.reply)
+			}))
+			t.Cleanup(server.Close)
+			args := append([]string{"batch", "answer", "r1", "r1.1", "8080"}, tc.flags...)
+			wantCode, wantErr := 0, ""
+			if tc.name == "exact lost" {
+				wantCode, wantErr = 8, "r1.1: "+lost
+			}
+			code, stdout, stderr := runInProcess(t, server.URL, args...)
+			if code != 0 { // The bare api tree, unlike rush itself, prints its usage on an error.
+				stdout, _, _ = strings.Cut(stdout, "Usage:")
+			}
+			if code != wantCode || stdout != tc.stdout || !strings.Contains(stderr, wantErr) {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			code, stdout, stderr = runInProcess(t, server.URL, append(args, "--json")...)
+			var printed struct {
+				Delivered bool `json:"delivered"`
+			}
+			if err := json.NewDecoder(strings.NewReader(stdout)).Decode(&printed); code != wantCode || err != nil || printed.Delivered != tc.delivered {
+				t.Fatalf("code=%d stdout=%q stderr=%q err=%v", code, stdout, stderr, err)
+			}
+			want := "/api/v1/batches/r1/nodes/r1.1" + tc.path + "?" + tc.query + " " + tc.body
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != 2 || calls[0] != want {
+				t.Fatalf("calls=%q, want %q twice", calls, want)
+			}
+		})
+	}
+}
+
+// Fails if the 428 of a stored question loses its usage exit code and the
+// hint that names the flags.
+func TestAPICLIBatchAnswerWithoutIdentityOnAStoredQuestion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		writeFakeJSON(w, http.StatusPreconditionRequired, `{"type":"about:blank","title":"Precondition Required","status":428,"detail":"the answer text carries no exact question identity"}`)
+	}))
+	t.Cleanup(server.Close)
+	code, _, stderr := runInProcess(t, server.URL, "batch", "answer", "r1", "r1.1", "8080")
+	if code != 2 || !strings.Contains(stderr, "--route-revision") || !strings.Contains(stderr, "rush api batch show r1 --json") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestAPICLIBatchAnswerRefusesAPartialIdentity(t *testing.T) {
+	f := newFakeBatchServer(t)
+	code, _, stderr := runBatchInProcess(t, f, "batch", "answer", "r1", "r1.1", "8080", "--token", "1", "--sequence", "1")
+	if code != 2 || !strings.Contains(stderr, "give all three or none") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if len(f.seen(http.MethodPost, "")) != 0 {
+		t.Fatal("a partial identity must not be sent")
 	}
 }

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
@@ -22,6 +24,8 @@ const (
 	cliE2EModeEnv   = "RUSH_CLI_E2E_MODE"
 	cliE2EChild     = "role-cli"
 	cliE2EDispatch  = "dispatch"
+	// cliE2EDeployedEnv makes the helper resolve data like an installed binary.
+	cliE2EDeployedEnv = "RUSH_CLI_E2E_DEPLOYED"
 )
 
 // runCLIExecuteHelper starts a fresh CLI process with controlled providers.
@@ -43,6 +47,12 @@ func runCLIExecuteHelper(t *testing.T) {
 		cliprovider.AvailableFunc = func() []cliprovider.CLISpec { return nil }
 	default:
 		t.Fatalf("unknown CLI helper mode")
+	}
+	if os.Getenv(cliE2EDeployedEnv) == "1" {
+		// A test binary never redirects a linked worktree to its main checkout.
+		datadir.SetDataDirRedirectionOverride(1)
+		datadir.SetOSExecutablePathForTest(filepath.Join(
+			filepath.VolumeName(os.TempDir()), string(os.PathSeparator), "opt", "rush", "rush.exe"))
 	}
 	// App setup can happen during Execute; establish the isolated logger first.
 	log.Setup("", false)

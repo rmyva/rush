@@ -101,7 +101,7 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 		messageID = p.Policy.MessageID
 	}
 	req := batchAgentRunRequest{
-		NodeID: l.ID, Token: l.Token, SessionID: p.SessionID,
+		NodeID: l.ID, Token: l.Token, Deadline: l.Deadline, SessionID: p.SessionID, ExportID: childagent.ExportID(l.Task),
 		ToolCallID: p.ToolCallID, Input: p.Input,
 		RegistryID: p.RegistryID, MessageID: messageID,
 		DiskBindingID: func() string {
@@ -612,7 +612,7 @@ func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 		runCtx = WithCallOptions(runCtx, boundCallOptions(p.DiskProvider, p.Policy.DiskBindingID, diskRegistryOf(env.DiskBindings)))
 	}
 	runCtx = withPolicyWriteScope(runCtx, p.Policy)
-	e := batchexec.NewGeneric(cancel, batchExecutionOutput(env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID), batchmeta.OutputCursorClamp))
+	e := batchexec.NewGeneric(cancel, batchexec.ViewFacts(batchExecutionOutput(env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID), batchmeta.OutputCursorClamp), p.Tool, l.Task.Outputs))
 	call := fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}
 	go e.Run(runCtx, leaf, call, report)
 	return e, nil

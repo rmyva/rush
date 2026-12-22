@@ -223,6 +223,9 @@ func TestAPIRoutesPinned(t *testing.T) {
 		{Method: "POST", Pattern: "/batches/{root}/nodes/{node}/stop", Scope: "run", OperationID: "stopBatchNode"},
 		{Method: "POST", Pattern: "/batches/{root}/nodes/{node}/answer", Scope: "run", OperationID: "answerBatchQuestion"},
 		{Method: "POST", Pattern: "/batches/{root}/nodes/{node}/add", Scope: "run", OperationID: "addBatchItems"},
+		{Method: "GET", Pattern: "/batches/{root}/questions", Scope: "read", OperationID: "listBatchQuestions"},
+		{Method: "POST", Pattern: "/batches/{root}/nodes/{node}/answer-exact", Scope: "run", OperationID: "answerBatchQuestionExact"},
+		{Method: "GET", Pattern: "/batches/{root}/nodes/{node}/answer-exact/{ref}", Scope: "read", OperationID: "getBatchAnswerExact"},
 	}
 	// Compared as sorted tuples, not by position, so that parallel branches that
 	// add routes merge as a one-line union.

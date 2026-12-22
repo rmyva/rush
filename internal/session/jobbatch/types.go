@@ -141,6 +141,7 @@ type logicDefinition struct {
 	Name    string
 	Needs   []string
 	Program *logic.Program
+	Family  *logic.Family // Set for one row of a static matrix.
 }
 
 // WithTaskPayload copies a task spec and replaces its payload and timeout.
@@ -168,43 +169,6 @@ func LogicMetadata(spec Spec) (string, []string, *string, bool) {
 	return d.Name, needs, source, true
 }
 
-// logicFact is one immutable terminal fact: a need name and frozen status.
-type logicFact struct {
-	Name   string
-	Status logic.StatusValue
-}
-
-// logicFactSet is the immutable, ordered fact snapshot one leaf evaluation
-// consumes: gathered exactly once, after every explicit need is terminal,
-// in declaration order; each evaluation reads a fresh evaluator input map
-// built from these copied entries.
-type logicFactSet struct {
-	facts []logicFact
-}
-
-// newLogicFactSet gathers the facts of needs via status; ok=false (a need
-// with no recorded terminal result) yields a nil set.
-func newLogicFactSet(needs []string, status func(string) (logic.StatusValue, bool)) *logicFactSet {
-	fs := &logicFactSet{facts: make([]logicFact, 0, len(needs))}
-	for _, name := range needs {
-		s, ok := status(name)
-		if !ok {
-			return nil
-		}
-		fs.facts = append(fs.facts, logicFact{Name: name, Status: s})
-	}
-	return fs
-}
-
-// evaluatorInput returns a fresh evaluator input map over the frozen facts.
-func (f *logicFactSet) evaluatorInput() map[string]logic.StatusValue {
-	m := make(map[string]logic.StatusValue, len(f.facts))
-	for _, fact := range f.facts {
-		m[fact.Name] = fact.Status
-	}
-	return m
-}
-
 // LogicDefinitionRecord is the durable snapshot of one logic leaf's
 // definition at install time. It is built detached from the engine's own
 // cloned state: Needs is copied and If is a string copy, so caller mutation
@@ -219,8 +183,13 @@ type LogicDefinitionRecord struct {
 	// predicate from an explicit empty one.
 	If    string
 	HasIf bool
-	// ContinueOnError is the leaf's tolerance declaration.
-	ContinueOnError bool
+	// Family is the encoded matrix family of one row; "" otherwise.
+	Family string
+	// ContinueOnError and ExportsAnswer are the leaf's declarations.
+	ContinueOnError, ExportsAnswer bool
+	// Outputs is a producer's declaration, Inputs the root's; Env is the
+	// node's own predicate environment.
+	Outputs, Inputs, Env string
 }
 
 // LogicDecisionRecord is the durable snapshot of one closed decision: the
@@ -250,10 +219,9 @@ type LogicCreatedNode struct {
 // LogicProjection carries the durable logic payload of one accepted
 // transition. Legacy transitions leave all fields nil/empty/false; no-logic
 // commits then write nothing and read nothing new. Created lists EVERY
-// engine-created node (pre-order, memory/exclusion use); AddRoots lists only
-// the direct appended roots of an EventAdd; Delta is the explicit durable
-// bit that gates delta persistence — a wholly legacy Add carries the exact
-// Created IDs but writes no logic rows.
+// engine-created node (pre-order, memory/exclusion use); AddRoots only the
+// direct appended roots of an EventAdd; Delta is the explicit durable bit
+// that gates delta persistence: a legacy Add writes no logic rows.
 type LogicProjection struct {
 	Definitions []LogicDefinitionRecord
 	Decisions   []LogicDecisionRecord
@@ -271,9 +239,16 @@ type TaskSpec struct {
 	Group   string          `json:"group,omitempty"`   // Empty: the default group "".
 	Payload json.RawMessage `json:"payload,omitempty"` // Opaque to the engine; read-only once accepted.
 	Timeout time.Duration   `json:"timeout,omitempty"` // Zero means no item timeout.
-	// ContinueOnError makes the leaf's own ordinary failure settle completed;
-	// the outcome stays failed.
+	// PauseTimeoutWhenParked stops Timeout while the leaf is parked on a question.
+	PauseTimeoutWhenParked bool `json:"pause_timeout_when_parked,omitempty"`
+	// ContinueOnError settles the leaf's own ordinary failure as completed; the outcome stays failed.
 	ContinueOnError bool `json:"continue_on_error,omitempty"`
+	// ExportsAnswer lets consumers read the leaf's answered question.
+	ExportsAnswer bool `json:"exports_answer,omitempty"`
+	// Outputs is the canonical declaration of what a success publishes.
+	Outputs string `json:"outputs,omitempty"`
+	// Env is the leaf's canonical predicate environment; no launch carries it.
+	Env string `json:"env,omitempty"`
 
 	// logic is the internal decision definition; nil for legacy leaves. It
 	// is never serialized and never part of any view.
@@ -286,10 +261,13 @@ type BatchSpec struct {
 	OnFail      OnFail `json:"on_fail,omitempty"`
 	Notify      Notify `json:"notify,omitempty"`
 	MaxParallel int    `json:"max_parallel,omitempty"` // 0: no cap of its own.
-	// Resumable is a dormant root-level intake declaration (mode lane). No
-	// execution path reads it; it only participates in spec hashes.
-	Resumable bool   `json:"resumable,omitempty"`
-	Items     []Spec `json:"items,omitempty"`
+	// Resumable is a dormant intake declaration; it only participates in spec hashes.
+	Resumable bool `json:"resumable,omitempty"`
+	// Inputs is the canonical immutable inputs object; root batches only.
+	Inputs string `json:"inputs,omitempty"`
+	// Env is the canonical default predicate environment; root batches only.
+	Env   string `json:"env,omitempty"`
+	Items []Spec `json:"items,omitempty"`
 }
 
 // Spec is exactly one of a task or a batch.
@@ -306,11 +284,10 @@ const (
 )
 
 // AdmissionStamp is the detached, value-only local-question admission stamp
-// of one durable batch submission (LOCAL-Q phase 2, dormant). It is NEVER a
-// field of Spec or BatchSpec and is never serialized (JSON/Ktav) or derived
-// from context: it is carried separately onto the frozen submission by the
-// ingress, and the store records it once per fresh root. No production code
-// constructs one; only tests do.
+// of one durable batch submission. It is NEVER a field of Spec or BatchSpec
+// and is never serialized (JSON/Ktav) or derived from context: the ingress
+// carries it separately onto the frozen submission, and the store records it
+// once per fresh root.
 type AdmissionStamp struct {
 	EndpointKind   string `json:"-"`
 	PrincipalKind  string `json:"-"`
@@ -432,6 +409,7 @@ type RunnerConfig struct {
 	Executor        Executor
 	ControlTimeout  time.Duration // Per physical Stop/Dispose call, from dispatch; positive.
 	RecordRetention int           // Records kept for Events; positive.
+	Answers         AnswerReader  // Nil: no exported answer is ever found.
 }
 
 // SubmitRequest submits a root. Root must be a batch.
@@ -834,6 +812,9 @@ type Result struct {
 	// Fault marks an interruption, timeout or host fault reported as failed:
 	// continue_on_error never covers it. Never serialized.
 	Fault bool `json:"-"`
+	// Facts are the adapter's typed, non-secret facts, apart from Details; on a
+	// committed settlement, the outputs the Engine published.
+	Facts string `json:"facts,omitempty"`
 }
 
 // Launch is one admission attempt of a leaf. It is read-only shared data: an
@@ -842,6 +823,8 @@ type Launch struct {
 	ID    ID       `json:"id"`
 	Token uint64   `json:"token"` // Unique within one Runner.
 	Task  TaskSpec `json:"task"`
+	// Deadline bounds a question of this leaf: Task.Timeout's end, zero if none or if it pauses.
+	Deadline time.Time `json:"-"`
 }
 
 // Executor owns actual execution and its output.

@@ -424,7 +424,7 @@ func startBatchAgentTurn(ctx context.Context, req batchAgentRunRequest, host chi
 	// batch child never gets a working-looking ask.
 	runCtx = batchmeta.WithBatchQuestionRoute(runCtx, req.QuestionRoute)
 	if req.QuestionRoute {
-		runCtx = withBatchAgentQuestionBinding(runCtx, batchAgentQuestionBinding{Ask: host.Ask})
+		runCtx = withBatchAgentQuestionBinding(runCtx, batchAgentQuestionBinding{Ask: host.Ask, ExportID: req.ExportID})
 	}
 	tracked := childagent.TrackChild(host, req.ChildSessionID != "")
 	lifecycle := state.Lifecycle{NoChildSelected: tracked.NoChildSelected, BindChildSession: tracked.BindChildSession}

@@ -75,6 +75,7 @@ var (
 	ErrStopRequested     = errors.New("resume: stop requested")
 	ErrRouteUnauthorized = errors.New("resume: route principal is not authorized")
 	ErrRouteExpired      = errors.New("resume: route deadline elapsed")
+	ErrExportBound       = errors.New("resume: the step's answer is already bound to another question")
 )
 
 // QuestionRef is Q = (root, node, logical token, positive sequence). It is

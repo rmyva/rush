@@ -55,6 +55,10 @@ type APIBatchNode struct {
 	ItemID string   `json:"item_id,omitempty"` // the author `id`; the `id` member above is the physical engine node id
 	Needs  []string `json:"needs,omitempty"`   // author-declared sibling needs
 	If     *string  `json:"if,omitempty"`      // author-declared predicate source; nil = implicit guard
+	// Set for a row of a static matrix: the rows share item_id. MatrixRow
+	// counts from 1; MatrixValues maps each axis to the row's value.
+	MatrixRow    int             `json:"matrix_row,omitempty"`
+	MatrixValues json.RawMessage `json:"matrix_values,omitempty"`
 }
 
 type APIBatch struct {
@@ -135,6 +139,13 @@ func apiBatchNodeDTO(node db.BatchNode, view apiBatchView) APIBatchNode {
 			dto.If = def.IfSource
 			if json.Unmarshal([]byte(def.NeedsJSON), &dto.Needs) != nil || len(dto.Needs) == 0 {
 				dto.Needs = nil
+			}
+			var family struct {
+				Row    int             `json:"row"`
+				Values json.RawMessage `json:"values"`
+			}
+			if def.Family != "" && json.Unmarshal([]byte(def.Family), &family) == nil {
+				dto.MatrixRow, dto.MatrixValues = family.Row, family.Values
 			}
 		}
 		if output, ok := view.Outputs[node.NodeID]; ok {
@@ -234,6 +245,10 @@ func (s *APIBatchService) createBatchHandler() http.HandlerFunc {
 				detail = err.Error()
 			}
 			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", detail, "", err)
+			return
+		}
+		if spec.Batch.Resumable {
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "resumable batches are CLI-only; use rush batch run", "", nil)
 			return
 		}
 		depth := apiBatchTrustedAgentDepth
@@ -389,22 +404,18 @@ func (s *APIBatchService) answerHandler() http.HandlerFunc {
 			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid request body", "", err)
 			return
 		}
-		delivered, parked, err := s.answerParked(r.Context(), principal.TokenID, root, node, payload.Text)
-		switch {
-		case parked && err != nil:
+		if err := s.textAnswerRefusal(r.Context(), principal.TokenID, root, node); err != nil {
 			answerExactFailure(w, r, err)
 			return
-		case !parked:
-			if err := s.answerHeld(r.Context(), principal.TokenID, root, node, payload.Text); err != nil {
-				apiBatchFailure(w, r, err)
-				return
-			}
-			delivered = true
+		}
+		if err := s.answerHeld(r.Context(), principal.TokenID, root, node, payload.Text); err != nil {
+			apiBatchFailure(w, r, err)
+			return
 		}
 		WriteAPIResponse(w, r, http.StatusAccepted, struct {
 			NodeID    string `json:"node_id"`
 			Delivered bool   `json:"delivered"`
-		}{node, delivered})
+		}{node, true})
 	}
 }
 
@@ -458,6 +469,7 @@ func (s *APIBatchService) addItemsHandler() http.HandlerFunc {
 			return
 		}
 		policy := batchIntakePolicyFor(principal)
+		policy.MaxItemTimeout = s.ItemTimeout
 		normalized, fragmentNodes, fragmentDepth, err := policy.NormalizeWithCounts(spec)
 		if err != nil {
 			apiBatchFailure(w, r, &batchInvalidError{err})

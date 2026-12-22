@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
@@ -36,6 +37,8 @@ type ArgvExecution struct {
 	// with the caller's Stop answer, not with the physical kill goroutine.
 	stopMu  sync.Mutex
 	stopped bool
+	// limited: the process was ended by the leaf's own wall or idle limit.
+	limited atomic.Bool
 }
 
 var (
@@ -51,7 +54,10 @@ func NewArgv(cancel context.CancelFunc, output Output, capture func(ArgvHandle))
 
 // WithArgvHandle marks the pinned tool call for retained process ownership.
 func (e *ArgvExecution) WithArgvHandle(ctx context.Context) context.Context {
-	return tools.WithArgvLeaf(ctx, &tools.ArgvLeaf{OnStart: func(p *tools.ArgvProcess) { e.Publish(p) }})
+	return tools.WithArgvLeaf(ctx, &tools.ArgvLeaf{
+		OnStart: func(p *tools.ArgvProcess) { e.Publish(p) },
+		OnLimit: func() { e.limited.Store(true) },
+	})
 }
 
 // Publish transfers a retained process to the execution. Call at most once.
@@ -91,6 +97,9 @@ func (e *ArgvExecution) Run(ctx context.Context, leaf Runner, call fantasy.ToolC
 			if outcome, outcomeErr := p.Outcome(); outcomeErr == nil && outcome.ExitCode > 0 {
 				r.State, r.Code = jobbatch.StateFailed, fmt.Sprintf("exit_%d", outcome.ExitCode)
 			}
+		}
+		if e.limited.Load() && r.State != jobbatch.StateCancelled {
+			r.State, r.Fault = jobbatch.StateFailed, true
 		}
 		if p != nil {
 			if e.capture != nil {

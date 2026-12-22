@@ -52,6 +52,13 @@ func fakeGhMain() int {
 		fmt.Fprintln(os.Stderr, "fake gh: RUSH_TEST_FAKE_GH_DIR not set")
 		return 91
 	}
+	var gitEnv []string
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		if value := os.Getenv(name); value != "" {
+			gitEnv = append(gitEnv, name+"="+value)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(dir, "git-env.txt"), []byte(strings.Join(gitEnv, "\n")), 0o600)
 	callsFile := "calls.jsonl"
 	if isRunsRead(os.Args[1:]) {
 		callsFile = "runs.jsonl"

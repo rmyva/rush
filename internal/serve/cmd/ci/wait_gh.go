@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
@@ -34,6 +35,7 @@ type ghHTTPResponse struct {
 // runGh runs gh and reports a non-zero exit as an output code, not an error.
 func runGh(ctx context.Context, args ...string) (ghOutput, error) {
 	cmd := platform.Command(ctx, ghProgram, args...)
+	gitcmd.StripHookEnv(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

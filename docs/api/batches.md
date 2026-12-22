@@ -17,7 +17,7 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 | POST | `/batches/{root}/stop` | run | stop the whole root |
 | POST | `/batches/{root}/nodes/{node}/stop` | run | stop one node |
 | POST | `/batches/{root}/nodes/{node}/add` | run | `202` `{ "root_id", "node_id", "added": true }` |
-| POST | `/batches/{root}/nodes/{node}/answer` | run | `202` `{ "node_id", "delivered" }` |
+| POST | `/batches/{root}/nodes/{node}/answer` | run | deprecated [text answer](#text-only-answer-deprecated): `202` `{ "node_id", "delivered" }`, or `428` |
 
 `POST /tasks` takes `{"prompt": "…", "resume_session_id"?: "…", "timeout_seconds"?: n}` (unknown fields are refused). `POST /batches` takes the external batch schema of `rush batch run` (see `rush batch run --help`) and must be a batch, not a bare task.
 
@@ -28,6 +28,27 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 ```json
 {"mode":"parallel","items":[{"id":"check","tool":"view","input":{"file_path":"README.md"}},{"id":"report","needs":["check"],"if":"success()","tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
 ```
+
+A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec formats](../batch-spec-formats.md)). A leaf that runs past its timeout has `state` `timed_out` and `cause` `timeout`.
+
+`exports_answer`, `answer_id` and `answers` belong to durable local batches only, and `inputs` and `outputs` are not taken here yet; this API refuses all of them with `not_yet_available`. `resumable: true` is rejected with `400` and the message `resumable batches are CLI-only; use rush batch run`; durable batches are available only through the local CLI.
+
+`POST /batches` accepts `env` on the batch and on a task leaf, and REST Add accepts it on an appended leaf, which also reads the batch's own. The rules are those of the [predicate environment](../batch-spec-formats.md#predicate-environment-env): literal strings read only by `if`, never taken from the server's environment and never given to a tool.
+
+This API expands at most 64 matrix rows per request: a document whose templates need more is refused with `limit_items` before the rows are built.
+
+## Static matrix
+
+`POST /batches` and REST Add accept `matrix` and `matrix_bind` on a task leaf that has an `id` and a `parallel` parent; the rules, ceilings and diagnostics are those of [static matrix](../batch-spec-formats.md#static-matrix-matrix-matrix_bind).
+
+```json
+{"mode":"parallel","items":[{"id":"scan","matrix":{"lines":[1,3]},"matrix_bind":{"limit":"matrix.lines"},"tool":"view","input":{"file_path":"README.md"}},{"id":"report","needs":["scan"],"tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
+```
+
+- The rows are ordinary nodes, expanded before admission. The tool allow-list, node and depth limits and item timeout apply to every row, so a matrix that would put the tree over 64 nodes is refused with `400` (`batch has more than 64 nodes`, or `would reach N nodes` on Add) and no batch is stored.
+- Rows share `item_id`. Each also reports `matrix_row` (from 1) and `matrix_values`, an object of axis name to value.
+- `Idempotency-Key` covers the matrix, because it is part of the body.
+- Add may append a new family. A family is sealed: reusing its `id` is `duplicate_name`. A `sequential` target refuses a matrix with `invalid_placement`.
 
 Append leaves may use P1 logic (`id`, `needs`, `if`) under parallel and sequential parents alike and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Under a sequential parent every direct child — including unnamed leaves and nested batches — joins the sibling graph with order-only edges `child[i] → child[i+1]`; a forward `needs` reference is rejected with a deterministic cycle diagnostic even when the predicate is `always()` or statically false (parallel forward needs stay legal), a first-failure stop skips later positions structurally regardless of `always()`, and a skipped leaf is neutral, never implicitly gating legacy `continue` neighbors. Sequential example:
 
@@ -51,7 +72,7 @@ Availability is watched vs unwatched. Each submitted root is watched by a server
 - A `readonly` token may submit only read-only tools. It cannot submit `agent`, `agentic_fetch` or `mcp_*` tools, because the read-only filter does not reach sub-agents.
 - At most 64 nodes and a depth of 3 per submission.
 - Parallelism: a sequential batch is forced to run one item at a time. For a parallel batch, a positive caller `max_parallel` at or below the binding's cap is kept as requested (equal included); a missing, zero, negative or larger value is replaced with the binding's `max_parallel` (default 2).
-- Every item has a timeout: the default and the ceiling are 30 minutes.
+- Every item has a timeout: the default and the ceiling are 30 minutes. A task may declare a shorter `timeout` (a Go duration string such as `"45s"`; `timeout_seconds` on `POST /tasks`); a longer one is refused. The default stops counting while the step is paused on a question and continues with the time left after the answer. A declared timeout, even one equal to the ceiling, keeps counting.
 - `resume_session_id` continues an existing child of this token's batches. A session of another token, the service session itself, an unrelated session or a missing one is refused with `400` (`not a child of this token's batches`).
 - A token in `auto` permission mode runs its batch children without a prompt.
 
@@ -67,19 +88,17 @@ Availability is watched vs unwatched. Each submitted root is watched by a server
 
 ## Questions from a running node
 
-When a child asks a question, its node shows `awaiting_answer: true` and the `question` text. Answer it with `POST /batches/{root}/nodes/{node}/answer` and `{"text": "…"}`. The answer continues the same node execution; it does not start another one. Answering a node that has no current question is `409`.
+When a child asks a question, its node shows `awaiting_answer: true`, the `question` text and the question's `token`, `sequence` and `route_revision`. The delegated agent of a served batch has `ask_question` when a `worker` model is configured; without one it cannot ask.
 
-### Exact questions
-
-`rush serve` does not switch this on yet: the routes below answer `404` and the text route above behaves as described. A server that stores exact questions pauses the asking step (it frees its execution slot until the answer) and adds three routes:
+`rush serve` pauses the asking step: its turn ends and its execution slot is free until the answer, then the same child continues. This applies to a task's own agent asking in a step that calls nothing else (an ask beside other tool calls is refused and the model retries). A question asked deeper, by a sub-agent of a task, is held in the running turn instead and keeps its slot.
 
 | Method | Path | Scope | Success |
 |---|---|---|---|
 | GET | `/batches/{root}/questions` | read | `200` `{ "root_id", "questions", "truncated" }` |
 | POST | `/batches/{root}/nodes/{node}/answer-exact` | run | `202` accepted, `200` delivered or replayed |
-| GET | `/batches/{root}/nodes/{node}/answer-exact/{ref}` | read | `200` `{ "state", "delivered", "consumed_revision"? }` |
+| GET | `/batches/{root}/nodes/{node}/answer-exact/{ref}` | read | `200` `{ "state", "delivered", "consumed_revision"?, "detail"? }` |
 
-A question is listed, and its node reports `awaiting_answer`, only once it can be answered: the asking step has to finish pausing first. An item carries `node_id`, `token`, `sequence`, `route_revision`, `question_text`, `options`, `deadline`, `phase` and `actionable`. Answer with `{"token", "sequence", "route_revision", "text"}`, copying the three decimal strings; `?wait=n` (at most 30) waits for the delivery. `delivered` is true only once the node's child has consumed the answer. Repeating the same answer is a `200` with `replayed: true`. An unanswered question fails its step after 24 hours. A server restart ends the batch as interrupted and closes its question.
+A question is listed, and its node reports `awaiting_answer`, only once it can be answered: the asking step has to finish pausing first. The list holds at most 64 questions of a batch, waiting ones first, so closed ones never push an open one out; `truncated` says there are more. An item carries `node_id`, `token`, `sequence`, `route_revision`, `question_text`, `options`, `deadline`, `phase` and `actionable`. Answer with `{"token", "sequence", "route_revision", "text"}`, copying the three decimal strings; `?wait=n` (at most 30) waits for the delivery. `delivered` is true only once the node's child has consumed the answer. Repeating the same answer is a `200` with `replayed: true`. An unanswered question fails its step after 24 hours while the step runs under the default timeout, which does not count while the step is paused. A declared timeout keeps running, so the question then ends with its step (see the item's `deadline`). A question held in the running turn (asked by a sub-agent of a task) does not pause the timeout.
 
 | Status | Meaning on an answer |
 |---|---|
@@ -91,11 +110,15 @@ A question is listed, and its node reports `awaiting_answer`, only once it can b
 | `428` | the text carries no question identity |
 | `503` | the answer cannot be taken now |
 
-The text route keeps working there: it answers the node's single waiting question and reports `delivered` from the consumption (it waits for it up to 30 seconds). It sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. A node holds at most one open question; with none it is `409`.
+**Restart.** A batch does not survive the server process: it ends as `interrupted` and its questions close. An answer that was accepted and not consumed reports `delivered: false` and `detail: "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"` on the status read and on a repeated answer.
+
+### Text-only answer (deprecated)
+
+`POST /batches/{root}/nodes/{node}/answer` with `{"text": "…"}` names no question, so a late answer could reach a newer question of the same node. `rush serve` answers `428` when the node's question is stored (it has a `token`, `sequence` and `route_revision`): answer it with `answer-exact`. A question held in the running turn (asked by a sub-agent of a task) has no identity; this route still delivers it and replies `202` `{ "node_id", "delivered" }`. Every reply of `rush serve` on this route sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. With no question it is `409`.
 
 ## Statuses
 
-`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Exact questions](#exact-questions)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
+`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep, a refused matrix; `404` unknown or foreign root/node; `409` no question to answer; `428` a text answer to a stored question (more answer statuses: [Questions from a running node](#questions-from-a-running-node)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
 
 ## Not in this version
 

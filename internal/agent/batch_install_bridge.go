@@ -59,7 +59,7 @@ func coordinatorBridgeFallback(ctx context.Context) cliprovider.ToolBridge {
 					AgentDepth: inv.AgentDepth, AgentDepthSet: inv.AgentDepthSet,
 					Origin:                      "cli_bridge",
 					BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true,
-					Policy: batchLeafPolicyContext{RegistryID: inv.RegistryID, RestrictedToolset: inv.RegistryID, RoleContract: roleContract},
+					Policy: batchLeafPolicyContext{RegistryID: inv.RegistryID, RestrictedToolset: registry.ToolsetFingerprint(), RoleContract: roleContract},
 				})
 			}, nil
 		},

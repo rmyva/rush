@@ -29,6 +29,16 @@ func causeTerminalState(cause string) string {
 	return string(jobbatch.StateFailed)
 }
 
+// StopAndProjectParkedRoot atomically records and settles a confirmed parked stop.
+func StopAndProjectParkedRoot(ctx context.Context, conn *sql.DB, request StopRequest) (StopReceipt, error) {
+	return inStopTx(ctx, conn, request, func(ctx context.Context, q *db.Queries, request StopRequest) (StopReceipt, error) {
+		if _, err := stopParkedRootTx(ctx, q, request); err != nil {
+			return StopReceipt{}, err
+		}
+		return projectStoppedRootTx(ctx, q, request, false)
+	})
+}
+
 // ProjectStoppedRoot settles a stop recorded by StopParkedRoot for the same
 // owner, root, node and request id. Refusals write NOTHING and carry the
 // D1 typed errors: unknown root/owner/target (ErrStopUnknown), a root with

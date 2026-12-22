@@ -88,12 +88,14 @@ test('WEB-Q-1 answering the seeded exact question persists across reload', async
   await expect(form).toContainText('Waiting');
   await form.getByRole('textbox', { name: `Answer for ${q.node}` }).fill('8080');
   await form.getByRole('button', { name: 'Answer' }).click();
-  await expect(form).toContainText('Saved, not delivered');
+  // The phase label first, then the server's delivery status replaces it.
+  const saved = /Saved, (not|waiting to be) delivered/;
+  await expect(form).toContainText(saved);
   // The answer survives a full reload: still saved, never delivered.
   await page.reload();
   const fixture = await openApp(page, request);
   await page.getByTestId('live-work-tab-batches').click();
-  await expect(node.getByTestId('batch-question')).toContainText('Saved, not delivered');
+  await expect(node.getByTestId('batch-question')).toContainText(saved);
   // Cleanup: release the parked child gates so the fixture batch can finish.
   await Promise.all(fixture.children.map((id) => releaseOne(request, id)));
 });

@@ -8,7 +8,9 @@ import {
   batchNodeNotice,
   batchNodeStatus,
   batchResultMessage,
+  deliveryLabel,
   isStopConfirmed,
+  refusalMessage,
   requestBatchControl,
   questionOffered,
   sendBatchAnswer,
@@ -16,7 +18,7 @@ import {
   type BatchControlTarget,
 } from "./batchControl/batchControls";
 import { BatchQuestionForm, type QuestionAnswerPayload } from "./BatchQuestionForm";
-import type { BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types";
+import type { BatchQuestion, BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types";
 
 /** Items textarea seed of a fresh node. */
 const DEFAULT_ITEMS =
@@ -24,6 +26,9 @@ const DEFAULT_ITEMS =
 
 /** Shared empty roots list for a session without a snapshot. */
 const EMPTY_ROOTS: TReadonly<BatchWorkRoot[]> = [];
+
+/** Shared empty list of answers of ended roots. */
+const EMPTY_ANSWERS: TReadonly<BatchQuestion[]> = [];
 
 /** Refreshes the session's batch snapshot; resolves with it, or null on failure. */
 type RefreshFn = () => Promise<BatchWorkSnapshot | null>;
@@ -104,15 +109,24 @@ class BatchNode extends AntiHookComponent<IBatchNodeProps, IBatchNodeState> {
   }
 
   /**
-   * Sends one exact answer; resolves with the batch_control_result result.
+   * Sends one exact answer; resolves with the batch_control_result result and
+   * shows a refusal on the node, which outlives the form.
    *
    * @param payload - the batch_answer payload echoing the displayed snapshot
    */
   @bind
   protected async onQuestionSubmit(payload: QuestionAnswerPayload): Promise<string> {
-    const reply = await sendBatchAnswer(payload);
-    const result = (reply.payload as Partial<BatchControlResult> | undefined)?.result;
-    return reply.type === "batch_control_result" && typeof result === "string" ? result : "";
+    this.setState({ message: "" });
+    try {
+      const reply = await sendBatchAnswer(payload);
+      const raw = (reply.payload as Partial<BatchControlResult> | undefined)?.result;
+      const result = reply.type === "batch_control_result" && typeof raw === "string" ? raw : "";
+      this.setState({ message: refusalMessage(result) });
+      return result;
+    } catch (error) {
+      this.setState({ message: errorMessage(error) });
+      throw error;
+    }
   }
 
   /**
@@ -395,6 +409,12 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
     (data) => data.bySession[this.props.sessionID]?.lastGood?.complete ?? false,
   );
 
+  /** Answered questions of the roots that already ended. */
+  private readonly answersView = this.connectSelection(
+    batchWorkCarburetor,
+    (data) => data.bySession[this.props.sessionID]?.lastGood?.answers ?? EMPTY_ANSWERS,
+  );
+
   /** Fetches a fresh status snapshot and applies it; resolves with it, or null on failure. */
   @bind
   protected async refresh(): Promise<BatchWorkSnapshot | null> {
@@ -468,10 +488,40 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
     );
   }
 
+  /**
+   * Renders one answered question of an ended root.
+   *
+   * @param question - the question with its delivery status
+   */
+  @bind
+  protected renderAnswer(question: BatchQuestion) {
+    return (
+      <div
+        key={`${question.rootID}:${question.nodeID}:${question.token}:${question.sequence}`}
+        data-test-id="batch-ended-answer"
+        data-batch-answered={question.nodeID}
+        className="ml-4 border-l border-accent px-2 py-1"
+      >
+        <div>{question.question}</div>
+        {question.answer && (
+          <span data-test-id="batch-question-phase" className="text-text-subtle">
+            {deliveryLabel(question.answer)}
+          </span>
+        )}
+        {question.answer?.detail && (
+          <div data-test-id="batch-question-detail" className="text-text-subtle">
+            {question.answer.detail}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   /** Renders the controls, the status message and the root sections. */
   public render() {
     const { message, draining } = this.state;
     const tree = buildBatchTree(this.rootsView() as BatchWorkRoot[]);
+    const answers = this.answersView() as BatchQuestion[];
     return (
       <div data-test-id="batch-tree" className="max-h-64 overflow-y-auto px-3 pb-2">
         <div className="flex items-center gap-2">
@@ -482,7 +532,8 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
         </div>
         {message && <output data-test-id="batch-tree-message">{message}</output>}
         {tree.map(this.renderRoot)}
-        {tree.length === 0 && <div className="text-text-subtle">No batches.</div>}
+        {answers.map(this.renderAnswer)}
+        {tree.length === 0 && answers.length === 0 && <div className="text-text-subtle">No batches.</div>}
       </div>
     );
   }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -370,6 +371,26 @@ WHERE NOT EXISTS (SELECT 1 FROM session_notices WHERE owner = ? AND kind = ? AND
 		return 0, fmt.Errorf("batch store: question insert: %w", err)
 	}
 	return inserted, nil
+}
+
+// BatchExportedAnswer reads the sealed exported answer of one node: the
+// consumed answer of its exported question, asked by the node's bound child.
+// found is false when there is none.
+func (s *BatchStore) BatchExportedAnswer(ctx context.Context, node jobbatch.ID) (string, bool, error) {
+	var text string
+	err := s.writer.QueryRowContext(ctx, `SELECT a.answer_text FROM batch_nodes n
+JOIN batch_questions q ON q.root_id = n.root_id AND q.node_id = n.node_id
+  AND q.child_session_id = n.child_session_id AND q.export_id IS NOT NULL
+JOIN batch_answers a ON a.root_id = q.root_id AND a.node_id = q.node_id
+  AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+WHERE n.node_id = ? AND a.decision_kind = 'answer' AND a.consumed_message_id IS NOT NULL`, string(node)).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("batch store: exported answer of %s: %w", node, err)
+	}
+	return text, true, nil
 }
 
 // ErrBatchChildAnswerIdentity fences the exact-frame child-answer consume.

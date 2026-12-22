@@ -1,7 +1,7 @@
 # Module Registry
 
 **Status: regenerated 2026-12-06 from the actual tree (lane docsg, task #1).**
-Counts in the "src" column are exact **direct-child, non-test `.go` file counts** observed with directory listings of this worktree (not recursive, not touch counts). The former DRAFT's 60-day file-touch counts and `frozen/stable/active/hot` statuses are retired: they were stale after the Sprint 0 package splits and must not be read as source counts. Statuses will be re-derived in a later pass.
+Counts in the "src" column are exact **direct-child, non-test `.go` file counts** observed with directory listings of this worktree (not recursive, not touch counts). The former DRAFT's 60-day file-touch counts are retired: they were stale after the Sprint 0 package splits and must not be read as source counts.
 
 Registry layout notes (verified this pass):
 
@@ -295,7 +295,7 @@ Registry layout notes (verified this pass):
 
 ## Notes
 
-1. **Counts are filesystem counts.** Every `src` number is the direct-child count of non-test `.go` files listed in this worktree (2026-12-06). The DRAFT's parenthesised touch counts (e.g. `hot (4423)`, `active (89)`) were 60-day git-touch figures and are retired; they never equaled source-file counts.
+1. **Counts are filesystem counts.** Every `src` number is the direct-child count of non-test `.go` files listed in this worktree (2026-12-06). The DRAFT's parenthesised 60-day git-touch figures are retired; they never equaled source-file counts.
 2. **`internal/agent` root size is intentional.** 27 direct non-test `.go` files remain for the core `*coordinator` / `*sessionAgent` implementation (see the sprint plan — no §10.4 section exists in `docs/plans/`).
 3. **MCP folding.** `internal/agent/tools/mcp` was folded in place (PR #598, mcpfold): no new sibling packages were created; `mcpdial`, `textadmission`, `internal/contextlock` are the only subpackages and existed independently of that fold.
 4. **Former rows dropped** because the packages/dirs no longer exist: `internal/config/catalog`, `internal/config/discover`, `internal/config/oauth{,/,/codex,/copilot,/hyper}` (moved to `internal/config/providers/*` and `internal/config/domains/oauth*` — recorded in `docs/package-moves.md`), `internal/serve/cmd/stats` and `internal/serve/cmd/gitignore` were not "removed asset dirs": the stats command was relocated to `internal/serve/cmd/admin/reports` (`stats.go` with embedded assets under `reports/stats/`), and the gitignore templates are embedded in `internal/serve/cmd/cli/cmdkit` (`appdb.go` embeds `gitignore/old` and `gitignore/default` to bootstrap the `.rush` data dir via `createDotRushDir`), `internal/store/db/dbconn`'s old sibling rows that were split into `internal/session/batch|proc|run|service|state` (old `internal/session` monolith), and the old flat `internal/serve/cmd` / `internal/serve/server` rows now covered by their subpackage rows.

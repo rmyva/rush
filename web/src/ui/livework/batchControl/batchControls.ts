@@ -12,4 +12,7 @@ export { questionOffered } from "./questionOffered";
 export { questionBinding, type QuestionBinding } from "./questionBinding";
 export { questionAnswerPayload } from "./questionAnswerPayload";
 export { shouldRefreshOnResult } from "./questionShouldRefresh";
+export { deliveryLabel } from "./questionDeliveryLabel";
+export { refusalMessage } from "./questionRefusalMessage";
+export { awaitsDelivery } from "./awaitsDelivery";
 export type { BatchCommandReply, BatchControlResult, BatchControlTarget } from "./payload/batchControlTypes";

@@ -178,15 +178,18 @@ func spawnHandoffHelper(t *testing.T, mode, dir string) (<-chan string, *exec.Cm
 // waitHandoffMarker reads helper stdout until marker or a FAIL line.
 func waitHandoffMarker(t *testing.T, lines <-chan string, marker string) {
 	t.Helper()
+	// Everything the helper printed: its "FAIL" line alone names no cause.
+	var seen []string
 	for line := range lines {
 		if line == marker {
 			return
 		}
+		seen = append(seen, line)
 		if strings.HasPrefix(line, "FAIL") {
-			t.Fatalf("helper failed: %s", line)
+			t.Fatalf("helper failed before %s:\n%s", marker, strings.Join(seen, "\n"))
 		}
 	}
-	t.Fatalf("helper exited before %s", marker)
+	t.Fatalf("helper exited before %s:\n%s", marker, strings.Join(seen, "\n"))
 }
 
 func TestHandoffRunnerStoreLifecycle(t *testing.T) {

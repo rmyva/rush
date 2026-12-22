@@ -91,6 +91,8 @@ func (e *ShellExecution) Run(ctx context.Context, leaf Runner, call fantasy.Tool
 			result.State = jobbatch.StateFailed
 			result.Code = fmt.Sprintf("exit_%d", code)
 		}
+		// The leaf's own wall or idle limit is a host end, never tolerated.
+		result.Fault = result.Fault || errors.Is(exitErr, shellbg.ErrJobLimit)
 	}
 	if h != nil {
 		if e.capture != nil {

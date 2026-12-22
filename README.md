@@ -13,9 +13,15 @@ npm install -g @phpcraftdream/rush
 rush run --role smart "summarize what this repo does"
 ```
 
+## Project data storage
+
+Rush keeps project data in `<cwd>/.rush` by default. To opt in to a user-folder store, set `RUSH_PROJECT_STORE=1`; set `RUSH_PROJECT_DATA_DIR` to choose its parent directory (default: Rush's platform-specific global data directory under `projects`, e.g. `%LOCALAPPDATA%/rush/projects` on Windows). Existing data is not moved or deleted. After moving a project, run `rush projects relink <old-root> <new-root>` to write a pointer to its existing store. Linked git worktrees continue sharing the main checkout store.
+
+A project that already has sessions in `.rush` keeps using them: opting in moves no data.
+
 ## Remote API
 
-Connect to a configured Rush server with `rush api` for sessions, runs, events, permission management and batch tasks (`rush api task`, `rush api batch`). See the [CLI reference](docs/api/cli.md). A token can be bound to one session or to batch intake only (`rush tokens create --pin-session`, `--batch`), and a listener can make batch intake its only work route (`rush serve --route batch`); a binding confines the API surface, not the agent. See [Token bindings](docs/api/bindings.md) and [Batch intake](docs/api/batches.md).
+Connect to a configured Rush server with `rush api` for sessions, runs, events, permission management and batch tasks (`rush api task`, `rush api batch`). A batch whose sub-agent asks a question pauses until it is answered over the API. See the [CLI reference](docs/api/cli.md). A token can be bound to one session or to batch intake only (`rush tokens create --pin-session`, `--batch`), and a listener can make batch intake its only work route (`rush serve --route batch`); a binding confines the API surface, not the agent. See [Token bindings](docs/api/bindings.md) and [Batch intake](docs/api/batches.md).
 
 ## What is this, and why
 

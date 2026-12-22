@@ -20,7 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"golang.org/x/net/html"
 )
 
@@ -253,8 +253,7 @@ func NewGitReadTool(workingDir string) fantasy.AgentTool {
 			runCtx, cancel := context.WithTimeout(ctx, gitReadTimeout)
 			defer cancel()
 
-			cmd := platform.Command(runCtx, "git", args...)
-			cmd.Dir = workingDir
+			cmd := gitcmd.Command(runCtx, workingDir, args...)
 			out := &gitReadOutputBuffer{limit: MaxOutputLength + 1}
 			cmd.Stdout = out
 			cmd.Stderr = out

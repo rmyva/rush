@@ -22,7 +22,7 @@ The following are the status/title combinations explicitly returned by the curre
 | 409 | `Conflict` | Busy session/run, already-decided permission, active/in-progress idempotency request, or no active run |
 | 413 | `Request Entity Too Large` (API handler) / `Request Too Large` (authentication middleware) | Request exceeds the relevant body limit |
 | 422 | `Unprocessable Entity` | Idempotency key reused for a different request |
-| 428 | `Precondition Required` | A batch answer that names no question while the server needs one ([Batch intake](batches.md#exact-questions)) |
+| 428 | `Precondition Required` | A batch answer that names no question while the server needs one ([Batch intake](batches.md#questions-from-a-running-node)) |
 | 429 | `Too Many Requests` | Authentication backoff, rate/connection limit, or event-stream limit; includes `Retry-After` |
 | 500 | `Internal Server Error` | Unexpected handler failure or panic |
 | 501 | `Internal Server Error` | Route declaration's handler is not wired; the generic writer replaces all 5xx titles with `Internal Server Error` |

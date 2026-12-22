@@ -208,6 +208,7 @@ func wlFakeGH(t *testing.T) *ghFake {
 func wlGhCmdScript() string {
 	return strings.Join([]string{
 		"@echo off",
+		"(set GIT_DIR&set GIT_WORK_TREE&set GIT_INDEX_FILE) > \"%FAKE_GH_DIR%\\git-env.txt\"",
 		"echo %*>>\"%FAKE_GH_LOG%\"",
 		"if \"%~1 %~2\"==\"pr list\" (",
 		"  type \"%FAKE_GH_DIR%\\list.json\"",
@@ -244,6 +245,7 @@ func wlGhCmdScript() string {
 func wlGhShScript() string {
 	return strings.Join([]string{
 		"#!/bin/sh",
+		"env | sed -n '/^GIT_DIR=/p;/^GIT_WORK_TREE=/p;/^GIT_INDEX_FILE=/p' > \"$FAKE_GH_DIR/git-env.txt\"",
 		// Quote arguments with spaces the way the batch variant logs them.
 		"line=",
 		"for a in \"$@\"; do",

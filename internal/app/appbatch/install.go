@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
 
@@ -57,10 +58,24 @@ type ParkResumeInstall struct {
 	// NoOwnerTurns stops batch events from starting model turns of owner
 	// sessions: the questions go to a person, not to the owner's model.
 	NoOwnerTurns bool
-	// ServiceOwnersOnly parks only leaves owned by an API service session;
-	// every other session keeps the live hold.
-	ServiceOwnersOnly bool
+	// Owners names whose leaves park.
+	Owners ParkOwners
 }
+
+// ParkOwners names whose leaves park. Any value but ParkEveryOwner is a server
+// profile: the other sessions keep the live hold, an accepted answer continues
+// the step in this process, and a question is offered once its step is parked.
+type ParkOwners int
+
+const (
+	// ParkEveryOwner parks every session's leaves and refuses nested asks.
+	ParkEveryOwner ParkOwners = iota
+	// ParkServiceOwners parks leaves of API service sessions.
+	ParkServiceOwners
+	// ParkChatOwners parks leaves of chat sessions that have no parent: a page
+	// answers only for the session it has open.
+	ParkChatOwners
+)
 
 // parkRouteRevision is the route fence of a parked question under the built-in
 // profiles; 1 is the first-attempt value.
@@ -93,9 +108,18 @@ func ServedParkResume() ParkResumeInstall {
 		Endpoint: childagent.ResumeEndpoint{
 			Kind: jobbatch.StampEndpointInvokingProcess, Address: "local", Authenticated: true,
 		},
-		RouteRevision:     parkRouteRevision,
-		ServiceOwnersOnly: true,
+		RouteRevision: parkRouteRevision,
+		Owners:        ParkServiceOwners,
 	}
+}
+
+// WebParkResume is the profile of `rush web`: sub-agents of a top-level chat
+// session park. The person on the page and the chat model both answer as that
+// session, and the first stored answer wins.
+func WebParkResume() ParkResumeInstall {
+	profile := ServedParkResume()
+	profile.Owners = ParkChatOwners
+	return profile
 }
 
 // DurableCapabilities is the durable-batch port of one App: real with the
@@ -660,10 +684,24 @@ func applyParkResumeWiring(p InstallParams, deps *agent.BatchInstallDeps) error 
 		RouteRevision: p.ParkResume.RouteRevision, Registry: childagent.NewResumeRegistry(),
 		Principal: p.ParkResume.Principal,
 	}
-	if p.ParkResume.ServiceOwnersOnly {
+	switch p.ParkResume.Owners {
+	case ParkServiceOwners:
 		deps.ParkResume.ParkOwner = apiServiceOwner(p.CLI)
+	case ParkChatOwners:
+		deps.ParkResume.ParkOwner = chatOwner(p.CLI)
 	}
 	return nil
+}
+
+// chatOwner reports whether owner is a chat session without a parent.
+func chatOwner(p BatchCLIParams) func(context.Context, string) bool {
+	return func(ctx context.Context, owner string) bool {
+		if p.Sessions == nil || p.Sessions() == nil {
+			return false
+		}
+		item, err := p.Sessions().Get(ctx, owner)
+		return err == nil && item.ParentSessionID == "" && item.Origin != message.OriginAPIService
+	}
 }
 
 // exactOrLegacySink picks the held-answer sink to bind: with both opt-ins OFF
@@ -753,7 +791,7 @@ const answerDriveTimeout = 30 * time.Second
 // only a resume runs it.
 func DrivenAccept(profile ParkResumeInstall, coord agent.Coordinator) AnswerAccept {
 	exact, ok := coord.(exactAnswerer)
-	if !profile.Enable || !profile.ServiceOwnersOnly || !ok {
+	if !profile.Enable || profile.Owners == ParkEveryOwner || !ok {
 		return nil
 	}
 	return func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {

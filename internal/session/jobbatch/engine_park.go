@@ -848,3 +848,27 @@ func (e *Engine) parkAwaitsAnswer(n *treeNode) bool {
 	}
 	return slices.ContainsFunc(n.children, e.parkAwaitsAnswer)
 }
+
+// sealedAnswers gathers the answers n's predicate reads from producers that
+// completed. A trailing line break is how the value was typed, not the value:
+// no literal can contain one, so it is dropped before comparing.
+func sealedAnswers(n *treeNode) (map[string]string, error) {
+	var values map[string]string // Allocated only for a found answer.
+	for _, id := range n.logic.Program.AnswerRefs() {
+		producer := n.parent.logicNames[id][0] // A family never exports.
+		a := producer.answer
+		if a == nil || producer.view.State != StateCompleted {
+			continue
+		}
+		if a.err != nil {
+			return nil, a.err
+		}
+		if a.found {
+			if values == nil {
+				values = map[string]string{}
+			}
+			values[id] = strings.TrimRight(a.value, "\r\n")
+		}
+	}
+	return values, nil
+}

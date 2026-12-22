@@ -72,6 +72,11 @@ func (r *Runner) indexAttempt(a *runnerAttempt) {
 
 // pruneRootAttempts deletes every attempt of a released root. Loop-only.
 func (r *Runner) pruneRootAttempts(root ID) {
+	for node := range r.pausedTimeouts {
+		if r.handoffRootOf(node) == root {
+			delete(r.pausedTimeouts, node)
+		}
+	}
 	for token := range r.attemptsByRoot[root] {
 		delete(r.attempts, token)
 	}
@@ -169,8 +174,12 @@ func (r *Runner) dispatchStart(l Launch) {
 		// arms the REMAINING time under the continuation token, not a fresh
 		// full timeout. Dormant for every leaf without a pending park wait.
 		timeout := l.Task.Timeout
-		if deadline := r.resumeDeadlines[l.ID]; !deadline.IsZero() {
+		if left, ok := r.pausedTimeouts[l.ID]; ok {
+			timeout = left
+			a.resumeDeadline = r.clock.Now().Add(left)
+		} else if deadline := r.resumeDeadlines[l.ID]; !deadline.IsZero() {
 			delete(r.resumeDeadlines, l.ID)
+			r.stopNodeDeadline(l.ID)
 			a.resumeDeadline = deadline
 			if remaining := deadline.Sub(r.clock.Now()); remaining > 0 {
 				timeout = remaining
@@ -179,6 +188,9 @@ func (r *Runner) dispatchStart(l Launch) {
 			}
 		} else {
 			a.resumeDeadline = r.clock.Now().Add(timeout)
+		}
+		if !l.Task.PauseTimeoutWhenParked {
+			l.Deadline = a.resumeDeadline
 		}
 		a.timer = r.clock.AfterFunc(timeout, func() {
 			r.enqueue(runnerMessage{kind: runnerDeadline, token: token, node: l.ID, identity: identity})
@@ -447,6 +459,11 @@ func (r *Runner) handleMessage(m runnerMessage) {
 }
 
 func (r *Runner) acceptCompletion(a *runnerAttempt) {
+	if a.launch.Task.ExportsAnswer { // Consumed answers are stored before the leaf finishes.
+		if n := r.engine.nodes[a.launch.ID]; n != nil {
+			n.answer = r.readAnswer(a.launch.ID)
+		}
+	}
 	if r.requestHooks != nil && r.requestHooks.beforeSettlementApply != nil {
 		r.requestHooks.beforeSettlementApply()
 	}

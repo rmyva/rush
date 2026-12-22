@@ -65,6 +65,8 @@ type BatchAnswerReceipt struct {
 	AcceptedRevision int64  `json:"accepted_revision"`
 	ConsumedRevision int64  `json:"consumed_revision,omitempty"`
 	Ref              string `json:"ref,omitempty"`
+	// Detail says why an accepted answer will never be delivered.
+	Detail string `json:"detail,omitempty"`
 }
 
 // BatchAnswerStatus is the delivery status of one accepted exact answer.
@@ -72,6 +74,7 @@ type BatchAnswerStatus struct {
 	State            string `json:"state"`
 	Delivered        bool   `json:"delivered"`
 	ConsumedRevision int64  `json:"consumed_revision,omitempty"`
+	Detail           string `json:"detail,omitempty"`
 }
 
 // BatchAnswerExactOption adjusts one exact-answer request.

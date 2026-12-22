@@ -465,6 +465,8 @@ type BatchChildQuestionState struct {
 
 type BatchAgentQuestionBinding struct {
 	Ask func(context.Context, int, string) (json.RawMessage, error)
+	// ExportID is the answer_id of a step declaring exports_answer.
+	ExportID string
 }
 
 // compiler-forced export: all fields are read and written by the session-agent recovery code, which stays in package agent for now (design §2.3 moves consumers later).

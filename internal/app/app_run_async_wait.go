@@ -775,8 +775,10 @@ func quotaQuestionText(notice string) string {
 		return ""
 	}
 	text := notice[i+len(prefix):]
-	const guidance = "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
-	return strings.TrimSuffix(text, guidance)
+	if j := strings.LastIndex(text, "\nAnswer with inject_agent"); j >= 0 {
+		text = text[:j]
+	}
+	return text
 }
 
 // cliQuotaActiveWorkSeam injects read failures in real-loop tests only.

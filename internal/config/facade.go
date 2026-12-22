@@ -311,6 +311,7 @@ const (
 	DataDirSourceShared      = datadir.DataDirSourceShared
 	DataDirSourceDevIsolated = datadir.DataDirSourceDevIsolated
 	DataDirSourceDefault     = datadir.DataDirSourceDefault
+	DataDirSourceUserProject = datadir.DataDirSourceUserProject
 	GlobalDirEnv             = datadir.GlobalDirEnv
 )
 

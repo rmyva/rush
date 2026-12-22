@@ -356,7 +356,7 @@ func runProcess(
 ) (stdout, stderr string, code int, startErr error) {
 	cmd := platform.Command(ctx, program, args...)
 	cmd.Dir = dir
-	if program == "git" {
+	if program == "git" || program == "gh" {
 		gitcmd.StripHookEnv(cmd)
 	}
 	var outBuf, errBuf bytes.Buffer

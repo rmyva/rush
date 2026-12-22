@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -138,5 +139,43 @@ func TestBatchCLIBuilderRestoreRefusesChangedToolset(t *testing.T) {
 			require.Zero(t, owners, "a refusal leaves nothing pinned")
 			require.Zero(t, constructions)
 		})
+	}
+}
+
+// Only a timeout the caller declared replaces the shell's own limits; one the
+// served intake filled in keeps them.
+func TestBatchCLIBuilderDeclaredTimeoutReplacesShellLimits(t *testing.T) {
+	coord, ingress := routeStampIngressSetup(t)
+	coder := coord.cfg.Config().Agents[config.AgentCoder]
+	coder.AllowedTools = []string{"run_command", "view"}
+	coord.cfg.Config().Agents[config.AgentCoder] = coder
+	builder, err := NewBatchCLIBuilder(coord, ingress)
+	require.NoError(t, err)
+	leaf := func(payload string, timeout time.Duration) jobbatch.Spec {
+		return jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: json.RawMessage(payload), Timeout: timeout}}
+	}
+	const run = `{"tool":"run_command","input":{"program":"git"}`
+	translated, release, err := builder.TranslateSpec(context.Background(), "owner", "message", jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{
+			leaf(run+`}`, time.Minute),
+			leaf(run+`,"default_timeout":true}`, time.Minute),
+			leaf(run+`}`, 0),
+			leaf(`{"tool":"view","input":{}}`, time.Minute),
+		},
+	}})
+	require.NoError(t, err)
+	defer release()
+	for i, declared := range []bool{true, false, false, false} {
+		var stored batchexec.LeafPayload
+		require.NoError(t, json.Unmarshal(translated.Batch.Items[i].Task.Payload, &stored))
+		if !declared {
+			require.Nil(t, stored.BackgroundJobWallTimeoutSeconds, "item %d", i)
+			require.Nil(t, stored.BackgroundJobIdleQuietSeconds, "item %d", i)
+			continue
+		}
+		require.NotNil(t, stored.BackgroundJobWallTimeoutSeconds, "item %d", i)
+		require.NotNil(t, stored.BackgroundJobIdleQuietSeconds, "item %d", i)
+		require.Zero(t, *stored.BackgroundJobWallTimeoutSeconds)
+		require.Zero(t, *stored.BackgroundJobIdleQuietSeconds)
 	}
 }

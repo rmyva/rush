@@ -16,9 +16,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
@@ -40,46 +43,7 @@ rush batch resume <root-id>
 rush batch validate -f spec.json`,
 	}
 	batchRunCmd = &cobra.Command{
-		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: `Run a batch spec (JSON or Ktav, from a file or standard input) in this
-process. A .ktav file is parsed as Ktav; standard input is parsed as JSON
-when it is a JSON document, otherwise as Ktav.
-
-By default the batch runs standalone and unattended: the owner session has no
-answering surface, so agent leaves are submitted WITHOUT a held-question
-answer route. ask_question is not advertised to them and any stale or
-forged ask call is rejected without a hold or a notice. For an answerable
-question route, declare the batch durable or use the served intake (rush api
-batch run / POST /batches) and answer with rush api batch answer.
-
-A spec with "resumable": true, or --questions durable, makes the batch
-durable. When every unfinished task waits for an answer the command prints
-the questions with the answer and resume commands and exits 6; rush batch
-answer stores an answer and rush batch resume continues the batch in a new
-process. Only a task's own agent can ask, with a step that calls nothing
-else. In a durable batch it has the ask_question tool with or without a
-worker model; without one it stays read-only. A batch that cannot be saved
-for a resume is refused with exit code 8 before it is created.
-
-This command waits for the batch. There is no detached execution; --detach
-is unsupported.
-
-Every task leaf reports an output_status: available (output was read,
-including a successful read of zero bytes), not_started (the leaf never
-ran, e.g. a sequential stop skip), or expired (a released leaf whose
-cached output is gone). --json always includes output_status; text lines
-append " output_status=<value>" only for not_started and expired.
-
-Task leaves may declare P1 logic: an author id, a nonempty needs array of
-sibling ids, and an if predicate string (for example failure() or
-needs.guide.result == 'failed'). A leaf with needs waits until every
-named sibling is terminal and runs only when its predicate holds; an
-unmet predicate skips the leaf. JSON "if":false is not an expression and
-is rejected; use rush batch validate -f to check structure offline.
-
-A task leaf with continue_on_error: true counts its own ordinary
-failure as success for needs, sequential order and the root; the leaf
-is reported completed with outcome_state failed and tolerated. Stop,
-timeout and start faults are never covered.`,
+		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: batchRunLong,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
@@ -108,7 +72,16 @@ rush batch show.
 When the process that ran the batch is provably dead there is nobody to
 acknowledge: the whole root is settled at once as interrupted (host_lost),
 the owning session is told, and the command exits 0 with "stop settled"
-(--json: state "settled").`}
+(--json: state "settled"). A paused durable root is stopped only when every
+started leaf is confirmed parked; otherwise it refuses rather than risk
+terminating a live process. Answer and resume it, or let maintenance end it
+after 7 days.
+
+--remove deletes a finished batch instead: its nodes, its questions and any
+accepted answer that was never used, which nothing else ever removes. It
+cannot be undone and prints what it deleted; sessions and their messages are
+kept. A batch that is live, held by a running process or still owes a result
+is refused and nothing is written.`}
 )
 
 func batchApp(cmd *cobra.Command, owner bool, opts ...app.Option) (*app.App, error) {
@@ -176,7 +149,7 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	// Refusals of the profile happen BEFORE any App or store is opened.
-	durable, err := resolveBatchQuestionsProfile(cmd, decl)
+	durable, err := resolveBatchRunProfile(cmd, decl, spec)
 	if err != nil {
 		return err
 	}
@@ -326,27 +299,27 @@ func batchLeafLine(leaf batchRunLeafResult) string {
 	return line
 }
 
-func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, *sql.DB, func(), error) {
+func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, *sql.DB, *sql.DB, func(), error) {
 	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
 	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	conn, err := db.Connect(cmd.Context(), dataDir)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	read, err := db.ConnectRead(cmd.Context(), dataDir)
 	if err != nil {
 		_ = db.ReleaseConn(conn)
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	closeStore := func() { _ = db.ReleaseConn(read); _ = db.ReleaseConn(conn) }
-	return session.NewBatchStore(conn), session.NewBatchLiveReader(db.New(read), dataDir), read, closeStore, nil
+	return session.NewBatchStore(conn), session.NewBatchLiveReader(db.New(read), dataDir), read, conn, closeStore, nil
 }
 
 type (
@@ -367,6 +340,8 @@ type (
 		Incarnation    string          `json:"incarnation"`
 		Complete       bool            `json:"complete"`
 		Nodes          []batchShowNode `json:"nodes"`
+		// Set only while a handed-off root waits for somebody to take it.
+		Handoff *batchShowHandoff `json:"handoff,omitempty"`
 		// Questions carries the whitelisted local-question projection and is
 		// set ONLY when the authenticated scope may read at least one
 		// persisted question; omitempty keeps the bytes otherwise identical.
@@ -404,13 +379,8 @@ func renderBatchShow(identity session.BatchCLIIdentity, level session.BatchLevel
 	return tree, nil
 }
 
-// batchCLIQuestionScope builds the local question reader identity from THE
-// local operator principal (appbatch.LocalOperatorPrincipal: kind human, id
-// = deterministic hash of the OS user's id). It NEVER reads an identity from
-// a ref, --session or row data. The principal grants nothing by itself: the
-// reader lists a question only when its persisted route reached or currently
-// assigns exactly this principal, so roots without such questions keep
-// today's exact bytes.
+// batchCLIQuestionScope uses only the local operator principal; persisted routes
+// determine which questions it may read.
 func batchCLIQuestionScope() appbatch.LocalQuestionScope {
 	principal, err := batchShowPrincipalChecked()
 	if err != nil {
@@ -445,7 +415,7 @@ func batchShowQuestionLines(qs []appbatch.LocalQuestion) []string {
 }
 
 func batchShow(cmd *cobra.Command, args []string) error {
-	store, reader, readConn, closeStore, err := batchReadStore(cmd)
+	store, reader, readConn, _, closeStore, err := batchReadStore(cmd)
 	if err != nil {
 		return err
 	}
@@ -465,6 +435,9 @@ func batchShow(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if tree.Handoff, err = batchShowHandoffOf(cmd.Context(), readConn, identity); err != nil {
+		return err
+	}
 	// Read-only question inbox: the read handle only (never the writer, no
 	// migration), zero scope renders nothing at all.
 	if scope := batchCLIQuestionScope(); !scope.IsZero() {
@@ -481,6 +454,12 @@ func batchShow(cmd *cobra.Command, args []string) error {
 	}
 	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "owner_session_id=%s host_id=%s incarnation=%s\n", identity.Owner, identity.Host, identity.Runner); err != nil {
 		return err
+	}
+	if h := tree.Handoff; h != nil {
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "handed off, not taken: since=%d expires_after=%d; continue with: rush batch resume %s\n",
+			h.Since, h.ExpiresAfter, identity.Root); err != nil {
+			return err
+		}
 	}
 	for _, node := range tree.Nodes {
 		suffix := ""
@@ -519,6 +498,12 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 	if decl != resumableAbsent {
 		return &batchQuestionsError{reason: "invalid_spec: invalid resumable placement"}
 	}
+	if spec.Batch != nil && spec.Batch.Inputs != "" { // An append reads the root's inputs.
+		return &logic.Diagnostic{Code: "invalid_placement", Path: "inputs", Feature: "inputs"}
+	}
+	if spec.Batch != nil && spec.Batch.Env != "" { // And the root's env.
+		return &logic.Diagnostic{Code: "invalid_placement", Path: "env", Feature: "env"}
+	}
 	if owner, ok := cmd.Context().Value(batchCLIAppContextKey{}).(*app.App); ok && owner != nil {
 		if !owner.BatchOwnerRuntime() {
 			return errors.New("batch add is owner-process-only; use 'rush batch stop' from another process")
@@ -539,7 +524,7 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 		return mapBatchAddRouteRefusal(owner.BatchAdd(cmd.Context(), identity.Root, nodeID, spec.Batch.Items))
 	}
 	// A CLI invocation is a separate process and cannot possess the owner's runtime.
-	store, _, _, closeStore, err := batchReadStore(cmd)
+	store, _, _, _, closeStore, err := batchReadStore(cmd)
 	if err == nil {
 		defer closeStore()
 		_, _, err = findBatchCLIIdentity(cmd.Context(), store, args[0])
@@ -590,9 +575,8 @@ func batchQuestionsFixtureFrom(cmd *cobra.Command) *batchQuestionsFixtureResult 
 	return fixture
 }
 
-// NewBatchRunCmdWithQuestions composes the fixture `run` command used ONLY
-// by tests: a fresh command that reuses the production batchRun and carries
-// the test's result struct.
+// NewBatchRunCmdWithQuestions creates a test fixture command that reuses
+// the production batchRun implementation.
 func NewBatchRunCmdWithQuestions(result *batchQuestionsFixtureResult) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "run", Short: "Run a batch spec in this process and wait for it (fixture)",
@@ -610,7 +594,7 @@ func NewBatchRunCmdWithQuestions(result *batchQuestionsFixtureResult) *cobra.Com
 }
 
 func batchStop(cmd *cobra.Command, args []string) error {
-	store, reader, _, closeStore, err := batchReadStore(cmd)
+	store, reader, readConn, writeConn, closeStore, err := batchReadStore(cmd)
 	if err != nil {
 		return err
 	}
@@ -625,6 +609,33 @@ func batchStop(cmd *cobra.Command, args []string) error {
 	identity, nodeID, err := findBatchCLIIdentity(cmd.Context(), store, args[0])
 	if err != nil {
 		return err
+	}
+	if remove, _ := cmd.Flags().GetBool("remove"); remove {
+		if nodeID != identity.Root || wait != 0 {
+			return errors.New("batch stop --remove takes a root id or root prefix and no --wait")
+		}
+		return batchRemove(cmd, store, identity, session.BatchSharedHostProbe(reader.DataDir))
+	}
+	if !jobbatch.State(identity.State).Terminal() {
+		adoption, adoptionErr := resume.GetAdoption(cmd.Context(), readConn, identity.Root)
+		if adoptionErr == nil && adoption.State == resume.AdoptionClaimed && adoption.ClaimHostID == portable.HandoffClaimHost {
+			now := time.Now().Unix()
+			request := portable.StopRequest{
+				OwnerSessionID: identity.Owner, RootID: identity.Root, NodeID: nodeID,
+				RequestID: uuid.NewString(), Now: now, Ownership: portable.StopOwnershipHandedOff,
+			}
+			if _, err := portable.StopAndProjectParkedRoot(cmd.Context(), writeConn, request); err != nil {
+				return err
+			}
+			if j, _ := cmd.Flags().GetBool("json"); j {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"state": "settled", "root_id": identity.Root, "node_id": nodeID})
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop settled: paused root %s was safely stopped\n", identity.Root)
+			return err
+		}
+		if adoptionErr != nil && !errors.Is(adoptionErr, resume.ErrUnknownAdoption) {
+			return adoptionErr
+		}
 	}
 	target := session.BatchControlTarget{Owner: identity.Owner, Host: identity.Host, Root: identity.Root, Node: nodeID}
 	req, err := store.BatchRequestStop(cmd.Context(), target, session.BatchSharedHostProbe(reader.DataDir))
@@ -663,10 +674,8 @@ func batchStop(cmd *cobra.Command, args []string) error {
 	return err
 }
 
-// NewBatchCmd returns the rush batchCmd command tree, registering its flags and children
-// exactly once (former package init body; lane K2 of the sprint0 cmd split
-// removed package init registration). The command object itself is a package
-// var that only this constructor mutates.
+// NewBatchCmd returns the batch command tree, registering its flags and children
+// exactly once. The package command is mutated only by this constructor.
 var newBatchCmdOnce sync.Once
 
 func NewBatchCmd() *cobra.Command {
@@ -680,6 +689,7 @@ func NewBatchCmd() *cobra.Command {
 		batchStopCmd.Flags().Duration("wait", 0, "Wait up to 30s for owner acknowledgement; zero reports queued")
 		batchShowCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchStopCmd.Flags().Bool("json", false, "Emit structured JSON")
+		batchStopCmd.Flags().Bool("remove", false, "Delete a finished batch from the store instead of stopping it")
 		batchValidateCmd.Flags().StringP("spec", "f", "-", "BatchSpec JSON or Ktav file (default stdin)")
 		batchValidateCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd,
@@ -802,9 +812,7 @@ func batchResume(cmd *cobra.Command, args []string) error {
 	return batchResumeOutcomeError(res)
 }
 
-// renderBatchResume prints the resume result: finished renders the batch
-// run lines (root/state + leaf lines); paused also prints the local question
-// projection and the answer hint for each actionable question.
+// renderBatchResume prints the resume result, including questions when paused.
 func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error {
 	out := batchResumeResult{
 		RootID:         res.Root,

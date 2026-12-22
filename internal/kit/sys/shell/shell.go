@@ -24,6 +24,7 @@ import (
 	"mvdan.cc/sh/v3/interp"
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shpolicy"
 )
 
@@ -126,6 +127,8 @@ func NewShell(opts *Options) *Shell {
 	if env == nil {
 		env = os.Environ()
 	}
+	// A calling git hook's repository variables would redirect the child's git.
+	env = gitcmd.WithoutHookEnv(env)
 
 	// Allow tools to detect execution by Rush.
 	env = append(env, RushEnvMarkers()...)

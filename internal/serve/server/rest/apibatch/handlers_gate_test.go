@@ -34,10 +34,20 @@ func TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic(t *testing.T) {
 	require.NotEqual(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
 	// Later-lane fields remain closed at this served boundary.
-	later := `{"mode":"parallel","items":[{"timeout":"45s","tool":"view","input":{}}]}`
+	later := `{"mode":"parallel","items":[{"answers":{},"tool":"view","input":{}}]}`
 	rec = do(t, later)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), "not_yet_available", "a later-lane spelling stays a typed not_yet_available diagnostic")
+}
+
+func TestCreateBatchHandlerRejectsResumableAsCLIOnly(t *testing.T) {
+	handler := (&APIBatchService{}).createBatchHandler()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/batches", strings.NewReader(`{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "resumable batches are CLI-only")
 }
 
 // The /tasks convenience route keeps its own strict, mode-less DTO: a

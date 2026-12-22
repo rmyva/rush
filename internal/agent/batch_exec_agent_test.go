@@ -22,15 +22,16 @@ import (
 )
 
 type batchAgentTestTurn struct {
-	done    chan struct{}
-	exit    chan struct{}
-	resMu   sync.Mutex
-	res     childagent.TurnResult
-	err     error
-	stopped chan struct{}
-	stopErr error
-	once    sync.Once
-	trace   *batchAgentTestTrace
+	done     chan struct{}
+	exit     chan struct{}
+	resMu    sync.Mutex
+	res      childagent.TurnResult
+	err      error
+	stopped  chan struct{}
+	stopErr  error
+	once     sync.Once
+	exitOnce sync.Once
+	trace    *batchAgentTestTrace
 }
 
 func newBatchAgentTestTurn(res childagent.TurnResult, err error) *batchAgentTestTurn {
@@ -49,11 +50,12 @@ func (t *batchAgentTestTurn) finish() {
 func (t *batchAgentTestTurn) exitNow() {
 	t.trace.addf("turn.exitNow()")
 	t.once.Do(func() { close(t.done) })
-	select {
-	case <-t.exit:
-	default:
-		close(t.exit)
-	}
+	t.exitOnly()
+}
+
+// exitOnly ends the driver exit barrier without implying turn completion.
+func (t *batchAgentTestTurn) exitOnly() {
+	t.exitOnce.Do(func() { close(t.exit) })
 }
 
 func (t *batchAgentTestTurn) setRes(res childagent.TurnResult, err error) {

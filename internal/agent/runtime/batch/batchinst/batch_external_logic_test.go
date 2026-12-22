@@ -91,10 +91,7 @@ func TestExternalLogicRefusesLaterLaneFields(t *testing.T) {
 	for _, tc := range []struct {
 		raw, feature string
 	}{
-		{`{"mode":"parallel","items":[{"id":"a","outputs":{},"tool":"view","input":{}}]}`, "outputs"},
-		{`{"mode":"parallel","items":[{"id":"a","timeout":"45s","tool":"view","input":{}}]}`, "timeout"},
-		{`{"mode":"parallel","items":[{"id":"a","matrix":{"lines":[1]},"tool":"view","input":{}}]}`, "matrix"},
-		{`{"mode":"parallel","items":[{"id":"a","env":{"x":"y"},"tool":"view","input":{}}]}`, "env"},
+		{`{"mode":"parallel","items":[{"id":"a","answers":{"x":"y"},"tool":"view","input":{}}]}`, "answers"},
 	} {
 		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
 		d := logicDiagnostic(t, err)
@@ -189,11 +186,11 @@ func TestExternalLogicRejectsBadPredicate(t *testing.T) {
 }
 
 func TestExternalLogicNestedDiagnosticPath(t *testing.T) {
-	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","env":{},"tool":"view","input":{}}]}]}`
+	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","answers":{},"tool":"view","input":{}}]}]}`
 	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
 	d := logicDiagnostic(t, err)
 	require.Equal(t, "not_yet_available", d.Code)
-	require.Contains(t, d.Path, "items[1].items[1].env")
+	require.Contains(t, d.Path, "items[1].items[1].answers")
 	require.Greater(t, d.Offset, 0, "byte offset relative to the enclosing object")
 }
 
@@ -438,12 +435,10 @@ func TestTypedControlItemRejectsUnknownBatchContainerMembers(t *testing.T) {
 		d := logicDiagnostic(t, err)
 		require.Equal(t, "unknown_field", d.Code, "input %s", raw)
 	}
-	// A later-lane spelling on a batch container keeps its typed
-	// not_yet_available reservation (mirrors the external gate), and the
-	// ordinary typed `timeout` stays reserved for task leaves only.
+	// `timeout` is a leaf member: a batch container refuses it as misplaced.
 	err := ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","items":[],"timeout":"45s"}}`))
 	d := logicDiagnostic(t, err)
-	require.Equal(t, "not_yet_available", d.Code)
+	require.Equal(t, "invalid_placement", d.Code)
 	require.Equal(t, "timeout", d.Feature)
 	// P1 keys directly on a batch container are invalid_placement, not
 	// unknown_field: they are known members that cannot live here.
@@ -530,4 +525,109 @@ func TestExternalContinueOnErrorIntake(t *testing.T) {
 	require.True(t, spec.Task.ContinueOnError)
 	d := logicDiagnostic(t, ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","continue_on_error":true,"items":[]}}`)))
 	require.Equal(t, "invalid_placement", d.Code)
+}
+
+func TestExternalLeafTimeoutIntake(t *testing.T) {
+	const view = `{"tool":"view","input":{}`
+	parse := func(item string) (jobbatch.Spec, error) {
+		return ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[` + item + `]}`))
+	}
+	for _, item := range []string{
+		view + `,"timeout":"45s"}`,
+		view + `,"timeout":"45s","id":"a"}`,
+		view + `,"timeout":"45s","continue_on_error":true}`,
+		// view has no timeout intent of its own: its input stays opaque.
+		`{"tool":"view","input":{"timeout":3},"timeout":"45s"}`,
+	} {
+		spec, err := parse(item)
+		require.NoError(t, err, item)
+		require.Equal(t, 45*time.Second, spec.Batch.Items[0].Task.Timeout, item)
+	}
+	served, err := ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(`{"mode":"parallel","items":[`+view+`,"timeout":"1h30m"}]}`), 2)
+	require.NoError(t, err)
+	require.Equal(t, 90*time.Minute, served.Batch.Items[0].Task.Timeout)
+
+	for item, code := range map[string]string{
+		view + `,"timeout":null}`:                                              "invalid_null",
+		view + `,"timeout":""}`:                                                "empty_timeout",
+		view + `,"timeout":45}`:                                                "invalid_type",
+		view + `,"timeout":{"seconds":45}}`:                                    "invalid_type",
+		view + `,"timeout":"45"}`:                                              "invalid_duration",
+		view + `,"timeout":"soon"}`:                                            "invalid_duration",
+		view + `,"timeout":"9999999999h"}`:                                     "invalid_duration",
+		view + `,"timeout":"0s"}`:                                              "non_positive_duration",
+		view + `,"timeout":"-45s"}`:                                            "non_positive_duration",
+		view + `,"timeout":"45s","timeout":"46s"}`:                             "duplicate_field",
+		view + `,"Timeout":"45s"}`:                                             "wrong_case_field",
+		`{"mode":"parallel","timeout":"45s","items":[` + view + `}]}`:          "invalid_placement",
+		`{"tool":"bash","input":{"command":"x","timeout":30},"timeout":"45s"}`: "conflicting_timeout",
+		`{"tool":"bash","input":{"command":"x","timeout":{"seconds":1}},"timeout":"45s"}`:     "conflicting_timeout",
+		`{"tool":"run_command","input":{"program":"x","timeout_seconds":30},"timeout":"45s"}`: "conflicting_timeout",
+		`{"tool":"agent","input":{"prompt":"x","Timeout":{"seconds":30}},"timeout":"45s"}`:    "conflicting_timeout",
+	} {
+		_, err := parse(item)
+		d := logicDiagnostic(t, err)
+		require.Equal(t, code, d.Code, item)
+		require.Equal(t, "timeout", d.Feature, item)
+	}
+	_, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"parallel","items":[` + view + `,"timeout":"45s"}]}`))
+	require.Equal(t, "not_yet_available", logicDiagnostic(t, err).Code)
+}
+
+// The typed task takes the duration string and keeps its nanosecond number.
+func TestTypedLeafTimeoutIntake(t *testing.T) {
+	const task = `{"kind":"controlled","payload":{"tool":"bash","input":{"command":"x"}}`
+	for member, want := range map[string]time.Duration{
+		`,"timeout":"45s"}`:                45 * time.Second,
+		`,"timeout":"45s","id":"a"}`:       45 * time.Second,
+		`,"timeout":45000000000}`:          45 * time.Second,
+		`,"timeout":45000000000,"id":"a"}`: 45 * time.Second,
+		`}`:                                0,
+	} {
+		spec, err := ParseTypedLogicTask([]byte(task + member))
+		require.NoError(t, err, member)
+		require.Equal(t, want, spec.Task.Timeout, member)
+	}
+	for member, code := range map[string]string{
+		`,"timeout":null}`:                  "invalid_null",
+		`,"timeout":""}`:                    "empty_timeout",
+		`,"timeout":true}`:                  "invalid_type",
+		`,"timeout":"x"}`:                   "invalid_duration",
+		`,"timeout":"-1s"}`:                 "non_positive_duration",
+		`,"timeout":"45s","timeout":"45s"}`: "duplicate_field",
+		`,"TIMEOUT":"45s"}`:                 "wrong_case_field",
+	} {
+		_, err := ParseTypedLogicTask([]byte(task + member))
+		require.Equal(t, code, logicDiagnostic(t, err).Code, member)
+		require.Error(t, ValidateTypedControlItem([]byte(`{"task":`+task+member+`}`)), member)
+	}
+	_, err := ParseTypedLogicTask([]byte(`{"kind":"controlled","payload":{"tool":"bash","input":{"command":"x","timeout":30}},"timeout":"45s"}`))
+	require.Equal(t, "conflicting_timeout", logicDiagnostic(t, err).Code)
+}
+
+// Fails if a CLI entry drops exports_answer or accepts it outside a named
+// agent leaf, or if the served entry starts accepting it.
+func TestExternalExportsAnswerEntries(t *testing.T) {
+	t.Parallel()
+	const spec = `{"mode":"parallel","items":[
+ {"id":"review","exports_answer":true,"tool":"agent","input":{"prompt":"x"}},
+ {"id":"publish","needs":["review"],"if":"answers.review == 'yes'","tool":"view","input":{}}]}`
+	parsed, err := ParseBatchExternalSpecJSONWithLogic([]byte(spec))
+	require.NoError(t, err)
+	require.True(t, parsed.Batch.Items[0].Task.ExportsAnswer)
+	require.False(t, parsed.Batch.Items[1].Task.ExportsAnswer)
+
+	_, err = ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(spec), DefaultAgentDepth)
+	require.Equal(t, "not_yet_available", logicDiagnostic(t, err).Code)
+
+	for _, tc := range []struct{ item, code string }{
+		{`{"id":"a","exports_answer":true,"tool":"view","input":{}}`, "invalid_placement"},
+		{`{"exports_answer":true,"tool":"agent","input":{"prompt":"x"}}`, "missing_id"},
+		{`{"id":"a","exports_answer":"yes","tool":"agent","input":{"prompt":"x"}}`, "invalid_type"},
+		{`{"id":"a","exports_answer":true,"exports_answer":false,"tool":"agent","input":{"prompt":"x"}}`, "duplicate_field"},
+		{`{"id":"a","answer_id":"a","tool":"agent","input":{"prompt":"x"}}`, "not_yet_available"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[` + tc.item + `]}`))
+		require.Equal(t, tc.code, logicDiagnostic(t, err).Code, tc.item)
+	}
 }

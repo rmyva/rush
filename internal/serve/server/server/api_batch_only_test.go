@@ -117,6 +117,7 @@ func TestBatchOnlyRouteClassificationIsExplicit(t *testing.T) {
 		"getRun": true, "cancelRun": true, "listPermissions": true, "answerPermission": true,
 		"createBatch": true, "createTask": true, "getBatch": true, "getBatchNode": true,
 		"stopBatch": true, "stopBatchNode": true, "addBatchItems": true, "answerBatchQuestion": true,
+		"listBatchQuestions": true, "answerBatchQuestionExact": true, "getBatchAnswerExact": true,
 	}
 	denied := map[string]bool{"createRun": true, "injectMessage": true, "createSession": true, "forkSession": true, "deleteSession": true}
 	var seen []string

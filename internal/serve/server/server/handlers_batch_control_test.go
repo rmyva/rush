@@ -11,7 +11,9 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/app"
+	appbatch "github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/client/apiclient"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -19,6 +21,7 @@ import (
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -273,9 +276,8 @@ func TestBatchAddTypedWrapperRejectionsBeforeDecode(t *testing.T) {
 		{`{"batch":{"mode":"parallel","items":[],"items":[]}}`, "duplicate_field"},
 		{`{"batch":{"Mode":"parallel","items":[]}}`, "wrong_case_field"},
 		{`{"Task":{"kind":"c"}}`, "wrong_case_field"},
-		// A nested batch container refuses a later-lane `timeout` (task
-		// leaves only) with its typed reservation.
-		{`{"batch":{"mode":"parallel","items":[{"batch":{"mode":"parallel","items":[],"timeout":"45s"}}]}}`, "not_yet_available"},
+		// `timeout` is a leaf member: a nested batch container cannot carry it.
+		{`{"batch":{"mode":"parallel","items":[{"batch":{"mode":"parallel","items":[],"timeout":"45s"}}]}}`, "invalid_placement"},
 		// P1 on a nested batch container is invalid_placement.
 		{`{"batch":{"mode":"parallel","items":[{"batch":{"mode":"parallel","needs":["a"],"items":[]}}]}}`, "invalid_placement"},
 	} {
@@ -326,7 +328,7 @@ func TestBatchAddTypedLeafKeepsTimeoutAndNestedLogic(t *testing.T) {
 		batchControlPayload{
 			SessionID: owner.ID, RootID: root, NodeID: node,
 			Items: []json.RawMessage{json.RawMessage(
-				`{"task":{"kind":"controlled","payload":{"tool":"view"},"timeout":45000000000,"id":"a","needs":["root"],"if":"always()"}}`)},
+				`{"task":{"kind":"controlled","payload":{"tool":"view"},"timeout":"45s","id":"a","needs":["root"],"if":"always()"}}`)},
 		})
 	var result BatchControlResult
 	require.NoError(t, json.Unmarshal(got.Payload, &result))
@@ -412,7 +414,7 @@ func TestBatchAddTypedWrapperRejectsResumableOnTaskLeaf(t *testing.T) {
 // carries its delegation child session, so the exact question seed has a
 // child to name. Returns the app, owner session, root, leaf node id and
 // child session id.
-func controlExactFixture(t *testing.T) (*app.App, coresession.Session, string, string, string) {
+func controlExactFixture(t *testing.T, opts ...app.Option) (*app.App, coresession.Session, string, string, string) {
 	t.Helper()
 	isolateAllGlobalConfigPaths(t)
 	store, err := config.Init(t.TempDir(), t.TempDir(), false, config.WithCLIModels(cliprovider.AvailableCLIModels))
@@ -423,7 +425,7 @@ func controlExactFixture(t *testing.T) (*app.App, coresession.Session, string, s
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.ReleaseAll(resolvedDataDir) })
 	t.Cleanup(func() { sessionhosts.ReleaseRetainedHostLocksForTest() })
-	a, err := app.New(t.Context(), conn, store, app.WithBatchExactQuestions())
+	a, err := app.New(t.Context(), conn, store, append([]app.Option{app.WithBatchExactQuestions()}, opts...)...)
 	require.NoError(t, err)
 	t.Cleanup(a.Shutdown)
 	owner, err := a.Sessions.Create(t.Context(), "exact questions owner")
@@ -682,4 +684,189 @@ func TestBatchQuestionsDormantWithoutOption(t *testing.T) {
 	result := batchAnswerRequest(t, a, client, owner.ID, root, node, 1, 1, 1, "8080")
 	require.Equal(t, "not_enabled", result["result"], result)
 	require.Equal(t, false, result["ok"])
+}
+
+type snapshotAnswerWire struct {
+	State     string `json:"state"`
+	Delivered bool   `json:"delivered"`
+	Detail    string `json:"detail"`
+}
+
+type snapshotAnsweredWire struct {
+	RootID string              `json:"rootID"`
+	NodeID string              `json:"nodeID"`
+	Answer *snapshotAnswerWire `json:"answer"`
+}
+
+// answeredSnapshotWire is the part of the snapshot that reports answers: on a
+// live root's nodes and, for ended roots, in the top-level list.
+type answeredSnapshotWire struct {
+	Roots []struct {
+		RootID string `json:"rootID"`
+		Nodes  []struct {
+			Question *snapshotAnsweredWire `json:"question"`
+		} `json:"nodes"`
+	} `json:"roots"`
+	Answers []snapshotAnsweredWire `json:"answers"`
+}
+
+func (s answeredSnapshotWire) nodeAnswer(t *testing.T) snapshotAnswerWire {
+	t.Helper()
+	for _, root := range s.Roots {
+		for _, node := range root.Nodes {
+			if node.Question != nil {
+				require.NotNil(t, node.Question.Answer, "the accepted answer is reported")
+				return *node.Question.Answer
+			}
+		}
+	}
+	require.FailNow(t, "no node carries the question")
+	return snapshotAnswerWire{}
+}
+
+func readAnsweredSnapshot(t *testing.T, a *app.App, c *Client, sessionID string) answeredSnapshotWire {
+	t.Helper()
+	got := controlRequest(t, a, c, CmdGetSessionBatchWork, EventSessionBatchWork, map[string]any{"sessionID": sessionID})
+	var snap answeredSnapshotWire
+	require.NoError(t, json.Unmarshal(got.Payload, &snap))
+	return snap
+}
+
+// Delivery is claimed only from the consumption receipt, and stays readable
+// after the root ended. The consume is the production store writer; the engine
+// that calls it, and the root's settlement, are substituted.
+func TestBatchWorkSnapshotReportsAnswerDelivery(t *testing.T) {
+	a, owner, root, node, child := controlExactFixture(t)
+	leaf := seedExactQuestionWS(t, a, owner.ID, root, true)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
+	require.Equal(t, "saved", result["result"], result)
+
+	saved := readAnsweredSnapshot(t, a, client, owner.ID).nodeAnswer(t)
+	require.Equal(t, snapshotAnswerWire{State: "accepted"}, saved, "saved is not delivered")
+
+	fac, err := a.BatchCLIStore()
+	require.NoError(t, err)
+	_, consumed, err := fac.Store.BatchConsumeChildAnswer(t.Context(), a.Messages, owner.ID, child,
+		resume.QuestionRef{RootID: root, NodeID: node, Token: leaf.Token, Sequence: 1}, 1,
+		message.CreateMessageParams{Role: message.Tool})
+	require.NoError(t, err)
+	require.True(t, consumed)
+	delivered := snapshotAnswerWire{State: "delivered", Delivered: true}
+	require.Equal(t, delivered, readAnsweredSnapshot(t, a, client, owner.ID).nodeAnswer(t))
+
+	_, err = a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='completed' WHERE root_id=?`, root)
+	require.NoError(t, err)
+	ended := readAnsweredSnapshot(t, a, client, owner.ID)
+	require.Empty(t, ended.Roots, "the ended root left the live tree")
+	require.Len(t, ended.Answers, 1)
+	require.Equal(t, root, ended.Answers[0].RootID)
+	require.Equal(t, node, ended.Answers[0].NodeID)
+	require.Equal(t, &delivered, ended.Answers[0].Answer)
+}
+
+// Under a serving profile a question is offered only once its step is parked:
+// the seeded row has no parked step.
+func TestBatchWorkSnapshotOffersOnlyParkedQuestion(t *testing.T) {
+	a, owner, root, _, _ := controlExactFixture(t, app.WithBatchParkResume(appbatch.WebParkResume()))
+	seedExactQuestionWS(t, a, owner.ID, root, false)
+	hub := newHub()
+	go hub.Run(t.Context())
+	got := controlRequest(t, a, controlClient(hub), CmdGetSessionBatchWork, EventSessionBatchWork, map[string]any{"sessionID": owner.ID})
+	var snap snapshotWire
+	require.NoError(t, json.Unmarshal(got.Payload, &snap))
+	var questions []*snapshotQuestionWire
+	for _, r := range snap.Roots {
+		for _, n := range r.Nodes {
+			if n.Question != nil {
+				questions = append(questions, n.Question)
+			}
+		}
+	}
+	require.Len(t, questions, 1)
+	require.Equal(t, "waiting_for_answer", questions[0].Phase)
+	require.False(t, questions[0].Actionable, "an early answer would be refused")
+}
+
+// An answer whose step failed before consuming it says so. The state is written
+// directly, not produced by a refused continuation.
+func TestBatchWorkSnapshotReportsUnusedAnswer(t *testing.T) {
+	a, owner, root, node, _ := controlExactFixture(t)
+	leaf := seedExactQuestionWS(t, a, owner.ID, root, true)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
+	require.Equal(t, "saved", result["result"], result)
+	_, err := a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='failed' WHERE root_id=?`, root)
+	require.NoError(t, err)
+
+	ended := readAnsweredSnapshot(t, a, client, owner.ID)
+	require.Len(t, ended.Answers, 1)
+	require.NotNil(t, ended.Answers[0].Answer)
+	require.False(t, ended.Answers[0].Answer.Delivered)
+	require.Contains(t, ended.Answers[0].Answer.Detail, "the step ended before it could use the answer")
+}
+
+// An answer whose step was interrupted before consuming it can never be
+// delivered. The interruption is written directly, not produced by a dead host.
+func TestBatchWorkSnapshotReportsLostAnswer(t *testing.T) {
+	a, owner, root, node, _ := controlExactFixture(t)
+	leaf := seedExactQuestionWS(t, a, owner.ID, root, true)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
+	require.Equal(t, "saved", result["result"], result)
+	_, err := a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='interrupted' WHERE root_id=?`, root)
+	require.NoError(t, err)
+
+	ended := readAnsweredSnapshot(t, a, client, owner.ID)
+	require.Len(t, ended.Answers, 1)
+	require.NotNil(t, ended.Answers[0].Answer)
+	require.False(t, ended.Answers[0].Answer.Delivered)
+	require.Equal(t, apiclient.BatchAnswerLostDetail, ended.Answers[0].Answer.Detail)
+}
+
+// A typed batch_add leaf may declare env beside its if; without a predicate, or
+// on a wrapper or batch container, it is refused before the owner is reached.
+// Fails if ParseTypedLogicTask drops env or the wrapper walker admits it.
+func TestBatchAddTypedLeafEnv(t *testing.T) {
+	a, owner, root, node := controlFixture(t)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	var captured []jobbatch.Spec
+	old := batchAddForWeb
+	batchAddForWeb = func(_ context.Context, _ *app.App, _, _ string, items []jobbatch.Spec) error {
+		captured = items
+		return nil
+	}
+	t.Cleanup(func() { batchAddForWeb = old })
+	send := func(raw string) BatchControlResult {
+		got := controlRequest(t, a, client, CmdBatchAdd, EventBatchControlResult, batchControlPayload{
+			SessionID: owner.ID, RootID: root, NodeID: node, Items: []json.RawMessage{json.RawMessage(raw)},
+		})
+		var result BatchControlResult
+		require.NoError(t, json.Unmarshal(got.Payload, &result))
+		return result
+	}
+	result := send(`{"task":{"kind":"controlled","if":"env.a == 'b'","env":{"a":"b"}}}`)
+	require.True(t, result.OK, result.Result)
+	require.Len(t, captured, 1)
+	require.Equal(t, `{"a":"b"}`, captured[0].Task.Env)
+	captured = nil
+	for raw, code := range map[string]string{
+		`{"task":{"kind":"controlled","env":{"a":"b"}}}`:                 "env_without_if",
+		`{"task":{"kind":"controlled","if":"always()","env":{"a":1}}}`:   "invalid_type",
+		`{"batch":{"mode":"parallel","env":{"a":"b"},"items":[]}}`:       "invalid_placement",
+		`{"env":{"a":"b"},"task":{"kind":"controlled","if":"always()"}}`: "invalid_placement",
+	} {
+		result = send(raw)
+		require.False(t, result.OK, raw)
+		require.Contains(t, result.Result, code, raw)
+	}
+	require.Empty(t, captured)
 }

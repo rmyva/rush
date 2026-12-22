@@ -8,6 +8,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
 	"github.com/PHPCraftdream/rush/internal/app/projects"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
@@ -82,5 +83,14 @@ func NewProjectsCmd() *cobra.Command {
 	newProjectsCmdOnce.Do(func() {
 		projectsCmd.Flags().Bool("json", false, "Output as JSON")
 	})
-	return cmdkit.DeepFreshCmd(projectsCmd)
+	cmd := cmdkit.DeepFreshCmd(projectsCmd)
+	cmd.AddCommand(&cobra.Command{
+		Use:   "relink <old-root> <new-root>",
+		Short: "Reconnect a moved project to its existing user-folder store",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			return datadir.RelinkProject(args[0], args[1])
+		},
+	})
+	return cmd
 }

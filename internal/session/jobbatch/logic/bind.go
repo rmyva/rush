@@ -41,6 +41,11 @@ func validName(s string) bool {
 // together exceed the ceiling. Input slices and If strings are cloned: the
 // graph never aliases caller memory.
 func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
+	return BindWith(items, cumulativeDefinitionBytes, "", "")
+}
+
+// BindWith is Bind for siblings of a root that declares inputs and env.
+func BindWith(items []Item, cumulativeDefinitionBytes int, inputs, env string) (*Graph, error) {
 	// Pass 0: structural ceilings before any Needs iteration or copying, so
 	// no unbounded walk can start on hostile input.
 	if len(items) > MaxItems {
@@ -54,6 +59,26 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 			// Design §2: a present needs is a nonempty array; nil stays
 			// "absent", an explicitly empty slice gets its own diagnostic.
 			return nil, diag("invalid_needs_empty", fmt.Sprintf("items[%d].needs", i), "", 0)
+		}
+		if items[i].Outputs != "" {
+			path := fmt.Sprintf("items[%d].outputs", i)
+			switch {
+			case items[i].Name == "":
+				return nil, diag("missing_id", fmt.Sprintf("items[%d].id", i), "outputs", 0)
+			case items[i].Family != nil:
+				return nil, diag("invalid_placement", path, "outputs", 0)
+			}
+		}
+		if f := items[i].Family; f != nil {
+			path := fmt.Sprintf("items[%d].matrix", i)
+			switch {
+			case items[i].Name == "" || !f.valid():
+				return nil, diag("invalid_matrix_family", path, "matrix", 0)
+			case items[i].Sequential:
+				return nil, diag("invalid_placement", path, "matrix", 0)
+			case items[i].ExportsAnswer:
+				return nil, diag("invalid_placement", fmt.Sprintf("items[%d].exports_answer", i), "matrix", 0)
+			}
 		}
 	}
 
@@ -74,8 +99,9 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 	}
 
 	// Pass 1: names. Every name is validated and collected before any
-	// reference is resolved, so forward references are legal.
-	index := make(map[string]int, len(items))
+	// reference is resolved, so forward references are legal. A name holds one
+	// item, or every row of one family.
+	index := make(map[string][]int, len(items))
 	cloned := make([]Item, len(items))
 	for i := range items {
 		it := items[i]
@@ -83,10 +109,10 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 			if !validName(it.Name) {
 				return nil, diag("invalid_name", fmt.Sprintf("items[%d].id", i), "", 0)
 			}
-			if _, dup := index[it.Name]; dup {
+			if rows := index[it.Name]; len(rows) > 0 && !sameFamily(items, rows, i) {
 				return nil, diag("duplicate_name", fmt.Sprintf("items[%d].id", i), "", 0)
 			}
-			index[it.Name] = i
+			index[it.Name] = append(index[it.Name], i)
 		}
 		// Later-phase fields are presence flags until their lane enables
 		// them; each is rejected with its own typed availability label.
@@ -108,6 +134,13 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 			it.If = &src
 		}
 		cloned[i] = it
+	}
+
+	// Membership is sealed: a family holds exactly its rows 1..Rows.
+	for i := range cloned {
+		if f := cloned[i].Family; f != nil && len(index[cloned[i].Name]) != f.Rows {
+			return nil, diag("matrix_family_incomplete", fmt.Sprintf("items[%d].matrix", i), "matrix", 0)
+		}
 	}
 
 	// Pass 2: reference validation against the collected name set.
@@ -135,7 +168,12 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 	edgeKind := make(map[[2]int]string, len(items))
 	for i := range cloned {
 		for _, need := range cloned[i].Needs {
-			mergeEdge(edgeKind, [2]int{index[need], i}, "needs")
+			for _, from := range index[need] {
+				mergeEdge(edgeKind, [2]int{from, i}, "needs")
+			}
+			if len(edgeKind) > MaxEdges {
+				return nil, diag("limit_edges", "items", "", 0)
+			}
 		}
 		if cloned[i].Sequential && i+1 < len(cloned) {
 			mergeEdge(edgeKind, [2]int{i, i + 1}, "order")
@@ -159,14 +197,43 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 		return x.Kind < y.Kind
 	})
 
-	// Per-item gating: compile every If against the item's direct needs and
-	// apply the implicit success guard. A nil program means no needs and no
-	// if, i.e. no gate at all.
+	// Per-item gating: compile every If against the item's direct needs, the
+	// root inputs, the effective env and the needs' declarations, and apply the implicit success
+	// guard. A nil program means no needs and no if, i.e. no gate at all.
+	values, err := DecodeInputs(inputs)
+	if err != nil {
+		return nil, err
+	}
+	rootEnv, err := DecodeEnv(env)
+	if err != nil {
+		return nil, err
+	}
+	declared := make([]map[string]string, len(cloned))
+	for i := range cloned {
+		if declared[i], err = OutputSources(cloned[i].Outputs); err != nil {
+			return nil, err
+		}
+	}
 	programs := make([]*Program, len(cloned))
 	for i := range cloned {
-		p, err := CompileGuard(cloned[i].If, cloned[i].Path+".if", cloned[i].Needs)
+		sc := scope{inputs: values, outputs: map[string]map[string]string{}}
+		if sc.env, err = shadowEnv(rootEnv, cloned[i].Env); err != nil {
+			return nil, err
+		}
+		if f := cloned[i].Family; f != nil {
+			sc.matrix = f.Values
+		}
+		for _, need := range cloned[i].Needs {
+			sc.outputs[need] = declared[index[need][0]]
+		}
+		p, err := compileGuard(cloned[i].If, cloned[i].Path+".if", cloned[i].Needs, sc)
 		if err != nil {
 			return nil, err
+		}
+		for _, ref := range p.AnswerRefs() {
+			if !cloned[index[ref][0]].ExportsAnswer {
+				return nil, diag("answer_not_exported", cloned[i].Path+".if", "answers."+ref, 0)
+			}
 		}
 		programs[i] = p
 	}
@@ -237,17 +304,28 @@ type laterFieldFlag struct {
 // slice is stack-sized and rebuilt per item, bounded by MaxItems iterations.
 func laterFieldFlags(it *Item) []laterFieldFlag {
 	return []laterFieldFlag{
-		{"timeout", "timeout", it.Timeout},
-		{"matrix", "matrix", it.Matrix},
-		{"matrix_bind", "matrix_bind", it.MatrixBind},
-		{"env", "env", it.Env},
-		{"inputs", "inputs", it.Inputs},
-		{"outputs", "outputs", it.Outputs},
+		{"inputs", "inputs", it.Inputs}, // Inputs belong to the root only.
 		// Exports labels the `outputs` feature per design §3 (producer/
 		// consumer outputs, one feature); its field path stays `.exports`,
 		// and `needs.x.exports.k` likewise carries the outputs feature.
 		{"exports", "outputs", it.Exports},
 	}
+}
+
+// sameFamily reports whether items[i] is a further, not yet seen row of the
+// family already collected under its name.
+func sameFamily(items []Item, rows []int, i int) bool {
+	f := items[i].Family
+	if f == nil {
+		return false
+	}
+	for _, j := range rows {
+		g := items[j].Family
+		if g == nil || g.Rows != f.Rows || g.Row == f.Row {
+			return false
+		}
+	}
+	return true
 }
 
 // mergeEdge records kind for pair, combining to "needs+order" when the pair

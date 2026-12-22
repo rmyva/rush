@@ -184,7 +184,12 @@ func TestV5StaticTypeAndReferenceErrors(t *testing.T) {
 		{"status-vs-bool", "needs.a.result == true", "type_status_literal", "needs.a.result == 'completed'"},
 		{"unknown-status-literal", "needs.a.result == 'bogus'", "type_status_literal", "needs.a.result == 'skipped'"},
 		{"unknown-need", "needs.other.result == 'completed'", "unknown_need", "needs.a.result == 'completed'"},
-		{"needs-outputs-later-feature", "needs.a.outputs.key == 'x'", "not_yet_available", "needs.a.result == 'completed'"},
+		{"undeclared-output", "needs.a.outputs.key == 'x'", "output_not_declared", "needs.a.result == 'completed'"},
+		{"undeclared-input", "inputs.publish == true", "unknown_input", "true"},
+		{"data-arity", "contains('a')", "type_arity", "contains('a', 'a')"},
+		{"data-argument", "startsWith(1, 'a')", "type_argument", "startsWith('a', 'a')"},
+		{"json-is-not-truthy", "fromJSON('true')", "type_boolean_required", "fromJSON('true') == true"},
+		{"constant-json", "false && fromJSON('{') == null", "invalid_json", "false && fromJSON('{}') == null"},
 		{"needs-exports-later-feature", "needs.a.exports.key == 'x'", "not_yet_available", "needs.a.result == 'completed'"},
 		{"needs-unknown-property", "needs.a.bogus == 'x'", "syntax_property", "needs.a.result == 'completed'"},
 		{"unknown-context-namespace", "widget.x == 1", "unknown_context", "true"},
@@ -202,7 +207,7 @@ func TestV5StaticTypeAndReferenceErrors(t *testing.T) {
 				// The export-alias namespace in the grammar is `outputs` (design
 				// P5: consumers read needs.x.outputs.k; `exports` is the producer
 				// field, later). Both alias paths therefore label `outputs`.
-				if want := map[string]string{"needs-outputs-later-feature": "outputs", "needs-exports-later-feature": "outputs"}[tc.name]; want != "" && d.Feature != want {
+				if want := map[string]string{"needs-exports-later-feature": "outputs"}[tc.name]; want != "" && d.Feature != want {
 					t.Fatalf("first assertion: feature %q, want %q", d.Feature, want)
 				}
 			case "unknown_context":
@@ -259,15 +264,9 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		src, feature string
 	}{
 		{"answers.review[1].text == 'approve'", "answers"},
-		{"contains('abc','b')", "contains"},
-		{"startsWith('abc','a')", "startsWith"},
-		{"fromJSON('true') == true", "fromJSON"},
-		{"matrix.axis == 1", "matrix"},
 		{"matrix_bind.limit == 1", "matrix_bind"},
-		{"env.target == 'staging'", "env"},
 		{"outputs.kind == 'skill'", "outputs"},
 		{"exports.kind == 'skill'", "exports"}, // the label follows the spelling; the design pins neither
-		{"inputs.publish == true", "inputs"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.feature, func(t *testing.T) {
@@ -282,29 +281,14 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		})
 	}
 	for _, f := range []struct{ name, field, feature string }{
-		{"timeout", "timeout", "timeout"},
-		{"matrix", "matrix", "matrix"},
-		{"bind", "matrix_bind", "matrix_bind"},
-		{"env", "env", "env"},
 		{"inputs", "inputs", "inputs"},
-		{"outputs", "outputs", "outputs"},
 		{"exports", "exports", "outputs"}, // presence feature is outputs; path stays .exports
 	} {
 		t.Run("field-"+f.name, func(t *testing.T) {
 			it := Item{Name: "x", Path: "items[0]"}
 			switch f.field {
-			case "timeout":
-				it.Timeout = true
-			case "matrix":
-				it.Matrix = true
-			case "matrix_bind":
-				it.MatrixBind = true
-			case "env":
-				it.Env = true
 			case "inputs":
 				it.Inputs = true
-			case "outputs":
-				it.Outputs = true
 			case "exports":
 				it.Exports = true
 			}

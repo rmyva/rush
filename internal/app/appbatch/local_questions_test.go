@@ -314,6 +314,22 @@ func TestLocalInboxCapTruncated(t *testing.T) {
 	require.Error(t, err, "cap must be positive")
 }
 
+// A closed question never takes the place of a waiting one under the cap.
+func TestLocalInboxCapKeepsOpenQuestions(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedChild(t, ctx, conn, "n2")
+	seedChild(t, ctx, conn, "n3")
+	closed := publishQuestion(t, ctx, conn, "n2", "call-2", "closed", nil, 0)
+	publishQuestion(t, ctx, conn, "n3", "call-3", "open", nil, 0)
+	_, err := resume.StopQuestion(ctx, conn, closed, 200)
+	require.NoError(t, err)
+	qs, truncated, err := ReadLocalRootQuestions(ctx, conn, localScope(t, "session", "owner"), root, 1)
+	require.NoError(t, err)
+	require.True(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, "open", qs[0].QuestionText)
+}
+
 // TestLocalInboxDBErrorIsError: a database failure is an error, never an
 // empty inbox.
 func TestLocalInboxDBErrorIsError(t *testing.T) {
@@ -768,4 +784,61 @@ func TestReadOwnerAnswerStatusLifecycleAndIsolation(t *testing.T) {
 	status, err = ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref2.NodeID, answerRef2)
 	require.NoError(t, err)
 	require.Equal(t, "stale", status.State)
+}
+
+// commitAfterAnswerRows runs commit before the first single-row read that
+// follows the answer rows, where a second statement sees a newer store.
+type commitAfterAnswerRows struct {
+	*sql.DB
+	rowsRead bool
+	commit   func()
+}
+
+func (h *commitAfterAnswerRows) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	h.rowsRead = true
+	return h.DB.QueryContext(ctx, query, args...)
+}
+
+func (h *commitAfterAnswerRows) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if h.rowsRead && h.commit != nil {
+		h.commit()
+		h.commit = nil
+	}
+	return h.DB.QueryRowContext(ctx, query, args...)
+}
+
+// Fails if the question is read by a statement of its own: a delivery committed
+// in between reports "stale" and ends an answer wait as undelivered.
+func TestReadOwnerAnswerStatusIsOneSnapshot(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedOwnerChain(t, ctx, conn)
+	ref := publishQuestion(t, ctx, conn, "root1", "call-snap", "Which port?", nil, 0)
+	receipt, err := resume.Accept(ctx, conn, resume.AnswerInput{
+		Ref: ref, Text: "8080", ActorSessionID: "owner", ActorKind: "session",
+		RouteRevision: 1, AcceptedRevision: 1, AcceptedAt: 200,
+	})
+	require.NoError(t, err)
+	answerRef := BatchOwnerAnswerRef(root, ref.NodeID, ref.Token, ref.Sequence, receipt.AcceptedRevision)
+	consume := func() {
+		_, err := db.New(conn).CreateMessage(ctx, db.CreateMessageParams{
+			ID: "tool-result-snap", SessionID: "child", Role: "tool",
+			Parts: `[{"type":"tool_result","data":{"tool_call_id":"call-snap","content":"8080"}}]`,
+		})
+		require.NoError(t, err)
+		_, err = resume.Consume(ctx, conn, ref, "tool-result-snap", 5)
+		require.NoError(t, err)
+	}
+	hooked := &commitAfterAnswerRows{DB: conn, commit: consume}
+
+	status, err := ReadOwnerAnswerStatus(ctx, hooked, "owner", root, ref.NodeID, answerRef)
+	require.NoError(t, err)
+	require.True(t, hooked.rowsRead, "the reader went through the hooked handle")
+	require.Equal(t, "accepted", status.State, "one read sees one moment of the store")
+
+	if hooked.commit != nil {
+		consume()
+	}
+	status, err = ReadOwnerAnswerStatus(ctx, conn, "owner", root, ref.NodeID, answerRef)
+	require.NoError(t, err)
+	require.True(t, status.Delivered)
 }

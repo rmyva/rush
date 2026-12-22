@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
@@ -391,7 +392,11 @@ func (c Mutations[I]) Add(ctx context.Context, caller, root, parent string, invo
 // before, while a logic-free retry of a logic root is refused. The probe
 // InputHash is never diverged from the reservation hash.
 func (c Mutations[I]) verifyAttachedLogic(ctx context.Context, inv MutationInvocation, raw Spec, root jobbatch.ID) error {
-	requested := requestedSubmitLogicDefs(string(root), raw)
+	expanded, err := expandSpec(raw)
+	if err != nil {
+		return err
+	}
+	requested := requestedSubmitLogicDefs(string(root), expanded)
 	snap, err := c.Access.ReadAuthorized(ctx, inv.SessionID, string(root))
 	if err != nil {
 		if len(requested) == 0 {
@@ -432,6 +437,10 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 			if it.ID == nil && it.Needs == nil && it.If == nil && !it.ContinueOnError {
 				continue
 			}
+			outputs := ""
+			if it.Outputs != nil {
+				outputs, _ = logic.ParseOutputs(it.Outputs) // Build validated it.
+			}
 			name := ""
 			if it.ID != nil {
 				name = *it.ID
@@ -442,14 +451,29 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 					needs = string(b)
 				}
 			}
-			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: db.BatchLogicDefinitionVersion(it.ContinueOnError)}
+			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: db.BatchLogicDefinitionVersion(it.ContinueOnError, false)}
 			if it.If != nil {
 				src := *it.If
 				row.IfSource = &src
 			}
-			defs = append(defs, row)
+			env := ""
+			if it.Env != nil {
+				env, _ = logic.ParseEnv(it.Env, "env")
+			}
+			defs = append(defs, row.InFamily(it.family).WithValues(outputs, "").WithEnv(env))
 		}
 	}
 	walk(raw.Items, root)
+	if raw.Inputs != nil || raw.Env != nil {
+		inputs, env := "", ""
+		if raw.Inputs != nil {
+			inputs, _ = logic.ParseInputs(raw.Inputs)
+		}
+		if raw.Env != nil {
+			env, _ = logic.ParseEnv(raw.Env, "env")
+		}
+		row := db.BatchLogicDefinitionRow{NodeID: root, NeedsJSON: "[]", DefinitionVersion: db.BatchLogicDefinitionVersion(false, false)}
+		defs = append(defs, row.WithValues("", inputs).WithEnv(env))
+	}
 	return defs
 }

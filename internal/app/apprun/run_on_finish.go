@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
@@ -30,14 +31,14 @@ func RunOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 		cmd = platform.Command(ctx, "bash", "-c", hook)
 	}
 
-	cmd.Env = append(
+	cmd.Env = gitcmd.WithoutHookEnv(append(
 		os.Environ(),
 		"RUSH_SESSION_ID="+sessionID,
 		"RUSH_EXIT_REASON="+exitReason,
 		fmt.Sprintf("RUSH_COST_USD=%.6f", cost),
 		fmt.Sprintf("RUSH_TOKENS=%d", tokens),
 		fmt.Sprintf("RUSH_DURATION_SEC=%.0f", duration.Seconds()),
-	)
+	))
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

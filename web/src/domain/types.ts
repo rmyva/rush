@@ -394,6 +394,15 @@ export interface BatchQuestion {
   options: string[];
   deadline: number;
   actionable: boolean;
+  answer?: BatchAnswerStatus;
+}
+
+// BatchAnswerStatus is what happened to an accepted answer: delivered only
+// from the server's consumption receipt, detail when it never can be.
+export interface BatchAnswerStatus {
+  state: string;
+  delivered: boolean;
+  detail?: string;
 }
 
 export interface BatchWorkNode {
@@ -460,6 +469,8 @@ export interface BatchWorkSnapshot {
   complete: boolean;
   roots: BatchWorkRoot[];
   completions: BatchWorkCompletion[];
+  // Answered questions of roots that are no longer live.
+  answers?: BatchQuestion[];
 }
 
 // ─── Wake schedules panel (stage 5b) ────────────────────────────────────────

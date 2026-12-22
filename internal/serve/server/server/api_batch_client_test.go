@@ -221,7 +221,9 @@ func TestAPIClientWaitStopsOnAHeldQuestionAndAnswerResumes(t *testing.T) {
 	require.Len(t, held, 1)
 	require.Equal(t, "Which port?", held[0].Question)
 
-	require.NoError(t, client.AnswerBatchQuestion(ctx, accepted.RootID, held[0].ID, "8080"))
+	answer, err := client.AnswerBatchQuestion(ctx, accepted.RootID, held[0].ID, "8080")
+	require.NoError(t, err)
+	require.True(t, answer.Delivered)
 	done, err := client.WaitBatch(ctx, accepted.RootID)
 	require.NoError(t, err)
 	require.Equal(t, "completed", done.State)
@@ -231,7 +233,7 @@ func TestAPIClientWaitStopsOnAHeldQuestionAndAnswerResumes(t *testing.T) {
 	require.Contains(t, *task.Output, "child finished: 8080")
 
 	// The question is answered: a second answer is the API's 409, a plain failure here.
-	err = client.AnswerBatchQuestion(ctx, accepted.RootID, held[0].ID, "again")
+	_, err = client.AnswerBatchQuestion(ctx, accepted.RootID, held[0].ID, "again")
 	require.Error(t, err)
 	var failed *apiclient.BatchFailedError
 	require.False(t, errors.As(err, &failed))

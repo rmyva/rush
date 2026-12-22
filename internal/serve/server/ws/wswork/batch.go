@@ -378,12 +378,12 @@ func buildBatchWorkSnapshotWith(ctx context.Context, a *appPkg.App, sessionID st
 	// the visited sessions, keyed by root_id, read from the same structured
 	// store a reload re-reads. A failed history chunk only downgrades
 	// certainty — it never drops the completions that WERE read.
-	rootComps, historyComplete := batchRootCompletions(ctx, src, visited)
+	rootComps, owners, historyComplete := batchRootCompletions(ctx, src, visited)
 	if !historyComplete {
 		snap.Complete = false
 	}
 	snap.Completions = append(snap.Completions, rootComps...)
-	attachBatchQuestions(ctx, a, &snap)
+	attachBatchQuestions(ctx, a, &snap, owners)
 	return snap
 }
 
@@ -396,9 +396,10 @@ const batchHistoryDepth = 16
 // is a DIFFERENT incarnation). The walk's SQL excludes terminal roots, so
 // this bounded BFS adds each terminal root's completion, reads its node rows
 // (BatchLevelNodes) and uses the child sessions as the next owner frontier,
-// depth-capped at batchHistoryDepth with owner/root_id cycle guards. ok=false
-// when any read failed; completions that WERE read are still returned.
-func batchRootCompletions(ctx context.Context, src BatchNodeSource, visited []string) (comps []batchCompletionWire, ok bool) {
+// depth-capped at batchHistoryDepth with owner/root_id cycle guards. owners
+// are all sessions reached. ok=false when any read failed; completions that
+// WERE read are still returned.
+func batchRootCompletions(ctx context.Context, src BatchNodeSource, visited []string) (comps []batchCompletionWire, owners []string, ok bool) {
 	comps = []batchCompletionWire{}
 	ok = true
 	seenRoot := map[string]bool{}
@@ -411,6 +412,7 @@ func batchRootCompletions(ctx context.Context, src BatchNodeSource, visited []st
 		}
 	}
 	for depth := 0; depth <= batchHistoryDepth && len(frontier) > 0; depth++ {
+		owners = append(owners, frontier...)
 		var next []string
 		for _, owner := range frontier {
 			roots, err := src.BatchHistoryRootsForOwner(ctx, owner)
@@ -450,7 +452,7 @@ func batchRootCompletions(ctx context.Context, src BatchNodeSource, visited []st
 		}
 		frontier = next
 	}
-	return comps, ok
+	return comps, owners, ok
 }
 
 // rootCompleteAll is false when any carried root is incomplete — an

@@ -18,6 +18,8 @@ type ast struct {
 	args   []*ast
 	offset int
 	kind   Kind
+	// optional marks a value that may be absent (null) at run time.
+	optional bool
 }
 
 // maxEvalDepth hard-stops recursive evaluation of (possibly hostile,
@@ -49,11 +51,13 @@ func terminal(s StatusValue) bool { return validStatus(string(s)) }
 // Program.EvaluateWithBudget); it must be positive. Tests may construct the
 // context directly with just statuses.
 type evalctx struct {
-	statuses map[string]StatusValue
-	path     string
-	budget   int
-	work     int
-	depth    int
+	statuses  map[string]StatusValue
+	published map[string]string // Outputs of the needs that published any.
+	answers   map[string]string
+	path      string
+	budget    int
+	work      int
+	depth     int
 }
 
 // charge bills n work units; false means the ceiling is exceeded.
@@ -101,7 +105,7 @@ func (p *Program) EvaluateWithBudget(statuses map[string]StatusValue, budget int
 	for _, n := range p.needs {
 		direct[n] = statuses[n]
 	}
-	c := &evalctx{statuses: direct, path: p.path, budget: budget}
+	c := &evalctx{statuses: direct, published: p.published, path: p.path, budget: budget}
 	// Phase 1: pending. Any direct need that is absent or nonterminal means
 	// wait, before the guard or the predicate is looked at — an unstarted
 	// need is a wait even when the if would statically evaluate false.
@@ -135,6 +139,22 @@ func (p *Program) EvaluateWithBudget(statuses map[string]StatusValue, budget int
 	// passed the guard) is trivially ready.
 	if p.root == nil {
 		return Decision{Outcome: Ready, Value: true}
+	}
+	// An absent answer never reaches the predicate: != would read it as true.
+	if p.unreadable {
+		err := diag("condition_error", c.path, "answers", 0)
+		return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
+	}
+	for _, ref := range p.answerRefs {
+		if _, ok := p.answers[ref]; !ok {
+			return Decision{Outcome: Skip, Reason: ReasonAnswerMissing}
+		}
+	}
+	c.answers = p.answers
+	// An open program was never typed against its scope.
+	if p.open {
+		err := diag("condition_error", c.path, "", p.root.offset)
+		return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
 	}
 	v, err := eval(p.root, c)
 	if err != nil {
@@ -199,6 +219,14 @@ func eval(a *ast, c *evalctx) (Value, error) {
 		return a.value, nil
 	case "need":
 		return evalNeed(a, c)
+	case "output":
+		return evalOutput(a, c)
+	case "answer":
+		v, ok := c.answers[a.name]
+		if !ok || len(a.args) != 0 {
+			return Value{}, diag("condition_error", c.path, "answers."+a.name, a.offset)
+		}
+		return Value{Kind: String, String: v}, nil // Billed by the comparison.
 	case "!":
 		if len(a.args) != 1 {
 			return Value{}, diag("condition_error", c.path, "", a.offset)
@@ -216,6 +244,9 @@ func eval(a *ast, c *evalctx) (Value, error) {
 	case "==", "!=":
 		return evalEq(a, c)
 	case "call":
+		if isDataCall(a.name) {
+			return evalData(a, c)
+		}
 		return evalCall(a, c)
 	}
 	return Value{}, diag("condition_error", c.path, "", a.offset)
@@ -324,6 +355,23 @@ func evalEq(a *ast, c *evalctx) (Value, error) {
 	y, err := eval(a.args[1], c)
 	if err != nil {
 		return Value{}, err
+	}
+	// JSON values compare structurally; an absent optional value equals only
+	// null or another absent one.
+	if x.Kind == JSON || y.Kind == JSON {
+		l, lok := boxed(x)
+		r, rok := boxed(y)
+		if !lok || !rok {
+			return Value{}, diag("condition_error", c.path, "", a.offset)
+		}
+		eq, err := equalBoxes(l, r, c)
+		if err != nil {
+			return Value{}, err
+		}
+		return Value{Kind: Bool, Bool: eq == (a.op == "==")}, nil
+	}
+	if (x.Kind == Null) != (y.Kind == Null) && (a.args[0].optional || a.args[1].optional) {
+		return Value{Kind: Bool, Bool: a.op == "!="}, nil
 	}
 	if x.Kind == Status && y.Kind == String {
 		if !validStatus(y.String) {

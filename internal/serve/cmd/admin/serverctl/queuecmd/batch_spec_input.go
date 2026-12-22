@@ -163,6 +163,16 @@ func resolveBatchQuestionsProfile(cmd *cobra.Command, decl batchSpecResumable) (
 	return profile == questionsProfileDurable, nil
 }
 
+// resolveBatchRunProfile is resolveBatchQuestionsProfile plus the refusal of
+// exports_answer where no answer can arrive, before any App or store.
+func resolveBatchRunProfile(cmd *cobra.Command, decl batchSpecResumable, spec jobbatch.Spec) (bool, error) {
+	durable, err := resolveBatchQuestionsProfile(cmd, decl)
+	if err == nil && !durable {
+		err = jobbatch.RequireNoExportedAnswer(spec, "")
+	}
+	return durable, err
+}
+
 // decodeBatchSpecRaw reads the -f spec (file or stdin), selects JSON or
 // Ktav by the shared encoding rules and returns canonical JSON bytes.
 func decodeBatchSpecRaw(cmd *cobra.Command) ([]byte, error) {
@@ -450,3 +460,79 @@ func appendRunOptsTaskArgs(args []string, t queue.Task) []string {
 	}
 	return args
 }
+
+// batchRunLong is the help text of `batch run`.
+const batchRunLong = `Run a batch spec (JSON or Ktav, from a file or standard input) in this
+process. A .ktav file is parsed as Ktav; standard input is parsed as JSON
+when it is a JSON document, otherwise as Ktav.
+
+By default the batch runs standalone and unattended: the owner session has no
+answering surface, so agent leaves are submitted WITHOUT a held-question
+answer route. ask_question is not advertised to them and any stale or
+forged ask call is rejected without a hold or a notice. For an answerable
+question route, declare the batch durable or use the served intake (rush api
+batch run / POST /batches) and answer with rush api batch answer.
+
+A spec with "resumable": true, or --questions durable, makes the batch
+durable. When every unfinished task waits for an answer the command prints
+the questions with the answer and resume commands and exits 6; rush batch
+answer stores an answer and rush batch resume continues the batch in a new
+process. Only a task's own agent can ask, with a step that calls nothing
+else. In a durable batch it has the ask_question tool with or without a
+worker model; without one it stays read-only. A batch that cannot be saved
+for a resume is refused with exit code 8 before it is created.
+
+This command waits for the batch. There is no detached execution; --detach
+is unsupported.
+
+Every task leaf reports an output_status: available (output was read,
+including a successful read of zero bytes), not_started (the leaf never
+ran, e.g. a sequential stop skip), or expired (a released leaf whose
+cached output is gone). --json always includes output_status; text lines
+append " output_status=<value>" only for not_started and expired.
+
+Task leaves may declare P1 logic: an author id, a nonempty needs array of
+sibling ids, and an if predicate string (for example failure() or
+always() && needs.guide.result == 'skipped'). A leaf with needs waits until
+every named sibling is terminal and runs only when its predicate holds; an
+if without a status function also requires every need to succeed, and an
+unmet predicate skips the leaf. JSON "if":false is not an expression and
+is rejected; use rush batch validate -f to check structure offline.
+
+A task leaf with continue_on_error: true counts its own ordinary
+failure as success for needs, sequential order and the root; the leaf
+is reported completed with outcome_state failed and tolerated. Stop,
+timeout and start faults are never covered.
+
+A task leaf with timeout: "45s" (a positive Go duration string) is stopped
+when one attempt runs that long and ends timed_out. Waiting for needs, for
+capacity or for the first start costs nothing; after a question and a resume
+the first deadline still applies. For bash and run_command it replaces their
+own wall and idle limits. A timeout in the tool input beside it is refused.
+
+A task leaf of tool "agent" with an id may declare exports_answer: true. Its
+agent asks the question whose answer later steps need with answer_id set to
+that id, and a sibling that needs it reads the text as answers.<id> in if,
+compared with a quoted string, for example answers.review == 'yes'. The
+decision is made once, after the asking step completed; without an answer the
+dependant is skipped. Only a durable batch accepts the declaration.
+
+A task leaf with an id under a parallel batch may declare matrix, up to 4
+axes of up to 16 distinct strings, booleans or integers each and at most 64
+combinations; it runs once per combination. matrix_bind: {limit:
+matrix.<axis>} sets view's limit per combination and if may read
+matrix.<axis>. needs on the id waits for every combination and reads failed,
+else cancelled, else skipped, else completed.
+
+The root may declare inputs, an object of immutable strings, booleans and
+integers, which if reads as inputs.<key>. A "view" leaf with an id may declare
+outputs: {kind: {source: resource_type, type: string}}; after it succeeds a
+sibling that needs it reads needs.<id>.outputs.kind, "skill" or "". A producer
+that did not succeed, or whose failure was tolerated, publishes nothing: the
+value is null, which differs from "". if also has contains(a, b),
+startsWith(a, b) and fromJSON(text).
+
+The root, and a task leaf that has its own if, may declare env: {name:
+string}, which if reads as env.<name>; a leaf's names shadow the root's. The
+values are literal text: nothing is read from the environment of this
+process, and nothing is passed to a tool or a child process.`

@@ -8,6 +8,8 @@ export type LiveWorkTabKey = "tasks" | "batches" | "schedules";
 interface ITabButtonProps {
   active: boolean;
   label: string;
+  /** Extra note that asks for attention, e.g. questions to answer. */
+  note?: string;
   tab: LiveWorkTabKey;
   onSelect: (tab: LiveWorkTabKey) => void;
   testId: string;
@@ -23,7 +25,7 @@ class TabButton extends AntiHookComponent<ITabButtonProps> {
 
   /** Renders the button. */
   public render() {
-    const { active, label, testId } = this.props;
+    const { active, label, note, testId } = this.props;
     const tone = active ? "text-text border-accent" : "text-text-subtle hover:text-text border-transparent";
     return (
       <button
@@ -35,6 +37,11 @@ class TabButton extends AntiHookComponent<ITabButtonProps> {
         style={{ fontSize: "var(--chat-font-size)" }}
       >
         {label}
+        {note && (
+          <span data-test-id="live-work-question-count" className="ml-2 text-accent">
+            {note}
+          </span>
+        )}
       </button>
     );
   }
@@ -45,6 +52,8 @@ interface ILiveWorkTabBarProps {
   tab: LiveWorkTabKey;
   onSelect: (tab: LiveWorkTabKey) => void;
   batchCount: number;
+  /** Questions that wait for an answer in the Batches tab. */
+  questionCount: number;
   scheduleCount: number;
 }
 
@@ -52,7 +61,7 @@ interface ILiveWorkTabBarProps {
 export class LiveWorkTabBar extends AntiHookComponent<ILiveWorkTabBarProps> {
   /** Renders the tabs; Batches/Schedules appear only when they have entries. */
   public render() {
-    const { tab, onSelect, batchCount, scheduleCount } = this.props;
+    const { tab, onSelect, batchCount, questionCount, scheduleCount } = this.props;
     return (
       <div data-test-id="live-work-tabs" className="flex items-center border-t border-surface bg-base-subtle/40">
         <TabButton
@@ -66,6 +75,7 @@ export class LiveWorkTabBar extends AntiHookComponent<ILiveWorkTabBarProps> {
           <TabButton
             active={tab === "batches"}
             label={`Batches ${batchCount}`}
+            note={questionCount > 0 ? `${questionCount} to answer` : undefined}
             tab="batches"
             onSelect={onSelect}
             testId="live-work-tab-batches"

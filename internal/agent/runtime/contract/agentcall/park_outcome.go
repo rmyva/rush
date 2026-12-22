@@ -25,6 +25,8 @@ type (
 		ToolCallID   string
 		Options      []string
 		CallPosition int
+		// AnswerID names the question whose answer the step exports.
+		AnswerID string
 	}
 	askStepContextKey int
 	AskStepRegistry   struct {

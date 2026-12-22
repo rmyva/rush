@@ -88,7 +88,8 @@ func (c *coordinator) InjectAgentExact(ctx context.Context, callerSessionID, chi
 			// The address matched a LIVE notice route but has no parked
 			// registry entry: this question cannot be answered by the exact
 			// route — typed refusal, never a silent legacy fallback.
-			return "", fmt.Errorf("%w: held question %s/%s (sequence %d) is live-held without a parked entry and cannot be answered by this route", batchlife.ErrBatchExactUnsupportedKind, addr.RootID, addr.NodeID, addr.Sequence)
+			// A stored question may simply not be parked yet: its row comes first.
+			return "", fmt.Errorf("%w: held question %s/%s (sequence %d) is live-held without a parked entry and cannot be answered by this route; if its step is still ending its turn, call inject_agent again", batchlife.ErrBatchExactUnsupportedKind, addr.RootID, addr.NodeID, addr.Sequence)
 		}
 		return "", aerr
 	}
@@ -223,7 +224,7 @@ func (c *coordinator) InspectAgent(ctx context.Context, callerSessionID, childSe
 			NodeID: heldRoute.NodeID, Token: heldRoute.Token,
 			Depth: heldRoute.Depth, Sequence: heldRoute.Sequence,
 		}
-		if h := insp.HeldQuestion; batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c)) { // opt-in only: OFF output is unchanged
+		if h := insp.HeldQuestion; heldRoute.RouteRevision > 0 || batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c)) { // stored questions and the exact opt-in only
 			h.RootID, h.RouteRevision, h.Question = heldRoute.RootID, heldRoute.RouteRevision, heldRoute.Question
 		}
 	case durableHeld:
@@ -374,7 +375,7 @@ func (c *coordinator) InjectAgent(ctx context.Context, callerSessionID, childSes
 		return "", err
 	}
 	if err := batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: inspect_agent's held_question gives the exact_* address", err)
 	}
 	exactInstalled := batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c))
 	if !interrupt && exactInstalled {
@@ -640,9 +641,8 @@ func coordinatorExactAnswerSinkFor(c *coordinator) batchlife.BatchExactQuestionA
 
 // AnswerBatchQuestionExact answers ONE parked question addressed by its
 // FULL address (root, node, publishing token, positive sequence, child,
-// depth, route revision). Internal/no public surface: nothing in production
-// calls it, deps.Park and deps.ParkRegistry stay nil, and the exact
-// capability is only installed by the exact-profile fixture.
+// depth, route revision). The capability is installed only under a
+// park-resume profile (`rush serve`, durable batches).
 //
 // Owner is the trusted call context, never part of the address. Only Parked
 // is supported: LiveHeld/unknown → typed unsupported, no change (no notice

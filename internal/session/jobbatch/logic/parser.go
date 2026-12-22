@@ -1,6 +1,7 @@
 package logic
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -47,7 +48,9 @@ type parser struct {
 	tok                     token
 	err                     error
 	needSet                 map[string]bool
-	hasStatus               bool
+	scope
+	usedOpen, hasStatus bool
+	answerRefs          []string // Distinct producers read as answers.<id>.
 }
 
 func isSpace(c byte) bool  { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
@@ -338,10 +341,13 @@ func (p *parser) typeLogical(off int, a, b *ast) {
 	if a == nil || b == nil || p.err != nil {
 		return
 	}
-	if a.kind != Bool || b.kind != Bool {
+	if !boolKind(a.kind) || !boolKind(b.kind) {
 		p.fail(off, "type_boolean_required")
 	}
 }
+
+// boolKind accepts a boolean, or a reference the open scope has not typed.
+func boolKind(k Kind) bool { return k == Bool || k == Unknown }
 
 func (p *parser) parseEq(d int) *ast {
 	if !p.enter(d) {
@@ -380,10 +386,18 @@ func (p *parser) parseEq(d int) *ast {
 
 func (p *parser) typeEq(off int, a, b *ast) {
 	x, y := a.kind, b.kind
+	literal := func(n *ast) bool { return n.op == "string" && n.name == "" }
 	switch {
+	case a.op == "answer" && !literal(b), b.op == "answer" && !literal(a):
+		p.fail(off, "type_answer_literal")
+	case x == Unknown || y == Unknown: // Typed again once the scope is bound.
+	case x == JSON || y == JSON:
+		if x == Status || y == Status {
+			p.fail(off, "type_equality")
+		}
 	case x == Null || y == Null:
-		// Design: null equals null only; no cross-kind null comparisons.
-		if x != y {
+		// null equals null and an absent optional value only.
+		if x != y && !(x == Null && b.optional) && !(y == Null && a.optional) {
 			p.fail(off, "type_equality")
 		}
 	case x == Status || y == Status:
@@ -425,7 +439,7 @@ func (p *parser) parseUnary(d int) *ast {
 	}
 	n := p.node("!", off, a)
 	if a != nil {
-		if a.kind != Bool {
+		if !boolKind(a.kind) {
 			p.fail(off, "type_boolean_required")
 		}
 		n.kind = Bool
@@ -492,9 +506,10 @@ func (p *parser) primary(d int) *ast {
 	}
 }
 
-// identifier handles calls and context paths. The P1 allowlist is the four
-// status calls and needs.<direct>.result; everything else is a typed static
-// failure with a distinct feature label.
+// identifier handles calls and context paths. The allowlist is the status and
+// data calls, needs.<direct>.result and .outputs.<key>, inputs.<key>,
+// env.<key>, answers.<direct> and the row's own matrix.<axis>; everything else is a typed
+// static failure with a distinct feature label.
 func (p *parser) identifier(d int) *ast {
 	if !p.enter(d) {
 		return nil
@@ -545,9 +560,11 @@ func (p *parser) identifier(d int) *ast {
 			n.kind = Status
 			return n
 		}
-		// needs.x.outputs.k / needs.x.exports.k address a later feature's
-		// namespace, not a malformed needs property.
-		if prop == "outputs" || prop == "exports" {
+		if prop == "outputs" {
+			return p.output(t, field)
+		}
+		// needs.x.exports.k is not a spelling of this language.
+		if prop == "exports" {
 			if !p.expect(tDot, "syntax_path") {
 				return nil
 			}
@@ -564,6 +581,18 @@ func (p *parser) identifier(d int) *ast {
 		}
 		p.fail(p.tok.off-len(prop)-1, "syntax_property")
 		return nil
+	}
+	if name == "answers" {
+		return p.answer(t, field)
+	}
+	if name == "matrix" {
+		return p.matrixValue(t, field)
+	}
+	if name == "inputs" {
+		return p.input(t, field)
+	}
+	if name == "env" {
+		return p.environment(t, field)
 	}
 	feat, known := contextFeature(name)
 	if !known {
@@ -610,15 +639,43 @@ func (p *parser) call(t token, name string, d int) *ast {
 		p.hasStatus = true
 		n.kind = Bool
 	case "contains", "startsWith", "fromJSON":
-		if p.err == nil {
-			p.err = diag("not_yet_available", p.path, name, t.off)
-		}
+		p.typeData(n, args)
 	default:
 		if p.err == nil {
 			p.err = diag("unknown_function", p.path, name, t.off)
 		}
 	}
 	return n
+}
+
+// answer reads answers.<id>: one string of a direct need. Indexed, nested and
+// other forms stay unavailable.
+func (p *parser) answer(t token, id string) *ast {
+	if p.tok.kind == tDot || p.tok.kind == tLBracket {
+		p.err = diag("not_yet_available", p.path, "answers", t.off)
+		return nil
+	}
+	if !p.needSet[id] {
+		p.err = diag("unknown_need", p.path, "answers."+id, t.off)
+		return nil
+	}
+	if !slices.Contains(p.answerRefs, id) {
+		p.answerRefs = append(p.answerRefs, id)
+	}
+	n := p.node("answer", t.off)
+	n.name, n.kind = id, String
+	return n
+}
+
+// matrixValue is matrix.<axis>: a constant of this row, so it types and
+// evaluates as a literal. The name keeps it apart from a written literal.
+func (p *parser) matrixValue(t token, axis string) *ast {
+	v, ok := p.matrix[axis]
+	if !ok {
+		p.err = diag("unknown_matrix_axis", p.path, "matrix."+axis, t.off)
+		return nil
+	}
+	return p.constant(t, "matrix."+axis, v)
 }
 
 // contextFeature reports whether name is a recognized (future) context
@@ -632,12 +689,8 @@ func contextFeature(name string) (string, bool) {
 		return "outputs", true
 	case "exports":
 		return "exports", true
-	case "env":
-		return "env", true
-	case "matrix", "matrix_bind":
+	case "matrix_bind":
 		return name, true
-	case "inputs":
-		return "inputs", true
 	default:
 		return "", false
 	}

@@ -37,8 +37,8 @@ enabling step; a decision can still be revised before that step.
    a claim and the expiry wins. Nodes end `cancelled` with cause `stop` and
    outcome code `handoff_expired`; no paid turn is woken. An accepted, unused
    answer is never written off, so such a root stays until manual cleanup.
-   Showing a root as handed off and unclaimed in diagnostics is not built yet.
-   PORT-D4.
+   `rush batch show` marks a root as handed off and unclaimed;
+   `rush batch stop ROOT --remove` is the manual cleanup. PORT-D4.
 5. **What blocks a handoff.** Only the root's own subtree: a node that is
    starting, running a non-parked step, cancelling, a live delegated child,
    or a pending control request. Other roots of the same owner session do

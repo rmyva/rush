@@ -283,17 +283,8 @@ func (f *batchFixture) openAPIDocument(t *testing.T, name string) map[string]any
 	return document
 }
 
-// stripVersion removes the volatile version member of the document.
-func stripVersion(document map[string]any) {
-	if info, ok := document["info"].(map[string]any); ok {
-		delete(info, "version")
-	}
-	delete(document, "version")
-}
-
-// TestAPIBatchExactQuestionsDormantByDefault: without the opt-in the route
-// does not exist and the OpenAPI document is the default fixture's, apart
-// from the version.
+// TestAPIBatchExactQuestionsDormantByDefault: without the opt-in the routes do
+// not exist. The OpenAPI document is static and lists them either way.
 func TestAPIBatchExactQuestionsDormantByDefault(t *testing.T) {
 	// The fixture isolates global config via t.Setenv, which refuses an
 	// already-parallel test, so this listener test is not parallel.
@@ -313,26 +304,29 @@ func TestAPIBatchExactQuestionsDormantByDefault(t *testing.T) {
 		"/batches/"+accepted.RootID+"/nodes/any/answer-exact?wait=5",
 		map[string]any{"token": "1", "sequence": "1", "route_revision": "1", "text": "x"}).Status)
 
-	defaultDoc := f.openAPIDocument(t, "q-openapi-a")
-	// The MCP application owner is process-wide: release this App before the
-	// second fixture's App tries to acquire it.
-	f.app.Shutdown()
-	other := newBatchFixture(t, batchTextProvider("ok"))
-	otherDoc := other.openAPIDocument(t, "q-openapi-b")
-	stripVersion(defaultDoc)
-	stripVersion(otherDoc)
-	require.Equal(t, defaultDoc, otherDoc, "the document is the default fixture's apart from the version")
-	paths, ok := defaultDoc["paths"].(map[string]any)
+	paths, ok := f.openAPIDocument(t, "q-openapi")["paths"].(map[string]any)
 	require.True(t, ok, "the OpenAPI document has a paths object")
-	require.NotEmpty(t, paths)
-	require.NotContains(t, paths, "/batches/{root}/questions")
-	require.NotContains(t, paths, "/batches/{root}/nodes/{node}/answer-exact")
-	require.NotContains(t, paths, "/batches/{root}/nodes/{node}/answer-exact/{ref}")
-	encoded, err := json.Marshal(defaultDoc)
-	require.NoError(t, err)
-	require.NotContains(t, string(encoded), "listBatchQuestions")
-	require.NotContains(t, string(encoded), "answerBatchQuestionExact")
-	require.NotContains(t, string(encoded), "getBatchAnswerExact")
+	require.Contains(t, paths, "/batches/{root}/questions")
+	require.Contains(t, paths, "/batches/{root}/nodes/{node}/answer-exact")
+	require.Contains(t, paths, "/batches/{root}/nodes/{node}/answer-exact/{ref}")
+}
+
+// The wired table with exact questions is longer than the placeholder one; the
+// listener must not lose read routes to that.
+func TestAPIExactQuestionsKeepReadRoutes(t *testing.T) {
+	f := newBatchFixtureWith(t, batchTextProvider("ok"), nil, appPkg.WithBatchExactQuestions())
+	token := f.token(t, "q-reads", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	require.Equal(t, http.StatusOK, f.do(t, token, http.MethodGet, "/models", nil).Status)
+	created := f.do(t, token, http.MethodPost, "/sessions", map[string]any{"title": "reads"})
+	require.Equal(t, http.StatusCreated, created.Status, string(created.Body))
+	var session struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(created.Body, &session))
+	for _, path := range []string{"/sessions/" + session.ID, "/sessions/" + session.ID + "/messages"} {
+		resp := f.do(t, token, http.MethodGet, path, nil)
+		require.Equal(t, http.StatusOK, resp.Status, path+": "+string(resp.Body))
+	}
 }
 
 // TestAPIBatchExactQuestionsRoute drives the opt-in exact-questions route on
@@ -343,10 +337,6 @@ func TestAPIBatchExactQuestionsRoute(t *testing.T) {
 	f := newBatchFixtureWith(t, gatedIdleProvider(release), nil, appPkg.WithBatchExactQuestions())
 	owner := f.token(t, "q-owner", []string{"read", "run"}, "ask", config.APITokenBinding{})
 	stranger := f.token(t, "q-stranger", []string{"read", "run"}, "ask", config.APITokenBinding{})
-	// A token with no scope at all cannot exist (the store requires at least
-	// one scope, and every scope implies read), so the forbidden case is a
-	// batch-only credential: the new route is not in the batch-only
-	// allowlist, so the middleware refuses it 403.
 	batchOnly := f.token(t, "q-batchonly", []string{"read", "run"}, "ask",
 		config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{}})
 	accepted := f.do(t, owner, http.MethodPost, "/tasks", map[string]any{"prompt": "work behind the gate"}).accepted(t)
@@ -382,7 +372,8 @@ func TestAPIBatchExactQuestionsRoute(t *testing.T) {
 	require.Equal(t, false, item["read_only"])
 
 	require.Equal(t, http.StatusNotFound, f.do(t, stranger, http.MethodGet, path, nil).Status, "another token cannot see the root")
-	require.Equal(t, http.StatusForbidden, f.do(t, batchOnly, http.MethodGet, path, nil).Status)
+	// A batch-only token may use the route; a foreign root is still a 404.
+	require.Equal(t, http.StatusNotFound, f.do(t, batchOnly, http.MethodGet, path, nil).Status)
 
 	// An owner token whose ONLY scope is read still reads its own root. The
 	// token cannot submit over HTTP (that needs the run scope), so its root
@@ -495,19 +486,17 @@ func TestAPIBatchAnswerExactRoute(t *testing.T) {
 		return map[string]any{"token": strconv.FormatInt(token, 10), "sequence": "1", "route_revision": revision, "text": text}
 	}
 
-	// The OpenAPI document is the static default declaration table: the
-	// dormant route never changes it, even with the option on.
-	onDoc := f.openAPIDocument(t, "a-openapi")
-	onEncoded, err := json.Marshal(onDoc)
-	require.NoError(t, err)
-	require.NotContains(t, string(onEncoded), "answerBatchQuestionExact")
-	require.NotContains(t, string(onEncoded), "answer-exact")
+	// The static OpenAPI document declares the exact route and its 428.
+	paths := f.openAPIDocument(t, "a-openapi")["paths"].(map[string]any)
+	declared := paths["/batches/{root}/nodes/{node}/answer-exact"].(map[string]any)["post"].(map[string]any)
+	require.Contains(t, declared["responses"], "428")
+	require.Equal(t, true, paths["/batches/{root}/nodes/{node}/answer"].(map[string]any)["post"].(map[string]any)["deprecated"])
 
-	// Text without the exact identity is 428; wrong scope is 403 at the
-	// middleware; foreign/unknown is 404; a stale revision is 409; a body
+	// Text without the exact identity is 428; a batch-only token is confined
+	// to its own roots; foreign/unknown is 404; a stale revision is 409; a body
 	// carrying a request-chosen owner field is a 400, never an answer.
 	require.Equal(t, http.StatusPreconditionRequired, f.do(t, owner, http.MethodPost, path, map[string]any{"text": "8080"}).Status)
-	require.Equal(t, http.StatusForbidden, f.do(t, batchOnly, http.MethodPost, path, identity(leaf.Token, "1", "8080")).Status)
+	require.Equal(t, http.StatusNotFound, f.do(t, batchOnly, http.MethodPost, path, identity(leaf.Token, "1", "8080")).Status)
 	require.Equal(t, http.StatusNotFound, f.do(t, owner, http.MethodPost, "/batches/"+accepted.RootID+"/nodes/missing/answer-exact", identity(leaf.Token, "1", "8080")).Status)
 	require.Equal(t, http.StatusNotFound, f.do(t, stranger, http.MethodPost, path, identity(leaf.Token, "1", "8080")).Status)
 	require.Equal(t, http.StatusConflict, f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "999", "8080")).Status, string(f.do(t, owner, http.MethodPost, path, identity(leaf.Token, "999", "8080")).Body))
@@ -815,4 +804,47 @@ func TestAPIBatchParkedQuestion_AnswerResumesAndReportsDelivered(t *testing.T) {
 	replay := decodeExactReceipt(t, f.do(t, token, http.MethodPost, path, answer("8080")), http.StatusOK)
 	require.True(t, replay.Replayed)
 	require.Equal(t, http.StatusConflict, f.do(t, token, http.MethodPost, path, answer("9090")).Status)
+}
+
+// A question outlives the step limit the server filled in and the step still
+// completes; an author's timeout_seconds keeps running while parked.
+func TestAPIBatchParkedQuestionOutlivesTheServerStepLimit(t *testing.T) {
+	// Not parallel: the fixture uses t.Setenv.
+	const limit = 15 * time.Second // Both steps must ask within it on a slow runner.
+	f := newBatchFixtureWith(t, questionProvider(), nil,
+		appPkg.WithBatchExactQuestions(), appPkg.WithBatchParkResume(appbatch.ServedParkResume()))
+	f.service.ItemTimeout = limit
+	f.grantChildQuestionTools(t)
+	token := f.token(t, "limit", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	client := f.apiClient(t, token)
+	served := f.do(t, token, http.MethodPost, "/tasks", map[string]any{"prompt": "ask me something"}).accepted(t).RootID
+	f.stopOnCleanup(t, token, served)
+	declared := f.do(t, token, http.MethodPost, "/tasks",
+		map[string]any{"prompt": "ask me too", "timeout_seconds": int(limit / time.Second)}).accepted(t).RootID
+	f.stopOnCleanup(t, token, declared)
+
+	question := f.waitListed(t, client, served)
+	require.Greater(t, question.Deadline, time.Now().Add(23*time.Hour).Unix(), "the question has its own deadline")
+	require.LessOrEqual(t, f.waitListed(t, client, declared).Deadline, time.Now().Add(limit+time.Second).Unix())
+
+	// Both steps started before their questions were listed, so this outlives both limits.
+	<-time.After(limit + time.Second)
+
+	response := f.do(t, token, http.MethodPost, "/batches/"+served+"/nodes/"+question.NodeID+"/answer-exact?wait=15",
+		map[string]any{"token": question.Token, "sequence": question.Sequence, "route_revision": question.RouteRevision, "text": "8080"})
+	require.True(t, decodeExactReceipt(t, response, http.StatusOK).Delivered)
+	leafOf := func(root string) apiBatchNode {
+		for _, node := range f.waitBatchDone(t, token, root).Nodes {
+			if node.Kind == "task" {
+				return node
+			}
+		}
+		require.FailNow(t, "no task node", root)
+		return apiBatchNode{}
+	}
+	completed := leafOf(served)
+	require.Equal(t, "completed", completed.State, completed.Cause)
+	require.NotNil(t, completed.Output)
+	require.Contains(t, *completed.Output, "child finished: 8080")
+	require.Equal(t, "timed_out", leafOf(declared).State)
 }

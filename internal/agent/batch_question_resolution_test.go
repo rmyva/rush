@@ -21,11 +21,14 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -199,4 +202,101 @@ func TestBatchAgentResolutionFailureDoesNotAcceptAnswer(t *testing.T) {
 	require.ErrorIs(t, e.Inject(context.Background(), raw), ErrBatchAgentNotHeld)
 	require.Len(t, rec.recorded(), 2, "duplicate delivery must not commit again")
 	reader.set(false, true)
+}
+
+// TestBatchAgentRunnerRetriesParkYAfterTimeout exercises the production
+// execution watcher and a real Runner: Y is refused while Exit is open, the
+// accepted answer's deadline expires, and only after physical exit does the
+// watcher's own retry deliver Y and let the Runner settle timeout.
+func TestBatchAgentRunnerRetriesParkYAfterTimeout(t *testing.T) {
+	turn := newBatchAgentTestTurn(childagent.TurnResult{}, &agentcall.ParkOutcome{Depth: 1, Sequence: 1})
+	factory := newBatchAgentTestFactory(turn)
+	var runner *jobbatch.Runner
+	var p, y atomic.Int32
+	const refusedYAttempts = 3
+	allowSuccessfulY := make(chan struct{})
+	successYAttempt := make(chan struct{}, 1)
+	port := childagent.ParkPortFunc(func(ctx context.Context, ev jobbatch.Event) error {
+		if ev.Type == jobbatch.EventParkPublished {
+			p.Add(1)
+		}
+		if ev.Type == jobbatch.EventParkAcknowledged {
+			attempt := y.Add(1)
+			if attempt <= refusedYAttempts {
+				return errors.New("transient Y persistence refusal")
+			}
+			successYAttempt <- struct{}{}
+			select {
+			case <-allowSuccessfulY:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return runner.DeliverParkEvent(ctx, ev)
+	})
+	reader := newBatchAgentTestReader(true, false)
+	deps := batchAgentDeps{Runs: factory, Park: port, ParkRetryWait: func(ctx context.Context, _ int) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Millisecond):
+		}
+	}}
+	deps.Descendants = reader
+	executor := newBatchExecutor(batchLeafEnv{}, map[string]batchLeafFamily{
+		batchdispatch.KindAgent: newBatchAgentFamily(deps),
+	})
+	var err error
+	runner, err = jobbatch.NewRunner(context.Background(), jobbatch.RunnerConfig{
+		Executor: executor, Limits: jobbatch.Limits{MaxConcurrent: 1, MaxDepth: 4, MaxNodes: 8},
+		ControlTimeout: time.Second, RecordRetention: 32,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = runner.Close(ctx)
+	})
+	payload, err := json.Marshal(batchLeafPayload{Tool: "agent", ToolCallID: "park-timeout", SessionID: t.Name(), Input: json.RawMessage(`{}`), QuestionRoute: true})
+	require.NoError(t, err)
+	batch, err := runner.Submit(context.Background(), jobbatch.SubmitRequest{Root: "park-timeout", Spec: jobbatch.OneItem(jobbatch.TaskSpec{
+		Kind: batchdispatch.KindAgent, Payload: payload, Timeout: 150 * time.Millisecond, PauseTimeoutWhenParked: true,
+	})})
+	require.NoError(t, err)
+	turn.finish()
+	require.Eventually(t, func() bool { return p.Load() == 1 }, 2*time.Second, time.Millisecond, "watcher P reached Runner")
+	view, err := runner.View(context.Background(), "park-timeout.1")
+	require.NoError(t, err)
+	require.NoError(t, runner.DeliverParkEvent(context.Background(), jobbatch.Event{Type: jobbatch.EventAnswerAccepted, Node: view.ID, Token: view.Token, Seq: 1}))
+	require.Eventually(t, func() bool {
+		v, verr := runner.View(context.Background(), view.ID)
+		return verr == nil && v.Cause == jobbatch.CauseTimeout && v.State == jobbatch.StateCancelling
+	}, 3*time.Second, time.Millisecond, "timeout latches but waits for physical quiescence/Y")
+	require.Equal(t, int32(0), y.Load(), "Y cannot be delivered before turn.Exit")
+	readsBeforeExit := reader.count()
+	turn.exitOnly()
+	require.Eventually(t, func() bool {
+		return reader.count() > readsBeforeExit
+	}, 2*time.Second, time.Millisecond, "watcher observes nonquiet descendants after physical exit")
+	require.Equal(t, int32(0), y.Load(), "nonquiet descendants prevent all Y attempts")
+	reader.set(false, true)
+	select {
+	case <-successYAttempt:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "watcher did not retry Y after descendants became quiet")
+	}
+	require.Equal(t, int32(refusedYAttempts+1), y.Load(), "refused Y attempts precede successful actual Runner Y")
+	stillCancelling, err := runner.View(context.Background(), view.ID)
+	require.NoError(t, err)
+	require.Equal(t, jobbatch.StateCancelling, stillCancelling.State, "settlement awaits successful actual Runner Y")
+	close(allowSuccessfulY)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	summary, err := batch.Wait(ctx)
+	require.NoError(t, err)
+	require.Equal(t, jobbatch.StateFailed, summary.State, "the parallel root aggregates a timed-out child as failed")
+	leaf, err := runner.View(context.Background(), view.ID)
+	require.NoError(t, err)
+	require.Equal(t, jobbatch.StateTimedOut, leaf.State)
+	require.Equal(t, jobbatch.CauseTimeout, leaf.Cause)
+	require.Equal(t, int32(refusedYAttempts+1), y.Load(), "the production watcher retried Y and delivered it after quiet")
 }

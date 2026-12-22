@@ -26,6 +26,9 @@ import (
 const (
 	runCommandHelperLevel1Arg = "__run_command_test_helper_level1__"
 	runCommandHelperLevel2Arg = "__run_command_test_helper_level2__"
+	// runCommandHelperGitEnvArg makes the child write its git repository
+	// variables to the file named by the next argument.
+	runCommandHelperGitEnvArg = "__run_command_test_helper_git_env__"
 )
 
 func TestMain(m *testing.M) {
@@ -35,6 +38,10 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	if runArgvLeafHelper() {
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == runCommandHelperGitEnvArg {
+		runGitEnvHelper(os.Args[2])
 		return
 	}
 	if len(os.Args) == 2 {
@@ -50,6 +57,22 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	cleanup()
 	os.Exit(code)
+}
+
+// runGitEnvHelper records what a spawned child sees: a shell expansion would
+// need a nested shell, which the command policy refuses.
+func runGitEnvHelper(out string) {
+	var seen strings.Builder
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		value, ok := os.LookupEnv(name)
+		if !ok {
+			value = "unset"
+		}
+		seen.WriteString(value + "\n")
+	}
+	if err := os.WriteFile(out, []byte(seen.String()), 0o600); err != nil {
+		os.Exit(1)
+	}
 }
 
 // runRunCommandLevel1Helper models the direct child run_command spawns. It

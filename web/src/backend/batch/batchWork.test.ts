@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { buildBatchTree } from "./buildBatchTree.ts";
 import type { BatchTreeNode, BatchTreeRoot } from "./buildBatchTree.ts";
 import { pickBatchWork } from "./pickBatchWork.ts";
+import { countWaitingQuestions } from "./countWaitingQuestions.ts";
+import { hasLiveAgent } from "./hasLiveAgent.ts";
 import { BatchWorkCarburetor } from "../../state/runtime/BatchWorkCarburetor.ts";
 import type { BatchWorkState } from "../../state/runtime/BatchWorkCarburetor.ts";
 import type { BatchWorkNode, BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types.ts";
@@ -209,4 +211,37 @@ test("WEB-Q-1 an exact question rides its node through the built tree unchanged"
   };
   const tree = buildBatchTree([root("r", [node("n1", "", 0, { question })])]);
   assert.deepEqual(tree[0].nodes[0].node.question, question);
+});
+
+test("a form is counted only while its question waits and the snapshot is complete", () => {
+  const question = {
+    rootID: "r",
+    nodeID: "asking",
+    token: "1",
+    sequence: "1",
+    routeRevision: "2",
+    phase: "waiting_for_answer",
+    question: "Which port?",
+    options: [],
+    deadline: 0,
+    actionable: true,
+  };
+  const roots = [
+    root("r", [
+      node("asking", "", 0, { question }),
+      node("early", "", 1, { question: { ...question, actionable: false } }),
+      node("answered", "", 2, { question: { ...question, phase: "answered", actionable: false } }),
+    ]),
+  ];
+  assert.equal(countWaitingQuestions(snap({ roots })), 1);
+  assert.equal(countWaitingQuestions(snap({ roots, complete: false })), 0);
+});
+
+test("only a live sub-agent step is re-read", () => {
+  const live = root("r", [node("a", "", 0, { taskKind: "agent" })]);
+  const done = root("r", [node("a", "", 0, { taskKind: "agent", state: "completed" })]);
+  const shell = root("r", [node("a", "", 0, { taskKind: "run_command" })]);
+  assert.equal(hasLiveAgent(snap({ roots: [live] })), true);
+  assert.equal(hasLiveAgent(snap({ roots: [done, shell] })), false);
+  assert.equal(hasLiveAgent(null), false);
 });

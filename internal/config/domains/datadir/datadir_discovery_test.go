@@ -6,10 +6,12 @@ package datadir
 // relative to the main checkout root.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -189,4 +191,21 @@ func TestDiscoverStoreCandidates(t *testing.T) {
 		}))
 		require.Equal(t, before, after, "discovery must not create or modify anything")
 	})
+}
+
+// Fails if worktreeRoot stops stripping a calling hook's git variables.
+func TestWorkspaceRootIgnoresGitHookEnv(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	for _, repo := range []string{dir, other} {
+		_, err := gitcmd.In(context.Background(), repo, "init", "-q")
+		require.NoError(t, err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+
+	got, err := os.Stat(WorkspaceRoot(dir))
+	require.NoError(t, err)
+	want, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(got, want), "resolved the hook's checkout")
 }

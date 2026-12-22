@@ -366,8 +366,9 @@ func TestServeValidateBeforeBind(t *testing.T) {
 
 func TestServeAppFactoryPassesMCPRestrictionOption(t *testing.T) {
 	options := serveAppOptions()
-	if len(options) != 1 || options[0] == nil {
-		t.Fatalf("serve app factory configured %d options; want one MCP restriction option", len(options))
+	// The two batch question options are proven by TestServeBatchParkedQuestion.
+	if len(options) != 3 || options[0] == nil {
+		t.Fatalf("serve app factory configured %d options; want the MCP restriction and two batch question options", len(options))
 	}
 	got := reflect.ValueOf(options[0]).Pointer()
 	want := reflect.ValueOf(app.RestrictMCPToCLI()).Pointer()

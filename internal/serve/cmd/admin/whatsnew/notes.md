@@ -7,6 +7,7 @@
 - `rush run --findings-from <session|file>`, `rush result <session|file>` with `--json`, `--review`, `--field`, `--history`, `--reconstruct`, `--check-capture`, and `rush run --fail-on-review`.
 - `rush sessions status <id>`, `rush sessions list --all-stores / --store <path>`, `rush sessions inject --status`.
 - `rush limits show|set|clear`, `rush run --slot-wait`, `rush run --wait-quota-reset`.
+- `rush web`: a sub-agent's question gets an answer form in the Batches tab; answering it continues the same step.
 - `rush tokens create|list|show|revoke`, `rush serve --route batch`, `rush api task`, `rush api batch run|show|wait|stop|output|answer`.
 - `rush web --allow-cleartext` is required for non-loopback hosts; `rush serve --allow-cleartext`.
 - `rush lock run|list`, `rush stop`.
@@ -18,3 +19,9 @@
 - Durable local batches: `"resumable": true` or `rush batch run --questions durable` pauses on a sub-agent's question (exit 6); `rush batch answer` and `rush batch resume` finish it.
 - A runaway stream of tool-call arguments is cut and retried once (`exit_reason: "runaway_tool_input"`).
 - A batch task may declare `continue_on_error: true`: its ordinary failure no longer stops the sequence or fails the root, and stays visible as `tolerated`.
+- In a durable batch a person's answer can decide a later step: an `agent` task declares `exports_answer: true`, its question carries `answer_id`, and a task that needs it uses `if: "answers.<id> == 'yes'"`.
+- A batch task under a parallel parent may declare `matrix` (and `matrix_bind` for `view.limit`): it runs once per combination, and `needs` on its `id` waits for all of them. `rush batch run|validate|add`, the model batch tools and the REST intake (nodes report `matrix_row` and `matrix_values`); not yet WebSocket `batch_add`.
+- Batch steps can pass typed values: the root declares `inputs`, a `view` task declares `outputs: {kind: {source: resource_type, type: string}}`, and a later step's `if` reads `needs.<id>.outputs.kind` or `inputs.<name>`, with `contains`, `startsWith` and `fromJSON`. `rush batch run|validate` and the model batch tools; the served and WebSocket intakes do not take `inputs` or `outputs`.
+- A batch and a task in it may declare `env`, literal strings that only `if` reads as `env.<name>` (a task's names shadow the batch's). It is not the process environment and never reaches a tool. `rush batch run|validate|add`, the model batch tools, the REST intake and WebSocket `batch_add`.
+- A batch task may declare `timeout: "45s"`: the step is stopped and ends `timed_out` when it runs that long; a resume keeps the first deadline. A `bash` or `run_command` step ended by its own wall or idle limit is no longer covered by `continue_on_error`.
+- `rush serve` pauses a REST batch on a sub-agent's question and frees its slot: `GET /batches/{root}/questions`, `answer-exact`, and `rush api batch answer --token --sequence --route-revision`. The text-only answer route is deprecated and answers `428` for such a question. A server restart ends such a batch as interrupted.

@@ -11,6 +11,7 @@ import (
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -438,4 +439,21 @@ func TestInitializePrompt_UsesInitializeTemplate(t *testing.T) {
 	got, err := InitializePrompt(store)
 	require.NoError(t, err)
 	require.Contains(t, got, "Analyze this codebase and create/update **"+store.Config().Options.InitializeAs+"**")
+}
+
+// Fails if getGitStatus stops stripping a calling hook's git variables. The
+// branch is asserted: it needs no `head`, unlike the status lines.
+func TestGitStatusIgnoresGitHookEnv(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	for repo, branch := range map[string]string{dir: "mine-branch", other: "theirs-branch"} {
+		_, err := gitcmd.In(context.Background(), repo, "init", "-q", "-b", branch)
+		require.NoError(t, err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+
+	got, err := getGitStatus(context.Background(), dir)
+
+	require.NoError(t, err)
+	require.Contains(t, got, "Current branch: mine-branch")
 }

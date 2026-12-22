@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"charm.land/fantasy"
@@ -12,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 )
 
 // QuestionNotice identifies a held question in a specific child incarnation.
@@ -93,11 +95,14 @@ func (p coordinatorQuestionPublisher) PublishChildQuestion(ctx context.Context, 
 		return errors.New("batch question: incomplete identity")
 	}
 	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", n.NodeID, n.Token, n.Sequence, n.Depth, n.ChildSessionID)
-	text := marker + "SUB-AGENT QUESTION: " + n.Question + "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
+	// Readers cut the question at "\nAnswer with inject_agent".
+	guidance := "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
 	var asks []resume.Ask
-	if n.Ask != nil {
+	if n.Ask != nil { // a stored question: a person can answer it too.
 		asks = []resume.Ask{*n.Ask}
+		guidance = fmt.Sprintf("\nAnswer with inject_agent only if this conversation already settles the answer, taking the exact_* fields from inspect_agent's held_question for child_session_id %q; otherwise tell the person what is asked and end your turn.", n.ChildSessionID)
 	}
+	text := marker + "SUB-AGENT QUESTION: " + n.Question + guidance
 	if err := p.store.BatchPublishQuestion(ctx, n.Owner, n.NodeID, int64(n.Token), marker, text, asks...); err != nil {
 		return err
 	}
@@ -127,6 +132,8 @@ func (r storeQuestionResolver) ResolveChildQuestions(ctx context.Context, owner,
 // context. Its zero value must be usable so direct wrappers share the same reads.
 type QuestionContextPort interface {
 	AskFrom(context.Context) (func(context.Context, int, string) (json.RawMessage, error), bool)
+	// ExportID is the answer_id of a step declaring exports_answer, or "".
+	ExportID(context.Context) string
 	Depth(context.Context) int
 	NoRouteError() error
 }
@@ -142,18 +149,50 @@ func BuildQuestionTools[P QuestionContextPort](list []fantasy.AgentTool, ctx con
 		return list, nil
 	}
 	wrapped := append([]fantasy.AgentTool(nil), list...)
+	exportID := ""
+	if port.Depth(ctx) <= 1 { // Only the step's own agent can export.
+		exportID = port.ExportID(ctx)
+	}
 	for i, tool := range wrapped {
 		if tool.Info().Name == tools.AskQuestionToolName {
-			wrapped[i] = AskQuestionTool[P]{AgentTool: tool}
+			wrapped[i] = AskQuestionTool[P]{AgentTool: tool, exportID: exportID}
 		}
 	}
 	return wrapped, nil
 }
 
-// AskQuestionTool routes ask_question through the held-answer bridge.
-type AskQuestionTool[P QuestionContextPort] struct{ fantasy.AgentTool }
+// ExportID is the sibling id of a leaf declaring exports_answer, or "".
+func ExportID(task jobbatch.TaskSpec) string {
+	if !task.ExportsAnswer {
+		return ""
+	}
+	name, _, _, _ := jobbatch.LogicMetadata(jobbatch.Spec{Task: &task})
+	return name
+}
 
-func (t AskQuestionTool[P]) Info() fantasy.ToolInfo { return t.AgentTool.Info() }
+// AskQuestionTool routes ask_question through the held-answer bridge.
+type AskQuestionTool[P QuestionContextPort] struct {
+	fantasy.AgentTool
+	exportID string
+}
+
+func (t AskQuestionTool[P]) Info() fantasy.ToolInfo {
+	info := t.AgentTool.Info()
+	if t.exportID == "" {
+		return info
+	}
+	info.Parameters = maps.Clone(info.Parameters)
+	if info.Parameters == nil {
+		info.Parameters = map[string]any{}
+	}
+	info.Parameters["answer_id"] = map[string]any{
+		"type":        "string",
+		"description": fmt.Sprintf("Set to %q only on the one question whose answer later batch steps need; omit it on every other question.", t.exportID),
+	}
+	info.Description += fmt.Sprintf("\n\nLater steps of this batch read the answer of one of your questions. Ask that question with answer_id %q.", t.exportID)
+	return info
+}
+
 func (t AskQuestionTool[P]) ProviderOptions() fantasy.ProviderOptions {
 	return t.AgentTool.ProviderOptions()
 }
@@ -161,6 +200,8 @@ func (t AskQuestionTool[P]) ProviderOptions() fantasy.ProviderOptions {
 func (t AskQuestionTool[P]) SetProviderOptions(p fantasy.ProviderOptions) {
 	t.AgentTool.SetProviderOptions(p)
 }
+
+const answerIDRefused = "answer_id is not allowed: only a step declaring exports_answer may use it, set to its own id, on one question; ask again without answer_id"
 
 const noQuestionRoute = "ask_question is not available: this batch incarnation has no answer route (unattended batch); finish the work without asking"
 
@@ -175,7 +216,10 @@ func (t AskQuestionTool[P]) Run(ctx context.Context, call fantasy.ToolCall) (fan
 		return t.AgentTool.Run(ctx, call)
 	}
 	// Validate the full original schema, including fields the bridge doesn't use.
-	var params tools.AskQuestionParams
+	var params struct {
+		tools.AskQuestionParams
+		AnswerID string `json:"answer_id"`
+	}
 	if err := json.Unmarshal([]byte(call.Input), &params); err != nil {
 		return fantasy.NewTextErrorResponse("question must be valid JSON"), nil
 	}
@@ -187,6 +231,9 @@ func (t AskQuestionTool[P]) Run(ctx context.Context, call fantasy.ToolCall) (fan
 	if depth <= 0 {
 		depth = 1
 	}
+	if params.AnswerID != "" && (depth != 1 || params.AnswerID != port.ExportID(ctx)) {
+		return fantasy.NewTextErrorResponse(answerIDRefused), nil
+	}
 	askCtx := ctx
 	// CHILD RA2a: stamp the exact ask step (this call's id and options) so
 	// a durable park ask can address the originating tool call.
@@ -195,6 +242,7 @@ func (t AskQuestionTool[P]) Run(ctx context.Context, call fantasy.ToolCall) (fan
 		step = registry.SnapshotFor(call.ID)
 		step.ToolCallID, step.Options = call.ID, params.Options
 	}
+	step.AnswerID = params.AnswerID
 	askCtx = agentcall.WithAskStep(ctx, step)
 	answer, err := ask(askCtx, depth, question)
 	if err != nil {
@@ -204,6 +252,9 @@ func (t AskQuestionTool[P]) Run(ctx context.Context, call fantasy.ToolCall) (fan
 		}
 		if errors.Is(err, agentcall.ErrParkStepNotAlone) {
 			return fantasy.NewTextErrorResponse("Call ask_question alone in its step."), nil
+		}
+		if errors.Is(err, resume.ErrExportBound) {
+			return fantasy.NewTextErrorResponse(answerIDRefused), nil
 		}
 		if errors.Is(err, agentcall.ErrParkNotQuiet) {
 			return fantasy.NewTextErrorResponse("ask_question is unavailable while other batch descendants are running or unresolved; await or finish them first, then retry"), nil

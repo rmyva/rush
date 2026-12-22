@@ -1,12 +1,10 @@
-// Transactional stop of a handed-off parked batch root (PORT-D1, dormant).
-// A root handed off by a voluntary exit or a dead host is one
-// batch_adoptions row with the reserved claim host "portable-handoff" and
-// state 'claimed'; no process can stop such a root: legacy recovery is
-// fenced out of handed-off roots. StopParkedRoot stops it with NO execution
-// driver, atomically on the caller's connection: the control request
-// receipt, the question fence of the whole target subtree and the node stop
-// intent commit together or not at all. Its one production path is the
-// handoff expiry (expire.go); no command, no flag.
+// Transactional stop of a handed-off parked batch root (PORT-D1). A root
+// handed off by a voluntary exit or a dead host is one batch_adoptions row
+// with the reserved claim host "portable-handoff" and state 'claimed'; no
+// process can stop such a root: legacy recovery is fenced out of handed-off
+// roots. StopParkedRoot fences its questions and records stop intent without
+// settling; StopAndProjectParkedRoot atomically fences and settles a confirmed
+// parked subtree. Both require the parked containment proof.
 package portable
 
 import (

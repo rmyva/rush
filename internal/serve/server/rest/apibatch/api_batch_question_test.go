@@ -82,7 +82,15 @@ func TestWiredRoutesExactQuestionsFlag(t *testing.T) {
 	})
 	t.Run("on appends listBatchQuestions, answerBatchQuestionExact and getBatchAnswerExact", func(t *testing.T) {
 		t.Parallel()
-		routes := WiredRoutes(wiredQuestionApp(t, true))
+		a := wiredQuestionApp(t, true)
+		routes := WiredRoutes(a)
+		// One release stops the service: a second reference would leave its
+		// watchers running through the app shutdown.
+		require.NoError(t, ReleaseAPIBatchService(a, context.Background()))
+		APIBatchServices.Lock()
+		_, held := APIBatchServices.ByApp[a]
+		APIBatchServices.Unlock()
+		require.False(t, held)
 		want := api.BatchRouteDeclarations()
 		require.Len(t, routes, len(want)+3)
 		assertDefaultBatchRoutes(t, routes[:len(want)], want)

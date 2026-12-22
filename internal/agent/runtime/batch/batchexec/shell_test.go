@@ -244,3 +244,25 @@ func TestBatchShellLeafPanicIsReportedAsFailure(t *testing.T) {
 	require.Equal(t, jobbatch.StateFailed, reported[0].State)
 	require.Equal(t, "tool_run_error", reported[0].Code)
 }
+
+// A job ended by its own limit is the host's end: continue_on_error must not
+// cover it.
+func TestBatchShellOwnLimitIsAHostFault(t *testing.T) {
+	manager := shellbg.NewBackgroundShellManager()
+	ctx := shellbg.WithJobWallTimeout(t.Context(), 300*time.Millisecond)
+	for command, limited := range map[string]bool{"while :; do :; done": true, "exit 3": false} {
+		h, err := manager.StartRetainedOwned(ctx, "owner", t.TempDir(), nil, command, "")
+		require.NoError(t, err)
+		e := NewShell(func() {}, Output{Result: batchdispatch.ResultFromResponse}, nil)
+		e.Publish(h)
+		leaf := fantasy.NewAgentTool(tools.BashToolName, "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			return fantasy.NewTextResponse("returned"), nil
+		})
+		reports := make(chan jobbatch.Result, 1)
+		go e.Run(t.Context(), leaf, fantasy.ToolCall{Input: `{}`}, func(r jobbatch.Result) { reports <- r })
+		r := batchShellResult(t, reports)
+		require.Equal(t, jobbatch.StateFailed, r.State, command)
+		require.Equal(t, limited, r.Fault, command)
+		require.NoError(t, e.Dispose(t.Context()))
+	}
+}

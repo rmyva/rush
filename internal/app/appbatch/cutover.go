@@ -566,6 +566,11 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 		if relErr := BatchRelease(p, ctx, identity.Owner, root); relErr != nil {
 			return res, resumeRefuse(ResumeReasonUnavailable, relErr)
 		}
+		// A finished root needs no claim, whoever holds it: retention waits for this.
+		if _, err := writer.ExecContext(ctx, `UPDATE batch_adoptions SET state = 'released', updated_at = ?2
+			WHERE root_id = ?1 AND state IN ('claimed', 'imported')`, root, time.Now().Unix()); err != nil {
+			slog.Warn("batch resume: the adoption claim was not released", "root", root, "error", err)
+		}
 	} else {
 		res.Outcome = LocalResumePaused
 	}

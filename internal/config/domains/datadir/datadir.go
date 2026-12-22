@@ -50,6 +50,8 @@ const (
 	DataDirSourceDevIsolated DataDirSource = "dev-isolated"
 	// DataDirSourceDefault: nothing else applied; <cwd>/.rush (priority 5).
 	DataDirSourceDefault DataDirSource = "default"
+	// DataDirSourceUserProject is the opt-in user-folder project store.
+	DataDirSourceUserProject DataDirSource = "user-project"
 )
 
 // sharedWorkspaceDirName is the subdirectory of the shared data directory
@@ -139,7 +141,15 @@ func dataDirIsSharedOfLinkedWorktree(workingDir, dataDir string, source DataDirS
 	if info == nil || info.mainRoot == "" {
 		return false
 	}
-	return sameDir(dataDir, filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory))
+	mainDataDir := filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory)
+	if source == DataDirSourceUserProject {
+		pointed, ok := ResolveProjectPointer(info.mainRoot)
+		if !ok {
+			return false
+		}
+		mainDataDir = pointed
+	}
+	return sameDir(dataDir, mainDataDir)
 }
 
 // defaultDataDirForWorkspace implements priorities 3-5 for the case
@@ -149,6 +159,9 @@ func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
 
 	wtRoot := worktreeRoot(workingDir)
 	if wtRoot == "" {
+		if dir, ok := userStore(workingDir); ok {
+			return dir, DataDirSourceUserProject
+		}
 		// Not inside any git working tree: the closest .rush (bounded
 		// by the working directory itself) or <cwd>/.rush, as before.
 		if local, ok := fsext.LookupClosestBounded(workingDir, workingDir, cfgmodel.DefaultDataDirectory); ok {
@@ -182,10 +195,19 @@ func defaultDataDirForWorkspace(workingDir string) (string, DataDirSource) {
 				return filepath.Join(wtRoot, cfgmodel.DefaultDataDirectory, "dev"), DataDirSourceDevIsolated
 			}
 			if info.mainRoot != "" {
+				if dir, ok := userStore(info.mainRoot); ok {
+					return dir, DataDirSourceUserProject
+				}
 				return filepath.Join(info.mainRoot, cfgmodel.DefaultDataDirectory), DataDirSourceShared
 			}
 		}
 		return fallback, DataDirSourceDefault
+	}
+
+	// User-folder storage is an explicit opt-in. Pointers from relink are
+	// honored regardless of the current opt-in setting.
+	if dir, ok := userStore(workingDir); ok {
+		return dir, DataDirSourceUserProject
 	}
 
 	// Not linked (main checkout, submodule, bare, or probe unavailable):

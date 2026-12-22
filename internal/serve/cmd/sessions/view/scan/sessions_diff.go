@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/app"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -241,7 +241,7 @@ func isGitAvailable() bool {
 	if err != nil {
 		return false
 	}
-	cmd := platform.Command(context.Background(), "git", "rev-parse", "--is-inside-work-tree")
+	cmd := gitcmd.Command(context.Background(), "", "rev-parse", "--is-inside-work-tree")
 	cmd.Stderr = nil
 	cmd.Stdout = nil
 	return cmd.Run() == nil
@@ -249,7 +249,7 @@ func isGitAvailable() bool {
 
 // gitNameStatus returns the git status letter (M/A/D) for a file, or "" on error.
 func gitNameStatus(path string) string {
-	cmd := platform.Command(context.Background(), "git", "diff", "--name-status", "HEAD", "--", path)
+	cmd := gitcmd.Command(context.Background(), "", "diff", "--name-status", "HEAD", "--", path)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -257,7 +257,7 @@ func gitNameStatus(path string) string {
 	line := strings.TrimSpace(string(out))
 	if line == "" {
 		// Maybe untracked.
-		cmd2 := platform.Command(context.Background(), "git", "ls-files", "--error-unmatch", "--", path)
+		cmd2 := gitcmd.Command(context.Background(), "", "ls-files", "--error-unmatch", "--", path)
 		if cmd2.Run() != nil {
 			return "?"
 		}
@@ -272,7 +272,7 @@ func gitNameStatus(path string) string {
 
 // gitDiffStat returns the git diff --stat output for a file.
 func gitDiffStat(path string) string {
-	cmd := platform.Command(context.Background(), "git", "diff", "--stat", "HEAD", "--", path)
+	cmd := gitcmd.Command(context.Background(), "", "diff", "--stat", "HEAD", "--", path)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

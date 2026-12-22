@@ -25,10 +25,14 @@ func TestBatchIntakeParseFailuresCarryTypedDiagnosticDetail(t *testing.T) {
 	}{
 		{"create duplicate field", "/batches", `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"p"}}],"items":[{"tool":"agent","input":{"prompt":"p"}}]}`, "duplicate_field", "items"},
 		{"create wrong case field", "/batches", `{"mode":"parallel","items":[{"ID":"a","tool":"agent","input":{"prompt":"p"}}]}`, "wrong_case_field", "items[0].ID"},
-		{"create later-lane field", "/batches", `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"p"},"matrix":{}}]}`, "not_yet_available", "items[0].matrix"},
+		{"create later-lane field", "/batches", `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"p"},"answers":{}}]}`, "not_yet_available", "items[0].answers"},
+		{"create matrix sequential parent", "/batches", `{"mode":"sequential","items":[{"id":"s","matrix":{"n":[1]},"tool":"agent","input":{"prompt":"p"}}]}`, "invalid_placement", "items[0].matrix"},
+		{"create matrix unnamed", "/batches", `{"mode":"parallel","items":[{"matrix":{"n":[1]},"tool":"agent","input":{"prompt":"p"}}]}`, "missing_id", "items[0].id"},
+		{"create matrix answer", "/batches", `{"mode":"parallel","items":[{"id":"s","exports_answer":true,"matrix":{"n":[1]},"tool":"agent","input":{"prompt":"p"}}]}`, "not_yet_available", "items[0].exports_answer"},
+		{"add matrix duplicate value", "/batches/r/nodes/n/add", `[{"id":"s","matrix":{"n":[1,1]},"tool":"agent","input":{"prompt":"p"}}]`, "duplicate_matrix_value", "items[0].matrix.n"},
 		{"add duplicate field", "/batches/r/nodes/n/add", `[{"id":"a","id":"b","tool":"agent","input":{"prompt":"p"}}]`, "duplicate_field", "items[0].id"},
 		{"add wrong case field", "/batches/r/nodes/n/add", `[{"ID":"a","tool":"agent","input":{"prompt":"p"}}]`, "wrong_case_field", "items[0].ID"},
-		{"add later-lane field", "/batches/r/nodes/n/add", `[{"tool":"agent","input":{"prompt":"p"},"matrix":{}}]`, "not_yet_available", "items[0].matrix"},
+		{"add later-lane field", "/batches/r/nodes/n/add", `[{"tool":"agent","input":{"prompt":"p"},"answers":{}}]`, "not_yet_available", "items[0].answers"},
 	} {
 		resp := f.do(t, token, http.MethodPost, tc.route, tc.body)
 		require.Equal(t, http.StatusBadRequest, resp.Status, "%s: %s", tc.name, resp.Body)

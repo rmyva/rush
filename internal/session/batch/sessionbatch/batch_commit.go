@@ -322,7 +322,7 @@ func batchCommitProject(ctx context.Context, store *BatchStore, id session.Batch
 	if e.Type == jobbatch.EventSettled {
 		envelope, err := json.Marshal(batchCommitEnvelope{
 			State: string(e.Result.State), Code: e.Result.Code,
-			Summary: e.Result.Summary, Details: e.Result.Details,
+			Summary: e.Result.Summary, Details: e.Result.Details, Outputs: json.RawMessage(e.Result.Facts),
 		})
 		if err != nil {
 			return err
@@ -426,8 +426,8 @@ func batchCommitLogicRows(t *jobbatch.Transition) (*batchLogicRows, error) {
 		rows.defRoots = append(rows.defRoots, d.Root)
 		rows.Definitions = append(rows.Definitions, db.BatchLogicDefinitionRow{
 			NodeID: string(d.Node), Name: d.Name, NeedsJSON: needs,
-			IfSource: ifSource, DefinitionVersion: db.BatchLogicDefinitionVersion(d.ContinueOnError),
-		})
+			IfSource: ifSource, DefinitionVersion: db.BatchLogicDefinitionVersion(d.ContinueOnError, d.ExportsAnswer),
+		}.InFamily(d.Family).WithValues(d.Outputs, d.Inputs).WithEnv(d.Env))
 	}
 	for _, d := range t.Logic.Decisions {
 		if d.State != jobbatch.StateSkipped && d.State != jobbatch.StateFailed {
@@ -536,6 +536,7 @@ type batchCommitEnvelope struct {
 	Code    string          `json:"code,omitempty"`
 	Summary string          `json:"summary,omitempty"`
 	Details json.RawMessage `json:"details,omitempty"`
+	Outputs json.RawMessage `json:"outputs,omitempty"` // Published values, apart from Details.
 }
 
 // batchFreshRootFenceTx guards the FRESH reservation insert: a caller-supplied

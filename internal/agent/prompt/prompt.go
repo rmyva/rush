@@ -14,6 +14,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
 
@@ -295,6 +296,8 @@ func isGitRepo(dir string) bool {
 func getGitStatus(ctx context.Context, dir string) (string, error) {
 	sh := shell.NewShell(&shell.Options{
 		WorkingDir: dir,
+		// A calling git hook must not redirect the status to its repository.
+		Env: gitcmd.WithoutHookEnv(os.Environ()),
 	})
 	branch, err := getGitBranch(ctx, sh)
 	if err != nil {

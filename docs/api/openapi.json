@@ -37,7 +37,7 @@
   "paths": {
     "/batches": {
       "post": {
-        "description": "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic) and the boolean continue_on_error (an ordinary executor failure then counts as success while outcome_state stays failed and the node reports tolerated). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics.",
+        "description": "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic), the boolean continue_on_error (an ordinary executor failure then counts as success while outcome_state stays failed and the node reports tolerated) and timeout (a positive Go duration string such as 45s, at most the token ceiling; the node ends timed_out when one attempt runs that long). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics. A task leaf with an id under a parallel parent may declare matrix (and matrix_bind for view limit): it is expanded into one node per combination before admission, every row is checked and counted against the token limits, and the rows report the same item_id with matrix_row and matrix_values. A matrix refusal is a typed 400 diagnostic.",
         "operationId": "createBatch",
         "parameters": [
           {
@@ -452,7 +452,7 @@
     },
     "/batches/{root}/nodes/{node}/add": {
       "post": {
-        "description": "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if and continue_on_error controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings).",
+        "description": "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if, continue_on_error and timeout controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings). The fragment may append a new matrix family under a parallel target; a family is sealed, so reusing its id is duplicate_name, and a sequential target refuses a matrix with invalid_placement.",
         "operationId": "addBatchItems",
         "parameters": [
           {
@@ -597,7 +597,8 @@
     },
     "/batches/{root}/nodes/{node}/answer": {
       "post": {
-        "description": "Answer the question a node is held on by text only. A server that stores exact questions resolves the node's single waiting question, marks the route with the Deprecation header and a Link to its successor and reports delivered only when the consumption is recorded. 409: no current question, or the question cannot be answered now.",
+        "deprecated": true,
+        "description": "Answer the question a node is held on by text only. A server that stores exact questions marks the route with the Deprecation header and a Link to its successor, and answers 428 when the node's question is stored: text names no question, so answer it on the successor. A question held in the running turn (asked by a sub-agent of a task) has no identity and is still delivered by text. 409: no current question, or the question was already answered.",
         "operationId": "answerBatchQuestion",
         "parameters": [
           {
@@ -710,6 +711,16 @@
             },
             "description": "Unprocessable Entity"
           },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -738,6 +749,352 @@
         ],
         "summary": "Answer a held question",
         "x-rush-scope": "run"
+      }
+    },
+    "/batches/{root}/nodes/{node}/answer-exact": {
+      "post": {
+        "operationId": "answerBatchQuestionExact",
+        "parameters": [
+          {
+            "description": "Batch root ID",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Node ID",
+            "in": "path",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Wait up to 30 seconds for the consumption receipt; 0 or omitted returns immediately",
+            "in": "query",
+            "name": "wait",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Already delivered, or a replay of the same answer"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Exact answer receipt with its delivery-status ref; delivered only from the consumption receipt"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Answer an exact question",
+        "x-rush-scope": "run"
+      }
+    },
+    "/batches/{root}/nodes/{node}/answer-exact/{ref}": {
+      "get": {
+        "operationId": "getBatchAnswerExact",
+        "parameters": [
+          {
+            "description": "Batch root ID",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Node ID",
+            "in": "path",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Accepted answer reference",
+            "in": "path",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Answer status from the store's consumption receipt"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get exact answer delivery status",
+        "x-rush-scope": "read"
       }
     },
     "/batches/{root}/nodes/{node}/stop": {
@@ -882,6 +1239,151 @@
         ],
         "summary": "Stop batch node",
         "x-rush-scope": "run"
+      }
+    },
+    "/batches/{root}/questions": {
+      "get": {
+        "operationId": "listBatchQuestions",
+        "parameters": [
+          {
+            "description": "Batch root ID",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Exact questions of the batch the token was reached by"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List exact questions",
+        "x-rush-scope": "read"
       }
     },
     "/batches/{root}/stop": {

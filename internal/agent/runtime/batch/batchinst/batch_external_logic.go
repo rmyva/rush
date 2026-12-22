@@ -13,38 +13,52 @@ import (
 // batch_external_logic.go is the CLI-LOGIC lane gate over the shared
 // external parser. The whole-batch and Add-fragment CLI intakes call
 // ParseBatchExternalSpecJSONWithLogic, which enables the P1 structural
-// members `id`, `needs`, `if` and `continue_on_error` on task leaves; every other entry point
+// members `id`, `needs`, `if`, `continue_on_error` and `timeout` on task leaves; every other entry point
 // (the served REST intake, legacy callers) keeps the plain parser, whose
 // walker rejects those members with a typed not_yet_available diagnostic.
 // Sharing the translator therefore never implicitly enables the new fields
 // on a not-yet-ready ingress (lane 12 gates served admission itself).
 //
-// Later-lane spellings (timeout, matrix, outputs,
-// inputs, env, answers) are rejected on BOTH entries with the same typed
-// diagnostic, so a future lane cannot silently start accepting its wire
-// shape through this parser. Duplicate P1 logic members are rejected by a
+// `env` follows the logic gate on every entry, the typed one included: on the
+// batch root or a task leaf, never a nested batch. logic validates its members.
+//
+// `matrix` and `matrix_bind` follow the logic gate on the external schema (CLI
+// and served REST), never the typed entry. Only the CLI entries accept
+// `exports_answer`, `outputs` on a task leaf and `inputs` on the root; the
+// served and typed entries reject them as not yet available.
+//
+// Later-lane spellings (answers, answer_id) are rejected on BOTH entries with the
+// same typed diagnostic, so a future lane cannot silently start accepting its
+// wire shape through this parser. Duplicate P1 logic members are rejected by a
 // bounded byte-level key scan; opaque legacy structural keys keep legacy
 // duplicate semantics. Wrong-case aliases of known members are rejected.
-// `input` payloads stay opaque: the walker never descends into one.
+// `input` payloads stay opaque: only the check that a declared `timeout` has
+// no rival in the tool input reads one.
 
 // laterExternalLogicFields maps the later-lane wire spellings to the typed
 // feature label carried by their not_yet_available diagnostic. The labels
 // mirror logic.Bind exactly (matrix_bind labels itself; exports shares the
 // outputs feature).
 var laterExternalLogicFields = map[string]string{
-	"timeout":        "timeout",
 	"matrix":         "matrix",
 	"matrix_bind":    "matrix_bind",
 	"outputs":        "outputs",
 	"inputs":         "inputs",
-	"env":            "env",
 	"answers":        "answers",
 	"exports_answer": "exports_answer",
 	"answer_id":      "answer_id",
 }
 
 // logicExternalFields are the leaf-only logic members.
-var logicExternalFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true}
+var logicExternalFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true, "timeout": true}
+
+// logicFeature labels one leaf member's diagnostics.
+func logicFeature(key string) string {
+	if key == "timeout" || key == "env" {
+		return key
+	}
+	return "logic"
+}
 
 // canonicalExternalKeys is every schema member name this walker knows:
 // structural fields, P1 logic members and later-lane spellings. A raw key
@@ -55,7 +69,7 @@ var canonicalExternalKeys = func() map[string]bool {
 	m := map[string]bool{
 		"mode": true, "notify": true, "on_fail": true, "max_parallel": true,
 		"max_agent_depth": true, "items": true, "tool": true, "input": true,
-		"resumable": true,
+		"resumable": true, "env": true,
 	}
 	for k := range logicExternalFields {
 		m[k] = true
@@ -70,7 +84,7 @@ var canonicalExternalKeys = func() map[string]bool {
 // on and the struct decoder has always matched case-insensitively; their
 // spellings stay as lenient as before the logic gate, so a legacy batch
 // without logic keeps today's behavior. Every member the walker reads
-// (items, tool, input, the P1 logic members and later-lane names) stays
+// (items, tool, input, the leaf logic members and later-lane names) stays
 // exact-case, because an alias would bypass the walk.
 var legacyCaseInsensitiveKeys = map[string]bool{
 	"mode": true, "notify": true, "on_fail": true, "max_parallel": true, "max_agent_depth": true,
@@ -84,14 +98,14 @@ func ValidateTypedLogicRaw(raw []byte) error {
 }
 
 func walkTypedTaskLogicNode(raw []byte) (bool, error) {
-	return walkExternalLogicNodeMode(raw, "", true, true)
+	return walkExternalLogicNodeMode(raw, "", true, true, false)
 }
 
 // rejectUnavailableExternalFields returns a typed *logic.Diagnostic for the
 // first later-lane field, or for P1 fields while logic is disabled. Offsets are
 // byte offsets of the key; input values are not inspected.
-func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
-	_, err := walkExternalLogicNode(raw, "", allowLogic)
+func rejectUnavailableExternalFields(raw []byte, allowLogic, local bool) error {
+	_, err := walkExternalLogicNodeMode(raw, "", allowLogic, false, local)
 	return err
 }
 
@@ -99,10 +113,10 @@ func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
 // map[string]json.RawMessage / []json.RawMessage, so it never allocates for
 // opaque values beyond their raw slices.
 func walkExternalLogicNode(raw []byte, path string, allowLogic bool) (bool, error) {
-	return walkExternalLogicNodeMode(raw, path, allowLogic, false)
+	return walkExternalLogicNodeMode(raw, path, allowLogic, false, false)
 }
 
-func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bool) (bool, error) {
+func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask, local bool) (bool, error) {
 	var node map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return false, nil // not a schema object; the strict decoder reports it
@@ -133,6 +147,9 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 			leaf = true
 		}
 	}
+	// The typed task's original timeout is a number of nanoseconds; it stays
+	// as it was and is not a leaf declaration.
+	typedNanos := typedTask && isJSONNumber(node["timeout"])
 	// Duplicate structural members and wrong-case aliases are invisible to
 	// the map decode (the map keeps the last duplicate; the struct decoder
 	// matches keys case-insensitively), so they are caught by a bounded
@@ -159,7 +176,7 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 				if path != "" {
 					childPath = path + "." + childPath
 				}
-				if _, err := walkExternalLogicNode(child, childPath, allowLogic); err != nil {
+				if _, err := walkExternalLogicNodeMode(child, childPath, allowLogic, false, local); err != nil {
 					return false, err
 				}
 			}
@@ -180,25 +197,86 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 			}
 			continue
 		}
-		if feature, later := laterExternalLogicFields[key]; later {
-			// Typed WebSocket tasks use jobbatch.TaskSpec directly, where
-			// timeout has been supported since the original task shape. Keep
-			// P1's strict validation, but do not apply the external-lane
-			// timeout reservation to this typed field.
-			if typedTask && key == "timeout" {
-				continue
+		if (key == "matrix" || key == "matrix_bind") && allowLogic && !typedTask {
+			code := ""
+			switch trimmed := bytes.TrimSpace(value); {
+			case string(trimmed) == "null":
+				code = "invalid_null"
+			case !leaf:
+				code = "invalid_placement"
+			case trimmed[0] != '{':
+				code = "invalid_type"
 			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue // logic.Expand validates the members.
+		}
+		if key == "env" && allowLogic {
+			code := ""
+			switch trimmed := bytes.TrimSpace(value); {
+			case string(trimmed) == "null":
+				code = "invalid_null"
+			case !leaf && path != "":
+				code = "invalid_placement"
+			case trimmed[0] != '{':
+				code = "invalid_type"
+			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue // logic.ParseEnv validates the members.
+		}
+		if key == "env" {
+			return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: key, Offset: keyOff(key)}
+		}
+		if (key == "inputs" || key == "outputs") && local {
+			code := ""
+			switch trimmed := bytes.TrimSpace(value); {
+			case string(trimmed) == "null":
+				code = "invalid_null"
+			case key == "outputs" && !leaf, key == "inputs" && (leaf || path != ""):
+				code = "invalid_placement"
+			case trimmed[0] != '{':
+				code = "invalid_type"
+			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue // logic.ParseInputs/ParseOutputs validate the members.
+		}
+		if key == "exports_answer" && local && leaf {
+			code := ""
+			switch string(bytes.TrimSpace(value)) {
+			case "true", "false":
+			case "null":
+				code = "invalid_null"
+			default:
+				code = "invalid_type"
+			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue
+		}
+		if feature, later := laterExternalLogicFields[key]; later {
 			return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
 		}
 		if logicExternalFields[key] {
+			if key == "timeout" && typedNanos {
+				continue
+			}
+			refuse := func(code, at string) error {
+				return &logic.Diagnostic{Code: code, Path: at, Feature: logicFeature(key), Offset: keyOff(key)}
+			}
 			if string(bytes.TrimSpace(value)) == "null" {
-				return true, &logic.Diagnostic{Code: "invalid_null", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+				return true, refuse("invalid_null", fieldPath)
 			}
 			if !allowLogic {
-				return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+				return true, refuse("not_yet_available", fieldPath)
 			}
 			if !leaf {
-				return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+				return true, refuse("invalid_placement", fieldPath)
 			}
 			// Explicitly present members must be nonempty: a present `needs`
 			// is a nonempty array (an empty one would normalize away into
@@ -206,7 +284,7 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 			// identity or a predicate. Rejected here at the raw boundary,
 			// before struct decode, so absence and emptiness stay distinct.
 			if code := emptyLogicValueCode(key, value); code != "" {
-				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+				return true, refuse(code, fieldPath)
 			}
 			// Explicit wrong JSON types (`id:1`, `needs:"x"`, `needs:[1]`,
 			// `if:false`, `if:{}`) are rejected here at the raw boundary too,
@@ -217,11 +295,48 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 				if member >= 0 {
 					memberPath += "[" + strconv.Itoa(member) + "]"
 				}
-				return true, &logic.Diagnostic{Code: "invalid_type", Path: memberPath, Feature: "logic", Offset: keyOff(key)}
+				return true, refuse("invalid_type", memberPath)
+			}
+			if key == "timeout" {
+				if code := leafTimeoutCode(raw, node, value, typedTask); code != "" {
+					return true, refuse(code, fieldPath)
+				}
 			}
 		}
 	}
 	return leaf, nil
+}
+
+func isJSONNumber(value []byte) bool {
+	v := bytes.TrimSpace(value)
+	return len(v) > 0 && (v[0] == '-' || v[0] >= '0' && v[0] <= '9')
+}
+
+// leafTimeoutCode rejects a declared timeout string that is not a positive
+// duration, or one beside a timeout intent of the tool input.
+func leafTimeoutCode(raw []byte, node map[string]json.RawMessage, value []byte, typedTask bool) string {
+	var text string
+	if err := json.Unmarshal(value, &text); err != nil {
+		return "invalid_type"
+	}
+	if _, code := parseLeafTimeout(text); code != "" {
+		return code
+	}
+	if typedTask {
+		raw = node["payload"]
+	}
+	// Decoded as the translator reads the leaf.
+	var call struct {
+		Tool  string          `json:"tool"`
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(raw, &call); err != nil {
+		return ""
+	}
+	if intent, err := ParseTimeoutParam(call.Tool, string(call.Input)); intent != nil || err != nil {
+		return "conflicting_timeout"
+	}
+	return ""
 }
 
 // emptyLogicValueCode maps an explicitly present but empty P1 member to
@@ -247,13 +362,18 @@ func emptyLogicValueCode(key string, value []byte) string {
 		if trimmed == `""` {
 			return "empty_if"
 		}
+	case "timeout":
+		if trimmed == `""` {
+			return "empty_timeout"
+		}
 	}
 	return ""
 }
 
 // logicMemberTypeOK reports whether an explicitly present, nonempty P1
 // member has the right raw JSON type: id and if must be strings, needs must
-// be an array of strings, continue_on_error a boolean. For needs it returns the index of the first
+// be an array of strings, continue_on_error a boolean and timeout a string.
+// For needs it returns the index of the first
 // non-string member (so the diagnostic can name needs[i]); -1 means the
 // offending value is the member itself. Decoding is bounded to the value's
 // own raw bytes; `input` payloads are never inspected.
@@ -263,7 +383,7 @@ func logicMemberTypeOK(key string, value []byte) (ok bool, badMember int) {
 		return true, -1 // shape errors belong to the strict decoder
 	}
 	switch key {
-	case "id", "if":
+	case "id", "if", "timeout":
 		_, ok = probe.(string)
 		return ok, -1
 	case "continue_on_error":
@@ -304,9 +424,10 @@ func checkExternalKeySpellings(raw []byte, path string) error {
 		if path != "" {
 			fieldPath = path + "." + k.name
 		}
-		if logicExternalFields[k.name] {
+		if logicExternalFields[k.name] || k.name == "exports_answer" || k.name == "matrix" || k.name == "matrix_bind" ||
+			k.name == "inputs" || k.name == "outputs" || k.name == "env" {
 			if seenLogic[k.name] {
-				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: logicFeature(k.name), Offset: k.off}
 			}
 			seenLogic[k.name] = true
 			continue
@@ -342,7 +463,7 @@ func checkExternalKeySpellings(raw []byte, path string) error {
 			// match with a different spelling is a wrong-case alias the
 			// struct decoder would silently accept.
 			if k.name != canonical && strings.EqualFold(k.name, canonical) {
-				return &logic.Diagnostic{Code: "wrong_case_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+				return &logic.Diagnostic{Code: "wrong_case_field", Path: fieldPath, Feature: logicFeature(canonical), Offset: k.off}
 			}
 		}
 	}
@@ -513,8 +634,8 @@ func sortedExternalKeys(node map[string]json.RawMessage) []string {
 //   - typedControlBatch: a batch container; allows only the BatchSpec
 //     structural members and recurses into `items` wrappers.
 // Task leaves keep their dedicated typed validation (ValidateTypedLogicRaw /
-// ParseTypedLogicTask), which already polices P1 spellings and keeps the
-// ordinary `timeout` member supported.
+// ParseTypedLogicTask), which already polices P1 spellings and reads
+// `timeout` as a duration string or the original nanosecond number.
 
 type typedControlMode int
 
@@ -565,11 +686,11 @@ func walkTypedControlNode(raw []byte, path string, mode typedControlMode) (bool,
 	taskSeen, batchSeen := false, false
 	for _, key := range sortedExternalKeys(node) {
 		fieldPath := joinTypedControlPath(path, key)
-		if logicExternalFields[key] {
-			// P1 members live only on task leaves: on a wrapper they sit
+		if logicExternalFields[key] || key == "env" {
+			// P1 members and env live only on task leaves: on a wrapper they sit
 			// beside the leaf (the leaf's own validation never sees them)
 			// and on a batch container they have no meaning at all.
-			return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+			return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: logicFeature(key), Offset: keyOff(key)}
 		}
 		if feature, later := laterExternalLogicFields[key]; later {
 			if mode == typedControlBatch {

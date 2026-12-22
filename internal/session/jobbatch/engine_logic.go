@@ -3,6 +3,7 @@ package jobbatch
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
@@ -45,15 +46,26 @@ var errProgramNeedsMismatch = errors.New("jobbatch: compiled program needs do no
 // logic field is never serialized). Empty ifSrc means declared needs alone
 // get the implicit success guard. Compile failures return typed spec errors.
 func LogicLeaf(name, ifSrc string, needs ...string) (Spec, error) {
+	return MatrixLeaf(name, ifSrc, "", needs...)
+}
+
+// MatrixLeaf is LogicLeaf for one row of a static matrix: the rows of a family
+// share the name and are read together as needs.<name>. family is the encoded
+// logic.Family; "" builds an ordinary leaf.
+func MatrixLeaf(name, ifSrc, family string, needs ...string) (Spec, error) {
 	var src *string
 	if ifSrc != "" {
 		src = &ifSrc
 	}
-	p, err := logic.CompileGuard(src, "items."+name+".if", needs)
+	f, err := logic.DecodeFamily(family)
 	if err != nil {
 		return Spec{}, err
 	}
-	t := TaskSpec{Kind: "controlled", logic: &logicDefinition{Name: name, Needs: needs, Program: p}}
+	p, err := logic.CompileRowGuard(src, "items."+name+".if", needs, f)
+	if err != nil {
+		return Spec{}, err
+	}
+	t := TaskSpec{Kind: "controlled", logic: &logicDefinition{Name: name, Needs: needs, Program: p, Family: f}}
 	return Spec{Task: &t}, nil
 }
 
@@ -75,37 +87,32 @@ func cloneLogic(d *logicDefinition) *logicDefinition {
 // logicState converts an engine terminal State into its status fact.
 func logicState(s State) logic.StatusValue { return logic.StatusValue(string(s)) }
 
+// needResult is what needs.<name>.result reads: a sibling's state, or the
+// reduced result of a family once every row is terminal.
+func needResult(rows []*treeNode) (logic.StatusValue, bool) {
+	if len(rows) == 0 || slices.ContainsFunc(rows, func(n *treeNode) bool { return !n.view.State.Terminal() }) {
+		return "", false
+	}
+	if rows[0].logic.Family == nil {
+		return logicState(rows[0].view.State), true
+	}
+	states := make([]logic.StatusValue, len(rows))
+	for i, row := range rows {
+		states[i] = logicState(row.view.State)
+	}
+	return logic.ReduceFamily(states), true
+}
+
 // logicItemOf renders a leaf's definition for the pure sibling-graph binder;
 // the Program stays engine-side and an explicit if source is preserved
 // immutably from the compiled Program.
 func logicItemOf(n *treeNode) logic.Item {
 	it := logic.Item{Name: n.logic.Name, Needs: n.logic.Needs, Path: string(n.view.ID) + ".if"}
+	it.ExportsAnswer, it.Family, it.Outputs, it.Env = n.task.ExportsAnswer, n.logic.Family, n.task.Outputs, n.env
 	if src, ok := n.logic.Program.Source(); ok {
 		it.If = &src
 	}
 	return it
-}
-
-// logicDefinitionBytes is the engine's cumulative size of one sibling set's
-// definitions (Name plus Needs entries plus explicit If source). It is not
-// passed to logic.Bind: Bind measures the exact wire bytes itself, and
-// bindSiblings always re-binds the full set, so a pre-measured aggregate
-// would be double-counted and reject valid under-limit sets.
-func logicDefinitionBytes(defs []*logicDefinition) int {
-	total := 0
-	for _, d := range defs {
-		if d == nil {
-			continue
-		}
-		total += len(d.Name)
-		for _, need := range d.Needs {
-			total += len(need)
-		}
-		if src, ok := d.Program.Source(); ok {
-			total += len(src)
-		}
-	}
-	return total
 }
 
 // refreshLogic rebinds one node's frozen sibling graph from its direct
@@ -204,7 +211,7 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	members := make([]*treeNode, 0, len(children))
 	memberAt := make([]int, 0, len(children))
 	itemAt := make([]int, 0, len(children))
-	names := make(map[string]*treeNode, len(children))
+	names := make(map[string][]*treeNode, len(children))
 	for _, c := range children {
 		if c.logic != nil {
 			it := logicItemOf(c)
@@ -214,7 +221,7 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 			memberAt = append(memberAt, len(items)-1)
 			itemAt = append(itemAt, len(members)-1)
 			if c.logic.Name != "" {
-				names[c.logic.Name] = c
+				names[c.logic.Name] = append(names[c.logic.Name], c)
 			}
 		} else if seq {
 			items = append(items, logic.Item{Path: string(c.view.ID), Sequential: true})
@@ -230,17 +237,12 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	// (committed plus staged in this still-validating event) minus this
 	// parent's previous graph (the complete set is re-bound below), so each
 	// definition is charged exactly once against logic.MaxDefinitionBytes.
-	graph, err := logic.Bind(items, root.logicBytes+e.defBytesPending-prev)
+	graph, err := logic.BindWith(items, root.logicBytes+e.defBytesPending-prev, root.inputs, root.env)
 	if err == nil {
 		for j := range members {
 			i := memberAt[j]
 			def := members[j].logic
-			if def.Program == nil && len(def.Needs) > 0 {
-				def.Program, err = logic.CompileGuard(nil, items[i].Path, def.Needs)
-			}
-			if err != nil {
-				break
-			}
+			def.Program = def.Program.Bound(graph.Programs[i]) // Typed against the whole scope.
 			if !def.Program.MatchesNeeds(def.Needs) {
 				err = errProgramNeedsMismatch
 				break
@@ -736,11 +738,11 @@ func logicRoot(n *treeNode) *treeNode {
 // mutation of the returned Transition can never alias engine memory or
 // change what persistence stores.
 func logicRecordOf(n *treeNode) LogicDefinitionRecord {
-	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, ContinueOnError: n.task.ContinueOnError}
+	rec := declarationRecord(n)
 	if n.logic == nil {
-		return rec // Tolerance alone: no name, needs or predicate.
+		return rec // Tolerance or root declarations alone: no name, needs or predicate.
 	}
-	rec.Name = n.logic.Name
+	rec.Name, rec.Family = n.logic.Name, n.logic.Family.Encode()
 	if n.logic.Needs != nil {
 		rec.Needs = append([]string(nil), n.logic.Needs...)
 	}
@@ -759,8 +761,8 @@ func installLogicRecords(n *treeNode, t *coreTransition) {
 	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
 		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,
 	})
-	// A tolerance declaration persists with the logic rows: resume reads it.
-	declares := n.logic != nil || n.task != nil && n.task.ContinueOnError
+	// Tolerance, root inputs and env persist with the logic rows: resume reads them.
+	declares := n.logic != nil || n.inputs+n.env != "" || n.task != nil && n.task.ContinueOnError
 	if declares {
 		t.Logic.Definitions = append(t.Logic.Definitions, logicRecordOf(n))
 	}
@@ -795,22 +797,22 @@ func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 		n.decided = true
 		return false
 	}
+	// Facts are gathered once, after every explicit need (all rows of a
+	// family) is terminal.
+	input := make(map[string]logic.StatusValue, len(n.logic.Needs))
 	for _, need := range n.logic.Needs {
-		if sib := n.parent.logicNames[need]; sib == nil || !sib.view.State.Terminal() {
+		status, done := needResult(n.parent.logicNames[need])
+		if !done {
 			return false
 		}
+		input[need] = status
 	}
-	// Gathering happens exactly once, here, after every explicit need is
-	// terminal: one immutable, ordered fact set feeds this evaluation.
-	facts := newLogicFactSet(n.logic.Needs, func(name string) (logic.StatusValue, bool) {
-		return logicState(n.parent.logicNames[name].view.State), true
-	})
-	input := facts.evaluatorInput()
+	program := n.logic.Program.WithAnswers(sealedAnswers(n)).WithOutputs(publishedOutputs(n))
 	var d logic.Decision
 	if e.decisions != nil && e.decisions.budget > 0 {
-		d = n.logic.Program.EvaluateWithBudget(input, e.decisions.budget)
+		d = program.EvaluateWithBudget(input, e.decisions.budget)
 	} else {
-		d = n.logic.Program.Evaluate(input)
+		d = program.Evaluate(input)
 	}
 	if e.decisions != nil && e.decisions.observe != nil {
 		e.decisions.observe(n.view.ID, d.Outcome, d.Reason)
@@ -824,7 +826,7 @@ func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 	case logic.Skip:
 		n.decided = true
 		r := d.Reason
-		if r != reasonNeedsNotSuccessful && r != reasonConditionFalse {
+		if r != reasonNeedsNotSuccessful && r != reasonConditionFalse && r != logic.ReasonAnswerMissing {
 			r = reasonConditionFalse
 		}
 		n.view.Outcome = Outcome{State: StateSkipped, Code: r}

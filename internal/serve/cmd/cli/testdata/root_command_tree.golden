@@ -1,3 +1,6 @@
+api batch answer|--route-revision||string|
+api batch answer|--sequence||string|
+api batch answer|--token||string|
 api batch answer|answer ROOT NODE "text"
 api batch output|output ROOT [NODE]
 api batch run|--no-wait||bool|false
@@ -86,6 +89,7 @@ batch run|run
 batch show|--json||bool|false
 batch show|show <root-id|prefix>
 batch stop|--json||bool|false
+batch stop|--remove||bool|false
 batch stop|--wait||duration|0s
 batch stop|stop <root-id|node-id>
 batch validate|--json||bool|false
@@ -261,6 +265,7 @@ ping|--prompt||string|
 ping|--role||string|
 ping|--timeout||duration|1m0s
 ping|ping [--role smart|fast|worker|reviewer|<custom role>] [--model <atom-or-provider/model>] [--json] [--timeout 1m] [--prompt "<custom>"]
+projects relink|relink <old-root> <new-root>
 projects|--json||bool|false
 projects|projects
 providers add|--api-key||string|

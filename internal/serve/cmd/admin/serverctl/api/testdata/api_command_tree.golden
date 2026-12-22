@@ -1,3 +1,6 @@
+api batch answer|--route-revision||string|
+api batch answer|--sequence||string|
+api batch answer|--token||string|
 api batch answer|answer ROOT NODE "text"
 api batch output|output ROOT [NODE]
 api batch run|--no-wait||bool|false

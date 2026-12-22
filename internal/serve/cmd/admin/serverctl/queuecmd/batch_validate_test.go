@@ -181,7 +181,7 @@ func TestBatchValidateRejectsInvalidGraphWithTypedDiagnostic(t *testing.T) {
 		{"sequential forward need cycle", `{"mode":"sequential","items":[{"id":"a","needs":["x"],"tool":"view","input":{}},{"id":"x","tool":"view","input":{}}]}`, "dependency_cycle", "items", "WITNESS"},
 		{"sequential false-predicate cycle", `{"mode":"sequential","items":[{"id":"a","needs":["x"],"if":"false","tool":"view","input":{}},{"id":"x","tool":"view","input":{}}]}`, "dependency_cycle", "items", "WITNESS"},
 		{"empty_tree", `{"mode":"parallel","items":[]}`, "empty_tree", "items", ""},
-		{"later_field", `{"mode":"parallel","items":[{"id":"a","matrix":{},"tool":"view","input":{}}]}`, "not_yet_available", "items[0].matrix", "matrix"},
+		{"later_field", `{"mode":"parallel","items":[{"id":"a","answers":{},"tool":"view","input":{}}]}`, "not_yet_available", "items[0].answers", "answers"},
 		{"empty_needs", `{"mode":"parallel","items":[{"id":"a","needs":[],"tool":"view","input":{}}]}`, "empty_needs", "items[0].needs", "logic"},
 		{"empty_id", `{"mode":"parallel","items":[{"id":"","tool":"view","input":{}}]}`, "empty_id", "items[0].id", "logic"},
 		{"empty_if", `{"mode":"parallel","items":[{"id":"a","if":"","tool":"view","input":{}}]}`, "empty_if", "items[0].if", "logic"},

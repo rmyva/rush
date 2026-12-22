@@ -35,6 +35,7 @@ func APIRoutes() []APIRoute {
 	routes = append(routes, apiRunRoutesWithPlaceholders()...)
 	routes = append(routes, apiPermissionRouteDeclarations()...)
 	routes = append(routes, batchRoutePlaceholders()...)
+	routes = append(routes, exactQuestionPlaceholders()...)
 	return append(routes, apiEventsRoute())
 }
 
@@ -305,13 +306,22 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 			"x-rush-scope": route.Scope,
 		}
 		if route.OperationID == "createBatch" {
-			operation["description"] = "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic) and the boolean continue_on_error (an ordinary executor failure then counts as success while outcome_state stays failed and the node reports tolerated). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics."
+			operation["description"] = "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic), the boolean continue_on_error (an ordinary executor failure then counts as success while outcome_state stays failed and the node reports tolerated) and timeout (a positive Go duration string such as 45s, at most the token ceiling; the node ends timed_out when one attempt runs that long). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics. A task leaf with an id under a parallel parent may declare matrix (and matrix_bind for view limit): it is expanded into one node per combination before admission, every row is checked and counted against the token limits, and the rows report the same item_id with matrix_row and matrix_values. A matrix refusal is a typed 400 diagnostic."
 		}
 		if route.OperationID == "addBatchItems" {
-			operation["description"] = "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if and continue_on_error controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings)."
+			operation["description"] = "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if, continue_on_error and timeout controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings). The fragment may append a new matrix family under a parallel target; a family is sealed, so reusing its id is duplicate_name, and a sequential target refuses a matrix with invalid_placement."
 		}
 		if route.OperationID == "answerBatchQuestion" {
-			operation["description"] = "Answer the question a node is held on by text only. A server that stores exact questions resolves the node's single waiting question, marks the route with the Deprecation header and a Link to its successor and reports delivered only when the consumption is recorded. 409: no current question, or the question cannot be answered now."
+			operation["description"] = "Answer the question a node is held on by text only. A server that stores exact questions marks the route with the Deprecation header and a Link to its successor, and answers 428 when the node's question is stored: text names no question, so answer it on the successor. A question held in the running turn (asked by a sub-agent of a task) has no identity and is still delivered by text. 409: no current question, or the question was already answered."
+		}
+		switch route.OperationID {
+		case "answerBatchQuestion":
+			operation["deprecated"] = true
+			addOpenAPIResponses(operation, "428")
+		case "answerBatchQuestionExact":
+			addOpenAPIResponses(operation, "200", "428", "503")
+		case "listBatchQuestions", "getBatchAnswerExact":
+			addOpenAPIResponses(operation, "503")
 		}
 		if route.OperationID == "streamSessionEvents" {
 			operation["responses"] = openAPIStreamResponses(route.ResponseDescription)
@@ -346,10 +356,24 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 	}
 }
 
+// addOpenAPIResponses adds the statuses only some routes return.
+func addOpenAPIResponses(operation map[string]any, codes ...string) {
+	responses := operation["responses"].(map[string]any)
+	for _, code := range codes {
+		content, description := "application/problem+json", httpStatusDescription(code)
+		schema := map[string]any{"$ref": "#/components/schemas/Problem"}
+		if code == "200" {
+			content, description = "application/json", "Already delivered, or a replay of the same answer"
+			schema = map[string]any{"type": "object"}
+		}
+		responses[code] = map[string]any{"description": description, "content": map[string]any{content: map[string]any{"schema": schema}}}
+	}
+}
+
 func routeSuccessAccepted(operationID string) bool {
 	switch operationID {
 	case "createRun", "cancelRun", "injectMessage", "addBatchItems",
-		"createBatch", "createTask", "stopBatch", "stopBatchNode", "answerBatchQuestion":
+		"createBatch", "createTask", "stopBatch", "stopBatchNode", "answerBatchQuestion", "answerBatchQuestionExact":
 		return true
 	default:
 		return false
@@ -425,8 +449,12 @@ func httpStatusDescription(code string) string {
 		return "Request Entity Too Large"
 	case "422":
 		return "Unprocessable Entity"
+	case "428":
+		return "Precondition Required"
 	case "429":
 		return "Too Many Requests"
+	case "503":
+		return "Service Unavailable"
 	default:
 		return "Internal Server Error"
 	}
@@ -446,6 +474,29 @@ func BatchRouteDeclarations() []APIRoute {
 		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/stop", Scope: "run", Summary: "Stop batch node", OperationID: "stopBatchNode", Params: []APIParam{root, node}, ResponseDescription: "Stop request queued"},
 		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer", Scope: "run", Summary: "Answer a held question", OperationID: "answerBatchQuestion", Params: []APIParam{root, node}, ResponseDescription: "Answer delivered to the existing node execution"},
 	}
+}
+
+// ExactQuestionRouteDeclarations are the parked-question routes, in wiring
+// order: list, answer, delivery status. They are wired only for an App with
+// app.WithBatchExactQuestions (`rush serve`).
+func ExactQuestionRouteDeclarations() []APIRoute {
+	root := APIParam{Name: "root", In: "path", Required: true, Description: "Batch root ID"}
+	node := APIParam{Name: "node", In: "path", Required: true, Description: "Node ID"}
+	wait := APIParam{Name: "wait", In: "query", Description: "Wait up to 30 seconds for the consumption receipt; 0 or omitted returns immediately"}
+	ref := APIParam{Name: "ref", In: "path", Required: true, Description: "Accepted answer reference"}
+	return []APIRoute{
+		{Method: http.MethodGet, Pattern: "/batches/{root}/questions", Scope: "read", Summary: "List exact questions", OperationID: "listBatchQuestions", Params: []APIParam{root}, ResponseDescription: "Exact questions of the batch the token was reached by"},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer-exact", Scope: "run", Summary: "Answer an exact question", OperationID: "answerBatchQuestionExact", Params: []APIParam{root, node, wait}, ResponseDescription: "Exact answer receipt with its delivery-status ref; delivered only from the consumption receipt"},
+		{Method: http.MethodGet, Pattern: "/batches/{root}/nodes/{node}/answer-exact/{ref}", Scope: "read", Summary: "Get exact answer delivery status", OperationID: "getBatchAnswerExact", Params: []APIParam{root, node, ref}, ResponseDescription: "Answer status from the store's consumption receipt"},
+	}
+}
+
+func exactQuestionPlaceholders() []APIRoute {
+	routes := ExactQuestionRouteDeclarations()
+	for i := range routes {
+		routes[i].Handler = apiRunPlaceholder
+	}
+	return routes
 }
 
 func batchRoutePlaceholders() []APIRoute {

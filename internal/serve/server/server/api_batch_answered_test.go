@@ -334,22 +334,43 @@ func TestAPIBatchTextAnswer_ExactServerKeepsLiveHold(t *testing.T) {
 	require.Equal(t, "completed", f.waitBatchDone(t, token, root).State)
 }
 
-// The text route answers a parked question through its exact identity.
-func TestAPIBatchParkedQuestion_TextAnswerTakesTheExactPath(t *testing.T) {
+// Text names no question: a stored one is refused with 428 and the successor
+// link, and only the exact route answers it. Fails if the text route accepts a
+// stored waiting question (the first reply is then 202), or a park leaves the
+// asking assistant turn unfinished.
+func TestAPIBatchParkedQuestion_TextAnswerNeedsTheIdentity(t *testing.T) {
 	f := newServedParkFixture(t, questionProvider())
 	f.grantChildQuestionTools(t)
 	token := f.token(t, "text", []string{"read", "run"}, "ask", config.APITokenBinding{})
 	root := f.do(t, token, http.MethodPost, "/tasks", map[string]any{"prompt": "ask me something"}).accepted(t).RootID
 	f.stopOnCleanup(t, token, root)
 
-	question := f.waitListed(t, f.apiClient(t, token), root)
+	client := f.apiClient(t, token)
+	question := f.waitListed(t, client, root)
+	// A served question does not shut older builds out, so their startup repair
+	// must find nothing: the asking turn is finished.
 	_, held := f.waitAwaiting(t, token, root)
-	require.Equal(t, question.NodeID, held.ID)
+	stored := func(query string, args ...any) (n int) {
+		require.NoError(t, f.app.DB().QueryRowContext(t.Context(), query, args...).Scan(&n))
+		return n
+	}
+	require.Positive(t, stored(`SELECT count(*) FROM messages WHERE session_id = ? AND role = 'assistant'`, held.ChildSessionID))
+	require.Zero(t, stored(`SELECT count(*) FROM messages WHERE session_id = ? AND role = 'assistant' AND finished_at IS NULL`, held.ChildSessionID))
+	require.Zero(t, stored(`SELECT count(*) FROM goose_db_version WHERE version_id = 99999999999999`))
 	path := "/batches/" + root + "/nodes/" + question.NodeID + "/answer"
-	resp := f.do(t, token, http.MethodPost, path, map[string]any{"text": "8080"})
-	require.Equal(t, http.StatusAccepted, resp.Status, string(resp.Body))
-	require.Equal(t, `{"node_id":"`+question.NodeID+`","delivered":true}`+"\n", string(resp.Body))
-	requireTextAnswerDeprecated(t, resp, root, question.NodeID)
+	refused := f.do(t, token, http.MethodPost, path, map[string]any{"text": "8080"})
+	require.Equal(t, http.StatusPreconditionRequired, refused.Status, string(refused.Body))
+	require.Equal(t, "the answer text carries no exact question identity", problemDetail(t, refused))
+	requireTextAnswerDeprecated(t, refused, root, question.NodeID)
+	listed, err := client.ListBatchQuestions(clientContext(t), root)
+	require.NoError(t, err)
+	require.Len(t, listed.Questions, 1)
+	require.Equal(t, "waiting_for_answer", listed.Questions[0].Phase, "nothing was accepted")
+
+	exact := f.do(t, token, http.MethodPost, path+"-exact", map[string]any{
+		"token": question.Token, "sequence": question.Sequence, "route_revision": question.RouteRevision, "text": "8080",
+	})
+	require.Equal(t, http.StatusAccepted, exact.Status, string(exact.Body))
 
 	done := f.waitBatchDone(t, token, root)
 	require.Equal(t, "completed", done.State)
@@ -409,8 +430,7 @@ func TestAPIBatchUnparkedQuestionIsNotOffered(t *testing.T) {
 
 	const notReady = "the question cannot be answered now: its step is not parked yet or the question is closed; list the questions again"
 	text := f.do(t, token, http.MethodPost, nodePath+"/answer", map[string]any{"text": "8080"})
-	require.Equal(t, http.StatusConflict, text.Status, string(text.Body))
-	require.Equal(t, notReady, problemDetail(t, text))
+	require.Equal(t, http.StatusPreconditionRequired, text.Status, string(text.Body))
 	exact := f.do(t, token, http.MethodPost, nodePath+"/answer-exact", exactAnswerBody(leaf.Token, 1, 1, "8080"))
 	require.Equal(t, http.StatusConflict, exact.Status, string(exact.Body))
 	require.Equal(t, notReady, problemDetail(t, exact))

@@ -570,9 +570,8 @@ func mustJSONString(text string) json.RawMessage {
 func batchQuestionMarkerDepth(text string) int { return QuestionMarkerDepth(text) }
 
 // ---- Exact parked-question answer (RE part B, task #412): the exact
-// delegate behind the coordinator's internal AnswerBatchQuestionExact. No
-// production path reaches it: deps.Park and deps.ParkRegistry stay nil in
-// production, and the exact sink is never installed by the App in RE.
+// delegate behind the coordinator's internal AnswerBatchQuestionExact. The
+// App installs it under a park-resume profile.
 
 // ExactQuestionKind distinguishes the parked durable question (the only
 // supported kind) from the LIVE-only held call (not built in RE).

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	static "github.com/PHPCraftdream/rush/internal/serve/ops/verify/static"
 )
@@ -97,6 +98,9 @@ func Run(ctx context.Context, target string, countTests bool) (Envelope, int, er
 		p := Provenance{Operation: strings.Join(args, " "), Args: append([]string(nil), args...), CWD: cwd}
 		cmd := platform.Command(ctx, args[0], args[1:]...)
 		cmd.Dir = cwd
+		if args[0] == "git" { // A calling hook's variables name another repository.
+			gitcmd.StripHookEnv(cmd)
+		}
 		if env != nil {
 			cmd.Env = env
 		}

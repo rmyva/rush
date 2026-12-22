@@ -8,6 +8,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/stretchr/testify/require"
 )
 
@@ -208,4 +209,64 @@ func TestExpireHandoffsBrokenRootDoesNotBlock(t *testing.T) {
 				"the failed root keeps nothing of its attempt")
 		})
 	}
+}
+
+const insertUndeliveredJoinSQL = `INSERT INTO batch_delegation_joins
+	(owner_session_id, assistant_message_id, tool_call_id, root_id, node_id, logical_token,
+	 call_position, child_session_id, child_root_id, history_cursor, created_at)
+	VALUES ('owner', 'am-join', 'call-join', 'root1', 'root1.p.a', 2, 0, 'child', '', 0, 5)`
+
+// An expired root owes its parent no delivery: the join is closed with it.
+func TestExpireHandoffsClosesDelegationJoins(t *testing.T) {
+	t.Parallel()
+	conn, _, _ := stopFixture(t)
+	execSQL(t, conn, insertUndeliveredJoinSQL)
+
+	_, err := expirePass(conn, expiryNow)
+
+	require.NoError(t, err)
+	requireExpired(t, conn)
+	require.Zero(t, countRows(t, conn, `SELECT count(*) FROM batch_delegation_joins`))
+}
+
+// Removal takes the unused answer only when nothing else keeps the root: a
+// refusal leaves the answer stored.
+func TestRemoveExpiredRootWithUnusedAnswer(t *testing.T) {
+	t.Parallel()
+	conn, _, ctx := stopFixture(t)
+	execSQL(t, conn, `UPDATE batch_nodes SET origin_cli = 1 WHERE node_id = 'root1'`)
+	_, err := resume.Accept(ctx, conn, acceptInput("root1.p.a", 2))
+	require.NoError(t, err)
+	_, err = expirePass(conn, expiryNow)
+	require.NoError(t, err)
+
+	store := sessionbatch.NewBatchStore(conn)
+	probe := func(status sessionhosts.HostLockStatus) sessionbatch.BatchHostProbe {
+		return func(string) (sessionhosts.HostLockStatus, error) { return status, nil }
+	}
+	dead := probe(sessionhosts.HostStatusDead)
+	refused := func(by sessionbatch.BatchHostProbe, want string) {
+		t.Helper()
+		_, err := store.BatchRemoveFinishedRoot(ctx, "owner", "root1", by)
+		require.ErrorContains(t, err, want)
+		require.EqualValues(t, 1, countRows(t, conn, `SELECT count(*) FROM batch_answers WHERE root_id = 'root1'`))
+		require.EqualValues(t, 5, countRows(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id = 'root1'`))
+	}
+
+	execSQL(t, conn, insertUndeliveredJoinSQL)
+	refused(dead, "undelivered results or unsettled work")
+	execSQL(t, conn, `DELETE FROM batch_delegation_joins`)
+
+	execSQL(t, conn, `UPDATE batch_adoptions SET state = 'claimed', claim_host_id = 'other' WHERE root_id = 'root1'`)
+	refused(probe(sessionhosts.HostStatusAlive), "not known to have exited")
+	refused(probe(sessionhosts.HostStatusUnknown), "not known to have exited")
+
+	removed, err := store.BatchRemoveFinishedRoot(ctx, "owner", "root1", dead)
+	require.NoError(t, err)
+	require.Equal(t, sessionbatch.BatchRemoval{
+		State: "cancelled", Nodes: 5, Questions: 3, UnusedAnswers: []string{"root1.p.a"},
+	}, removed)
+	require.Zero(t, countRows(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id = 'root1'`))
+	require.Zero(t, countRows(t, conn, `SELECT count(*) FROM batch_answers WHERE root_id = 'root1'`))
+	require.EqualValues(t, 1, countRows(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id = 'root2'`))
 }

@@ -457,3 +457,57 @@ func TestTreeInputErrors(t *testing.T) {
 		t.Fatal("missing tracked file accepted")
 	}
 }
+
+// A hook of another repository exports its own git variables. Tree must read
+// the repository of its target directory.
+func TestTreeIgnoresForeignGitHookEnv(t *testing.T) {
+	root := treeFixture(t)
+	other := treeFixture(t)
+	writeTreeFile(t, other, "space dir/foreign.go", "package p\n")
+	c := platform.Command(context.Background(), "git", "add", "-A")
+	c.Dir = other
+	if b, e := c.CombinedOutput(); e != nil {
+		t.Fatalf("git add: %s %v", b, e)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	tree, err := RunTree(context.Background(), filepath.Join(root, "space dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.Sources.Current != 2 || tree.Files.Current != 3 {
+		t.Fatalf("read another repository: sources=%d files=%d", tree.Sources.Current, tree.Files.Current)
+	}
+}
+
+// A partial commit hands its pre-commit hook a temporary index of the same
+// repository; Tree reports that membership.
+func TestTreeKeepsHookIndexOfSameRepository(t *testing.T) {
+	root := treeFixture(t)
+	regular, err := os.ReadFile(filepath.Join(root, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial := filepath.Join(root, ".git", "next-index-1.lock")
+	if err := os.WriteFile(partial, regular, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTreeFile(t, root, "space dir/committing.go", "package p\n")
+	c := platform.Command(context.Background(), "git", "add", "space dir/committing.go")
+	c.Dir = root
+	c.Env = append(os.Environ(), "GIT_INDEX_FILE="+partial)
+	if b, e := c.CombinedOutput(); e != nil {
+		t.Fatalf("git add: %s %v", b, e)
+	}
+	t.Setenv("GIT_INDEX_FILE", partial)
+
+	tree, err := RunTree(context.Background(), filepath.Join(root, "space dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.Sources.Current != 3 || tree.Files.Current != 4 {
+		t.Fatalf("hook index of the same repository ignored: sources=%d files=%d", tree.Sources.Current, tree.Files.Current)
+	}
+}

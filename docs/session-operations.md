@@ -37,7 +37,7 @@ If the session still has its own running jobs or live delegations, `ask_question
 There are two child-agent question paths; use the matching one:
 
 - A legacy child agent paused between turns on its own `ask_question` is resumed by the orchestrator calling `agent` again with `resume_session_id` set to that child session and the answer as the prompt.
-- A child paused inside a **live batch** ask has an actionable held question in the current batch execution. Answer it with `inject_agent(child_session_id="<exact child id>", message="<answer>")`. Do **not** use `resume_session_id` or create another delegation for this case: that queues a new run behind the held ask rather than answering it. `inspect_agent` reports `held_question` for this batch case; answer the current question before waiting for task completion.
+- A child paused inside a **live batch** ask has an actionable held question in the current batch execution. Answer it with `inject_agent(child_session_id="<exact child id>", message="<answer>")`. Do **not** use `resume_session_id` or create another delegation for this case: that queues a new run behind the held ask rather than answering it. A stored question (`rush web`) also needs the `exact_*` fields of `held_question`; without them the call is refused. `inspect_agent` reports `held_question` for this batch case; answer the current question before waiting for task completion.
 
 ## Batch execution and recovery
 

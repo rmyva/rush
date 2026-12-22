@@ -311,7 +311,7 @@ func (g *BatchCutoverGlueComponent) BatchRerunStopVoided(ctx context.Context, se
 // batchlife.BatchHeldQuestionSource capability never gates.
 func (g *BatchCutoverGlueComponent) HeldQuestionAwaitRefusal(ctx context.Context, owner string) error {
 	if err := batchlife.RefuseDurableQuestionAction(ctx, g.runtimeHost.CutoverFacts(), owner, batchlife.DurableQuestionScopeOwner); err != nil {
-		return fmt.Errorf("%w: %w", batchlife.ErrBatchAwaitHeldQuestion, err)
+		return fmt.Errorf("%w: %w; end your turn: the completion arrives as a notice", batchlife.ErrBatchAwaitHeldQuestion, err)
 	}
 	src, ok := g.runtimeHost.CutoverFacts().(batchlife.BatchHeldQuestionSource)
 	if !ok {

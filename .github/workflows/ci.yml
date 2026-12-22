@@ -386,7 +386,7 @@ jobs:
     if: (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci') && needs.plan.outputs.heavy_allowed == 'true' && needs.plan.outputs.mode == 'full'
     # The locked Playwright has no browsers for ubuntu 26.04 (ubuntu-latest).
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
@@ -450,6 +450,16 @@ jobs:
         working-directory: web
         # The global timeout is below the job's, so a hang still leaves a report.
         run: pnpm run test --forbid-only --reporter=list,html --trace=retain-on-failure --global-timeout=1200000
+      # The fixture uses an in-process fake provider and isolated temporary config; no model secret is needed.
+      - name: build web bundle for real-backend fixture
+        working-directory: web
+        run: pnpm build
+      # A cold compile inside the Playwright web server can exceed its start timeout.
+      - name: compile the real-backend fixture
+        run: go build -o /dev/null ./internal/serve/server/server/r15bfixture
+      - name: real-backend browser tests
+        working-directory: web
+        run: pnpm run test:real-backend --forbid-only --reporter=list --global-timeout=600000
       - name: upload the report and traces
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

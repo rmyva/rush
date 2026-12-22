@@ -332,3 +332,25 @@ func TestBatchArgvSetupStopRacingSuccessfulSpawn(t *testing.T) {
 	require.NoError(t, e.Dispose(t.Context()))
 	batchArgvNoReport(t, reports)
 }
+
+// run_command's own wall limit reaches the result as a host fault, so
+// continue_on_error cannot cover it.
+func TestBatchArgvOwnLimitIsAHostFault(t *testing.T) {
+	tool := tools.NewRunCommandTool(batchArgvPerms{request: func(context.Context, permission.CreatePermissionRequest) (bool, error) {
+		return true, nil
+	}}, t.TempDir())
+	self, err := os.Executable()
+	require.NoError(t, err)
+	input, err := json.Marshal(tools.RunCommandParams{Program: self, Args: []string{"-test.run=^TestBatchArgvHelper$", "--", "--batch-argv-helper", "hold"}})
+	require.NoError(t, err)
+	ctx := context.WithValue(t.Context(), tools.SessionIDContextKey, "argv-session")
+	ctx = tools.WithBackgroundJobLimits(ctx, 500*time.Millisecond, 0)
+	e := NewArgv(func() {}, Output{Result: batchdispatch.ResultFromResponse}, nil)
+	reports := make(chan jobbatch.Result, 2)
+	go e.Run(e.WithArgvHandle(ctx), tool, fantasy.ToolCall{ID: "argv-call", Name: tools.RunCommandToolName, Input: string(input)}, func(r jobbatch.Result) { reports <- r })
+	r := batchArgvReport(t, reports)
+	require.Equal(t, jobbatch.StateFailed, r.State)
+	require.True(t, r.Fault)
+	require.Contains(t, r.Summary, "wall-clock timeout")
+	require.NoError(t, e.Dispose(t.Context()))
+}

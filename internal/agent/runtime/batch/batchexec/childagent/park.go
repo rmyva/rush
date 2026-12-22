@@ -73,6 +73,10 @@ type ParkPublication struct {
 	RouteRevision int64
 	// Principal is the first assignee of the question; zero keeps the owner session.
 	Principal resume.RoutePrincipal
+	// Deadline is the leaf timeout's end; the question cannot outlive it.
+	Deadline time.Time
+	// ExportID binds the question's answer to the step; empty keeps it private.
+	ExportID string
 }
 
 // AskWithParkPublication applies the ask guards, holds, publishes, discards on failure.
@@ -88,6 +92,7 @@ func AskWithParkPublication(ctx context.Context, depth int, question string, sco
 			}
 			publication.Depth, publication.Question = depth, question
 			publication.ToolCallID, publication.CallPosition, publication.Options = step.ToolCallID, int64(step.CallPosition), step.Options
+			publication.ExportID = step.AnswerID
 			sequence, err := PublishParkQuestion(ctx, scope, publisher, held, publication, timeout)
 			if err != nil {
 				scope.DiscardHold(held)
@@ -106,11 +111,16 @@ func PublishParkQuestion(ctx context.Context, scope *Scope, publisher QuestionPu
 	}
 	ask := ParkAskFrame(p.Request.RootID, p.Request.Owner, p.Request.NodeID, p.Request.ChildSessionID,
 		p.AssistantMessage, p.ToolCallID, p.Request.Token, p.CallPosition, p.Question, p.Options)
+	ask.ExportID = p.ExportID
 	if p.RouteRevision > 0 { // PORT-A: real revision, never the constant 1.
 		ask.RouteRevision = p.RouteRevision
 	}
 	if p.Principal != (resume.RoutePrincipal{}) {
 		ask.RoutePrincipalKind, ask.RoutePrincipalID = p.Principal.Kind, p.Principal.ID
+	}
+	if !p.Deadline.IsZero() {
+		// Whole seconds, rounded up and after publication, as the store requires.
+		ask.HardDeadlineAt = max(p.Deadline.Add(time.Second-1).Unix(), ask.CreatedAt+1)
 	}
 	err := scope.PublishQuestionExact(func() (uint64, error) {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
@@ -147,6 +157,37 @@ func DefaultParkRetryWait(ctx context.Context, _ int) {
 	select {
 	case <-ctx.Done():
 	case <-timer.C:
+	}
+}
+
+// parkRefusalFinal reports refusals no retry can change: the runner closed or
+// faulted, or the step is already over. Disposal waits for the watcher.
+func parkRefusalFinal(err error) bool {
+	for _, final := range []error{
+		jobbatch.ErrClosed, jobbatch.ErrClosing, jobbatch.ErrCommitFailed,
+		jobbatch.ErrTerminal, jobbatch.ErrUnknownNode, jobbatch.ErrReleased,
+	} {
+		if errors.Is(err, final) {
+			return true
+		}
+	}
+	return false
+}
+
+// parkRetryDelayMax caps the pause of the retries that outlive the bounded group.
+const parkRetryDelayMax = 2 * time.Second
+
+// backoffPause doubles the pause between calls, so a lasting write fault does
+// not spin; an injected wait replaces it.
+func backoffPause(wait ParkRetryWait) func(context.Context) {
+	delay := parkSettleRetryDelay
+	return func(ctx context.Context) {
+		if wait != nil {
+			wait(ctx, 0)
+			return
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, parkRetryDelayMax)
 	}
 }
 
@@ -222,18 +263,36 @@ func ParkWatcher(ctx context.Context, port ParkPort, node string, token, sequenc
 	exit <-chan struct{}, quiet func(context.Context) bool, report func(jobbatch.Result), wait ...ParkRetryWait,
 ) error {
 	retryWait := waitArg(wait)
-	parkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
+	parkCtx := context.WithoutCancel(ctx)
 	ack := func(t jobbatch.EventType) error {
-		return port.DeliverParkEvent(parkCtx, jobbatch.Event{Type: t, Node: jobbatch.ID(node), Token: token, Seq: sequence})
+		ackCtx, cancel := context.WithTimeout(parkCtx, timeout)
+		defer cancel()
+		return port.DeliverParkEvent(ackCtx, jobbatch.Event{Type: t, Node: jobbatch.ID(node), Token: token, Seq: sequence})
 	}
+	pause := backoffPause(retryWait)
 	return ParkSequence(parkCtx, ParkSequenceCallbacks{
 		Packed: func(context.Context) error { return ack(jobbatch.EventParkPublished) },
 		Report: report,
 		Exit:   exit,
-		Quiet:  quiet,
-		Yacked: func(context.Context) error { return ack(jobbatch.EventParkAcknowledged) },
-		Wait:   retryWait,
+		// Without Y an accepted answer never continues the step, so the watcher
+		// waits for quiet and keeps delivering until the runner takes it or the
+		// refusal is final.
+		Quiet: func(ctx context.Context) bool {
+			for quiet != nil && !quiet(ctx) {
+				pause(ctx)
+			}
+			return quiet != nil
+		},
+		Yacked: func(ctx context.Context) error {
+			for {
+				err := ack(jobbatch.EventParkAcknowledged)
+				if err == nil || parkRefusalFinal(err) {
+					return err
+				}
+				pause(ctx)
+			}
+		},
+		Wait: retryWait,
 	})
 }
 

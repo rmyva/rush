@@ -16,6 +16,7 @@ import (
 type Runner struct {
 	commitHook          func(context.Context, Transition) error
 	commitTimeout       time.Duration
+	answers             AnswerReader
 	faulted             chan struct{}
 	faultErr            error
 	faultHandled        bool
@@ -46,12 +47,15 @@ type Runner struct {
 	// applied, kept across a capacity-refused claim, deleted on settlement
 	// or a non-capacity rejection. Loop-only.
 	resumeDeadlines map[ID]time.Time
-	frozenSnapshots map[ID]BatchView
-	batches         map[ID]*Batch
-	released        map[ID]bool
-	closing         bool
-	closeOnce       sync.Once
-	requestHooks    *runnerRequestHooks
+	// pausedTimeouts is the time left of a timeout that pauses while parked. Loop-only.
+	pausedTimeouts     map[ID]time.Duration
+	nodeDeadlineTimers map[ID]runnerTimer
+	frozenSnapshots    map[ID]BatchView
+	batches            map[ID]*Batch
+	released           map[ID]bool
+	closing            bool
+	closeOnce          sync.Once
+	requestHooks       *runnerRequestHooks
 	// dispatchProbe is the instance-local synchronous dispatch-boundary
 	// oracle (test-only; nil in production). It runs inside dispatchStart on
 	// the owner loop before any executor handoff, so observations are
@@ -180,10 +184,11 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 	}
 	r := &Runner{
 		commitHook: cfg.CommitHook, commitTimeout: cfg.CommitTimeout, faulted: make(chan struct{}),
-		engine: engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
+		answers: cfg.Answers,
+		engine:  engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
-		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
+		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), pausedTimeouts: make(map[ID]time.Duration), nodeDeadlineTimers: make(map[ID]runnerTimer), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
 		adoptEpochs: make(map[ID]uint64), adoptDispatchFloors: make(map[ID]uint64), adoptOpen: make(map[ID]bool),
 		adoptAnnounced: make(map[ID]bool),
 		views:          make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
@@ -460,6 +465,10 @@ func (r *Runner) apply(e Event) (Transition, error) {
 	// settlement or a non-capacity rejection ends it. Nothing here mutates
 	// Engine or published state; every map below is loop-only.
 	switch e.Type {
+	case EventParkPublished:
+		r.pauseTimeout(e.Node, e.Token)
+	case EventAnswerAccepted:
+		r.resumeAfterAnswer(e.Node)
 	case EventAnswerConsumed:
 		if a := r.attempts[e.Token]; a != nil && !a.resumeDeadline.IsZero() {
 			r.resumeDeadlines[e.Node] = a.resumeDeadline
@@ -469,6 +478,8 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		if e.Reason == RejectCapacity {
 			if n := r.engine.nodes[e.Node]; n != nil && n.parkResume {
 				if a := r.attempts[e.Token]; a != nil && !a.resumeDeadline.IsZero() {
+					// Rejected admission ran nothing, but the post-answer deadline
+					// continues to bound the wait for capacity, including paused items.
 					r.resumeDeadlines[e.Node] = a.resumeDeadline
 					r.armNodeDeadline(e.Node)
 					kept = true
@@ -477,9 +488,13 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		}
 		if !kept {
 			delete(r.resumeDeadlines, e.Node)
+			delete(r.pausedTimeouts, e.Node)
+			r.stopNodeDeadline(e.Node)
 		}
 	case EventSettled:
 		delete(r.resumeDeadlines, e.Node)
+		delete(r.pausedTimeouts, e.Node)
+		r.stopNodeDeadline(e.Node)
 	}
 	// Imported announcements are historical: omit them from the transition
 	// handed to both the durable hook and feed, not merely at feed capture.
@@ -609,11 +624,12 @@ func (r *Runner) parkCheckpointEvent(e Event) bool {
 // died with it, so a node-keyed deadline message keeps the FIRST Start's
 // deadline absolute. Loop-only.
 func (r *Runner) armNodeDeadline(node ID) {
+	r.stopNodeDeadline(node)
 	remaining := r.resumeDeadlines[node].Sub(r.clock.Now())
 	if remaining < 0 {
 		remaining = 0
 	}
-	r.clock.AfterFunc(remaining, func() {
+	r.nodeDeadlineTimers[node] = r.clock.AfterFunc(remaining, func() {
 		r.enqueue(runnerMessage{kind: runnerDeadline, node: node})
 	})
 }
@@ -849,4 +865,15 @@ func (r *Runner) adoptReadyOnLoop() error {
 // EMPTY Runner (no roots, nodes or handles). It writes and dispatches nothing.
 func (r *Runner) AdoptReady(ctx context.Context) error {
 	return r.request(ctx, &runnerRequest{op: runnerRequestAdoptReady}).err
+}
+
+// readAnswer reads a finished exporter's value. Loop-only.
+func (r *Runner) readAnswer(node ID) *sealedAnswer {
+	if r.answers == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.host), r.controlTimeout)
+	defer cancel()
+	value, found, err := r.answers(ctx, node)
+	return &sealedAnswer{value: value, found: found, err: err}
 }

@@ -13,7 +13,9 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -443,4 +445,107 @@ func TestRunCommandPermissionsParams_Quoting(t *testing.T) {
 		RunCommandPermissionsParams{Program: "go"}.RunAllowlistCommand())
 	assert.Equal(t, "",
 		RunCommandPermissionsParams{}.RunAllowlistCommand())
+}
+
+func foreignGitHookEnvironment(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		t.Setenv(name, filepath.Join(t.TempDir(), "foreign", name))
+	}
+}
+
+// quotedShellPath keeps a Windows temp path intact inside a shell script.
+func quotedShellPath(path string) string {
+	return "'" + filepath.ToSlash(path) + "'"
+}
+
+// gitEnvProbe is a shell command whose child records its git variables in out.
+func gitEnvProbe(t *testing.T, out string) string {
+	t.Helper()
+	self, err := os.Executable()
+	require.NoError(t, err)
+	return quotedShellPath(self) + " " + runCommandHelperGitEnvArg + " " + quotedShellPath(out)
+}
+
+// gitEnvProbeParams is the same child started by run_command.
+func gitEnvProbeParams(t *testing.T, out string) RunCommandParams {
+	t.Helper()
+	self, err := os.Executable()
+	require.NoError(t, err)
+	return RunCommandParams{Program: self, Args: []string{runCommandHelperGitEnvArg, out}}
+}
+
+func requireFilteredGitHookOutput(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "unset\nunset\nunset\n", strings.ReplaceAll(string(data), "\r\n", "\n"))
+}
+
+func TestBashForegroundDoesNotInheritGitHookEnvironment(t *testing.T) {
+	foreignGitHookEnvironment(t)
+	out := filepath.Join(t.TempDir(), "probe.txt")
+	perms := &recordingPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest](), allow: true}
+	tool := NewBashTool(perms, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, shellbg.NewBackgroundShellManager())
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "git-hook-env")
+	resp := runBashTool(t, tool, ctx, BashParams{Command: gitEnvProbe(t, out)})
+	require.False(t, resp.IsError, resp.Content)
+	requireFilteredGitHookOutput(t, out)
+}
+
+func TestBashBackgroundDoesNotInheritGitHookEnvironment(t *testing.T) {
+	foreignGitHookEnvironment(t)
+	out := filepath.Join(t.TempDir(), "probe.txt")
+	manager := shellbg.NewBackgroundShellManager()
+	perms := &recordingPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest](), allow: true}
+	tool := NewBashTool(perms, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "git-hook-env")
+	resp := runBashTool(t, tool, ctx, BashParams{Command: gitEnvProbe(t, out), RunInBackground: true})
+	require.False(t, resp.IsError, resp.Content)
+	waitForGitHookProbe(t, out)
+	requireFilteredGitHookOutput(t, out)
+}
+
+func TestBashForegroundPreservesCommandEnvironmentAssignments(t *testing.T) {
+	foreignGitHookEnvironment(t)
+	out := filepath.Join(t.TempDir(), "probe.txt")
+	perms := &recordingPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest](), allow: true}
+	tool := NewBashTool(perms, t.TempDir(), &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, shellbg.NewBackgroundShellManager())
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "git-hook-env")
+	command := "GIT_DIR=command-dir GIT_WORK_TREE=command-tree GIT_INDEX_FILE=command-index " + gitEnvProbe(t, out)
+	resp := runBashTool(t, tool, ctx, BashParams{Command: command})
+	require.False(t, resp.IsError, resp.Content)
+	data, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, "command-dir\ncommand-tree\ncommand-index\n", strings.ReplaceAll(string(data), "\r\n", "\n"))
+}
+
+func TestRunCommandForegroundDoesNotInheritGitHookEnvironment(t *testing.T) {
+	foreignGitHookEnvironment(t)
+	out := filepath.Join(t.TempDir(), "probe.txt")
+	tool := newRunCommandToolForTest(t, t.TempDir())
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "git-hook-env")
+	resp := runRunCommandTool(t, tool, ctx, gitEnvProbeParams(t, out))
+	require.False(t, resp.IsError, resp.Content)
+	requireFilteredGitHookOutput(t, out)
+}
+
+func TestRunCommandBackgroundDoesNotInheritGitHookEnvironment(t *testing.T) {
+	foreignGitHookEnvironment(t)
+	out := filepath.Join(t.TempDir(), "probe.txt")
+	tool := newRunCommandToolForTest(t, t.TempDir())
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "git-hook-env")
+	ctx = WithArgvLeaf(ctx, &ArgvLeaf{})
+	resp := runRunCommandTool(t, tool, ctx, gitEnvProbeParams(t, out))
+	require.False(t, resp.IsError, resp.Content)
+	waitForGitHookProbe(t, out)
+	requireFilteredGitHookOutput(t, out)
+}
+
+func waitForGitHookProbe(t *testing.T, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(path)
+		return err == nil && strings.Count(string(data), "\n") >= 3
+	}, 10*time.Second, 10*time.Millisecond, "background probe did not write output")
 }

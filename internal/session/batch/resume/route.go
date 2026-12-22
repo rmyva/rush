@@ -486,9 +486,10 @@ func ReadQuestionByHop(ctx context.Context, conn *sql.DB, ref QuestionRef, princ
 // LocalInboxMax bounds one enumeration pass regardless of the caller's cap.
 const LocalInboxMax = 128
 
-// EnumerateRootQuestionsByHop lists ONE root's persisted questions in
-// deterministic (node_id, logical_token, question_seq) order, applying the
-// same reached-hop and current-grant checks as ReadQuestionByHop per row.
+// EnumerateRootQuestionsByHop lists ONE root's persisted questions: waiting
+// ones first, then answered, then closed, so the cap never drops an open one for
+// a closed one; (node_id, logical_token, question_seq) order within each. It
+// applies the same reached-hop and current-grant checks as ReadQuestionByHop.
 // Questions whose outstanding marker is disarmed keep their saved status and
 // are still returned with that phase; questions the principal was never
 // reached by are skipped without disclosing their existence. Any database
@@ -520,7 +521,9 @@ func EnumerateRootQuestionsByHop(ctx context.Context, conn *sql.DB, rootID strin
 		child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text, options_json,
 		export_id, route_revision, phase, disposition_reason, created_at, expires_at, endpoint_kind, endpoint_id,
 		hard_deadline, resume_by, time_floor, recovery_decision_id
-		FROM batch_questions WHERE root_id=? ORDER BY node_id, logical_token, question_seq LIMIT ?`, rootID, cap+1)
+		FROM batch_questions WHERE root_id=?
+		ORDER BY CASE phase WHEN 'waiting_for_answer' THEN 0 WHEN 'answered' THEN 1 ELSE 2 END,
+			node_id, logical_token, question_seq LIMIT ?`, rootID, cap+1)
 	if err != nil {
 		return nil, false, err
 	}

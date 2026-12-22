@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -100,5 +101,29 @@ func TestSummarizeGuardsBrokenInputDominatesExitCode(t *testing.T) {
 				t.Fatalf("every guard must be reported: %d of %d", len(guards), len(tc.results))
 			}
 		})
+	}
+}
+
+// Fails if Run stops stripping a calling hook's git variables from its own
+// git calls.
+func TestRunIgnoresForeignGitHookEnv(t *testing.T) {
+	root, other := treeFixture(t), treeFixture(t)
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+
+	env, _, err := Run(context.Background(), root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.Stat(env.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, want) {
+		t.Fatalf("verified the hook's checkout %q", env.Target)
 	}
 }

@@ -1,5 +1,11 @@
 import { Carburetor } from "@react-carburetor/core";
-import type { BatchWorkCompletion, BatchWorkNode, BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types";
+import type {
+  BatchQuestion,
+  BatchWorkCompletion,
+  BatchWorkNode,
+  BatchWorkRoot,
+  BatchWorkSnapshot,
+} from "../../domain/types";
 
 /** The last complete-or-merged snapshot of one session's batch work. */
 export interface BatchWorkState {
@@ -56,6 +62,22 @@ const mergeCompletions = (
   for (const item of incoming) byKey.set(completionKey(item), item);
   return [...byKey.values()];
 };
+
+/** An answered question paired with its identity. */
+const answerEntry = (item: BatchQuestion): [string, BatchQuestion] => [
+  `${item.rootID}\u0000${item.nodeID}\u0000${item.token}\u0000${item.sequence}`,
+  item,
+];
+
+/**
+ * Merges incoming answers of ended roots over the previous ones.
+ *
+ * @param previous - answers already held
+ * @param incoming - answers of the partial snapshot
+ */
+const mergeAnswers = (previous: readonly BatchQuestion[], incoming: readonly BatchQuestion[]): BatchQuestion[] => [
+  ...new Map([...previous, ...incoming].map(answerEntry)).values(),
+];
 
 /** A node paired with its id. */
 const nodeEntry = (node: BatchWorkNode): [string, BatchWorkNode] => [node.nodeID, node];
@@ -129,6 +151,7 @@ export class BatchWorkCarburetor extends Carburetor<IBatchWorkState> {
             ...payload,
             roots: mergeRoots(previous.roots, payload.roots ?? []),
             completions: mergeCompletions(previous.completions, payload.completions ?? []),
+            answers: mergeAnswers(previous.answers ?? [], payload.answers ?? []),
           };
     this.update(writeTable, { ...this.getData().bySession, [payload.sessionID]: { lastGood } });
   }

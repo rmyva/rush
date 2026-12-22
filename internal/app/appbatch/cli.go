@@ -199,10 +199,10 @@ func QuestionActor(ctx context.Context, conn *sql.DB, operator resume.RoutePrinc
 	return operator, nil
 }
 
-// QuestionAnswerable is false only under the served profile, for a waiting
+// QuestionAnswerable is false only under a server profile, for a waiting
 // question whose step is not parked yet: its row is written before the park.
 func QuestionAnswerable(profile ParkResumeInstall, install *agent.BatchInstall, owner string, q LocalQuestion) bool {
-	if !profile.Enable || !profile.ServiceOwnersOnly || q.Phase != resume.PhaseWaiting {
+	if !profile.Enable || profile.Owners == ParkEveryOwner || q.Phase != resume.PhaseWaiting {
 		return true
 	}
 	token, terr := resume.ParsePositiveDecimal(q.Token)

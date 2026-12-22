@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
@@ -54,8 +55,14 @@ var (
 	servePinSpecs              []string
 )
 
+// serveAppOptions configures the `rush serve` App. Parked questions are on for
+// the batches of API service sessions only; every other ask keeps its live hold.
 func serveAppOptions() []app.Option {
-	return []app.Option{app.RestrictMCPToCLI()}
+	return []app.Option{
+		app.RestrictMCPToCLI(),
+		app.WithBatchExactQuestions(),
+		app.WithBatchParkResume(appbatch.ServedParkResume()),
+	}
 }
 
 var serveCmd = &cobra.Command{

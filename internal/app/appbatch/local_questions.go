@@ -419,7 +419,9 @@ type BatchOwnerAnswerStatus struct {
 // unknown/foreign ref are the same resume.ErrUnknownQuestion (404) with no
 // existence oracle; a store fault is an error. The ref is matched against the
 // answer rows of exactly this root and node, never another question's.
-func ReadOwnerAnswerStatus(ctx context.Context, conn *sql.DB, owner, rootID, nodeID, ref string) (BatchOwnerAnswerStatus, error) {
+// Each answer and its question come from ONE statement: a delivery committed
+// between two reads would show an unconsumed answer to a consumed question.
+func ReadOwnerAnswerStatus(ctx context.Context, conn db.DBTX, owner, rootID, nodeID, ref string) (BatchOwnerAnswerStatus, error) {
 	if conn == nil || owner == "" {
 		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: %w", resume.ErrValidation)
 	}
@@ -436,21 +438,23 @@ func ReadOwnerAnswerStatus(ctx context.Context, conn *sql.DB, owner, rootID, nod
 		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: unknown batch root: %w", resume.ErrUnknownQuestion)
 	}
 	rows, err := conn.QueryContext(ctx,
-		`SELECT logical_token, question_seq, accepted_revision, consumed_message_id, consumed_revision
-		 FROM batch_answers WHERE root_id = ? AND node_id = ?`, rootID, nodeID)
+		`SELECT a.logical_token, a.question_seq, a.accepted_revision, a.consumed_message_id, a.consumed_revision,
+		        q.phase, q.disposition_reason
+		 FROM batch_answers a LEFT JOIN batch_questions q ON q.root_id = a.root_id AND q.node_id = a.node_id
+		  AND q.logical_token = a.logical_token AND q.question_seq = a.question_seq
+		 WHERE a.root_id = ? AND a.node_id = ?`, rootID, nodeID)
 	if err != nil {
 		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: answer lookup: %w", err)
 	}
 	defer rows.Close()
-	var token, sequence int64
-	var consumedMessage sql.NullString
+	var consumedMessage, phase, reason sql.NullString
 	var consumedRevision sql.NullInt64
 	matched := false
 	for rows.Next() {
 		var rowToken, rowSequence, acceptedRevision int64
-		var rowConsumedMessage sql.NullString
-		var rowConsumedRevision sql.NullInt64
-		if err := rows.Scan(&rowToken, &rowSequence, &acceptedRevision, &rowConsumedMessage, &rowConsumedRevision); err != nil {
+		var rowMessage, rowPhase, rowReason sql.NullString
+		var rowRevision sql.NullInt64
+		if err := rows.Scan(&rowToken, &rowSequence, &acceptedRevision, &rowMessage, &rowRevision, &rowPhase, &rowReason); err != nil {
 			return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: answer scan: %w", err)
 		}
 		if BatchOwnerAnswerRef(rootID, nodeID, rowToken, rowSequence, acceptedRevision) != ref {
@@ -460,8 +464,7 @@ func ReadOwnerAnswerStatus(ctx context.Context, conn *sql.DB, owner, rootID, nod
 			return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: duplicate ref: %w", resume.ErrConflict)
 		}
 		matched = true
-		token, sequence = rowToken, rowSequence
-		consumedMessage, consumedRevision = rowConsumedMessage, rowConsumedRevision
+		consumedMessage, consumedRevision, phase, reason = rowMessage, rowRevision, rowPhase, rowReason
 	}
 	if err := rows.Err(); err != nil {
 		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: answer rows: %w", err)
@@ -472,25 +475,19 @@ func ReadOwnerAnswerStatus(ctx context.Context, conn *sql.DB, owner, rootID, nod
 	if consumedMessage.Valid {
 		return BatchOwnerAnswerStatus{State: "delivered", Delivered: true, ConsumedRevision: consumedRevision.Int64}, nil
 	}
-	question, err := db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
-		RootID: rootID, NodeID: nodeID, LogicalToken: token, QuestionSeq: sequence,
-	})
-	if errors.Is(err, sql.ErrNoRows) {
+	if !phase.Valid {
 		return BatchOwnerAnswerStatus{State: "unknown"}, nil
 	}
-	if err != nil {
-		return BatchOwnerAnswerStatus{}, fmt.Errorf("appbatch: answer status: question lookup: %w", err)
-	}
 	switch {
-	case question.DispositionReason == "stop_requested" || question.Phase == resume.PhaseCancelled:
+	case reason.String == "stop_requested" || phase.String == resume.PhaseCancelled:
 		return BatchOwnerAnswerStatus{State: "stopped"}, nil
-	case question.DispositionReason == "question_expired" || question.DispositionReason == "hard_deadline_exceeded" || question.Phase == resume.PhaseExpired:
+	case reason.String == "question_expired" || reason.String == "hard_deadline_exceeded" || phase.String == resume.PhaseExpired:
 		return BatchOwnerAnswerStatus{State: "expired"}, nil
-	case question.DispositionReason == "resume_unavailable":
+	case reason.String == "resume_unavailable":
 		return BatchOwnerAnswerStatus{State: "stale"}, nil
-	case question.Phase == resume.PhaseAnswered:
+	case phase.String == resume.PhaseAnswered:
 		return BatchOwnerAnswerStatus{State: "accepted"}, nil
-	case question.Phase == resume.PhaseWaiting || question.Phase == resume.PhaseAborted || question.Phase == resume.PhaseConsumed:
+	case phase.String == resume.PhaseWaiting || phase.String == resume.PhaseAborted || phase.String == resume.PhaseConsumed:
 		return BatchOwnerAnswerStatus{State: "stale"}, nil
 	default:
 		return BatchOwnerAnswerStatus{State: "unknown"}, nil

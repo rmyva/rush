@@ -37,6 +37,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
@@ -81,6 +82,11 @@ type AdoptedNode struct {
 	// accepted but unconsumed A (Running); phase alone cannot do so.
 	ResumePending bool
 	Announced     bool
+	// Outputs is what a successful producer published.
+	Outputs string
+	// Deadline is when a started leaf's Task.Timeout ends; zero without one.
+	// A continuation arms the remaining time, never a fresh timeout.
+	Deadline time.Time
 	// ParkSeqFloor and ProjectionFloor are this node's own floors for its park
 	// receipt; zero uses the root's. Question sequences are per node, and a
 	// sibling settling later moves only the root-wide projection.
@@ -168,6 +174,10 @@ func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) (*Batch, error) {
 	if err := r.validateAdopted(image); err != nil {
 		return nil, err
 	}
+	answers, err := r.readAdoptedAnswers(image)
+	if err != nil {
+		return nil, err
+	}
 	undo := r.engine.checkpoint()
 	priorSeq, hadSeq := r.rootSequences[image.RootID]
 	priorEpoch, hadEpoch := r.adoptEpochs[image.RootID]
@@ -213,6 +223,9 @@ func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) (*Batch, error) {
 			}
 		}
 		return nil, err
+	}
+	for id, a := range answers {
+		r.engine.nodes[id].answer = a
 	}
 	r.publishAdopted(image)
 	return r.batches[image.RootID], nil
@@ -496,7 +509,7 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 			Control: n.Control, ControlError: n.ControlError, ControlPending: n.ControlPending,
 		}}
 		if s := n.Spec.Task; s != nil {
-			task := *s
+			task := s.withoutEnv()
 			t.task = &task
 			t.logic = cloneLogic(task.logic)
 			t.logicSubtree = t.logic != nil
@@ -510,6 +523,9 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 				b.OnFail = OnFailStop
 			}
 			t.view.Kind, t.view.Mode, t.view.OnFail, t.view.Notify, t.view.MaxParallel = KindBatch, b.Mode, b.OnFail, b.Notify, b.MaxParallel
+		}
+		if err := t.adoptValues(n); err != nil {
+			return err
 		}
 		switch {
 		case n.State.Terminal(), n.State == StatePending && n.Park == nil:
@@ -689,6 +705,9 @@ func (r *Runner) publishAdopted(image *AdoptedRoot) {
 		if n.Announced {
 			r.adoptAnnounced[n.ID] = true
 		}
+		if !n.Deadline.IsZero() && !n.State.Terminal() {
+			r.resumeDeadlines[n.ID] = n.Deadline
+		}
 	}
 	r.mu.Lock()
 	if r.feed.known == nil {
@@ -829,4 +848,32 @@ func (r *Runner) handoffAdvanceRevision(item *runnerPublication) {
 	for _, s := range t.SettledRoots {
 		credit(s.Root)
 	}
+}
+
+// AnswerReader reads the sealed exported answer of one node: the value its
+// exported question was answered with and the node consumed.
+type AnswerReader func(ctx context.Context, node ID) (value string, found bool, err error)
+
+type sealedAnswer struct {
+	value string
+	found bool
+	err   error
+}
+
+// readAdoptedAnswers reads the values of the imported roots' finished
+// exporters. A failed read refuses the import: it is never a missing answer.
+func (r *Runner) readAdoptedAnswers(image *AdoptedRoot) (map[ID]*sealedAnswer, error) {
+	out := map[ID]*sealedAnswer{}
+	for i := range image.Nodes {
+		n := &image.Nodes[i]
+		if n.Spec.Task == nil || !n.Spec.Task.ExportsAnswer || n.State != StateCompleted {
+			continue
+		}
+		a := r.readAnswer(n.ID)
+		if a != nil && a.err != nil {
+			return nil, fmt.Errorf("jobbatch: adopt: answer of %s: %w", n.ID, a.err)
+		}
+		out[n.ID] = a
+	}
+	return out, nil
 }

@@ -681,3 +681,32 @@ func refDefinitionJSON(t *testing.T, items []Item) []byte {
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n")
 }
+
+// Fails if answers.<id> may read a sibling that does not export, or be compared
+// with anything but a string literal.
+func TestAnswerReferenceStaticRules(t *testing.T) {
+	gate := s("answers.review == 'yes'")
+	items := []Item{{Name: "review"}, {Name: "publish", Needs: []string{"review"}, If: gate}}
+	_, err := Bind(items, 0)
+	wantDiag(t, err, "answer_not_exported", "items[1].if", -1)
+	items[0].ExportsAnswer = true
+	graph, err := Bind(items, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := graph.Programs[1].AnswerRefs(); len(refs) != 1 || refs[0] != "review" {
+		t.Fatal(refs)
+	}
+	for source, code := range map[string]string{
+		"answers.review":                        "type_boolean_required",
+		"answers.review == answers.review":      "type_answer_literal",
+		"answers.review == null":                "type_answer_literal",
+		"answers.review == 1":                   "type_answer_literal",
+		"answers.review == needs.review.result": "type_answer_literal",
+		"answers.review.text == 'yes'":          "not_yet_available",
+		"answers.other == 'yes'":                "unknown_need",
+	} {
+		_, err := Compile(source, "if", []string{"review"})
+		wantDiag(t, err, code, "if", -1)
+	}
+}

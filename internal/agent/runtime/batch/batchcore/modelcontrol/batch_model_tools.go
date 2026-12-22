@@ -22,8 +22,12 @@ type (
 		MaxParallel   int    `json:"max_parallel,omitempty"`
 		// Resumable is a dormant root-only mode declaration; the raw walker
 		// rejects it anywhere but the batch_run spec root.
-		Resumable bool   `json:"resumable,omitempty"`
-		Items     []Item `json:"items"`
+		Resumable bool `json:"resumable,omitempty"`
+		// Inputs is the root-only object of immutable typed literals.
+		Inputs json.RawMessage `json:"inputs,omitempty"`
+		// Env is the default predicate-only environment of the batch_run root.
+		Env   json.RawMessage `json:"env,omitempty"`
+		Items []Item          `json:"items"`
 	}
 	Item struct {
 		Tool    string          `json:"tool,omitempty"`
@@ -40,6 +44,15 @@ type (
 		If    *string  `json:"if,omitempty"`
 		// ContinueOnError is the leaf-only tolerance declaration.
 		ContinueOnError bool `json:"continue_on_error,omitempty"`
+		// Outputs declares what a successful `view` item publishes.
+		Outputs json.RawMessage `json:"outputs,omitempty"`
+		// Env shadows the root's env by key for this item's own `if`.
+		Env json.RawMessage `json:"env,omitempty"`
+		// Matrix and MatrixBind expand a leaf under a parallel batch into rows.
+		Matrix     json.RawMessage `json:"matrix,omitempty"`
+		MatrixBind json.RawMessage `json:"matrix_bind,omitempty"`
+		// family is the encoded family of an expanded row.
+		family string
 	}
 	Control[I any] interface {
 		Run(context.Context, I, *toolwrap.PolicyLeafRegistry, Spec) (jobbatch.ID, error)
@@ -102,7 +115,7 @@ func NewTools[I any](c Control[I], reg *toolwrap.PolicyLeafRegistry, atCall func
 		})
 	}
 	return []fantasy.AgentTool{
-		mk("batch_run", "Run explicit recursive batch spec: {mode,on_fail,notify,max_parallel,items}; item is {tool,input,timeout} or {batch:{...}}. A task item may carry sibling-logic members: an optional author id (unique among siblings of the same batch), an optional nonempty needs array of sibling ids, and an optional if predicate string, e.g. {\"id\":\"guide\",\"tool\":\"view\",\"input\":{...}},{\"needs\":[\"guide\"],\"if\":\"failure()\",\"tool\":\"view\",\"input\":{...}} — the second item waits for guide and runs only if it fails; with needs and no if the predicate is success(), and the named siblings must exist and be admitted even when the predicate is statically false. A task item with continue_on_error: true counts its own ordinary failure as success for needs, sequential order and the root; its outcome stays failed (stop, timeout and start faults are never covered). Omitted notify defaults all; each is explicit. Tool names resolve only in this calling toolset.", func(ctx context.Context, p Params, call fantasy.ToolCall) (any, error) {
+		mk("batch_run", "Run explicit recursive batch spec: {mode,on_fail,notify,max_parallel,items}; item is {tool,input,timeout} or {batch:{...}}. A task item may carry sibling-logic members: an optional author id (unique among siblings of the same batch), an optional nonempty needs array of sibling ids, and an optional if predicate string, e.g. {\"id\":\"guide\",\"tool\":\"view\",\"input\":{...}},{\"needs\":[\"guide\"],\"if\":\"failure()\",\"tool\":\"view\",\"input\":{...}} — the second item waits for guide and runs only if it fails; with needs and no if the predicate is success(), and the named siblings must exist and be admitted even when the predicate is statically false. A task item with continue_on_error: true counts its own ordinary failure as success for needs, sequential order and the root; its outcome stays failed (stop, timeout and start faults are never covered). A task item with an id under a parallel batch may declare matrix, an object of up to 4 axes with up to 16 distinct strings, booleans or integers each (at most 64 combinations): it becomes one task per combination. matrix_bind {\"limit\":\"matrix.<axis>\"} sets view's limit per combination; if may read matrix.<axis>; needs on the id waits for every combination and reads failed, else cancelled, else skipped, else completed. The spec root may declare inputs, an object of immutable strings, booleans and integers that if reads as inputs.<key>. A view item with an id may declare outputs {\"kind\":{\"source\":\"resource_type\",\"type\":\"string\"}}; a sibling that needs it reads needs.<id>.outputs.kind (\"skill\" or \"\", null when the item did not succeed). if also has contains(a,b), startsWith(a,b) and fromJSON(text). The spec root and an item with its own if may declare env, an object of literal strings that only if reads, as env.<key>; an item's keys shadow the root's, and env never reaches a tool or the process environment. Omitted notify defaults all; each is explicit. Tool names resolve only in this calling toolset.", func(ctx context.Context, p Params, call fantasy.ToolCall) (any, error) {
 			callInv, _, err := atCall(ctx, call)
 			if err != nil {
 				return nil, err

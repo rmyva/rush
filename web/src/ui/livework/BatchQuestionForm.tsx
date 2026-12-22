@@ -2,6 +2,7 @@ import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { ChangeEvent } from "react";
 import type { BatchQuestion } from "../../domain/types";
 import {
+  deliveryLabel,
   phaseLabel,
   questionAnswerPayload,
   questionBinding,
@@ -100,7 +101,7 @@ export class BatchQuestionForm extends AntiHookComponent<IBatchQuestionFormProps
     const { question, complete } = this.props;
     const { draft, busy } = this.state;
     const offered = questionOffered(question, complete);
-    const label = phaseLabel(question.phase);
+    const label = question.answer ? deliveryLabel(question.answer) : phaseLabel(question.phase);
     return (
       <div
         data-test-id="batch-question"
@@ -120,6 +121,11 @@ export class BatchQuestionForm extends AntiHookComponent<IBatchQuestionFormProps
         <span data-test-id="batch-question-revision" className="text-text-subtle">
           Revision {question.routeRevision}
         </span>
+        {question.answer?.detail && (
+          <div data-test-id="batch-question-detail" className="text-text-subtle">
+            {question.answer.detail}
+          </div>
+        )}
         {offered && (
           <div className="flex items-center gap-2 py-1">
             <input

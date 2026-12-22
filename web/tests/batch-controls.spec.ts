@@ -5,6 +5,7 @@ import { waitForWSSend } from "./helpers";
 import { makeSession } from "./helpers";
 import { makeConfig } from "./helpers";
 import { fulfillAuthOk } from "./helpers";
+import { clearWSSent } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await setupMockWS(page);
@@ -261,6 +262,24 @@ async function enterQuestionTree(page: import("@playwright/test").Page, token?: 
   return page.locator('[data-batch-node="leaf"]');
 }
 
+test("Batches tab keeps one status poll when a live agent and an answer delivery both need it", async ({ page }) => {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  const payload = questionPayload();
+  const parent = payload.roots[0].nodes[0] as Record<string, unknown>;
+  parent.taskKind = "agent";
+  const leaf = payload.roots[1].nodes[0] as Record<string, unknown>;
+  (leaf.question as Record<string, unknown>).phase = "answered";
+  await sendMockWSMessage(page, { type: "session_batch_work", id: request.id, payload });
+  await page.getByTestId("live-work-tab-batches").click();
+  await waitForWSSend(page, "batch_status");
+  // Ticks come every 2 s. From the first one this window holds exactly one more
+  // per poll owner, so one owner sends 2 frames and two owners send 4.
+  await page.waitForTimeout(3000);
+  const polls = await page.evaluate<number>("window.__wsSent.filter((frame) => frame.type === 'batch_status').length");
+  expect(polls).toBe(2);
+});
+
 test("WEB-Q-1 question form renders and submit sends the exact displayed batch_answer payload", async ({ page }) => {
   const node = await enterQuestionTree(page);
   const form = node.getByTestId("batch-question");
@@ -369,4 +388,131 @@ test("WEB-Q-1 double click on Answer sends at most one batch_answer frame", asyn
   expect(frames).toBe(1);
   const sentTypes = await page.evaluate(readSentTypes);
   expect(sentTypes).not.toContain("send_message");
+});
+
+test("a live sub-agent step is re-read, and its question is counted on the tab", async ({ page }) => {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  const running = treePayload();
+  const step = running.roots[1].nodes[0] as Record<string, unknown>;
+  step.taskKind = "agent";
+  delete step.heldQuestion;
+  await sendMockWSMessage(page, { type: "session_batch_work", id: request.id, payload: running });
+  // No push reports that the step parked: the page asks again by itself.
+  const poll = await waitForWSSend(page, "batch_status");
+  const asking = questionPayload();
+  (asking.roots[1].nodes[0] as Record<string, unknown>).taskKind = "agent";
+  await sendMockWSMessage(page, { type: "session_batch_work", id: poll.id, payload: asking });
+  await expect(page.getByTestId("live-work-question-count")).toHaveText("1 to answer");
+  await page.getByTestId("live-work-tab-batches").click();
+  await expect(page.getByRole("textbox", { name: "Answer for leaf" })).toBeVisible();
+});
+
+// ── Delivery of an accepted answer ───────────────────────────────────────────
+
+const LOST_DETAIL =
+  "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)";
+
+/** The leaf question after an answer was accepted. */
+function answeredQuestion(answer: { state: string; delivered: boolean; detail?: string }) {
+  return { ...leafQuestion(), phase: answer.delivered ? "consumed" : "answered", actionable: false, answer };
+}
+
+/** The batch tree with the accepted answer's status on the leaf. */
+function answeredPayload(answer: { state: string; delivered: boolean; detail?: string }) {
+  const payload = questionPayload();
+  (payload.roots[1].nodes[0] as Record<string, unknown>).question = answeredQuestion(answer);
+  return payload;
+}
+
+/** A snapshot whose only root ended: the answer is listed on its own. */
+function endedPayload(answer: { state: string; delivered: boolean; detail?: string }) {
+  const answers = [answeredQuestion(answer)];
+  return { v: 1, sessionID: "control-ui", complete: true, completions: [], roots: [], answers };
+}
+
+/** Types an answer on the leaf and returns the sent frame. */
+async function submitAnswer(page: import("@playwright/test").Page, node: import("@playwright/test").Locator) {
+  await node.getByRole("textbox", { name: "Answer for leaf" }).fill("8080");
+  await node.getByRole("button", { name: "Answer" }).click();
+  return waitForWSSend(page, "batch_answer");
+}
+
+test("a saved answer reads Resumed only after the server reports the receipt", async ({ page }) => {
+  const node = await enterQuestionTree(page);
+  const phase = node.getByTestId("batch-question-phase");
+  const sent = await submitAnswer(page, node);
+  await sendMockWSMessage(page, { type: "batch_control_result", id: sent.id, payload: answerResult("saved", true) });
+  const first = await waitForWSSend(page, "batch_status");
+  await expect(phase).toHaveText("Waiting");
+  await clearWSSent(page);
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    id: first.id,
+    payload: answeredPayload({ state: "accepted", delivered: false }),
+  });
+  await expect(phase).toHaveText("Saved, waiting to be delivered");
+  // Nothing is pushed on consumption: the view asks again by itself.
+  const poll = await waitForWSSend(page, "batch_status");
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    id: poll.id,
+    payload: answeredPayload({ state: "delivered", delivered: true }),
+  });
+  await expect(phase).toHaveText("Resumed");
+});
+
+test("a stale refusal stays visible after the form is gone", async ({ page }) => {
+  const node = await enterQuestionTree(page);
+  const sent = await submitAnswer(page, node);
+  await sendMockWSMessage(page, { type: "batch_control_result", id: sent.id, payload: answerResult("stale", false) });
+  const status = await waitForWSSend(page, "batch_status");
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    id: status.id,
+    payload: answeredPayload({ state: "delivered", delivered: true }),
+  });
+  await expect(node.getByRole("textbox", { name: "Answer for leaf" })).toHaveCount(0);
+  await expect(node.locator('[data-batch-node-message="leaf"]')).toContainText("Refused as stale");
+});
+
+/** Loads the page on an ended root's lost answer and checks what it shows. */
+async function expectLostAnswer(page: import("@playwright/test").Page) {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    id: request.id,
+    payload: endedPayload({ state: "stale", delivered: false, detail: LOST_DETAIL }),
+  });
+  await page.getByTestId("live-work-tab-batches").click();
+  const answer = page.getByTestId("batch-ended-answer");
+  await expect(answer.getByTestId("batch-question-phase")).toHaveText("Saved, cannot be delivered");
+  await expect(answer.getByTestId("batch-question-detail")).toHaveText(LOST_DETAIL);
+  await expect(page.getByRole("textbox", { name: "Answer for leaf" })).toHaveCount(0);
+}
+
+test("an ended root still shows a lost answer, also after a reload", async ({ page }) => {
+  await expectLostAnswer(page);
+  // The second load navigates again: only the server's snapshot brings it back.
+  await expectLostAnswer(page);
+  expect(await page.evaluate(webStorageCounts)).toEqual({ local: 0, session: 0 });
+});
+
+test("a partial snapshot keeps the answers of ended roots", async ({ page }) => {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  await sendMockWSMessage(page, {
+    type: "session_batch_work",
+    id: request.id,
+    payload: endedPayload({ state: "delivered", delivered: true }),
+  });
+  await page.getByTestId("live-work-tab-batches").click();
+  const answer = page.getByTestId("batch-ended-answer");
+  await expect(answer).toContainText("Resumed");
+  // The second frame also carries a live root, so its arrival is observable.
+  const partial = { ...treePayload(), complete: false };
+  await sendMockWSMessage(page, { type: "session_batch_work", payload: partial });
+  await expect(page.locator('[data-batch-node="leaf"]')).toBeVisible();
+  await expect(answer).toContainText("Resumed");
 });

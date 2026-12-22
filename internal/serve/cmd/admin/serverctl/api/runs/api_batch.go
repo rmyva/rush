@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -156,7 +157,11 @@ func apiStopRemoteBatch(cmd *cobra.Command, client *apiclient.Client, root strin
 func apiPrintBatchQuestionHint(cmd *cobra.Command, root string, batch *apiclient.Batch) {
 	for _, node := range batch.HeldQuestions() {
 		fmt.Fprintf(cmd.ErrOrStderr(), "question pending on node %s: %s\n", node.ID, node.Question)
-		fmt.Fprintf(cmd.ErrOrStderr(), "answer with: rush api batch answer %s %s \"<text>\"\n", root, node.ID)
+		identity := ""
+		if node.Token != "" {
+			identity = fmt.Sprintf(" --token %s --sequence %s --route-revision %s", node.Token, node.Sequence, node.RouteRevision)
+		}
+		fmt.Fprintf(cmd.ErrOrStderr(), "answer with: rush api batch answer %s %s \"<text>\"%s\n", root, node.ID, identity)
 	}
 }
 
@@ -226,7 +231,11 @@ func newAPIBatchShowCmd() *cobra.Command {
 				return apisessions.PrintAPIJSON(cmd, batch)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "batch %s %s\n", batch.RootID, batch.State)
-			return apisessions.PrintAPIItems(cmd, apiBatchNodeRows(batch), []string{"id", "kind", "state", "tool", "child_session_id", "awaiting_answer"})
+			columns := []string{"id", "kind", "state", "tool", "child_session_id", "awaiting_answer"}
+			if slices.ContainsFunc(batch.Nodes, func(n apiclient.BatchNode) bool { return n.MatrixRow > 0 }) {
+				columns = append(columns, "item_id")
+			}
+			return apisessions.PrintAPIItems(cmd, apiBatchNodeRows(batch), columns)
 		})
 	}}
 }
@@ -237,6 +246,9 @@ func apiBatchNodeRows(batch *apiclient.Batch) []apiclient.BatchNode {
 	for i := range rows {
 		if rows[i].Tolerated {
 			rows[i].State += " (failed, tolerated)"
+		}
+		if rows[i].MatrixRow > 0 { // Rows share item_id: name the row and its values.
+			rows[i].ItemID = fmt.Sprintf("%s#%d %s", rows[i].ItemID, rows[i].MatrixRow, rows[i].MatrixValues)
 		}
 	}
 	return rows
@@ -298,28 +310,72 @@ func newAPIBatchOutputCmd() *cobra.Command {
 	}}
 }
 
+// apiBatchAnswerWait is how long the exact route is asked to wait for the
+// delivery; it stays below the client's response-header timeout.
+const apiBatchAnswerWait = 20
+
 func newAPIBatchAnswerCmd() *cobra.Command {
-	return &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. Exit code 4 when the batch or node is unknown, 1 when the node has no current question, 7 when the question is stale or conflicting, 8 when the server cannot take the answer." + apisessions.APILeafHelp, Example: `rush api batch answer 8d409841 8d409841.1 "yes, use the staging database"`, Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
+	var ref apiclient.BatchAnswerExactRef
+	cmd := &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. A question the server stores is named by --token, --sequence and --route-revision (all three, as `rush api batch show ROOT --json` reports them on the node): the answer goes to exactly that question, so a late answer cannot reach a newer one of the same node, and without them the server refuses (exit 2). A question held in the running turn (asked by a sub-agent of a task) shows no identity: give none. It prints \"answered NODE\" once the node has consumed the answer; --json reports the server's delivered value. Exit code 4 when the batch or node is unknown, 1 when the node has no current question, 7 when the question is stale or conflicting, 8 when the server cannot take the answer or can never deliver it." + apisessions.APILeafHelp, Example: "rush api batch answer 8d409841 8d409841.1 \"8080\" --token 1 --sequence 1 --route-revision 2\nrush api batch answer 8d409841 8d409841.1 \"yes, use the staging database\"", Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
+		given := 0
+		for _, value := range []string{ref.Token, ref.Sequence, ref.RouteRevision} {
+			if value != "" {
+				given++
+			}
+		}
+		if given != 0 && given != 3 {
+			return apisessions.APIConfigurationError(errors.New("--token, --sequence and --route-revision go together: give all three or none"))
+		}
 		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
-			if err := c.AnswerBatchQuestion(ctx, args[0], args[1], args[2]); err != nil {
-				return apiBatchAnswerError(err)
+			answer := apiclient.BatchTextAnswer{NodeID: args[1]}
+			if given == 3 {
+				receipt, err := c.AnswerBatchQuestionExact(ctx, args[0], args[1], ref, args[2], apiclient.WithBatchAnswerWait(apiBatchAnswerWait))
+				if err != nil {
+					return apiBatchAnswerError(args[0], err)
+				}
+				answer.Delivered, answer.Detail = receipt.Delivered, receipt.Detail
+			} else {
+				reply, err := c.AnswerBatchQuestion(ctx, args[0], args[1], args[2])
+				if err != nil {
+					return apiBatchAnswerError(args[0], err)
+				}
+				answer.Delivered, answer.Detail = reply.Delivered, reply.Detail
 			}
 			if apisessions.APIJSON(cmd) {
-				return apisessions.PrintAPIJSON(cmd, map[string]any{"node_id": args[1], "delivered": true})
+				if err := apisessions.PrintAPIJSON(cmd, answer); err != nil {
+					return err
+				}
 			}
-			_, err := fmt.Fprintf(cmd.OutOrStdout(), "answered %s\n", args[1])
+			if answer.Detail != "" { // it will never be delivered
+				return cliout.NewExitCodeError(8, fmt.Errorf("%s: %s", args[1], answer.Detail))
+			}
+			if apisessions.APIJSON(cmd) {
+				return nil
+			}
+			line := "answered " + args[1]
+			if !answer.Delivered {
+				line = "answer to " + args[1] + " saved, not delivered yet"
+			}
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), line)
 			return err
 		})
 	}}
+	cmd.Flags().StringVar(&ref.Token, "token", "", "Token of the question (with --sequence and --route-revision)")
+	cmd.Flags().StringVar(&ref.Sequence, "sequence", "", "Sequence of the question")
+	cmd.Flags().StringVar(&ref.RouteRevision, "route-revision", "", "Route revision of the question")
+	return cmd
 }
 
 // apiBatchAnswerError adds the codes of the local batch answer: 7 for a stale
-// or conflicting question, 8 when the answer cannot be taken.
-func apiBatchAnswerError(err error) error {
+// or conflicting question, 8 when the answer cannot be taken. A missing
+// question identity (428) is a usage error.
+func apiBatchAnswerError(root string, err error) error {
 	var apiErr *apiclient.APIError
 	if errors.As(err, &apiErr) {
 		switch {
-		case apiErr.Status == http.StatusServiceUnavailable:
+		case apiErr.Status == http.StatusPreconditionRequired:
+			return apisessions.APIConfigurationError(fmt.Errorf("%w: give --token, --sequence and --route-revision of the question, as `rush api batch show %s --json` reports them on the node", err, root))
+		case apiErr.Status == http.StatusServiceUnavailable, apiErr.Detail == apiclient.BatchAnswerLostDetail:
 			return cliout.NewExitCodeError(8, err)
 		case apiErr.Status == http.StatusConflict && apiErr.Detail != apiclient.BatchNoQuestionDetail:
 			return cliout.NewExitCodeError(7, err)

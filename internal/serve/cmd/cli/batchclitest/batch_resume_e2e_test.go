@@ -194,21 +194,28 @@ func newDurableCLIModels(t *testing.T, scripts map[string][]durableTurn, worker 
 	return c
 }
 
-// run executes one `rush ...` command as its own process.
-func (c *durableCLI) run(t *testing.T, stdin string, args ...string) (int, string, string) {
+// command builds one `rush ...` command as its own process.
+func (c *durableCLI) command(ctx context.Context, t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
 	encoded, err := json.Marshal(append([]string{"--data-dir", c.data, "--cwd", c.project}, args...))
 	require.NoError(t, err)
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
 	cmd := platform.Command(ctx, exe, "-test.run=^$") // TestMain exits before any test.
 	cmd.Dir = c.project
 	cmd.Env = append(os.Environ(), batchCLIExecEnv+"=1", "R14_BATCH_CLI_ARGS="+string(encoded),
 		"RUSH_GLOBAL_DATA="+c.global, "XDG_DATA_HOME="+c.global,
 		"RUSH_GLOBAL_CONFIG="+c.config, "XDG_CONFIG_HOME="+c.config,
 		"RUSH_PROVIDER_CACHE_ONLY=1")
+	return cmd
+}
+
+// run executes one `rush ...` command as its own process.
+func (c *durableCLI) run(t *testing.T, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := c.command(ctx, t, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(stdin), &stdout, &stderr
 	runErr := cmd.Run()

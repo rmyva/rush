@@ -2,8 +2,10 @@ package wswork
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	appbatch "github.com/PHPCraftdream/rush/internal/app/appbatch"
@@ -11,6 +13,8 @@ import (
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionbatch "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
 // ── Wire (v: 1) ──────────────────────────────────────────────────────────────
@@ -121,11 +125,13 @@ type batchWorkSnapshotWire struct {
 	Complete    bool                  `json:"complete"`
 	Roots       []batchRootWire       `json:"roots"`
 	Completions []batchCompletionWire `json:"completions"`
+	// Answers are the answered questions of roots that are no longer live.
+	Answers []BatchQuestionWire `json:"answers,omitempty"`
 }
 
 // BatchQuestionWire is the whitelisted projection of one held exact question
 // attached to a snapshot node (WEB-Q-1). Token, sequence and routeRevision
-// are strings mirroring the REST wire; the client echoes them back verbatim
+// are strings mirroring the REST wire; the client sends them back as numbers
 // on batch_answer.
 type BatchQuestionWire struct {
 	RootID        string   `json:"rootID"`
@@ -138,18 +144,52 @@ type BatchQuestionWire struct {
 	Options       []string `json:"options"`
 	Deadline      int64    `json:"deadline"`
 	Actionable    bool     `json:"actionable"`
+	// Answer is set once an answer was accepted.
+	Answer *batchAnswerStatusWire `json:"answer,omitempty"`
 }
+
+// batchAnswerStatusWire is what happened to an accepted answer, as the REST
+// answer-status route reports it: delivered only from the consumption receipt.
+type batchAnswerStatusWire struct {
+	State     string `json:"state"`
+	Delivered bool   `json:"delivered"`
+	// Detail words an answer that can never be delivered.
+	Detail string `json:"detail,omitempty"`
+}
+
+// batchAnsweredRootCap bounds, per owner, the roots searched for answers of
+// ended roots.
+const batchAnsweredRootCap = 8
+
+// batchAnswerLostDetail mirrors apiclient.BatchAnswerLostDetail: the server
+// does not import the client package.
+const batchAnswerLostDetail = "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"
+
+// batchAnswerUnusedDetail words an answer whose step ended some other way,
+// such as a refused continuation.
+const batchAnswerUnusedDetail = "saved, not delivered: the step ended before it could use the answer"
+
+// answeredRootsSQL lists one owner's roots holding an accepted answer, the
+// latest answered first.
+const answeredRootsSQL = `SELECT q.root_id FROM batch_questions q
+	JOIN batch_answers a ON a.root_id = q.root_id AND a.node_id = q.node_id
+		AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+	WHERE q.owner_session_id = ?
+	GROUP BY q.root_id ORDER BY MAX(a.accepted_at) DESC, q.root_id LIMIT ?`
 
 // attachBatchQuestions fills each carried node's Question from the App's
 // exact-questions read (dormant off by default: no App, no DB, or the option
 // off leaves every node without the field). A per-root read fault or refusal
 // only leaves that root's nodes unannotated — the snapshot stays complete.
-func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSnapshotWire) {
+// owners are the sessions whose ended roots may still report an answer.
+func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSnapshotWire, owners []string) {
 	if a == nil || a.DB == nil || !a.BatchExactQuestions() {
 		return
 	}
+	live := make(map[string]bool, len(snap.Roots))
 	for i := range snap.Roots {
 		root := &snap.Roots[i]
+		live[root.RootID] = true
 		// The second return is the list-cap truncation flag, not a
 		// visibility verdict: only an error leaves the root unannotated.
 		questions, _, err := a.BatchOwnerQuestions(ctx, root.OwnerSessionID, root.RootID)
@@ -158,6 +198,10 @@ func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSna
 		}
 		byNode := make(map[string]appbatch.LocalQuestion, len(questions))
 		for _, q := range questions {
+			// Open questions come first: a closed one must not replace it.
+			if previous, ok := byNode[q.NodeID]; ok && (previous.Phase == resume.PhaseWaiting || previous.Phase == resume.PhaseAnswered) {
+				continue
+			}
 			byNode[q.NodeID] = q
 		}
 		for j := range root.Nodes {
@@ -165,24 +209,115 @@ func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSna
 			if !ok {
 				continue
 			}
-			root.Nodes[j].Question = &BatchQuestionWire{
-				RootID:        root.RootID,
-				NodeID:        q.NodeID,
-				Token:         q.Token,
-				Sequence:      q.Sequence,
-				RouteRevision: q.RouteRevision,
-				Phase:         q.Phase,
-				Question:      q.QuestionText,
-				Options:       q.Options,
-				Deadline:      q.Deadline,
-				Actionable:    q.Actionable,
+			question := batchQuestionWire(ctx, a, root.OwnerSessionID, root.RootID, q)
+			// The row is written before the park: no form until an answer can drive it.
+			question.Actionable = question.Actionable && a.BatchQuestionAnswerable(root.OwnerSessionID, q)
+			root.Nodes[j].Question = &question
+		}
+	}
+	attachEndedAnswers(ctx, a, snap, owners, live)
+}
+
+// attachEndedAnswers reports the answered questions of roots that are no longer
+// live, so "resumed" and "cannot be delivered" outlive the root. A read fault
+// marks the snapshot partial: the client keeps what it already shows.
+func attachEndedAnswers(ctx context.Context, a *appPkg.App, snap *batchWorkSnapshotWire, owners []string, live map[string]bool) {
+	for _, owner := range owners {
+		roots, err := answeredRoots(ctx, a.DB(), owner)
+		if err != nil {
+			snap.Complete = false
+			continue
+		}
+		for _, root := range roots {
+			if live[root] {
+				continue
+			}
+			questions, _, err := a.BatchOwnerQuestions(ctx, owner, root)
+			if err != nil {
+				snap.Complete = false
+				continue
+			}
+			for _, q := range questions {
+				if question := batchQuestionWire(ctx, a, owner, root, q); question.Answer != nil {
+					snap.Answers = append(snap.Answers, question)
+				}
 			}
 		}
 	}
 }
 
+func answeredRoots(ctx context.Context, conn *sql.DB, owner string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, answeredRootsSQL, owner, batchAnsweredRootCap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var roots []string
+	for rows.Next() {
+		var root string
+		if err := rows.Scan(&root); err != nil {
+			return nil, err
+		}
+		roots = append(roots, root)
+	}
+	return roots, rows.Err()
+}
+
+func batchQuestionWire(ctx context.Context, a *appPkg.App, owner, root string, q appbatch.LocalQuestion) BatchQuestionWire {
+	return BatchQuestionWire{
+		RootID:        root,
+		NodeID:        q.NodeID,
+		Token:         q.Token,
+		Sequence:      q.Sequence,
+		RouteRevision: q.RouteRevision,
+		Phase:         q.Phase,
+		Question:      q.QuestionText,
+		Options:       q.Options,
+		Deadline:      q.Deadline,
+		Actionable:    q.Actionable,
+		Answer:        batchAnswerStatus(ctx, a, owner, root, q),
+	}
+}
+
+// batchAnswerStatus is nil when q has no accepted answer or the store cannot be
+// read: nothing is claimed then.
+func batchAnswerStatus(ctx context.Context, a *appPkg.App, owner, root string, q appbatch.LocalQuestion) *batchAnswerStatusWire {
+	if q.Phase == resume.PhaseWaiting {
+		return nil
+	}
+	token, tokenErr := strconv.ParseInt(q.Token, 10, 64)
+	sequence, sequenceErr := strconv.ParseInt(q.Sequence, 10, 64)
+	if tokenErr != nil || sequenceErr != nil {
+		return nil
+	}
+	queries := db.New(a.DB())
+	answer, err := queries.GetBatchAnswer(ctx, db.GetBatchAnswerParams{RootID: root, NodeID: q.NodeID, LogicalToken: token, QuestionSeq: sequence})
+	if err != nil {
+		return nil
+	}
+	ref := appbatch.BatchOwnerAnswerRef(root, q.NodeID, token, sequence, answer.AcceptedRevision)
+	// Read before the receipt: a step that ended here has consumed it or never will.
+	node, nodeErr := queries.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: root, NodeID: q.NodeID, OwnerSessionID: owner})
+	status, err := a.BatchOwnerAnswerStatus(ctx, owner, root, q.NodeID, ref)
+	if err != nil {
+		return nil
+	}
+	out := &batchAnswerStatusWire{State: status.State, Delivered: status.Delivered}
+	if !status.Delivered {
+		// An ended step is final; interrupted has the REST status route's words.
+		switch {
+		case nodeErr != nil:
+		case node.State == string(jobbatch.StateInterrupted):
+			out.Detail = batchAnswerLostDetail
+		case batchTerminal(node.State):
+			out.Detail = batchAnswerUnusedDetail
+		}
+	}
+	return out
+}
+
 // batchAnswerPayload is the inbound batch_answer envelope; token, sequence
-// and routeRevision echo the strings the snapshot question carried.
+// and routeRevision are the numbers of the snapshot question's strings.
 type batchAnswerPayload struct {
 	SessionID     string `json:"sessionID"`
 	RootID        string `json:"rootID"`

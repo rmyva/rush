@@ -119,6 +119,22 @@ func snapshotGitRepo(t *testing.T, dir string) gitRepoSnapshot {
 	return snap
 }
 
+// Rush may be launched from a git hook of another repository; git_read must
+// still report on its own working directory.
+func TestGitReadIgnoresGitHookEnv(t *testing.T) {
+	dir := newGitReadRepoForTest(t)
+	other := newGitReadRepoForTest(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("modified\n"), 0o644))
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	resp := runGitReadTool(t, NewGitReadTool(dir), GitReadParams{Operation: "status"})
+
+	require.False(t, resp.IsError, resp.Content)
+	assert.Contains(t, gitReadOutput(resp), "a.txt")
+}
+
 func TestGitReadOutputBufferCapsCapturedOutput(t *testing.T) {
 	var out gitReadOutputBuffer
 	out.limit = MaxOutputLength + 1

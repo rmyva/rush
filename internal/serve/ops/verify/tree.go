@@ -7,14 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	static "github.com/PHPCraftdream/rush/internal/serve/ops/verify/static"
 )
 
 func worktreeRoot(ctx context.Context, directory string) (string, error) {
-	cmd := platform.Command(ctx, "git", "rev-parse", "--show-toplevel")
-	cmd.Dir = directory
-	b, err := cmd.Output()
+	b, err := gitcmd.Command(ctx, directory, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return "", fmt.Errorf("directory is not inside a git worktree: %w", err)
 	}
@@ -67,8 +65,10 @@ func RunTree(ctx context.Context, target string) (static.Tree, error) {
 	if err != nil || !info.IsDir() {
 		return static.Tree{}, fmt.Errorf("target is missing or not a directory")
 	}
-	cmd := platform.Command(ctx, "git", "ls-files", "-z")
-	cmd.Dir = root
+	cmd := gitcmd.Command(ctx, root, "ls-files", "-z")
+	if index := hookIndex(ctx, root); index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+	}
 	raw, err := cmd.Output()
 	if err != nil {
 		return static.Tree{}, fmt.Errorf("git ls-files failed: %w", err)
@@ -79,6 +79,35 @@ func RunTree(ctx context.Context, target string) (static.Tree, error) {
 		paths = strings.Split(trimmed, "\x00")
 	}
 	return static.InspectTree(root, filepath.ToSlash(targetRel), paths)
+}
+
+// hookIndex returns the calling hook's GIT_INDEX_FILE when it is an index of
+// the repository at root, else "". A partial commit and `commit -a` hand their
+// pre-commit hook a temporary index in the git directory: it, not the regular
+// index, lists what is being committed. Another repository's index is dropped.
+func hookIndex(ctx context.Context, root string) string {
+	index := os.Getenv("GIT_INDEX_FILE")
+	if index == "" {
+		return ""
+	}
+	if !filepath.IsAbs(index) {
+		index = filepath.Join(root, index)
+	}
+	// A leftover value may name a removed file, which git reads as empty.
+	if _, err := os.Stat(index); err != nil {
+		return ""
+	}
+	gitDir, err := gitcmd.In(ctx, root, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return ""
+	}
+	// SameFile, not string equality: Windows short names and letter case.
+	own, ownErr := os.Stat(gitDir)
+	parent, parentErr := os.Stat(filepath.Dir(index))
+	if ownErr != nil || parentErr != nil || !os.SameFile(own, parent) {
+		return ""
+	}
+	return index
 }
 
 // canonicalPath resolves symlinks and, on Windows, short 8.3 names; a path

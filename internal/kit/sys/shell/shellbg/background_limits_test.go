@@ -211,6 +211,7 @@ func TestJobWallTimeoutDefaultAndOverride(t *testing.T) {
 		require.Contains(t, stderr, silentCommandMarker())
 		require.Error(t, execErr)
 		require.Contains(t, execErr.Error(), "wall-clock timeout")
+		require.ErrorIs(t, execErr, ErrJobLimit, "the batch executor marks this end as the host's")
 	})
 
 	t.Run("per-job explicit off wins over manager default", func(t *testing.T) {
@@ -250,7 +251,7 @@ func TestJobIdleQuietPeriodOverrideAndOff(t *testing.T) {
 		require.Contains(t, stderr, "no output and no CPU")
 		require.Contains(t, stderr, "ran")
 		require.Contains(t, stderr, silentCommandMarker())
-		require.Error(t, execErr)
+		require.ErrorIs(t, execErr, ErrJobLimit)
 	})
 
 	t.Run("explicit idle off wins over manager default", func(t *testing.T) {

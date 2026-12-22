@@ -429,6 +429,10 @@ func TestCoordinatorBridgeBindsToStampedInvocation(t *testing.T) {
 	if got := fake.lastInvocation().RegistryID; got != "reg-A" {
 		t.Fatalf("A call 1 crossed the authority as registry %q, want reg-A", got)
 	}
+	// The stored identity is the toolset itself, as HasToolset compares it.
+	if got := fake.lastInvocation().Policy.RestrictedToolset; !regA.HasToolset(got) {
+		t.Fatalf("A call 1 stored toolset %q, want %q", got, regA.ToolsetFingerprint())
+	}
 	resp, err = bridgeB.Call(context.Background(), callB)
 	if err != nil || resp.Content != "ok" {
 		t.Fatalf("B call 1: resp %q err %v", resp.Content, err)

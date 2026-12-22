@@ -24,6 +24,9 @@ const (
 	MaxIdentifierLength = 64
 	logicVersion        = 1
 
+	// ReasonAnswerMissing skips a gate that reads an answer nobody gave.
+	ReasonAnswerMissing = "answer_missing"
+
 	// maxEvalWork is the design's per-evaluation budget (§5): every visited
 	// AST node and every UTF-8 byte inspected or compared is charged. The
 	// later dynamic-data work dimensions (JSON decode, output/answer byte
@@ -60,6 +63,8 @@ const (
 	String
 	Null
 	Status
+	JSON    // Decoded by fromJSON; never truthy.
+	Unknown // A reference an open scope has not typed yet.
 )
 
 type Value struct {
@@ -67,6 +72,7 @@ type Value struct {
 	Bool   bool
 	Int    int64
 	String string
+	Box    any // The decoded value of a JSON Kind.
 }
 
 // StatusValue enumerates the six terminal sibling results.
@@ -94,13 +100,16 @@ type Item struct {
 	If         *string
 	Path       string
 	Sequential bool
-	Timeout    bool
-	Matrix     bool
-	MatrixBind bool
-	Env        bool
 	Inputs     bool
-	Outputs    bool
 	Exports    bool
+	// Env is the leaf's canonical env, shadowing the root's by key.
+	Env string
+	// Outputs is the canonical declaration of what a success publishes.
+	Outputs string
+	// ExportsAnswer lets consumers read this item as answers.<Name>.
+	ExportsAnswer bool
+	// Family marks one row of a static matrix; rows share Name.
+	Family *Family
 }
 
 // Edge is one normalized, deduplicated dependency edge.
@@ -189,6 +198,32 @@ type Program struct {
 	implicit  bool // implicit success guard applies
 	path      string
 	source    string // original predicate source; empty for implicit guards
+
+	answerRefs []string
+	answers    map[string]string // Bound by WithAnswers.
+	unreadable bool
+
+	open      bool              // Compiled without its outer scope.
+	published map[string]string // Bound by WithOutputs.
+}
+
+// AnswerRefs lists the producers the predicate reads as answers.<id>.
+func (p *Program) AnswerRefs() []string {
+	if p == nil {
+		return nil
+	}
+	return append([]string(nil), p.answerRefs...)
+}
+
+// WithAnswers returns a copy evaluated against these answers. A read error
+// makes the evaluation a decision error, never a missing answer.
+func (p *Program) WithAnswers(answers map[string]string, readErr error) *Program {
+	if p == nil || len(p.answerRefs) == 0 {
+		return p
+	}
+	c := *p
+	c.answers, c.unreadable = answers, readErr != nil
+	return &c
 }
 
 // Outcome is the result of one evaluation against supplied statuses.
@@ -224,7 +259,7 @@ const (
 type Decision struct {
 	Outcome Outcome
 	Value   bool
-	Reason  string // needs_pending, needs_not_successful, condition_false, condition_error
+	Reason  string // needs_pending, needs_not_successful, answer_missing, condition_false, condition_error
 	Err     error
 }
 
@@ -232,6 +267,11 @@ type Decision struct {
 // needs. Unknown needs, later features, arity and type errors are static
 // failures even inside operands a short-circuit would never visit.
 func Compile(source, path string, needs []string) (*Program, error) {
+	return compile(source, path, needs, scope{})
+}
+
+// compile resolves matrix.<axis>, inputs.<key> and declared outputs in sc.
+func compile(source, path string, needs []string, sc scope) (*Program, error) {
 	if len(source) > MaxExpressionBytes {
 		return nil, diag("limit_expression_bytes", path, "", MaxExpressionBytes)
 	}
@@ -257,7 +297,7 @@ func Compile(source, path string, needs []string) (*Program, error) {
 	for _, n := range needs {
 		needSet[n] = true
 	}
-	p := parser{src: source, path: path, needSet: needSet}
+	p := parser{src: source, path: path, needSet: needSet, scope: sc}
 	p.next()
 	root := p.parseOr(0)
 	if p.err != nil {
@@ -275,10 +315,10 @@ func Compile(source, path string, needs []string) (*Program, error) {
 	if root == nil {
 		return nil, diag("syntax_empty_expression", path, "", 0)
 	}
-	if root.kind != Bool {
+	if !boolKind(root.kind) {
 		return nil, diag("type_boolean_required", path, "", root.offset)
 	}
-	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source}, nil
+	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source, answerRefs: p.answerRefs, open: p.usedOpen}, nil
 }
 
 // Source returns the original, immutable predicate source when the program
@@ -309,6 +349,22 @@ func isEmptyExpression(s string) bool {
 // if without any status call is success() && (if); a status call anywhere in
 // the AST means the expression is used exactly.
 func CompileGuard(source *string, path string, needs []string) (*Program, error) {
+	return CompileRowGuard(source, path, needs, nil)
+}
+
+// CompileRowGuard is CompileGuard for one matrix row, whose predicate may read
+// its own matrix.<axis> values; family is nil for an ordinary leaf. Root inputs
+// and producer outputs are not known to one leaf: a reference to them leaves
+// the program open until Bind types it.
+func CompileRowGuard(source *string, path string, needs []string, family *Family) (*Program, error) {
+	sc := scope{open: true}
+	if family != nil {
+		sc.matrix = family.Values
+	}
+	return compileGuard(source, path, needs, sc)
+}
+
+func compileGuard(source *string, path string, needs []string, sc scope) (*Program, error) {
 	// Enforce the needs ceiling even when source is nil (no expression to
 	// route through Compile), so the implicit guard cannot bypass the limit.
 	if len(needs) > MaxNeeds {
@@ -325,7 +381,7 @@ func CompileGuard(source *string, path string, needs []string) (*Program, error)
 		}
 		return &Program{needs: append([]string(nil), needs...), implicit: true, path: path}, nil
 	}
-	p, err := Compile(*source, path, needs)
+	p, err := compile(*source, path, needs, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -443,6 +499,15 @@ func definitionDocBytes(items []Item) (int, wireStatus) {
 		}
 		if it.Sequential {
 			n = step(n, len(`,"seq":true`), wireOK)
+		}
+		if it.Family != nil {
+			n = step(n, len(`,"family":`)+len(it.Family.Encode()), wireOK)
+		}
+		if it.Outputs != "" {
+			n = step(n, len(`,"outputs":`)+len(it.Outputs), wireOK)
+		}
+		if it.Env != "" {
+			n = step(n, len(`,"env":`)+len(it.Env), wireOK)
 		}
 		n = step(n, len("}"), wireOK)
 	}

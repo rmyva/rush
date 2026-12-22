@@ -223,3 +223,28 @@ func TestInspectAgentHeldQuestionBeatsBusyAndClearsOnAnswer(t *testing.T) {
 		require.Nil(t, insp.HeldQuestion)
 	})
 }
+
+// durableOnlySink is the sink of the served and web profiles: live holds keep
+// their child-only answer, so ExactOnly is false.
+type durableOnlySink struct{ *exactCapableCountingSink }
+
+func (durableOnlySink) DurableOnly() bool { return true }
+
+// Without the address a stored question cannot be answered by the chat model at
+// all: the child-only answer is refused for it.
+func TestInspectAgentReportsStoredQuestionAddressUnderDurableOnlySink(t *testing.T) {
+	t.Parallel()
+	f := newExactAnswerFixture(t, "inspect-durable-only")
+	bindBatchNodeFacts(t, f.coord, f.env.conn, t.TempDir())
+	f.coord.messages = f.env.messages
+	f.coord.subAgentDrivers = toolwrap.NewRegistry()
+	SetCoordinatorBatchHeldAnswerSink(f.coord, durableOnlySink{&exactCapableCountingSink{legacy: &bridgeFakeSink{}}})
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(f.coord, nil) })
+
+	insp, err := f.coord.InspectAgent(context.Background(), f.ownerID, f.childID)
+	require.NoError(t, err)
+	require.NotNil(t, insp.HeldQuestion)
+	require.Equal(t, f.rootID, insp.HeldQuestion.RootID)
+	require.Equal(t, int64(1), insp.HeldQuestion.RouteRevision)
+	require.Equal(t, "Which port?", insp.HeldQuestion.Question)
+}

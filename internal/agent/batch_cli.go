@@ -38,6 +38,8 @@ type BatchCLITask struct {
 	Input                json.RawMessage       `json:"input"`
 	AgentDepth           *int                  `json:"agent_depth,omitempty"`
 	SelectedRoleContract *session.RoleContract `json:"selected_role_contract,omitempty"`
+	// DefaultTimeout marks an item timeout the served intake filled in itself.
+	DefaultTimeout bool `json:"default_timeout,omitempty"`
 }
 
 type batchCLIBinding struct {
@@ -152,6 +154,7 @@ func (b *BatchCLIBuilder) translate(ctx context.Context, bind batchCLIBinding, s
 			Input                json.RawMessage       `json:"input"`
 			AgentDepth           *int                  `json:"agent_depth,omitempty"`
 			SelectedRoleContract *session.RoleContract `json:"selected_role_contract,omitempty"`
+			DefaultTimeout       bool                  `json:"default_timeout,omitempty"`
 		}
 		if err := json.Unmarshal(spec.Task.Payload, &external); err != nil {
 			return jobbatch.Spec{}, fmt.Errorf("batch CLI task payload must be {tool,input}: %w", err)
@@ -202,7 +205,13 @@ func (b *BatchCLIBuilder) translate(ctx context.Context, bind batchCLIBinding, s
 			}
 			depth = *task.AgentDepth
 		}
+		// A declared leaf timeout replaces the shell's own wall and idle limits.
+		var shellLimit *int
+		if spec.Task.Timeout > 0 && !external.DefaultTimeout && (task.Tool == tools.BashToolName || task.Tool == tools.RunCommandToolName) {
+			shellLimit = new(int)
+		}
 		payload, err := json.Marshal(batchLeafPayload{
+			BackgroundJobWallTimeoutSeconds: shellLimit, BackgroundJobIdleQuietSeconds: shellLimit,
 			Tool: task.Tool, ToolCallID: uuid.NewString(), SessionID: bind.session, Input: task.Input, RegistryID: bind.id,
 			Policy:               &batchLeafPolicyContext{RegistryID: bind.id, MessageID: bind.message, SupportsImages: bind.images, ModelName: bind.model, FolderScope: bind.folder, RunAllowlist: bind.allow, RestrictedToolset: bind.toolset, RoleContract: cloneRoleContractForCall(bind.roleContract), ChildAsk: batchmeta.ChildAskFrom(ctx)},
 			SelectedRoleContract: selectedRoleContract,

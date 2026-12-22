@@ -106,6 +106,7 @@ const (
 	NodeTypeDirectory            = fs.NodeTypeDirectory
 	MaxViewSize                  = fs.MaxViewSize
 	DefaultReadLimit             = fs.DefaultReadLimit
+	MaxReadLines                 = fs.MaxReadLines
 	MaxLineLength                = fs.MaxLineLength
 	GlobToolName                 = fs.GlobToolName
 	LSToolName                   = fs.LSToolName

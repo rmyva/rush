@@ -179,8 +179,16 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 		}
 	}
 	nodeSeq := make(map[string]uint64, len(latest))
+	// The latest question of a step carries its leaf deadline.
+	deadlines := make(map[string]time.Time, len(latest))
 	for _, qu := range img.Questions {
-		nodeSeq[qu.NodeID] = max(nodeSeq[qu.NodeID], uint64(qu.QuestionSeq))
+		if uint64(qu.QuestionSeq) < nodeSeq[qu.NodeID] {
+			continue
+		}
+		nodeSeq[qu.NodeID] = uint64(qu.QuestionSeq)
+		if qu.HardDeadline.Valid && qu.HardDeadline.Int64 > 0 {
+			deadlines[qu.NodeID] = time.Unix(qu.HardDeadline.Int64, 0)
+		}
 	}
 	for _, r := range ledger {
 		nodeSeq[r.NodeID] = max(nodeSeq[r.NodeID], uint64(r.Seq))
@@ -212,6 +220,7 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			Outcome: jobbatch.Outcome{
 				State: jobbatch.State(n.OutcomeState), Code: n.OutcomeCode, Summary: n.OutcomeSummary,
 			},
+			Outputs:        committedOutputs(n),
 			Token:          uint64(n.Token),
 			Attempts:       int(n.Attempts),
 			Control:        jobbatch.ControlState(n.ControlState),
@@ -219,6 +228,9 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			ControlPending: n.ControlPending == 1,
 			Announced:      n.Announced == 1,
 			Spec:           spec,
+		}
+		if spec.Task != nil && spec.Task.Timeout > 0 {
+			an.Deadline = deadlines[n.NodeID]
 		}
 		if live[n.NodeID] && n.Kind == "task" {
 			p, err := adoptPark(img, latest[n.NodeID], cursors[n.NodeID], ad)
@@ -236,14 +248,34 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 	return out, nil
 }
 
+// committedOutputs reads the values one settlement committed beside its
+// response envelope. An unreadable envelope reads as none; the import then
+// refuses a producer that promised them.
+func committedOutputs(n *NodeImage) string {
+	var envelope struct {
+		Outputs json.RawMessage `json:"outputs"`
+	}
+	if !n.ResponseEnvelope.Valid || json.Unmarshal([]byte(n.ResponseEnvelope.String), &envelope) != nil {
+		return ""
+	}
+	return string(envelope.Outputs)
+}
+
 // adoptSpec rebuilds the stored specification verbatim; a leaf with a stored
 // logic definition gets its needs/if gate back.
 func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error) {
 	if n.Kind != "task" {
-		return jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		batch := &jobbatch.BatchSpec{
 			Mode: jobbatch.Mode(n.Mode.String), OnFail: jobbatch.OnFail(n.OnFail.String),
 			Notify: jobbatch.Notify(n.Notify.String), MaxParallel: int(n.MaxParallel),
-		}}, nil
+		}
+		if d, ok := defs[n.NodeID]; ok {
+			if _, _, known := db.BatchLogicDefinitionFlags(d.DefinitionVersion); !known {
+				return jobbatch.Spec{}, &CorruptError{Part: "logic", Detail: fmt.Sprintf("%s: definition version %d", n.NodeID, d.DefinitionVersion)}
+			}
+			batch.Inputs, batch.Env = d.Inputs, d.Env
+		}
+		return jobbatch.Spec{Batch: batch}, nil
 	}
 	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
 	if d, ok := defs[n.NodeID]; ok {
@@ -261,8 +293,8 @@ func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error)
 }
 
 func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
-	tolerant := d.DefinitionVersion == db.BatchLogicContinueOnErrorVersion
-	if d.DefinitionVersion != 1 && !tolerant {
+	tolerant, exports, known := db.BatchLogicDefinitionFlags(d.DefinitionVersion)
+	if !known {
 		return jobbatch.Spec{}, fmt.Errorf("definition version %d", d.DefinitionVersion)
 	}
 	needs, err := db.BatchLogicDefinitionRow{NeedsJSON: d.NeedsJSON}.NeedsList()
@@ -273,14 +305,16 @@ func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
 	if d.IfSource != nil {
 		source = *d.IfSource
 	}
-	// A tolerance-only row is a plain leaf, as it was in the live engine.
+	// A tolerance-only row is a plain leaf, as it was in the live engine. A
+	// matrix row always has a name, so its family is restored here.
 	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
 	if !tolerant || d.Name != "" || len(needs) > 0 || source != "" {
-		if spec, err = jobbatch.LogicLeaf(d.Name, source, needs...); err != nil {
+		if spec, err = jobbatch.MatrixLeaf(d.Name, source, d.Family, needs...); err != nil {
 			return jobbatch.Spec{}, err
 		}
 	}
-	spec.Task.ContinueOnError = tolerant
+	spec.Task.ContinueOnError, spec.Task.ExportsAnswer, spec.Task.Outputs = tolerant, exports, d.Outputs
+	spec.Task.Env = d.Env
 	return spec, nil
 }
 

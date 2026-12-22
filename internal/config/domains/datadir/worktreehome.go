@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
 
 // worktreeRootCache memoizes worktreeRoot's per-directory result. Every
@@ -52,12 +52,8 @@ func worktreeRoot(dir string) string {
 		return cached.(string)
 	}
 
-	cmd := platform.Command(
-		context.Background(),
-		"git", "rev-parse", "--show-toplevel",
-	)
-	cmd.Dir = dir
-	out, err := cmd.Output()
+	// Rush may be launched from a git hook: its GIT_DIR names another checkout.
+	out, err := gitcmd.Command(context.Background(), dir, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {

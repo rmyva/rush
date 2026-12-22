@@ -24,6 +24,24 @@ const (
 	DefaultJobIdleQuietPeriod = 10 * time.Minute
 )
 
+// ErrJobLimit marks the error of a job ended by its own wall or idle limit.
+var ErrJobLimit = errors.New("background job limit")
+
+type jobLimitError struct {
+	reason string
+	cause  error
+}
+
+func (e *jobLimitError) Error() string {
+	if e.cause == nil {
+		return e.reason
+	}
+	return e.reason + ": " + e.cause.Error()
+}
+
+func (e *jobLimitError) Unwrap() error        { return e.cause }
+func (e *jobLimitError) Is(target error) bool { return target == ErrJobLimit }
+
 type (
 	jobWallTimeoutKey struct{}
 	jobIdleQuietKey   struct{}
@@ -94,10 +112,7 @@ func (bs *BackgroundShell) LastOutputAt() (time.Time, bool) {
 
 func (bs *BackgroundShell) resultError() error {
 	if reason, ok := bs.stallReason.Load().(string); ok && reason != "" {
-		if bs.exitErr == nil {
-			return errors.New(reason)
-		}
-		return fmt.Errorf("%s: %w", reason, bs.exitErr)
+		return &jobLimitError{reason: reason, cause: bs.exitErr}
 	}
 	return bs.exitErr
 }

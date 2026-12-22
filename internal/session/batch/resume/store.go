@@ -320,6 +320,16 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 		return PublishResult{}, err
 	}
 
+	if ask.ExportID != "" {
+		var bound int64
+		if err := q.PdbBatchRawQueryRow(ctx, `SELECT count(*) FROM batch_questions
+			WHERE root_id = ?1 AND parent_key = ?2 AND export_id = ?3`, ask.RootID, parentKey, ask.ExportID).Scan(&bound); err != nil {
+			return PublishResult{}, fmt.Errorf("resume: export lookup: %w", err)
+		}
+		if bound > 0 {
+			return PublishResult{}, fmt.Errorf("resume: node %s: %w", ask.NodeID, ErrExportBound)
+		}
+	}
 	if _, err := q.GetOpenBatchQuestionForNode(ctx, ask.NodeID); err == nil {
 		return PublishResult{}, fmt.Errorf("resume: node %s: %w", ask.NodeID, ErrOpenQuestion)
 	} else if !errors.Is(err, sql.ErrNoRows) {

@@ -102,6 +102,13 @@ func ExpireHandoff(ctx context.Context, conn *sql.DB, c ExpiryCandidate, now int
 	if err != nil || receipt.Replayed {
 		return false, err
 	}
+	// Nothing will deliver into the parent any more, and an undelivered join
+	// would keep the root out of retention for ever.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM batch_delegation_joins
+		WHERE owner_session_id = ? AND root_id = ? AND delivery_receipt_message_id IS NULL`,
+		c.OwnerSessionID, c.RootID); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}

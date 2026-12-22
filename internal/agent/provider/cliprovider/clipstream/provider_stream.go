@@ -19,6 +19,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipproc"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 	sessioncgroup "github.com/PHPCraftdream/rush/internal/session/proc/sessioncgroup"
@@ -362,6 +363,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			// ptycmd.Process directly was a formal data race (review P3-2).
 			var ptyProc atomic.Pointer[os.Process]
 			ptycmd := p.CommandContext(ctx, binaryPath, args...)
+			ptycmd.Env = gitcmd.WithoutHookEnv(os.Environ())
 			ptycmd.Dir = m.workingDir
 			if runtime.GOOS != "windows" {
 				// Cancellation kills the full group (Setpgid pipe / Setsid
@@ -513,6 +515,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		// A genuinely missing binary remains bare so Start preserves the legacy
 		// error surface; every other resolver rejection has already returned.
 		cmd := platform.Command(ctx, binaryPath, args...)
+		cmd.Env = gitcmd.WithoutHookEnv(os.Environ())
 		cmd.Dir = m.workingDir
 		// Make the child a process-group leader so KillProcess can
 		// kill its whole tree (grandchildren included) with one
@@ -527,7 +530,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		// codexMCPConfigArgs's bearer_token_env_var override — see
 		// codexMCPTokenEnvVar's doc for why this stays out of argv.
 		if m.spec.CodexMCPIntegration && mcpSrv != nil {
-			cmd.Env = append(os.Environ(), clipspec.CodexMCPTokenEnvVar+"="+mcpSrv.Token())
+			cmd.Env = append(gitcmd.WithoutHookEnv(os.Environ()), clipspec.CodexMCPTokenEnvVar+"="+mcpSrv.Token())
 		}
 		// Log command-line diagnostics. In production mode, args are sanitized
 		// to remove sensitive values (prompts, tokens). In diagnostic mode

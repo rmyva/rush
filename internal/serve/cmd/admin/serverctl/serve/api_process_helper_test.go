@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +137,14 @@ func (f *apiProcessFixture) mintToken(t *testing.T, name string, scopes ...strin
 // tokens BEFORE calling it.
 func (f *apiProcessFixture) startServe(t *testing.T) string {
 	t.Helper()
+	base, _ := f.launchServe(t)
+	return base
+}
+
+// launchServe is startServe that also returns the stop of the process: the
+// graceful signal, or a kill for a crash. A second call does nothing.
+func (f *apiProcessFixture) launchServe(t *testing.T) (string, func(kill bool)) {
+	t.Helper()
 	args, err := json.Marshal([]string{"serve", "--cwd", f.workspace, "--listen", "127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
@@ -187,28 +196,37 @@ func (f *apiProcessFixture) startServe(t *testing.T) string {
 	go func() { _, _ = io.Copy(io.Discard, stdout) }()
 	exit := make(chan error, 1)
 	go func() { exit <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_, _ = stdin.Write([]byte{1})
-		select {
-		case <-exit:
-		case <-time.After(20 * time.Second):
-			_ = cmd.Process.Kill()
-			<-exit
-		}
-		<-stderrDone
-		_ = stdin.Close()
-		cancel()
-	})
+	var once sync.Once
+	stop := func(kill bool) {
+		once.Do(func() {
+			if kill {
+				_ = cmd.Process.Kill()
+			} else {
+				_, _ = stdin.Write([]byte{1})
+			}
+			select {
+			case <-exit:
+			case <-time.After(20 * time.Second):
+				_ = cmd.Process.Kill()
+				<-exit
+			}
+			<-stderrDone
+			_ = stdin.Close()
+			cancel()
+		})
+	}
+	t.Cleanup(func() { stop(false) })
 	select {
 	case address := <-ready:
-		return "http://" + address
+		return "http://" + address, stop
 	case err := <-exit:
 		<-stderrDone
+		exit <- err // stop reads it again
 		t.Fatalf("serve exited before readiness: %v; stderr=%q", err, stderrText.String())
 	case <-time.After(2 * time.Minute):
 		t.Fatalf("serve not ready; stderr=%q", stderrText.String())
 	}
-	return ""
+	return "", nil
 }
 
 // assertNoSecrets fails when a secret (or the secret half of a token) appears

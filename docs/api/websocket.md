@@ -45,6 +45,7 @@ This table reflects every entry in `internal/serve/server/hub/scope.go` (`comman
 | `batch_status` | read | `batch_output` | read |
 | `batch_stop` | run | `batch_add` | run |
 | `batch_drain` | run | `cancel_wake_schedule` | run |
+| `batch_answer` | run | | |
 | `shutdown_server` | admin | `set_debug` | config |
 | `remove_context_path` | admin | `get_skills` | read |
 | `add_skills_path` | admin | `remove_skills_path` | admin |
@@ -61,7 +62,9 @@ This table reflects every entry in `internal/serve/server/hub/scope.go` (`comman
 
 REST batch Add is available at `POST /batches/{root}/nodes/{node}/add`; it is separate from this WebSocket `batch_add` command. A batch-only token may call the REST route, but its WebSocket `batch_add` is denied (`forbidden: batch-only`). `batch_add` takes `{sessionID, rootID, nodeID, items}`.
 
-Each item is a typed jobbatch task or batch; task leaves may carry optional `id`, `needs` and `if` fields. For example: `{"sessionID":"s","rootID":"r","nodeID":"r.1","items":[{"task":{"kind":"controlled","payload":{"tool":"view","input":{"file_path":"README.md"}},"id":"report","needs":["check"],"if":"success()"}}]}`. The author `id` is sibling metadata and never a batch-control address; `nodeID` is the physical target. Invalid graph references are rejected by batch admission.
+Each item is a typed jobbatch task or batch; task leaves may carry optional `id`, `needs`, `if`, `env`, `continue_on_error` and `timeout` fields (`timeout` is a positive duration string such as `"45s"`; the original nanosecond number still works). For example: `{"sessionID":"s","rootID":"r","nodeID":"r.1","items":[{"task":{"kind":"controlled","payload":{"tool":"view","input":{"file_path":"README.md"}},"id":"report","needs":["check"],"if":"success()"}}]}`. The author `id` is sibling metadata and never a batch-control address; `nodeID` is the physical target. Invalid graph references are rejected by batch admission.
+
+On a server that stores exact questions (`rush web`, `rush serve`), a node in the `get_session_batch_work` snapshot carries `question` (`rootID`, `nodeID`, `token`, `sequence`, `routeRevision`, `phase`, `question`, `options`, `deadline`, `actionable` and, once an answer was accepted, `answer`). `batch_answer` answers it: `{sessionID, rootID, nodeID, token, sequence, routeRevision, text}`, with the three identity values sent as JSON numbers. It replies `batch_control_result` with `result` `saved`, `replayed`, `stale`, `denied`, `unknown`, `conflict`, `expired`, `stopped` or `not_enabled`; `saved` does not mean delivered. A batch-only token is denied.
 
 On external listeners, admin commands additionally require listener `allow_admin`. Non-admin clients do not receive `mcp_state` events; the filter permits them only when both admin scope and listener admin enablement are present. Other event types are not withheld by this specific event filter. The `get_logs` command is admin-only because logs may contain prompts. The `config` event (the `get_config` reply and every config broadcast) omits `cwd`, `contextPaths` and `skillsPaths`, which expose this machine's filesystem layout, for tokens without the `config` scope (`read` and `run`); `config` and `admin` tokens receive them.
 

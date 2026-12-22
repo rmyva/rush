@@ -723,6 +723,67 @@ func TestSDKScriptedModelBatchLogicFalseBranch(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "the false-branch leaf must be skipped, not executed")
 }
 
+// TestSDKScriptedModelBatchMatrix: the model's batch_run with a matrix runs
+// one leaf per combination. Fails if the tool stops expanding (the raw gate or
+// the spec build refuses matrix), or a family with a skipped row joins.
+func TestSDKScriptedModelBatchMatrix(t *testing.T) {
+	isolateGlobalConfig(t)
+	workDir := evalTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, "scoped"), 0o755))
+	t.Chdir(workDir)
+	leaf := func(name string, extra map[string]any) map[string]any {
+		item := map[string]any{"tool": "fs_write", "input": map[string]any{"items": []map[string]any{{"path": "scoped/" + name, "content": name}}}}
+		for key, value := range extra {
+			item[key] = value
+		}
+		return item
+	}
+	args := map[string]any{"spec": map[string]any{"mode": "parallel", "items": []map[string]any{
+		leaf("gate", map[string]any{"id": "gate", "matrix": map[string]any{"n": []int{1, 2}}, "if": "matrix.n == 2"}),
+		leaf("joined", map[string]any{"needs": []string{"gate"}}),
+		leaf("report", map[string]any{"needs": []string{"gate"}, "if": "always() && needs.gate.result == 'skipped'"}),
+		leaf("one", map[string]any{"id": "one", "matrix": map[string]any{"n": []int{1}}}),
+		leaf("after", map[string]any{"needs": []string{"one"}}),
+	}}}
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			sseChunks(t, w, []map[string]any{toolCallChunkNamed("probe", "call_matrix", "batch_run", args), finishChunk("probe", "tool_calls")})
+			return
+		}
+		sseChunks(t, w, []map[string]any{textChunk("probe", "done"), finishChunk("probe", "stop")})
+	}))
+	t.Cleanup(server.Close)
+	writeProbeRushJSON(t, workDir, server.URL)
+	client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	const sessionID = "sdk-batch-matrix"
+	seedTenantSession(t, workDir, sessionID)
+	_, err = client.Run(context.Background(), sdk.RunRequest{
+		Prompt: "run the matrix", Mode: sdk.RunModeJSON, ContinueSessionID: sessionID, HideSpinner: true,
+		Overrides: sdk.RunOverrides{FolderScopes: []sdk.FolderScope{{Dir: "scoped", Ops: []sdk.FileOp{sdk.FileOpCreate, sdk.FileOpRead}}}},
+	})
+	require.NoError(t, err)
+	msgs, err := client.Messages(context.Background(), sessionID)
+	require.NoError(t, err)
+	results := 0
+	for _, tr := range toolResultsOf(msgs) {
+		if tr.Name == "batch_run" {
+			results++
+			require.False(t, tr.IsError, tr.Content)
+		}
+	}
+	require.Equal(t, 1, results)
+	for _, name := range []string{"gate", "report", "one", "after"} {
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(filepath.Join(workDir, "scoped", name))
+			return err == nil
+		}, 10*time.Second, 10*time.Millisecond, name)
+	}
+	require.NoFileExists(t, filepath.Join(workDir, "scoped", "joined"))
+}
+
 // TestBatchQuestionCallerContextBounds (SDK-Q-1): the caller's context
 // bounds ONLY the store call. A context cancelled before the answer's
 // commit writes nothing — the question stays waiting and no answer row

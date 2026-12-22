@@ -28,7 +28,8 @@ var batchValidateCmd = &cobra.Command{
 	SilenceUsage: true,
 	Long: `Validate a complete batch spec (JSON or Ktav, from a file or standard
 input) offline: encoding, schema shape, task-leaf presence, P1 logic
-members (id, needs, if) and the sibling dependency graph — the same
+members (id, needs, if), matrix expansion and the sibling dependency graph
+— the same
 structural admission the engine applies to a Submit event (its sibling
 binder, mode/notify/on_fail validation and node limits), with the same
 typed diagnostics (stable code, field path) and the same paths.
@@ -109,7 +110,7 @@ func batchValidate(cmd *cobra.Command, args []string) error {
 			fixture.DurableRequested = true
 		}
 	}
-	return renderBatchValidateDiagnostic(cmd, validateBatchSpecLogic(spec))
+	return renderBatchValidateDiagnostic(cmd, validateBatchSpecLogic(spec, durable))
 }
 
 func renderBatchValidateDiagnostic(cmd *cobra.Command, err error) error {
@@ -156,7 +157,7 @@ func renderBatchValidateDiagnostic(cmd *cobra.Command, err error) error {
 // on_fail/limits validation — with no App, provider, database, network or
 // executor involved: Apply of a Submit event only validates and installs
 // nodes in memory.
-func validateBatchSpecLogic(spec jobbatch.Spec) error {
+func validateBatchSpecLogic(spec jobbatch.Spec, durable bool) error {
 	if spec.Batch == nil {
 		return errors.New("batch validate: spec must contain a batch root")
 	}
@@ -168,7 +169,11 @@ func validateBatchSpecLogic(spec jobbatch.Spec) error {
 	if err != nil {
 		return err
 	}
-	_, err = eng.Apply(jobbatch.Event{Type: jobbatch.EventSubmit, Root: "R", Spec: spec})
+	submit := jobbatch.Event{Type: jobbatch.EventSubmit, Root: "R", Spec: spec}
+	if durable {
+		submit.Stamp = &jobbatch.AdmissionStamp{} // Marks the answer route only.
+	}
+	_, err = eng.Apply(submit)
 	return err
 }
 

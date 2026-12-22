@@ -1,11 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-// CI-less invocation: build the web bundle first (`npm run build` in web/ so
-// web/dist exists for the fixture's spaHandler), then run
-// `npm run test:real-backend` (playwright test --config
-// tests/real-backend/playwright.config.ts). The fixture main itself is not
-// wired into CI workflows.
+// The full CI tier runs this set (`web-e2e` in ci.yml). By hand: build the web
+// bundle first (`npm run build` in web/, so web/dist exists for the fixture's
+// spaHandler), then run `npm run test:real-backend`.
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export default defineConfig({
   testDir: '.',

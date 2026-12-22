@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 )
@@ -20,6 +21,10 @@ type SpecDeps struct {
 func BuildSpec(raw Spec, inherited int, deps SpecDeps) (jobbatch.Spec, error) {
 	if inherited < 0 || inherited > 32 {
 		return jobbatch.Spec{}, errors.New("agent depth must be between 0 and 32")
+	}
+	raw, err := expandSpec(raw)
+	if err != nil {
+		return jobbatch.Spec{}, err
 	}
 	return buildSpecAt(raw, inherited, "", deps)
 }
@@ -77,7 +82,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			// Logic members are leaf controls: on a nested batch container
 			// they are a typed placement error, mirroring the external
 			// walker's invalid_placement diagnostic.
-			if it.ID != nil || it.Needs != nil || it.If != nil || it.ContinueOnError {
+			if it.ID != nil || it.Needs != nil || it.If != nil || it.ContinueOnError || it.Outputs != nil || it.Env != nil {
 				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: fmt.Sprintf("items[%s%d]", path, index), Feature: "logic"}
 			}
 			nestedCap := inherited
@@ -103,6 +108,23 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			return jobbatch.Spec{}, err
 		}
 		task.ContinueOnError = it.ContinueOnError
+		if it.Outputs != nil {
+			at := fmt.Sprintf("items[%s%d]", path, index)
+			switch {
+			case it.Tool != tools.ViewToolName:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: at + ".outputs", Feature: "outputs"}
+			case it.ID == nil:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "missing_id", Path: at + ".id", Feature: "outputs"}
+			}
+			if task.Outputs, err = logic.ParseOutputs(it.Outputs); err != nil {
+				return jobbatch.Spec{}, err
+			}
+		}
+		if it.Env != nil {
+			if task.Env, err = logic.ParseLeafEnv(it.Env, it.If, fmt.Sprintf("items[%s%d].env", path, index)); err != nil {
+				return jobbatch.Spec{}, err
+			}
+		}
 		if it.ID != nil || it.Needs != nil || it.If != nil {
 			// Logic-bearing model leaf: compile the predicate with the
 			// declared needs through the same typed P1 ingress the CLI uses
@@ -128,7 +150,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			if it.If != nil {
 				ifSrc = *it.If
 			}
-			leafSpec, err := jobbatch.LogicLeaf(name, ifSrc, it.Needs...)
+			leafSpec, err := jobbatch.MatrixLeaf(name, ifSrc, it.family, it.Needs...)
 			if err != nil {
 				return jobbatch.Spec{}, err
 			}
@@ -138,7 +160,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			// model-only item timeout all stay exactly as built above; only
 			// the internal decision definition is added.
 			t.Payload, t.Kind, t.Group, t.Timeout = task.Payload, task.Kind, task.Group, task.Timeout
-			t.ContinueOnError = task.ContinueOnError
+			t.ContinueOnError, t.Outputs, t.Env = task.ContinueOnError, task.Outputs, task.Env
 			// The logic leaf joins the ordered Batch.Items exactly like a plain
 			// leaf: returning it whole here would drop every later sibling from
 			// the submitted tree and yield a task-shaped root the engine's
@@ -160,7 +182,74 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 	if path == "" {
 		batch.Resumable = raw.Resumable
 	}
+	if raw.Inputs != nil {
+		if path != "" {
+			return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "inputs", Feature: "inputs"}
+		}
+		inputs, err := logic.ParseInputs(raw.Inputs)
+		if err != nil {
+			return jobbatch.Spec{}, err
+		}
+		batch.Inputs = inputs
+	}
+	if raw.Env != nil {
+		if path != "" {
+			return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "env", Feature: "env"}
+		}
+		env, err := logic.ParseEnv(raw.Env, "env")
+		if err != nil {
+			return jobbatch.Spec{}, err
+		}
+		batch.Env = env
+	}
 	return jobbatch.Spec{Batch: batch}, nil
+}
+
+// expandSpec splices every matrix template of the tree into its ordinary rows.
+// An expanded tree has none left, so expanding twice changes nothing.
+func expandSpec(raw Spec) (Spec, error) {
+	budget := logic.MaxItems
+	items, err := expandItems(raw.Items, raw.Mode, "", &budget)
+	raw.Items = items
+	return raw, err
+}
+
+func expandItems(items []Item, mode, path string, budget *int) ([]Item, error) {
+	out := make([]Item, 0, len(items))
+	for i, it := range items {
+		at := fmt.Sprintf("%sitems[%d]", path, i)
+		if it.Matrix == nil && it.MatrixBind == nil {
+			if it.Batch != nil {
+				nested := *it.Batch
+				var err error
+				if nested.Items, err = expandItems(nested.Items, nested.Mode, at+".batch.", budget); err != nil {
+					return nil, err
+				}
+				it.Batch = &nested
+			}
+			out = append(out, it)
+			continue
+		}
+		tool := it.Tool
+		if it.Batch != nil {
+			tool = ""
+		}
+		rows, err := logic.Expand(logic.Template{
+			Tool: tool, ID: it.ID, Mode: mode, Input: it.Input, Matrix: it.Matrix, Bind: it.MatrixBind,
+			Path: at, Budget: *budget, MaxViewLimit: tools.MaxReadLines,
+		})
+		if err != nil {
+			return nil, err
+		}
+		*budget -= len(rows)
+		for _, row := range rows {
+			leg := it
+			leg.Matrix, leg.MatrixBind = nil, nil
+			leg.Input, leg.family = row.Input, row.Family
+			out = append(out, leg)
+		}
+	}
+	return out, nil
 }
 
 // RewriteLeaf preserves the host payload codec while assigning trusted call IDs.
@@ -186,6 +275,12 @@ func assignModelBatchCallIDs(spec *jobbatch.Spec, base, path string, rewrite Rew
 }
 
 func BuildAddNodes(items []Item, trustedDepth int, callID string, build func(Spec, int) (jobbatch.Spec, error), rewrite RewriteLeaf) ([]jobbatch.Spec, error) {
+	// The engine refuses a family whose target parent is not parallel.
+	expanded, err := expandSpec(Spec{Mode: string(jobbatch.ModeParallel), Items: items})
+	if err != nil {
+		return nil, err
+	}
+	items = expanded.Items
 	out := make([]jobbatch.Spec, 0, len(items))
 	for i, item := range items {
 		var spec jobbatch.Spec

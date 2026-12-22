@@ -136,3 +136,91 @@ func TestBatchLogicApplyEmptyWritesNothing(t *testing.T) {
 		require.Zero(t, count, table)
 	}
 }
+
+// A matrix row is stored under its own version with the family inside
+// needs_json and reads back split. Fails if the family is not written, not
+// split on read, or left out of the replay comparison. A reader without the
+// family versions refuses 5 and 6, as the exporting family versions are
+// refused here.
+func TestBatchLogicFamilyRowRoundTrip(t *testing.T) {
+	ctx, conn, owner, root := openBatchLogicTxTest(t)
+	require.NoError(t, seedBatchLogicLeaf(ctx, conn, owner, root, root+".1", 1))
+	family := `{"row":1,"rows":1,"values":{"n":1}}`
+	row := BatchLogicDefinitionRow{NodeID: root + ".1", Name: "s", NeedsJSON: `["a"]`, DefinitionVersion: BatchLogicDefinitionVersion(true, false)}.InFamily(family)
+	require.EqualValues(t, 6, row.DefinitionVersion)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, New(tx).ApplyBatchLogicTx(ctx, owner, root, 1, []BatchLogicDefinitionRow{row}, nil, nil))
+	require.NoError(t, tx.Commit())
+	var stored string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT needs_json FROM batch_logic_definitions`).Scan(&stored))
+	require.Equal(t, `{"needs":["a"],"family":`+family+`}`, stored)
+
+	image, err := New(conn).ReadBatchLogicImage(ctx, owner, root)
+	require.NoError(t, err)
+	require.Equal(t, []BatchLogicDefinitionRow{row}, image.Definitions)
+	require.True(t, BatchLogicDefinitionsMatch(image, []BatchLogicDefinitionRow{row}))
+	other := row
+	other.Family = `{"row":1,"rows":1,"values":{"n":2}}`
+	require.False(t, BatchLogicDefinitionsMatch(image, []BatchLogicDefinitionRow{other}))
+
+	for version, want := range map[int64]bool{5: true, 6: true, 7: false, 8: false, 9: true, 10: true, 11: false, 13: false, 15: false, 17: true, 21: true, 25: true, 29: false, 33: false} {
+		_, _, known := BatchLogicDefinitionFlags(version)
+		require.Equal(t, want, known, "version %d", version)
+	}
+}
+
+// Declarations of frozen values are stored under versions older readers refuse
+// and read back split; a changed declaration is not the same definition. Fails
+// if the values are not written, not split on read, or left out of the replay
+// comparison.
+func TestBatchLogicValuesRowRoundTrip(t *testing.T) {
+	ctx, conn, owner, root := openBatchLogicTxTest(t)
+	require.NoError(t, seedBatchLogicLeaf(ctx, conn, owner, root, root+".1", 1))
+	outputs := `{"kind":{"source":"resource_type","type":"string"}}`
+	rows := []BatchLogicDefinitionRow{
+		BatchLogicDefinitionRow{NodeID: root, NeedsJSON: "[]", DefinitionVersion: 1}.WithValues("", `{"empty":"","zero":0}`),
+		BatchLogicDefinitionRow{NodeID: root + ".1", Name: "s", NeedsJSON: "[]", DefinitionVersion: 1}.WithValues(outputs, ""),
+	}
+	require.EqualValues(t, 9, rows[1].DefinitionVersion)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, New(tx).ApplyBatchLogicTx(ctx, owner, root, 1, rows, nil, nil))
+	require.NoError(t, tx.Commit())
+
+	image, err := New(conn).ReadBatchLogicImage(ctx, owner, root)
+	require.NoError(t, err)
+	require.ElementsMatch(t, rows, image.Definitions)
+	require.True(t, BatchLogicDefinitionsMatch(image, rows))
+	changed := append([]BatchLogicDefinitionRow(nil), rows...)
+	changed[0].Inputs = `{"empty":"","zero":1}`
+	require.False(t, BatchLogicDefinitionsMatch(image, changed))
+}
+
+// A declared environment is stored under versions above 16, which older readers
+// refuse, stacked on the matrix and values steps, and reads back split; a
+// changed environment is not the same definition. Fails if the env is not
+// written, not split on read, or left out of the replay comparison.
+func TestBatchLogicEnvRowRoundTrip(t *testing.T) {
+	ctx, conn, owner, root := openBatchLogicTxTest(t)
+	require.NoError(t, seedBatchLogicLeaf(ctx, conn, owner, root, root+".1", 1))
+	rows := []BatchLogicDefinitionRow{
+		BatchLogicDefinitionRow{NodeID: root, NeedsJSON: "[]", DefinitionVersion: 1}.WithValues("", `{"a":1}`).WithEnv(`{"target":"prod"}`),
+		BatchLogicDefinitionRow{NodeID: root + ".1", Name: "s", NeedsJSON: "[]", DefinitionVersion: 1}.
+			InFamily(`{"row":1,"rows":1,"values":{"n":1}}`).WithEnv(`{"target":""}`),
+	}
+	require.EqualValues(t, 25, rows[0].DefinitionVersion)
+	require.EqualValues(t, 21, rows[1].DefinitionVersion)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, New(tx).ApplyBatchLogicTx(ctx, owner, root, 1, rows, nil, nil))
+	require.NoError(t, tx.Commit())
+
+	image, err := New(conn).ReadBatchLogicImage(ctx, owner, root)
+	require.NoError(t, err)
+	require.ElementsMatch(t, rows, image.Definitions)
+	require.True(t, BatchLogicDefinitionsMatch(image, rows))
+	changed := append([]BatchLogicDefinitionRow(nil), rows...)
+	changed[1].Env = `{"target":"x"}`
+	require.False(t, BatchLogicDefinitionsMatch(image, changed))
+}

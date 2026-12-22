@@ -100,7 +100,9 @@ func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoAp
 	if a != nil && wiredBatchRoutes != nil {
 		batchRoutes = wiredBatchRoutes(a)
 	}
-	routes = append(routes[:len(routes)-len(apiSessionRoutes())-len(apiRunRoutes())-len(apiPermissionRouteDeclarations())-len(batchRoutes)], append(append(append(writeRoutes, runRoutes...), permissionRoutes...), batchRoutes...)...)
+	// Cut what APIRoutesWithDeps appended, not the wired table: that one is longer
+	// with exact questions, and cutting by it would drop read routes.
+	routes = append(routes[:len(routes)-len(apiSessionRoutes())-len(apiRunRoutes())-len(apiPermissionRouteDeclarations())-len(batchRoutePlaceholders())], append(append(append(writeRoutes, runRoutes...), permissionRoutes...), batchRoutes...)...)
 	events := apiEventsRoute()
 	events.Handler = NewAPIEventsHandler(APIAppWriteStore{App: a}, log, nil, nil)
 	return append(routes, events), log, registry

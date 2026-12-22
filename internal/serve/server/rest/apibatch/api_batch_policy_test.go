@@ -120,6 +120,7 @@ func TestBatchIntakeForcesParallelismAndTimeouts(t *testing.T) {
 	out, err = policy.Normalize(explicit)
 	require.NoError(t, err)
 	require.Equal(t, 10*time.Minute, out.Task.Timeout)
+	require.False(t, out.Task.PauseTimeoutWhenParked, "an author's timeout runs while parked")
 
 	explicit.Task.Timeout = 2 * time.Hour
 	_, err = policy.Normalize(explicit)
@@ -131,6 +132,7 @@ func TestBatchIntakeForcesParallelismAndTimeouts(t *testing.T) {
 	out, err = (BatchIntakePolicy{}).Normalize(intakeTask(t, "agent"))
 	require.NoError(t, err)
 	require.Equal(t, BatchIntakeDefaultTimeout, out.Task.Timeout, "the default timeout is 30 minutes")
+	require.True(t, out.Task.PauseTimeoutWhenParked, "the server's own limit pauses while parked")
 }
 
 func TestBatchIntakeNodeAndDepthLimits(t *testing.T) {
@@ -278,4 +280,57 @@ func TestBatchIntakeKeepsContinueOnErrorAndReportsTolerated(t *testing.T) {
 	require.Equal(t, "failed", dto.OutcomeState)
 	node.State = "failed"
 	require.False(t, apiBatchNodeDTO(node, apiBatchView{}).Tolerated)
+}
+
+// The served ceiling stays authoritative over a declared timeout, and only a
+// timeout the intake filled in is marked so.
+func TestBatchIntakeDeclaredTimeoutBelowTheCeiling(t *testing.T) {
+	policy := BatchIntakePolicy{MaxItemTimeout: time.Hour}
+	spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
+		`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"a"},"timeout":"45s"},{"tool":"agent","input":{"prompt":"b"}}]}`), 2)
+	require.NoError(t, err)
+	out, err := policy.Normalize(spec)
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Second, out.Batch.Items[0].Task.Timeout)
+	require.Equal(t, time.Hour, out.Batch.Items[1].Task.Timeout)
+	require.NotContains(t, string(out.Batch.Items[0].Task.Payload), "default_timeout")
+	require.Contains(t, string(out.Batch.Items[1].Task.Payload), `"default_timeout":true`)
+	require.False(t, out.Batch.Items[0].Task.PauseTimeoutWhenParked)
+	require.True(t, out.Batch.Items[1].Task.PauseTimeoutWhenParked)
+
+	over, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
+		`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"a"},"timeout":"2h"}]}`), 2)
+	require.NoError(t, err)
+	_, err = policy.Normalize(over)
+	require.ErrorContains(t, err, "exceeds the token maximum")
+}
+
+// Matrix rows are ordinary leaves to the token policy: allow-list, node and
+// depth limits and the served item limit. Fails if walk stops visiting a task
+// through toolAllowed, stops counting it, or drops PauseTimeoutWhenParked.
+func TestBatchIntakeMatrixRowsCarryTheServedLimits(t *testing.T) {
+	spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
+		`{"mode":"parallel","items":[{"id":"s","matrix":{"n":[1,2]},"tool":"view","input":{}}]}`), 2)
+	require.NoError(t, err)
+	_, err = (BatchIntakePolicy{}).Normalize(spec)
+	require.ErrorContains(t, err, `"view" is not allowed`)
+
+	policy := BatchIntakePolicy{Tools: []string{"view"}, MaxItemTimeout: time.Hour}
+	out, err := policy.Normalize(spec)
+	require.NoError(t, err)
+	require.Len(t, out.Batch.Items, 2)
+	for _, row := range out.Batch.Items {
+		require.Equal(t, time.Hour, row.Task.Timeout)
+		require.True(t, row.Task.PauseTimeoutWhenParked)
+		name, _, _, ok := jobbatch.LogicMetadata(row)
+		require.True(t, ok)
+		require.Equal(t, "s", name)
+	}
+
+	policy.MaxNodes = 2
+	_, err = policy.Normalize(spec)
+	require.ErrorContains(t, err, "more than 2 nodes")
+	policy.MaxNodes, policy.MaxDepth = 0, 1
+	_, err = policy.Normalize(spec)
+	require.ErrorContains(t, err, "more than 1 levels deep")
 }

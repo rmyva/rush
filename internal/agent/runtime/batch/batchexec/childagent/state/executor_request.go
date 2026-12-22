@@ -39,6 +39,10 @@ type RunRequest[Policy, Ingress any] struct {
 	// means the incarnation must never hold or publish questions.
 	QuestionRoute bool
 	AgentDepth    int
+	// Deadline is the leaf timeout's end (Launch.Deadline); zero without one.
+	Deadline time.Time
+	// ExportID is the answer_id of a leaf declaring exports_answer.
+	ExportID string
 	// R11F round-2 (P1-3): the RECORDED tool name of the delegation leaf.
 	// Dispatch resolves the pinned leaf by this name and names the call
 	// with it, so an "agentic_fetch" payload reaches its OWN leaf, never

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // R-b/R-c: catches missing bottom-up settlement of never-started nested batches and false launches of stopped successors.
@@ -169,5 +172,82 @@ func TestRuntimeOutputCursorAndInjectPanic(t *testing.T) {
 	if string(chunk.Data) != "B" || chunk.Next != 2 || chunk.Oldest != 1 || !chunk.EOF || !chunk.Truncated {
 		t.Fatal(chunk)
 	}
+	runtimeTestClose(t, ctx, r)
+}
+
+func runtimeTestExportSpec(t *testing.T, condition string) Spec {
+	t.Helper()
+	review, err := LogicLeaf("review", "")
+	require.NoError(t, err)
+	review.Task.ExportsAnswer = true
+	publish, err := LogicLeaf("publish", condition, "review")
+	require.NoError(t, err)
+	return runtimeTestBatch(ModeParallel, NotifyAll, review, publish)
+}
+
+func runtimeTestStamp() *AdmissionStamp {
+	return &AdmissionStamp{
+		EndpointKind: StampEndpointInvokingProcess, PrincipalKind: StampPrincipalHuman,
+		PrincipalID: "p", ScopeKey: "s", ProfileVersion: StampProfileVersionV1, CreatedAt: 1,
+	}
+}
+
+// The reader stands in for the store. Fails if the settlement stops reading the
+// exporter's answer, if a missing answer reaches the predicate, or if a failed
+// read is treated as a missing one.
+func TestRuntimeExportedAnswerDecides(t *testing.T) {
+	for _, tc := range []struct {
+		name, condition, value string
+		found                  bool
+		readErr                error
+		state                  State
+		code                   string
+	}{
+		{name: "match", condition: "answers.review == 'yes'", value: "yes\r\n", found: true, state: StateCompleted},
+		{name: "other", condition: "answers.review == 'yes'", value: "no", found: true, state: StateSkipped, code: "condition_false"},
+		{name: "absent", condition: "answers.review != 'no'", state: StateSkipped, code: "answer_missing"},
+		{name: "unreadable", condition: "answers.review != 'no'", readErr: errors.New("disk"), state: StateFailed, code: "condition_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := runtimeTestContext(t)
+			e := &runtimeTestExecutor{starts: make(chan *runtimeTestAttempt, 4)}
+			r, err := NewRunner(context.Background(), RunnerConfig{
+				Limits: Limits{MaxConcurrent: 2, MaxDepth: 4, MaxNodes: 8}, Executor: e,
+				ControlTimeout: 5 * time.Second, RecordRetention: 64,
+				Answers: func(_ context.Context, node ID) (string, bool, error) {
+					require.Equal(t, ID("R.1"), node)
+					return tc.value, tc.found, tc.readErr
+				},
+			})
+			require.NoError(t, err)
+			b, err := r.Submit(ctx, SubmitRequest{Root: "R", Spec: runtimeTestExportSpec(t, tc.condition), Ref: "R", Stamp: runtimeTestStamp()})
+			require.NoError(t, err)
+			review := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+			require.Equal(t, StatePending, runtimeTestView(t, ctx, r, "R.2").State)
+			runtimeTestFinish(t, ctx, r, review, StateCompleted)
+			if tc.state == StateCompleted {
+				runtimeTestFinish(t, ctx, r, runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{}), StateCompleted)
+			}
+			runtimeTestWait(t, ctx, b)
+			view := runtimeTestView(t, ctx, r, "R.2")
+			require.Equal(t, tc.state, view.State)
+			require.Equal(t, tc.code, view.Outcome.Code)
+			runtimeTestClose(t, ctx, r)
+		})
+	}
+}
+
+// Fails if a submit without an admission stamp, or an Add, may declare
+// exports_answer.
+func TestRuntimeExportedAnswerNeedsDurableSubmit(t *testing.T) {
+	r, e, _, ctx := runtimeTestNew(t, 1, 64, nil)
+	spec := runtimeTestExportSpec(t, "answers.review == 'yes'")
+	_, err := r.Submit(ctx, SubmitRequest{Root: "R", Spec: spec, Ref: "R"})
+	require.ErrorIs(t, err, ErrInvalidSpec)
+	require.ErrorContains(t, err, "no_answer_route")
+	runtimeTestSubmit(t, ctx, r, "A", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()))
+	_, err = r.Add(ctx, AddRequest{Parent: "A", Items: []Spec{spec.Batch.Items[0]}})
+	require.ErrorContains(t, err, "no_answer_route")
+	runtimeTestFinish(t, ctx, r, runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{}), StateCompleted)
 	runtimeTestClose(t, ctx, r)
 }

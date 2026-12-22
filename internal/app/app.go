@@ -249,8 +249,8 @@ type App struct {
 	// &App{} literals keep working.
 	batchOwner atomic.Pointer[appbatch.Owner]
 
-	// batchExactQuestions is the dormant opt-in for the served exact-questions
-	// route (GET /batches/{root}/questions). Off by default; no config key.
+	// batchExactQuestions turns on the served exact questions. Off by default,
+	// on in `rush serve` and `rush web`; no config key.
 	batchExactQuestions bool
 
 	// batchParkResume is the park-resume profile of the batch runtime; zero = off.
@@ -329,8 +329,9 @@ func WithMCPOwner(owner *mcp.Owner) Option {
 	return func(o *newOptions) { o.mcpOwner = owner }
 }
 
-// WithBatchExactQuestions opts the App's served batch API into the dormant
-// exact-questions route. Off by default; there is no config key or env var.
+// WithBatchExactQuestions adds the exact-question routes to the App's served
+// batch API and questions to the page's batch snapshot. `rush serve` and
+// `rush web` set it; there is no config key or env var.
 func WithBatchExactQuestions() Option {
 	return func(o *newOptions) { o.batchExactQuestions = true }
 }
@@ -339,7 +340,7 @@ func WithBatchExactQuestions() Option {
 // question of a batch leaf is stored and the turn ends until it is answered. It
 // refuses asks beside other tool calls (and, under LocalParkResume, asks below
 // the leaf), so only a process that drives durable batches may set it. Under
-// ServedParkResume only leaves of API service sessions park.
+// ServedParkResume and WebParkResume only the leaves their Owners name park.
 func WithBatchParkResume(profile appbatch.ParkResumeInstall) Option {
 	return func(o *newOptions) { o.batchParkResume = profile }
 }
