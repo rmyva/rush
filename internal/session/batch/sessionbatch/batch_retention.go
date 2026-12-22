@@ -3,6 +3,7 @@ package sessionbatch
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -139,4 +140,47 @@ func (s *BatchStore) purgeRetentionChunk(ctx context.Context, cutoff int64, cand
 		return 0, 0, err
 	}
 	return consumed, count, nil
+}
+
+// BatchAPIRoot is one root batch of an API service session.
+type BatchAPIRoot struct{ Root, State, Ref string }
+
+// BatchAPIRoots lists the root batches an owner session holds, oldest first
+// (Ref is the submit reference — the durable idempotency index).
+func (s *BatchStore) BatchAPIRoots(ctx context.Context, owner string) ([]BatchAPIRoot, error) {
+	rows, err := s.writer.QueryContext(ctx, `SELECT root_id,state,COALESCE(tool_call_id,'') FROM batch_nodes WHERE owner_session_id=? AND node_id=root_id ORDER BY created_at,root_id`, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BatchAPIRoot{}
+	for rows.Next() {
+		var x BatchAPIRoot
+		if err = rows.Scan(&x.Root, &x.State, &x.Ref); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// BatchAPIRootLive reports whether a root state still occupies a live-root
+// budget slot (pending, starting, running, cancelling).
+func BatchAPIRootLive(state string) bool {
+	switch state {
+	case "pending", "starting", "running", "cancelling":
+		return true
+	}
+	return false
+}
+
+// BatchOwnsRows reports whether the session owns any batch row, live or
+// terminal (sessions gc keeps it until batch retention purges the rows).
+func (s *BatchStore) BatchOwnsRows(ctx context.Context, owner string) (bool, error) {
+	var one int
+	err := s.writer.QueryRowContext(ctx, `SELECT 1 FROM batch_nodes WHERE owner_session_id=? LIMIT 1`, owner).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }

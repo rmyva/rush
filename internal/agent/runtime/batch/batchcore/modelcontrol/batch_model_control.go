@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -47,6 +48,12 @@ type Access struct {
 	runner           ReadStopRunner
 	readCachedOutput ReadCachedOutput
 	host, runnerID   string
+
+	// HostStatus probes a host's OS lock liveness; SettleDeadHostRoot settles
+	// one root whose host is provably dead through the shared dead-host
+	// settlement. Both nil when unbound.
+	HostStatus         func(host string) (sessionhosts.HostLockStatus, error)
+	SettleDeadHostRoot func(ctx context.Context, owner, root string) (bool, error)
 }
 
 func NewAccess(store Store, live LiveReader, sessions Sessions, runner ReadStopRunner, readCachedOutput ReadCachedOutput, host, runnerID string) Access {
@@ -444,6 +451,10 @@ func (c *Access) Stop(ctx context.Context, caller, root, node string) (any, erro
 	}
 	s, err := c.readStopRoot(ctx, caller, root)
 	if err != nil {
+		settled, serr := c.settleDeadHostStop(ctx, caller, root, node)
+		if settled != nil || serr != nil {
+			return settled, serr
+		}
 		return nil, err
 	}
 	if stopBatchWorkerScopeFromContext(ctx) {
@@ -496,4 +507,42 @@ func (c *Access) Stop(ctx context.Context, caller, root, node string) (any, erro
 	// The answer acknowledges the committed stop transition; settlement is
 	// still reported only by the runner's subsequent terminal projection.
 	return map[string]any{"request_id": req.RequestID, "accepted": true, "terminal": false, "state": "cancelling"}, nil
+}
+
+// settleDeadHostStop settles a root whose host is provably dead through the
+// shared dead-host settlement. (nil, nil) means the target is not a dead
+// foreign host's root, so the caller keeps its own refusal.
+func (c *Access) settleDeadHostStop(ctx context.Context, caller, root, node string) (any, error) {
+	if c.SettleDeadHostRoot == nil || c.HostStatus == nil {
+		return nil, nil
+	}
+	s, err := c.ReadAuthorized(ctx, caller, root)
+	if err != nil {
+		return nil, nil
+	}
+	if stopBatchWorkerScopeFromContext(ctx) {
+		if !c.isSessionDescendant(ctx, caller, caller) || !c.isSessionDescendant(ctx, s.Root.OwnerSessionID, caller) {
+			return nil, errors.New("batch_stop is limited to batches owned by this worker or its descendants")
+		}
+	} else if !c.isSessionDescendant(ctx, caller, caller) || (!c.isSessionDescendant(ctx, caller, s.Root.OwnerSessionID) && !c.isSessionDescendant(ctx, s.Root.OwnerSessionID, caller)) {
+		return nil, errors.New("batch_stop caller must own the root or be related to its owner")
+	}
+	if s.Root.RootID != root || s.Root.Kind != "batch" || s.Root.OwnerSessionID == "" || s.Root.HostID == "" || s.Root.HostID == c.host || !batchModelNodeInSnapshot(s.Nodes, node, "", root) {
+		return nil, nil
+	}
+	status, perr := c.HostStatus(s.Root.HostID)
+	if perr != nil || status != sessionhosts.HostStatusDead {
+		return nil, nil
+	}
+	if TerminalBatchStoreState(s.Root.State) {
+		return map[string]any{"accepted": false, "terminal": true, "state": s.Root.State}, nil
+	}
+	settled, serr := c.SettleDeadHostRoot(ctx, s.Root.OwnerSessionID, root)
+	if serr != nil {
+		return nil, serr
+	}
+	if !settled {
+		return nil, nil
+	}
+	return map[string]any{"accepted": true, "terminal": true, "state": "interrupted", "cause": "host_lost"}, nil
 }

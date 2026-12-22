@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -321,6 +322,107 @@ func PrecededByToolResult(msgs []message.Message, ownRowID string) bool {
 		}
 	}
 	return false
+}
+
+// Incomplete-stream classification (lane RUSH-EMPTYTURN, chunk A1): a
+// provider stream that closes WITHOUT a finish reason (or with an
+// unrecognized one) after content arrived is an INCOMPLETE step — its tool
+// calls were never executed — and is retried inside the coordinator's
+// stream_stall_retries loop.
+const (
+	// StreamStallRetriesDefault is the default Options.StreamStallRetries
+	// when the config key is absent or zero: 2 retries, 3 total attempts
+	// per turn.
+	StreamStallRetriesDefault = 2
+	// StreamStallRetryBackoffMultiplier shapes the transient-failure
+	// backoff: 10s → 30s → 90s.
+	StreamStallRetryBackoffMultiplier = 3.0
+)
+
+// IncompleteStreamFinishTitle is the Finish-part Message stamped on an
+// assistant row whose provider stream closed without a finish reason after
+// content arrived. Retries and the app's exit_reason mapping match on it.
+const IncompleteStreamFinishTitle = "Incomplete stream"
+
+// IncompleteStreamFinishText is the Finish-part Details text for an
+// incomplete step.
+func IncompleteStreamFinishText(provider, model string) (string, string) {
+	return IncompleteStreamFinishTitle, fmt.Sprintf("Provider %q closed the stream for model %q without a finish reason; the step is incomplete and its tool calls were not executed. This is usually a transient provider/network issue.", provider, model)
+}
+
+// IncompleteStreamError marks a run that ended on an incomplete provider
+// stream after exhausting its retry budget.
+type IncompleteStreamError struct {
+	Provider string
+	Model    string
+	Retries  int
+}
+
+func (e *IncompleteStreamError) Error() string {
+	return fmt.Sprintf("Provider %q closed the stream for model %q without a finish reason; the incomplete step was retried %d time(s) and is still incomplete.", e.Provider, e.Model, e.Retries)
+}
+
+func NewIncompleteStreamError(provider, model string, retries int) *IncompleteStreamError {
+	return &IncompleteStreamError{Provider: provider, Model: model, Retries: retries}
+}
+
+// IsIncompleteStreamFinish reports whether msg is an assistant row whose
+// Finish part marks it as an incomplete stream step.
+func IsIncompleteStreamFinish(msg message.Message) bool {
+	fp := msg.FinishPart()
+	return fp != nil && fp.Reason == message.FinishReasonError && fp.Message == IncompleteStreamFinishTitle
+}
+
+// OwnAttemptMessage returns the message row THIS call's attempt wrote,
+// identified by the ID its turn reported through
+// SessionAgentCall.OnAssistantMessageCreated. The lookup is scoped to the
+// session, so an ID belonging to any other session never qualifies. ok is
+// false on a DB error or when no assistant row with that ID exists here.
+func OwnAttemptMessage(ctx context.Context, messages message.Service, sessionID, msgID string) (message.Message, bool) {
+	if messages == nil {
+		return message.Message{}, false
+	}
+	msgs, err := messages.List(ctx, sessionID)
+	if err != nil {
+		return message.Message{}, false
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].ID == msgID {
+			return msgs[i], msgs[i].Role == message.Assistant
+		}
+	}
+	return message.Message{}, false
+}
+
+// DiscardIncompleteAttempt truncates the streamed text/reasoning of an
+// incomplete-stream attempt row (keeping its tool calls — the same thing a
+// stall retry does) so the retry's blind resend cannot duplicate that
+// partial work. A non-incomplete row is left untouched.
+func DiscardIncompleteAttempt(ctx context.Context, messages message.Service, sessionID, msgID string) {
+	msg, ok := OwnAttemptMessage(ctx, messages, sessionID, msgID)
+	if !ok || !IsIncompleteStreamFinish(msg) {
+		return
+	}
+	if msg.TruncateStreamedContent() {
+		if err := messages.Update(ctx, msg); err != nil {
+			slog.Warn("retrycls: failed to discard incomplete attempt content", "sessionID", sessionID, "msgID", msgID, "err", err)
+		}
+	}
+}
+
+// IncompleteStreamExhausted converts a final incomplete-stream attempt into
+// the typed IncompleteStreamError (joined with originalErr when present). A
+// final attempt whose row is not an incomplete stream is returned as-is.
+func IncompleteStreamExhausted(ctx context.Context, messages message.Service, sessionID, msgID string, retries int, originalErr error, provider, model string) error {
+	msg, ok := OwnAttemptMessage(ctx, messages, sessionID, msgID)
+	if !ok || !IsIncompleteStreamFinish(msg) {
+		return originalErr
+	}
+	inc := NewIncompleteStreamError(provider, model, retries)
+	if originalErr != nil {
+		return errors.Join(originalErr, inc)
+	}
+	return inc
 }
 
 // RateLimitExhaustedError marks a run that ended on a non-quota provider

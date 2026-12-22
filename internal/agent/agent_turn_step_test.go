@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -69,7 +73,7 @@ func TestOnStepFinishRecordsLoopDetectionOnTheTrippingStep(t *testing.T) {
 		// real callback through the phases under test without a full session.
 		require.ErrorIs(t, ts.onStepFinish(step), errStopAfterStepFinish)
 
-		if fin, ok := lastFinishPart(assistant); ok && fin.Message != "" {
+		if fin, ok := lastFinishPart(assistant); ok && strings.Contains(fin.Message, "batch_output") {
 			firedOnStep = i
 			break
 		}
@@ -93,4 +97,65 @@ func lastFinishPart(m *message.Message) (message.Finish, bool) {
 		}
 	}
 	return message.Finish{}, false
+}
+
+// TestRecordStepFinishIncompleteStream pins the incomplete-stream branch of
+// recordStepFinish (lane RUSH-EMPTYTURN): a step whose provider stream
+// closed with FinishReasonUnknown AFTER content arrived (reasoning or a
+// tool call) is an INCOMPLETE step — recorded as a FinishReasonError
+// titled "Incomplete stream" so the coordinator's stream_stall_retries
+// loop retries it. The empty-stream guard ("Empty response") and clean
+// finishes are unchanged.
+func TestRecordStepFinishIncompleteStream(t *testing.T) {
+	conn := batchFixtureConnNoFK(t)
+	svc := message.NewService(db.New(conn))
+	mkTS := func() *turnStream {
+		ts := &turnStream{
+			a:              &sessionAgent{messages: svc},
+			call:           SessionAgentCall{SessionID: "incomplete-step"},
+			smartModel:     Model{ModelCfg: config.SelectedModel{Provider: "prov", Model: "mod"}},
+			drainPendingUI: func() {},
+		}
+		ts.currentAssistant = &message.Message{ID: "asst-1", SessionID: "incomplete-step"}
+		return ts
+	}
+
+	t.Run("unknown finish with reasoning records incomplete stream", func(t *testing.T) {
+		ts := mkTS()
+		ts.currentAssistant.Parts = append(ts.currentAssistant.Parts, message.ReasoningContent{Thinking: "considering..."})
+		require.NoError(t, ts.recordStepFinish(message.FinishReasonUnknown))
+		fin, ok := lastFinishPart(ts.currentAssistant)
+		require.True(t, ok)
+		require.Equal(t, message.FinishReasonError, fin.Reason)
+		require.Equal(t, retrycls.IncompleteStreamFinishTitle, fin.Message)
+		require.Contains(t, fin.Details, "prov")
+		require.Contains(t, fin.Details, "mod")
+	})
+
+	t.Run("unknown finish with a tool call records incomplete stream", func(t *testing.T) {
+		ts := mkTS()
+		ts.currentAssistant.AddToolCall(message.ToolCall{ID: "call-1", Name: "probe_tool", Input: "{}", Finished: true})
+		require.NoError(t, ts.recordStepFinish(message.FinishReasonUnknown))
+		fin, ok := lastFinishPart(ts.currentAssistant)
+		require.True(t, ok)
+		require.Equal(t, retrycls.IncompleteStreamFinishTitle, fin.Message)
+	})
+
+	t.Run("unknown finish with no content is still Empty response", func(t *testing.T) {
+		ts := mkTS()
+		require.NoError(t, ts.recordStepFinish(message.FinishReasonUnknown))
+		fin, ok := lastFinishPart(ts.currentAssistant)
+		require.True(t, ok)
+		require.Equal(t, "Empty response", fin.Message)
+	})
+
+	t.Run("clean end_turn finish is untouched", func(t *testing.T) {
+		ts := mkTS()
+		ts.currentAssistant.Parts = append(ts.currentAssistant.Parts, message.TextContent{Text: "answer"})
+		require.NoError(t, ts.recordStepFinish(message.FinishReasonEndTurn))
+		fin, ok := lastFinishPart(ts.currentAssistant)
+		require.True(t, ok)
+		require.Equal(t, message.FinishReasonEndTurn, fin.Reason)
+		require.Empty(t, fin.Message)
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"charm.land/fantasy"
@@ -17,6 +18,12 @@ func TestParallelToolsKeepSiblingGraceAfterOneFinishes(t *testing.T) {
 	t.Setenv("RUSH_GLOBAL_DATA", "")
 	t.Setenv("XDG_DATA_HOME", "")
 	dir := t.TempDir()
+	// Virtual clock: on a loaded machine the sibling's own grace used to run out
+	// during the real sleeps, which looked like a cancellation by the first tool.
+	synctest.Test(t, func(t *testing.T) { siblingGraceBody(t, dir) })
+}
+
+func siblingGraceBody(t *testing.T, dir string) {
 	checker := &toolwrap.StopChecker{DataDirectory: dir}
 	const grace = 500 * time.Millisecond
 	parent, cancelParent := context.WithCancel(context.Background())

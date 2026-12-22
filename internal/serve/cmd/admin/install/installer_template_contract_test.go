@@ -143,6 +143,7 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 				"RUSH_MAX_RUNS",
 				"slot_wait_timeout",
 				"rate_limited",
+				"incomplete_stream",
 				"retry_after_seconds",
 				"options.worktree.fetch",
 				"--reconstruct",

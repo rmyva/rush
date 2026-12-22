@@ -10,9 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -210,4 +217,245 @@ func TestProviderStreamDecoratorStampsPerStreamCall(t *testing.T) {
 	require.True(t, found, "no structured turn-stall warning captured, got:\n%s", buf.String())
 	require.Equal(t, float64(6*time.Minute/time.Millisecond), rec["provider_stream_age_ms"], "provider stream age must be measured from the LAST decorator Stream stamp")
 	require.Equal(t, float64(11*time.Minute/time.Millisecond), rec["turn_age_ms"], "turn age must be measured from the arm-time turn-open stamp")
+}
+
+// ---- Incomplete-stream retry tests (lane RUSH-EMPTYTURN, chunk A1) ----
+// A provider stream that closes WITHOUT a finish reason after content
+// arrived (reasoning, text, or a complete tool call) is an INCOMPLETE step:
+// it must be retried inside the existing stream_stall_retries loop, its
+// streamed content discarded exactly like a stall retry does, and — when
+// the retry budget is exhausted — surfaced as a typed
+// retrycls.IncompleteStreamError the app maps to exit_reason
+// "incomplete_stream".
+
+// incompleteStreamModel replays a fixed script of stream parts per provider
+// request. Title requests are answered nil-safely with a plain text finish.
+type incompleteStreamModel struct {
+	mu       sync.Mutex
+	steps    [][]fantasy.StreamPart
+	requests int
+}
+
+func (m *incompleteStreamModel) Provider() string { return "incomplete-stream-test" }
+func (m *incompleteStreamModel) Model() string    { return "test-model" }
+
+func (m *incompleteStreamModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
+	panic("unexpected Generate")
+}
+
+func (m *incompleteStreamModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
+	panic("unexpected GenerateObject")
+}
+
+func (m *incompleteStreamModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
+	panic("unexpected StreamObject")
+}
+
+func (m *incompleteStreamModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return func(yield func(fantasy.StreamPart) bool) {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "title"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "title", Delta: "Title"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+		}, nil
+	}
+	m.mu.Lock()
+	m.requests++
+	n := m.requests
+	parts := m.steps[len(m.steps)-1]
+	if n <= len(m.steps) {
+		parts = m.steps[n-1]
+	}
+	m.mu.Unlock()
+	return func(yield func(fantasy.StreamPart) bool) {
+		for _, p := range parts {
+			if !yield(p) {
+				return
+			}
+		}
+	}, nil
+}
+
+func (m *incompleteStreamModel) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.requests
+}
+
+func incompleteReasoningParts() []fantasy.StreamPart {
+	return []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeReasoningStart, ID: "r1"},
+		{Type: fantasy.StreamPartTypeReasoningDelta, ID: "r1", Delta: "incomplete-stream-secret-reasoning"},
+		{Type: fantasy.StreamPartTypeReasoningEnd, ID: "r1"},
+	}
+}
+
+func incompleteProbeToolParts() []fantasy.StreamPart {
+	return []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeToolInputStart, ID: "call-1", ToolCallName: "probe_tool"},
+		{Type: fantasy.StreamPartTypeToolInputDelta, ID: "call-1", Delta: "{}"},
+		{Type: fantasy.StreamPartTypeToolInputEnd, ID: "call-1"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "call-1", ToolCallName: "probe_tool", ToolCallInput: "{}"},
+	}
+}
+
+func incompleteTextParts(text string, reason fantasy.FinishReason) []fantasy.StreamPart {
+	return []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextStart, ID: "t1"},
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "t1", Delta: text},
+		{Type: fantasy.StreamPartTypeTextEnd, ID: "t1"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: reason},
+	}
+}
+
+// newIncompleteStreamFixture wires a real coordinator + real sessionAgent
+// around the given fake provider model, exactly like the recovery-failure
+// harness does. The tests that use it shrink the retry backoff first and
+// must NOT run in parallel.
+func newIncompleteStreamFixture(t *testing.T, fake fantasy.LanguageModel, tools ...fantasy.AgentTool) (*attemptFixture, *resolvedOverrides) {
+	t.Helper()
+	origBackoff := modelkit.StreamStallRetryBaseBackoff
+	modelkit.StreamStallRetryBaseBackoff = time.Millisecond
+	t.Cleanup(func() { modelkit.StreamStallRetryBaseBackoff = origBackoff })
+
+	f := newAttemptFixture(t, "incomplete-stream-test", attemptFixtureOpts{noIdle: true, tools: tools})
+	cfg, err := config.Init(f.env.workingDir, "", false)
+	require.NoError(t, err)
+	providerID := "incomplete-stream-test"
+	providerCfg := config.ProviderConfig{ID: providerID, Type: "openai", Models: []catwalk.Model{{ID: "test-model", Name: "Test Model", DefaultMaxTokens: 4096}}}
+	cfg.Config().Providers.Set(providerID, providerCfg)
+	sel := config.SelectedModel{Provider: providerID, Model: "test-model"}
+	cfg.Config().Models[config.SelectedModelTypeSmart] = sel
+	cfg.Config().Models[config.SelectedModelTypeFast] = sel
+	if cfg.Config().Options == nil {
+		cfg.Config().Options = &config.Options{}
+	}
+	f.coord.cfg = cfg
+	f.coord.sessions, f.coord.messages, f.coord.permissions = f.env.sessions, f.env.messages, f.env.permissions
+	f.coord.history, f.coord.filetracker = f.env.history, *f.env.filetracker
+	f.coord.skillTracker = skills.NewTracker(nil)
+	model := Model{Model: fake, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000}, ModelCfg: sel}
+	f.sa.config = cfg
+	f.sa.SetModels(model, model)
+	f.coord.currentAgent = f.sa
+	pinned := &resolvedOverrides{smart: model, fast: model, providerCfg: providerCfg}
+	return f, pinned
+}
+
+func incompleteStreamAssistantRows(t *testing.T, f *attemptFixture) []message.Message {
+	t.Helper()
+	msgs, err := f.env.messages.List(t.Context(), f.sessID)
+	require.NoError(t, err)
+	var rows []message.Message
+	for _, m := range msgs {
+		if m.Role == message.Assistant {
+			rows = append(rows, m)
+		}
+	}
+	return rows
+}
+
+func TestRunTurnIncompleteStreamReasoningOnlyRetried(t *testing.T) {
+	fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+		incompleteReasoningParts(), // stream closes without a Finish part
+		incompleteTextParts("recovered", fantasy.FinishReasonStop),
+	}}
+	f, pinned := newIncompleteStreamFixture(t, fake)
+	res, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, 2, fake.count(), "provider must be called exactly twice (one retry)")
+	rows := incompleteStreamAssistantRows(t, f)
+	require.NotEmpty(t, rows)
+	require.Equal(t, "recovered", rows[len(rows)-1].FullText(), "the retried step's text must be the final assistant row")
+	reasoningOccurrences := 0
+	for _, row := range rows {
+		if strings.Contains(row.FullReasoningText(), "incomplete-stream-secret-reasoning") {
+			reasoningOccurrences++
+		}
+	}
+	require.LessOrEqual(t, reasoningOccurrences, 1, "the discarded incomplete step's reasoning must appear at most once across persisted assistant rows")
+}
+
+func TestRunTurnIncompleteStreamToolCallRetriedNotExecuted(t *testing.T) {
+	var toolCalls int
+	tool := fantasy.NewAgentTool("probe_tool", "count probe calls", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		toolCalls++
+		return fantasy.NewTextResponse("probe-result"), nil
+	})
+	fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{
+		append(incompleteReasoningParts(), incompleteProbeToolParts()...), // no Finish part
+		append(append([]fantasy.StreamPart{}, incompleteProbeToolParts()...), fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls}),
+		incompleteTextParts("done", fantasy.FinishReasonStop),
+	}}
+	f, pinned := newIncompleteStreamFixture(t, fake, tool)
+	res, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, 1, toolCalls, "the tool must execute exactly once — never from the unfinished step")
+	require.Equal(t, 3, fake.count(), "provider must be called three times (one retry, then the post-tool step)")
+	rows := incompleteStreamAssistantRows(t, f)
+	require.NotEmpty(t, rows)
+	require.Equal(t, "done", rows[len(rows)-1].FullText())
+}
+
+func TestRunTurnIncompleteStreamExhaustionTypedError(t *testing.T) {
+	zero, one := 0, 1
+	t.Run("zero retries", func(t *testing.T) {
+		fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{incompleteReasoningParts()}}
+		f, pinned := newIncompleteStreamFixture(t, fake)
+		f.coord.cfg.Config().Options.StreamStallRetries = &zero
+		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+		var inc *retrycls.IncompleteStreamError
+		require.ErrorAs(t, err, &inc)
+		require.Equal(t, "incomplete-stream-test", inc.Provider)
+		require.Equal(t, "test-model", inc.Model)
+		require.Equal(t, 0, inc.Retries)
+		require.Contains(t, err.Error(), "incomplete-stream-test")
+		require.Contains(t, err.Error(), "test-model")
+		require.Contains(t, err.Error(), "retried 0 time(s)")
+		require.Equal(t, 1, fake.count(), "no retry when the budget is 0")
+	})
+	t.Run("one retry", func(t *testing.T) {
+		fake := &incompleteStreamModel{steps: [][]fantasy.StreamPart{incompleteReasoningParts()}}
+		f, pinned := newIncompleteStreamFixture(t, fake)
+		f.coord.cfg.Config().Options.StreamStallRetries = &one
+		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the work", pinned)
+		var inc *retrycls.IncompleteStreamError
+		require.ErrorAs(t, err, &inc)
+		require.Equal(t, 1, inc.Retries)
+		require.Contains(t, err.Error(), "retried 1 time(s)")
+		require.Equal(t, 2, fake.count(), "exactly one retry when the budget is 1")
+	})
+}
+
+// A Drain whose first step ran a tool has already reacted to its notice, so the
+// launch gate never re-runs it: a stream cut on a later step must be retried here.
+// Revert-check: drop the drainIncompleteStep term and the run ends after two calls.
+func TestRunTurnIncompleteStreamDrainAfterToolRetried(t *testing.T) {
+	var toolCalls int
+	tool := fantasy.NewAgentTool("probe_tool", "count probe calls", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		toolCalls++
+		return fantasy.NewTextResponse("probe-result"), nil
+	})
+	toolStep := append(incompleteProbeToolParts(), fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
+	run := func(t *testing.T, steps ...[]fantasy.StreamPart) (*incompleteStreamModel, error) {
+		toolCalls = 0
+		fake := &incompleteStreamModel{steps: steps}
+		f, pinned := newIncompleteStreamFixture(t, fake, tool)
+		f.sa.coord = f.coord
+		bindBatchNodeFacts(t, f.coord, f.env.conn, f.env.dbDir)
+		seedFixtureJobDebt(t, f.env.conn, f.sessID, "call-"+f.sessID, true)
+		_, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", pinned)
+		return fake, err
+	}
+	fake, err := run(t, toolStep, incompleteReasoningParts(), incompleteTextParts("done", fantasy.FinishReasonStop))
+	require.NoError(t, err)
+	require.Equal(t, 3, fake.count(), "tool step, cut step, retry")
+	require.Equal(t, 1, toolCalls, "the completed tool must not run twice")
+
+	fake, err = run(t, incompleteReasoningParts())
+	var inc *retrycls.IncompleteStreamError
+	require.ErrorAs(t, err, &inc)
+	require.Equal(t, 1, fake.count(), "a first-step cut leaves the debt open: the launch gate retries it")
 }

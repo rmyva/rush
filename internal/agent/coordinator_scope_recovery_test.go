@@ -44,14 +44,14 @@ func TestCLIScope_RecoversDeadHostRowBeforeAnswering(t *testing.T) {
 
 	st, err := c.CLIScope(ctx, "sess-1")
 	require.NoError(t, err)
-	require.False(t, st.WorkOpen, "an interrupted root (wake=0) with nothing else outstanding must close the scope")
+	require.False(t, st.WorkOpen, "an interrupted root with nothing else outstanding must close the scope")
 
 	state, outcome := batchScopeRootState(t, conn, batchRoot)
 	require.Equal(t, "interrupted", state)
 	require.Equal(t, "host_lost", outcome)
 	count, wake := batchScopeSelectedNotices(t, conn, batchRoot)
 	require.Equal(t, 1, count)
-	require.Zero(t, wake)
+	require.Equal(t, 1, wake)
 	var childState, childOutcome string
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT state, outcome_code FROM batch_nodes WHERE node_id = ?`, batchChild).Scan(&childState, &childOutcome))
 	require.Equal(t, "interrupted", childState)

@@ -253,6 +253,12 @@ final_text naming the provider and retry time. 429 waits honor an explicit
 Retry-After exactly plus a bounded spread, and the exponential fallback
 (10s x3, capped 5m) adds a bounded random spread so parallel lanes do not
 wake together.
+A provider stream that closes without a finish reason after content
+arrived is an incomplete step (its tool calls never ran): it is retried
+within the same stream_stall_retries budget as a stalled stream. When
+that budget is exhausted (or retries are off) the run exits non-zero
+(code 1) with exit_reason "incomplete_stream" and an error naming the
+provider, the model and the retry count.
 
 Runaway protection:
   --max-cost 0.50     abort when session cost (USD) crosses the threshold
@@ -268,7 +274,9 @@ saved on the session row. "sessions show" displays cost vs budget, and
 "sessions locks" shows an ELAPSED / BUDGET column. ended_reason is written
 when the run ends and equals its exit_reason (the --json envelope's): the
 model's finish (end_turn, stop, max_tokens, ...), "error" (a failed run; also
-a --max-cost/--max-tokens exit), "timeout" (--timeout or the default 6h cap),
+a --max-cost/--max-tokens exit), "incomplete_stream" (provider stream ended
+without a finish reason and stayed incomplete after its retries),
+"timeout" (--timeout or the default 6h cap),
 or "canceled" (Ctrl-C, caller cancellation, "sessions cancel"; an early
 cancel can leave the older spelling "cancelled"). It is empty while a run is in progress
 and appears in "sessions show" and "sessions list --json" (ended_reason).

@@ -16,6 +16,7 @@ import (
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -228,4 +229,53 @@ func TestStreamRetrySecondStepKeepsEarlierStepContent(t *testing.T) {
 	saved2, err := f.svc.Get(context.Background(), step2.ID)
 	require.NoError(t, err)
 	require.Empty(t, saved2.Content().Text)
+}
+
+// TestDiscardIncompleteAttemptTruncatesStreamedContent pins what the
+// coordinator's retry loop must discard before a blind resend of an
+// incomplete provider stream: the attempt row's text and reasoning are
+// dropped (they would be duplicated), its tool calls are kept, and any
+// row that is not an incomplete stream is left untouched.
+func TestDiscardIncompleteAttemptTruncatesStreamedContent(t *testing.T) {
+	ctx := context.Background()
+	conn := batchFixtureConnNoFK(t)
+	svc := message.NewService(db.New(conn))
+	const sessionID = "discard-incomplete-test"
+
+	incomplete, err := svc.Create(ctx, sessionID, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.TextContent{Text: "partial answer"},
+			message.ReasoningContent{Thinking: "partial reasoning"},
+			message.ToolCall{ID: "call-1", Name: "probe_tool", Input: "{}", Finished: true},
+			message.Finish{Reason: message.FinishReasonError, Message: retrycls.IncompleteStreamFinishTitle},
+		},
+	})
+	require.NoError(t, err)
+	untouched, err := svc.Create(ctx, sessionID, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.TextContent{Text: "a clean answer"},
+			message.Finish{Reason: message.FinishReasonEndTurn},
+		},
+	})
+	require.NoError(t, err)
+
+	retrycls.DiscardIncompleteAttempt(ctx, svc, sessionID, incomplete.ID)
+
+	msgs, err := svc.List(ctx, sessionID)
+	require.NoError(t, err)
+	byID := map[string]message.Message{}
+	for _, m := range msgs {
+		byID[m.ID] = m
+	}
+	got := byID[incomplete.ID]
+	require.Empty(t, got.FullText(), "the incomplete row's streamed text must be discarded")
+	require.Empty(t, got.FullReasoningText(), "the incomplete row's streamed reasoning must be discarded")
+	require.Len(t, got.ToolCalls(), 1, "the incomplete row's tool calls must be kept")
+	require.Equal(t, "probe_tool", got.ToolCalls()[0].Name)
+
+	clean := byID[untouched.ID]
+	require.Equal(t, "a clean answer", clean.FullText(), "a non-incomplete row must be left untouched")
+	require.Equal(t, message.FinishReasonEndTurn, clean.FinishPart().Reason)
 }

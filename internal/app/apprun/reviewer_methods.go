@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
@@ -395,6 +396,10 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 			return nil, review.CancelledRunError(runErr, s.finalReason, s.finalErrTitle, s.finalErrDetails)
 		}
 		*s.hookExitReason = "error"
+		var incompleteErr *retrycls.IncompleteStreamError
+		if errors.As(runErr, &incompleteErr) {
+			*s.hookExitReason = "incomplete_stream"
+		}
 		return nil, fmt.Errorf("agent processing failed: %w", runErr)
 	}
 	// runErr == nil, but the turn may still have ended in-band on an
@@ -404,6 +409,9 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 		reason := s.finalReason
 		if reason == "" {
 			reason = "error"
+		}
+		if reason == "error" && s.finalErrTitle == retrycls.IncompleteStreamFinishTitle {
+			reason = "incomplete_stream"
 		}
 		*s.hookExitReason = reason
 		detail := s.finalErrTitle

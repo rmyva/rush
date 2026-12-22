@@ -10,6 +10,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -245,11 +246,23 @@ func (n NodeBatchCutoverFacts) LiveScopeForOwners(ctx context.Context, owners []
 	for _, o := range owners {
 		entry := agentcall.BatchLiveScopeEntry{Owner: o, Live: true}
 		if res, ok := results[o]; ok && res.Complete && res.Err == nil {
-			entry.Live = res.HasLive()
+			entry.Live = liveScopeOpen(res)
 		}
 		out = append(out, entry)
 	}
 	return out, firstErr
+}
+
+// liveScopeOpen reports whether a COMPLETE live read holds work that can still
+// run: a root on a provably dead host is settleable, never open work. Unknown
+// hosts make the read incomplete, so they never reach this function.
+func liveScopeOpen(res session.BatchLiveResult) bool {
+	for _, n := range res.Tree {
+		if n.HostStatus != sessionhosts.HostStatusDead {
+			return true
+		}
+	}
+	return false
 }
 
 func (n NodeBatchCutoverFacts) LiveDelegationChildOf(ctx context.Context, parent, child string) (bool, error) {

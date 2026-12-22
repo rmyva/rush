@@ -130,27 +130,28 @@ const (
 )
 
 var (
-	ErrBatchAnnouncementLost    = sessionbatch.ErrBatchAnnouncementLost
-	ErrBatchToolResultIdentity  = sessionbatch.ErrBatchToolResultIdentity
-	ErrRerunTargetGone          = sessionbatch.ErrRerunTargetGone
-	ErrBatchResetRefused        = sessionbatch.ErrBatchResetRefused
-	ErrBatchValueOverflow       = sessionbatch.ErrBatchValueOverflow
-	ErrBatchBindNodeUnknown     = sessionbatch.ErrBatchBindNodeUnknown
-	ErrBatchBindForeignIdentity = sessionbatch.ErrBatchBindForeignIdentity
-	ErrBatchBindStaleToken      = sessionbatch.ErrBatchBindStaleToken
-	ErrBatchBindNodeKind        = sessionbatch.ErrBatchBindNodeKind
-	ErrBatchBindNodeNotLive     = sessionbatch.ErrBatchBindNodeNotLive
-	ErrBatchBindRootNotLive     = sessionbatch.ErrBatchBindRootNotLive
-	ErrBatchBindChildConflict   = sessionbatch.ErrBatchBindChildConflict
-	ErrBatchBindChildForeign    = sessionbatch.ErrBatchBindChildForeign
-	ErrBatchBindLostUpdate      = sessionbatch.ErrBatchBindLostUpdate
-	ErrBatchInputMismatch       = sessionbatch.ErrBatchInputMismatch
-	ErrBatchForeignLiveHost     = sessionbatch.ErrBatchForeignLiveHost
-	ErrBatchRunnerMismatch      = sessionbatch.ErrBatchRunnerMismatch
-	ErrBatchControlStale        = sessionbatch.ErrBatchControlStale
-	ErrBatchControlHostMismatch = sessionbatch.ErrBatchControlHostMismatch
-	ErrBatchControlTerminal     = sessionbatch.ErrBatchControlTerminal
-	ErrBatchControlUnknownHost  = sessionbatch.ErrBatchControlUnknownHost
+	ErrBatchAnnouncementLost       = sessionbatch.ErrBatchAnnouncementLost
+	ErrBatchToolResultIdentity     = sessionbatch.ErrBatchToolResultIdentity
+	ErrRerunTargetGone             = sessionbatch.ErrRerunTargetGone
+	ErrBatchResetRefused           = sessionbatch.ErrBatchResetRefused
+	ErrBatchValueOverflow          = sessionbatch.ErrBatchValueOverflow
+	ErrBatchBindNodeUnknown        = sessionbatch.ErrBatchBindNodeUnknown
+	ErrBatchBindForeignIdentity    = sessionbatch.ErrBatchBindForeignIdentity
+	ErrBatchBindStaleToken         = sessionbatch.ErrBatchBindStaleToken
+	ErrBatchBindNodeKind           = sessionbatch.ErrBatchBindNodeKind
+	ErrBatchBindNodeNotLive        = sessionbatch.ErrBatchBindNodeNotLive
+	ErrBatchBindRootNotLive        = sessionbatch.ErrBatchBindRootNotLive
+	ErrBatchBindChildConflict      = sessionbatch.ErrBatchBindChildConflict
+	ErrBatchBindChildForeign       = sessionbatch.ErrBatchBindChildForeign
+	ErrBatchBindLostUpdate         = sessionbatch.ErrBatchBindLostUpdate
+	ErrBatchInputMismatch          = sessionbatch.ErrBatchInputMismatch
+	ErrBatchForeignLiveHost        = sessionbatch.ErrBatchForeignLiveHost
+	ErrBatchRunnerMismatch         = sessionbatch.ErrBatchRunnerMismatch
+	ErrBatchControlStale           = sessionbatch.ErrBatchControlStale
+	ErrBatchControlHostDeadSettled = sessionbatch.ErrBatchControlHostDeadSettled
+	ErrBatchControlHostMismatch    = sessionbatch.ErrBatchControlHostMismatch
+	ErrBatchControlTerminal        = sessionbatch.ErrBatchControlTerminal
+	ErrBatchControlUnknownHost     = sessionbatch.ErrBatchControlUnknownHost
 )
 
 func NewBatchStore(writer *sql.DB) *BatchStore {

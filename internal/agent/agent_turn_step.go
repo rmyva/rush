@@ -601,6 +601,12 @@ func (ts *turnStream) recordStepFinish(finishReason message.FinishReason) error 
 		// message/details let an operator tell it apart from a
 		// voluntary end.
 		ts.currentAssistant.AddFinish(message.FinishReasonEndTurn, InTurnGuardStopTitle, guardStopDetails(ts.progress))
+	} else if finishReason == message.FinishReasonUnknown {
+		// Content without a usable finish reason: a cut stream (retried via
+		// stream_stall_retries), a content filter, or a reason only the provider knows.
+		reason, title, details := turnstep.UnknownFinish(ts.stepHistory, ts.smartModel.ModelCfg.Provider, ts.smartModel.ModelCfg.Model)
+		slog.Warn("agent: step ended without a usable finish reason", "sessionID", ts.call.SessionID, "provider", ts.smartModel.ModelCfg.Provider, "model", ts.smartModel.ModelCfg.Model, "title", title)
+		ts.currentAssistant.AddFinish(reason, title, details)
 	} else if ts.finalization != nil && finishReason == message.FinishReasonEndTurn && len(ts.currentAssistant.ToolCalls()) == 0 {
 		finishErr = ts.markFinalizationStep()
 	} else {

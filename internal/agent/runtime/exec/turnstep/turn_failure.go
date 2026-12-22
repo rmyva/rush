@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -612,4 +613,31 @@ func ClassifyStepFinishReason(stepResult fantasy.StepResult) message.FinishReaso
 		}
 	}
 	return finishReason
+}
+
+// ContentFilterFinishTitle marks a step the provider's content filter ended.
+const ContentFilterFinishTitle = "Stopped by content filter"
+
+// UnknownFinish explains a step with content whose finish reason maps to
+// unknown. Only a stream closed without any reason (or on a provider error) is
+// incomplete and worth a retry; a content filter is a terminal error; a reason
+// the provider did send but nobody maps keeps the plain unknown finish.
+func UnknownFinish(steps []fantasy.StepResult, provider, model string) (reason message.FinishReason, title, details string) {
+	if len(steps) > 0 {
+		last := steps[len(steps)-1]
+		switch last.FinishReason {
+		case fantasy.FinishReasonContentFilter:
+			return message.FinishReasonError, ContentFilterFinishTitle, fmt.Sprintf("Provider %q stopped model %q with its content filter; the answer may be incomplete and the step's tool calls were not executed.", provider, model)
+		case fantasy.FinishReasonOther:
+			return message.FinishReasonUnknown, "", ""
+		case fantasy.FinishReasonUnknown:
+			for _, w := range last.Warnings {
+				if w.RawFinishReason != "" {
+					return message.FinishReasonUnknown, "", ""
+				}
+			}
+		}
+	}
+	title, details = retrycls.IncompleteStreamFinishText(provider, model)
+	return message.FinishReasonError, title, details
 }

@@ -163,7 +163,7 @@ refreshing at most once per 30s tick.
   "paused: provider peak hours" — a pause, never a completion.
 - The known vocabulary (`end_turn`, `stop`, `tool_use`, `max_tokens`,
   `max_cost`, `canceled`, `error`, `unknown`, `queued`, `awaiting_answer`,
-  `stalled`, `timeout`, `done`, `batch_fault`) renders as `done` (the
+  `stalled`, `timeout`, `done`, `batch_fault`, `incomplete_stream`) renders as `done` (the
   historical whole-column behavior).
 - Any other reason — one a newer rush wrote that this binary does not
   know — renders verbatim, never as `done`.

@@ -536,6 +536,10 @@ func (l *cliLoop) endedReasonFor(final *RunResult, err error) string {
 	case exitedCanceled(nil, err) || l.ctx.Err() != nil:
 		return "canceled"
 	}
+	var incomplete *retrycls.IncompleteStreamError
+	if errors.As(err, &incomplete) {
+		return "incomplete_stream"
+	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {
 		return inc.Reason
@@ -854,8 +858,7 @@ func (l *cliLoop) exitPrecheck(err error) (*RunResult, error) {
 
 // incompleteExitReason maps a run-terminating error onto the exit_reason of
 // the give-up exits that used to hard-code "error". The error's own
-// classification wins when it carries one (a peak-hours refusal carries
-// "peak_hours"); everything else stays "error".
+// classification wins; everything else stays "error".
 func incompleteExitReason(err error) string {
 	var stopped *toolwrap.ErrStopped
 	if errors.As(err, &stopped) {
@@ -864,6 +867,10 @@ func incompleteExitReason(err error) string {
 	var rateLimited *retrycls.RateLimitExhaustedError
 	if errors.As(err, &rateLimited) {
 		return "rate_limited"
+	}
+	var incomplete *retrycls.IncompleteStreamError
+	if errors.As(err, &incomplete) {
+		return "incomplete_stream"
 	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {

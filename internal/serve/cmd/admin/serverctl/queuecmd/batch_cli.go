@@ -88,7 +88,12 @@ rush batch add <root-or-parent> --spec -`}
 queued; --wait (up to 30s) waits for the owner acknowledgement. An
 applied/accepted acknowledgement confirms the request was accepted, not
 that the node or process has terminated. Inspect the batch with
-rush batch show.`}
+rush batch show.
+
+When the process that ran the batch is provably dead there is nobody to
+acknowledge: the whole root is settled at once as interrupted (host_lost),
+the owning session is told, and the command exits 0 with "stop settled"
+(--json: state "settled").`}
 )
 
 func batchApp(cmd *cobra.Command, owner bool) (*app.App, error) {
@@ -545,6 +550,13 @@ func batchStop(cmd *cobra.Command, args []string) error {
 	}
 	target := session.BatchControlTarget{Owner: identity.Owner, Host: identity.Host, Root: identity.Root, Node: nodeID}
 	req, err := store.BatchRequestStop(cmd.Context(), target, session.BatchSharedHostProbe(reader.DataDir))
+	if errors.Is(err, session.ErrBatchControlHostDeadSettled) {
+		if j, _ := cmd.Flags().GetBool("json"); j {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"state": "settled", "cause": "host_lost", "root_id": identity.Root, "node_id": nodeID})
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop settled: the host of root %s is dead, the root is now interrupted (host_lost)\n", identity.Root)
+		return err
+	}
 	if err != nil {
 		return err
 	}

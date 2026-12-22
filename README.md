@@ -264,8 +264,8 @@ jq -r '.error' "$out"         # error.message if non-success
   `exit_reason` is a model finish (`stop`, `end_turn`, `tool_use`,
   `max_tokens`), `error`, `canceled`, `timeout`, `stalled`,
   `invalid_json`, `awaiting_answer`, `provider_limit`, `peak_hours`,
-  `verify_failed`, `rate_limited`, `slot_wait_timeout`, `queued` or
-  `stopped`.
+  `verify_failed`, `rate_limited`, `incomplete_stream`,
+  `slot_wait_timeout`, `queued` or `stopped`.
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -433,6 +433,19 @@ work is preserved and `rush run --role <role> --session <id>` resumes.
 The queue treats `rate_limited` as transient (`waiting_retry`), never a
 terminal failure. A short transient limit is not a reason to stop or
 restart a lane.
+
+**A provider stream that closes without a finish reason is an
+`incomplete_stream` step.** When a provider closes the stream after
+text/reasoning/a tool call arrived but without a finish reason, that
+step is incomplete: its tool calls were never executed. The step is
+retried within the same `options.stream_stall_retries` budget as a
+stalled stream (the incomplete step's streamed text/reasoning is
+discarded like a stall retry; a tool call from the unfinished step is
+never executed). When the budget is exhausted (or retries are off) the
+run exits code 1 with `exit_reason: "incomplete_stream"` and an `error`
+naming the provider, the model and the retry count. The queue treats
+`incomplete_stream` as transient (`waiting_retry`), never a terminal
+failure.
 
 #### <a id="worktree-delegation-worktree"></a>Worktree delegation (`--worktree`)
 
@@ -958,7 +971,7 @@ envelope is byte-identical either way. Without the flag nothing changes.
 | Code | Meaning |
 | --- | --- |
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with `--fail-on-review`) |
-| 1 | generic run error (also `rate_limited`, `verify_failed`, `slot_wait_timeout`, `provider_limit`) |
+| 1 | generic run error (also `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`) |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded") |
 | 124 | timeout hard backstop force-kill |
 
@@ -1076,7 +1089,8 @@ tail-reading `.err` files.
   the maximum number of concurrently spawned lockstep `rush run`
   children and is never exceeded across retries/waits. `--retries N`
   (default 2; 0 disables) retries only a child that exits on a
-  transient provider failure (`exit_reason: "rate_limited"`, or
+  transient provider failure (`exit_reason: "rate_limited"`,
+  `exit_reason: "incomplete_stream"`, or
   `exit_reason: "error"` with no `quota_reset_at` and error text
   containing `too many requests`): it
   becomes `waiting_retry` after bounded backoff (5s doubling, capped at
@@ -1105,7 +1119,9 @@ tail-reading `.err` files.
   `rush queue clear [--status]`.
 - **Rate limit vs quota on the queue** — a lane that exits
   `rate_limited` (after the in-run wait budget is exhausted, or with
-  retries off) is transient on the queue and becomes `waiting_retry` —
+  retries off) or `incomplete_stream` (provider stream closed without a
+  finish reason after the retry budget) is transient on the queue and
+  becomes `waiting_retry` —
   do not restart it manually; a hard
   quota with a known reset becomes `waiting_quota` and pauses all
   dispatch until that instant. A lane run by the queue is never passed

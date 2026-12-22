@@ -89,8 +89,8 @@ func EndedStatusLabel(reason string) string {
 func KnownEndedReason(reason string) bool {
 	switch reason {
 	case "awaiting_answer", "batch_fault", "canceled", "done", "end_turn",
-		"error", "max_cost", "max_tokens", "queued", "stalled", "stop",
-		"timeout", "tool_use", "unknown":
+		"error", "incomplete_stream", "max_cost", "max_tokens", "queued",
+		"stalled", "stop", "timeout", "tool_use", "unknown":
 		return true
 	}
 	return false

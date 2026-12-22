@@ -55,8 +55,8 @@ func TestEndedStatusLabel_KnownReasonsDone(t *testing.T) {
 	t.Parallel()
 	for _, reason := range []string{
 		"awaiting_answer", "batch_fault", "canceled", "done", "end_turn",
-		"error", "max_cost", "max_tokens", "queued", "stalled", "stop",
-		"timeout", "tool_use", "unknown",
+		"error", "incomplete_stream", "max_cost", "max_tokens", "queued",
+		"stalled", "stop", "timeout", "tool_use", "unknown",
 	} {
 		require.Equal(t, "done", endedStatusLabel(reason), reason)
 	}

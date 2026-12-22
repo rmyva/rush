@@ -82,3 +82,30 @@ func TestRunResult_OldEnvelopesKeepNoRetryField(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(limit), "retry_after_seconds")
 }
+
+func TestBuildRunResult_IncompleteStreamEnvelope(t *testing.T) {
+	err := &retrycls.IncompleteStreamError{Provider: "opencode-go", Model: "deepseek-v4.1-flash", Retries: 2}
+	res := BuildRunResult("sess-inc", "", "", "error", err, false, map[string]int{"bash": 1}, 0, 0, time.Second,
+		"", "", 0, "", "", nil, "")
+	require.Equal(t, "incomplete_stream", res.ExitReason)
+	require.Contains(t, res.Error, "opencode-go")
+	require.Contains(t, res.Error, "deepseek-v4.1-flash")
+	require.Contains(t, res.Error, "retried 2 time(s)")
+	raw, mErr := json.Marshal(res)
+	require.NoError(t, mErr)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, "incomplete_stream", decoded["exit_reason"])
+
+	// No typed error but an in-band "Incomplete stream" error finish: the
+	// finalErrTitle fallback still classifies the envelope.
+	res2 := BuildRunResult("s", "", "", "error", nil, false, nil, 0, 0, time.Second,
+		retrycls.IncompleteStreamFinishTitle, "details", 0, "", "", nil, "")
+	require.Equal(t, "incomplete_stream", res2.ExitReason)
+	require.NotEmpty(t, res2.Error)
+
+	// A clean finish is untouched.
+	clean := BuildRunResult("s", "done", "", "end_turn", nil, false, nil, 0, 0, time.Second,
+		"", "", 0, "", "", nil, "")
+	require.Equal(t, "end_turn", clean.ExitReason)
+}

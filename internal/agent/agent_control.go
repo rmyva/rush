@@ -670,19 +670,7 @@ func shouldRetryStalledMessage(msg message.Message) bool {
 // (deleted by a concurrent compaction, or the attempt never wrote one) --
 // callers treat that as "no owned evidence, nothing to retry".
 func (c *coordinator) ownAttemptAssistantMessage(ctx context.Context, sessionID, msgID string) (message.Message, bool) {
-	if c.messages == nil {
-		return message.Message{}, false
-	}
-	msgs, err := c.messages.List(ctx, sessionID)
-	if err != nil {
-		return message.Message{}, false
-	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].ID == msgID {
-			return msgs[i], msgs[i].Role == message.Assistant
-		}
-	}
-	return message.Message{}, false
+	return retrycls.OwnAttemptMessage(ctx, c.messages, sessionID, msgID)
 }
 
 // shouldRetryTurn decides whether a finished turn should be transparently
@@ -697,7 +685,11 @@ func (c *coordinator) ownAttemptAssistantMessage(ctx context.Context, sessionID,
 //     busy — turnAttemptRefused) → no attempt ran, don't retry
 //   - no owned evidence (the attempt wrote no assistant row) → don't retry
 //   - the attempt's own row: clean finish / user-cancel finish → don't retry
-//   - turn produced any content                                 → don't retry
+//   - turn produced any content                                 → don't retry,
+//     EXCEPT an incomplete-stream finish (stream closed without a finish
+//     reason after content arrived): its tool calls never ran, so it is
+//     retried as a blind resend (the loop discards its streamed content
+//     first). Not gated on the IdleTimeout check, which stays stall-only.
 //   - persisted "Stream stalled" title (err is context.Canceled) → retry
 //   - turn returned no error (empty-stream close)                → retry
 //   - otherwise classify the returned error                      → transient/rate limit?
@@ -729,7 +721,7 @@ func (c *coordinator) shouldRetryTurn(ctx context.Context, sessionID string, err
 	if fp == nil || fp.Reason != message.FinishReasonError {
 		return false
 	}
-	if retrycls.TurnMadeProgress(msg) {
+	if retrycls.TurnMadeProgress(msg) && fp.Message != retrycls.IncompleteStreamFinishTitle {
 		return false
 	}
 	if fp.Message == streamStalledFinishTitle {
@@ -746,6 +738,12 @@ func (c *coordinator) shouldRetryTurn(ctx context.Context, sessionID string, err
 	}
 	// rate limit are both retryable; everything terminal is not.
 	return classifyProviderError(err) != classTerminal
+}
+
+// drainIncompleteStep: a Drain's stream was cut on a step after a tool result.
+func (c *coordinator) drainIncompleteStep(ctx context.Context, sessionID, msgID string) bool {
+	msg, ok := c.ownAttemptAssistantMessage(ctx, sessionID, msgID)
+	return ok && retrycls.IsIncompleteStreamFinish(msg) && c.drainRateLimitWaitAllowed(ctx, sessionID, msgID)
 }
 
 // drainRateLimitWaitAllowed: a Drain's failing step follows a tool result.
@@ -801,7 +799,7 @@ func (c *coordinator) shouldContinueTurn(ctx context.Context, sessionID string, 
 	if fp == nil || fp.Reason != message.FinishReasonError {
 		return message.Message{}, false
 	}
-	if !retrycls.TurnMadeProgress(msg) {
+	if !retrycls.TurnMadeProgress(msg) || fp.Message == retrycls.IncompleteStreamFinishTitle {
 		return message.Message{}, false
 	}
 	if fp.Message == streamStalledFinishTitle {

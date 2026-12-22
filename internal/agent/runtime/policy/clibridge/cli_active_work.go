@@ -53,10 +53,9 @@ func (w *CliActiveWorkComponent) DoCLIActiveWork(ctx context.Context, root strin
 }
 
 func (w *CliActiveWorkComponent) DoCLIActiveWorkBatch(ctx context.Context, facts agentcall.BatchCutoverFacts, root string) (bool, error) {
-	// Scope-budgeted recovery (one
-	// 500ms budget, one candidate root attempt): recover the dead hosts this
-	// read is about to count as live, then answer from fresh reads below.
-	// Best-effort; exhaustion keeps the conservative active answer.
+	// Settle the owner's roots of dead hosts, which this read would count as
+	// live, then answer from fresh reads below. A failed settlement keeps the
+	// conservative active answer and is retried by the next read.
 	w.host.RecoverBatchScopeDeadCandidates(ctx, root)
 	own, descendants, err := facts.LiveWorkSummary(ctx, root)
 	if err != nil {

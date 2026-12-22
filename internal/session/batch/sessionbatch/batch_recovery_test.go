@@ -784,3 +784,36 @@ func TestR9RecoveryDeadHostSkipsClaimReboundRoot(t *testing.T) {
 	}
 	require.Equal(t, 1, notices)
 }
+
+// TestBatchRequestStopSettlesDeadHostRootThroughSharedSettle: rush batch stop
+// on a root of a provably dead host settles it through the same per-root
+// settlement the in-session path uses and wakes the owning session's model.
+func TestBatchRequestStopSettlesDeadHostRootThroughSharedSettle(t *testing.T) {
+	a, _, conn, dir, ctx := r9Stores(t)
+	p := batchStoreTestReservation()
+	res, err := a.Reserve(ctx, p)
+	require.NoError(t, err)
+	root := res.Snapshot.Root.RootID
+	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET host_id = ? WHERE root_id = ?`, "dead-stop-host", root)
+	require.NoError(t, err)
+	r9Announce(t, conn, ctx, root)
+	lk, err := sessionlock.TryAcquireFileLock(sessionhosts.HostLockPath(dir, "dead-stop-host"))
+	require.NoError(t, err)
+	require.NoError(t, lk.Release())
+
+	target := BatchControlTarget{Owner: "owner", Host: "dead-stop-host", Root: root, Node: root}
+	_, err = a.BatchRequestStop(ctx, target, BatchSharedHostProbe(dir))
+	require.ErrorIs(t, err, ErrBatchControlStale)
+	require.ErrorIs(t, err, ErrBatchControlHostDeadSettled)
+	var foreign int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id = ? AND node_id <> root_id AND outcome_summary LIKE '%Files left on disk%'`, root).Scan(&foreign))
+	require.Zero(t, foreign, "descendants keep their own outcome summary")
+
+	var state, outcome string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT state, outcome_code FROM batch_nodes WHERE node_id = ?`, root).Scan(&state, &outcome))
+	require.Equal(t, "interrupted", state, "the dead host's root must settle terminal")
+	require.Equal(t, "host_lost", outcome)
+	var wake int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT wake FROM batch_nodes WHERE node_id = ?`, root).Scan(&wake))
+	require.Equal(t, 1, wake, "the dead-host settle must wake the owning session's model")
+}

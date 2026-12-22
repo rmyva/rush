@@ -19,54 +19,14 @@ import (
 	"github.com/google/uuid"
 )
 
-// BatchAPIRoot is one root batch of an API service session.
-type BatchAPIRoot struct{ Root, State, Ref string }
-
-// BatchAPIRoots lists the root batches an owner session holds, oldest first
-// (Ref is the submit reference — the durable idempotency index).
-func (s *BatchStore) BatchAPIRoots(ctx context.Context, owner string) ([]BatchAPIRoot, error) {
-	rows, err := s.writer.QueryContext(ctx, `SELECT root_id,state,COALESCE(tool_call_id,'') FROM batch_nodes WHERE owner_session_id=? AND node_id=root_id ORDER BY created_at,root_id`, owner)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []BatchAPIRoot{}
-	for rows.Next() {
-		var x BatchAPIRoot
-		if err = rows.Scan(&x.Root, &x.State, &x.Ref); err != nil {
-			return nil, err
-		}
-		out = append(out, x)
-	}
-	return out, rows.Err()
-}
-
-// BatchAPIRootLive reports whether a root state still occupies a live-root
-// budget slot (pending, starting, running, cancelling).
-func BatchAPIRootLive(state string) bool {
-	switch state {
-	case "pending", "starting", "running", "cancelling":
-		return true
-	}
-	return false
-}
-
-// BatchOwnsRows reports whether the session owns any batch row, live or
-// terminal (sessions gc keeps it until batch retention purges the rows).
-func (s *BatchStore) BatchOwnsRows(ctx context.Context, owner string) (bool, error) {
-	var one int
-	err := s.writer.QueryRowContext(ctx, `SELECT 1 FROM batch_nodes WHERE owner_session_id=? LIMIT 1`, owner).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 var (
-	ErrBatchControlStale        = errors.New("batch control: stale incarnation")
-	ErrBatchControlHostMismatch = errors.New("batch control: host mismatch")
-	ErrBatchControlTerminal     = errors.New("batch control: terminal target")
-	ErrBatchControlUnknownHost  = errors.New("batch control: unknown host")
+	ErrBatchControlStale = errors.New("batch control: stale incarnation")
+	// ErrBatchControlHostDeadSettled accompanies ErrBatchControlStale when the
+	// stop found the host dead and settled the root instead of cancelling it.
+	ErrBatchControlHostDeadSettled = errors.New("batch control: the host is dead, the root was settled as interrupted")
+	ErrBatchControlHostMismatch    = errors.New("batch control: host mismatch")
+	ErrBatchControlTerminal        = errors.New("batch control: terminal target")
+	ErrBatchControlUnknownHost     = errors.New("batch control: unknown host")
 )
 
 type BatchControlTarget struct{ Owner, Host, Root, Node string }
@@ -95,6 +55,44 @@ func batchControlTarget(ctx context.Context, q *db.Queries, t BatchControlTarget
 	return n, nil
 }
 
+// BatchSettleDeadHostRoot settles ONE root whose host is provably dead through
+// the per-root transaction dead-host recovery uses. Only a (HostStatusDead,
+// nil probe error) verdict writes; alive, unknown, own, missing hosts and
+// non-candidates are no-ops. wake turns the recovery notice into a reaction
+// turn naming the root's age and the files left on disk.
+func (s *BatchStore) BatchSettleDeadHostRoot(ctx context.Context, owner, root string, probe BatchHostProbe, wake bool) (BatchRecoveryOutcome, error) {
+	var out BatchRecoveryOutcome
+	if root == "" || probe == nil {
+		return out, errors.New("batch settle: missing root or host probe")
+	}
+	listed, err := s.batchRecoveryCandidateByID(ctx, root)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+	if owner != "" && listed.OwnerSessionID != owner || listed.HostID == "" || sessionhosts.IsOwnHostID(listed.HostID) {
+		return out, nil
+	}
+	if status, perr := probe(listed.HostID); status != sessionhosts.HostStatusDead || perr != nil {
+		return out, perr
+	}
+	if out, err = s.batchRecoverRoot(ctx, listed); err != nil || !wake || out.Interrupted == 0 {
+		return out, err
+	}
+	var createdAt int64
+	if err = s.writer.QueryRowContext(ctx, `SELECT created_at FROM batch_nodes WHERE node_id = ?1 AND owner_session_id = ?2`, listed.RootID, listed.OwnerSessionID).Scan(&createdAt); err != nil {
+		return out, err
+	}
+	now := time.Now().Unix()
+	summary := fmt.Sprintf("Host lost after %s; execution was not resumed. Files left on disk are kept.", time.Duration(max(now-createdAt, 0))*time.Second)
+	// Root row only: descendants keep their own outcome. A notice another driver
+	// has pulled meanwhile is not offered twice.
+	_, err = db.New(s.writer).PdbBatchRawExec(ctx, `UPDATE batch_nodes SET wake = 1, outcome_summary = ?1, updated_at = ?2 WHERE root_id = ?3 AND node_id = ?3 AND owner_session_id = ?4 AND notice_selected = 1 AND delivery = 'pending'`, summary, now, listed.RootID, listed.OwnerSessionID)
+	return out, err
+}
+
 // BatchRequestStop rejects deleted/wrong-owner/wrong-host targets without
 // persistence; dead hosts use recovery, never cancellation.
 func (s *BatchStore) BatchRequestStop(ctx context.Context, t BatchControlTarget, probe BatchHostProbe) (db.BatchControlRequest, error) {
@@ -111,8 +109,12 @@ func (s *BatchStore) BatchRequestStop(ctx context.Context, t BatchControlTarget,
 	}
 	switch status {
 	case sessionhosts.HostStatusDead:
+		settled, settleErr := s.BatchSettleDeadHostRoot(ctx, t.Owner, t.Root, probe, true)
 		_, err = s.BatchRecoverDeadHost(ctx, t.Host, probe)
-		return empty, errors.Join(ErrBatchControlStale, err)
+		if settleErr == nil && settled.Interrupted > 0 {
+			settleErr = ErrBatchControlHostDeadSettled
+		}
+		return empty, errors.Join(ErrBatchControlStale, settleErr, err)
 	case sessionhosts.HostStatusAlive:
 	default:
 		return empty, ErrBatchControlUnknownHost

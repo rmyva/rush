@@ -7,7 +7,10 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,4 +99,54 @@ func TestBatchLeafLineAvailableKeepsLegacyShape(t *testing.T) {
 func TestBatchLeafLineAppendsStatusForUnavailable(t *testing.T) {
 	require.Equal(t, "r.3 skipped code= summary=skipped-by-stop output= output_status=not_started", batchLeafLine(batchRunLeafResult{NodeID: "r.3", State: "skipped", Summary: "skipped-by-stop", OutputStatus: appbatch.BatchOutputNotStarted}))
 	require.Equal(t, "r.4 failed code=exit_1 summary= output= output_status=expired", batchLeafLine(batchRunLeafResult{NodeID: "r.4", State: "failed", Code: "exit_1", OutputStatus: appbatch.BatchOutputExpired}))
+}
+
+// Revert-check: return the store error for a dead host and the operator reads
+// "stale incarnation" about a root the command has just settled.
+func TestBatchStopReportsASettledDeadHostRoot(t *testing.T) {
+	isolateConfigEnvForTests(t)
+	ctx, dataDir := t.Context(), t.TempDir()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.ReleaseConn(conn) })
+	_, err = conn.ExecContext(ctx, `INSERT INTO sessions (id, title, created_at, updated_at) VALUES ('owner', 't', 1, 1)`)
+	require.NoError(t, err)
+	store := session.NewBatchStore(conn)
+	reserve := func(call string) string {
+		res, err := store.Reserve(ctx, session.BatchReservation{
+			Owner: "owner", Host: "dead-cli-host", RunnerID: "r", ToolCallID: call, InputHash: call, Sequence: 1,
+			Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
+				Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: "running", ControlState: "none",
+			}, Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{
+				Kind: "task", TaskKind: sql.NullString{String: "shell", Valid: true}, State: "running", ControlState: "none",
+			}}}},
+		})
+		require.NoError(t, err)
+		root := res.Snapshot.Root.RootID
+		_, err = store.BatchAnnounceStarted(ctx, message.NewService(db.New(conn)), "owner", root,
+			message.CreateMessageParams{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "started"}}, BackgroundJobNotice: true})
+		require.NoError(t, err)
+		return root
+	}
+	stop := func(root string, asJSON bool) (string, error) {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("data-dir", dataDir, "")
+		cmd.Flags().String("cwd", "", "")
+		cmd.Flags().Duration("wait", 0, "")
+		cmd.Flags().Bool("json", asJSON, "")
+		cmd.SetContext(ctx)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := batchStop(cmd, []string{root})
+		return out.String(), err
+	}
+	root := reserve("call-text")
+	out, err := stop(root, false)
+	require.NoError(t, err)
+	require.Contains(t, out, "stop settled: the host of root "+root+" is dead")
+
+	out, err = stop(reserve("call-json"), true)
+	require.NoError(t, err)
+	require.Contains(t, out, `"state":"settled"`)
+	require.Contains(t, out, `"cause":"host_lost"`)
 }

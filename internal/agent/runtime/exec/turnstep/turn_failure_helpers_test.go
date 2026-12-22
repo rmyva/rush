@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -102,4 +103,33 @@ func TestHasToolResultAfterAssistantPosition(t *testing.T) {
 	require.False(t, HasToolResultAfterAssistantPosition(otherCall, "a1", "c1"))
 
 	require.False(t, HasToolResultAfterAssistantPosition(after, "missing", "c1"), "an unknown assistant message holds no result")
+}
+
+// Revert-check: treat every unknown finish as a cut stream and a filtered or
+// oddly finished answer is discarded and re-sent.
+func TestUnknownFinish(t *testing.T) {
+	t.Parallel()
+	step := func(reason fantasy.FinishReason, raw string) []fantasy.StepResult {
+		r := fantasy.Response{FinishReason: reason}
+		if raw != "" {
+			r.Warnings = []fantasy.CallWarning{{RawFinishReason: raw}}
+		}
+		return []fantasy.StepResult{{Response: r}}
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []fantasy.StepResult
+		want  message.FinishReason
+		title string
+	}{
+		{"no reason sent", step(fantasy.FinishReasonUnknown, ""), message.FinishReasonError, retrycls.IncompleteStreamFinishTitle},
+		{"provider error", step(fantasy.FinishReasonError, "insufficient_system_resource"), message.FinishReasonError, retrycls.IncompleteStreamFinishTitle},
+		{"content filter", step(fantasy.FinishReasonContentFilter, "content_filter"), message.FinishReasonError, ContentFilterFinishTitle},
+		{"unmapped reason", step(fantasy.FinishReasonUnknown, "eos"), message.FinishReasonUnknown, ""},
+		{"other", step(fantasy.FinishReasonOther, ""), message.FinishReasonUnknown, ""},
+	} {
+		reason, title, _ := UnknownFinish(tc.steps, "prov", "mod")
+		require.Equal(t, tc.want, reason, tc.name)
+		require.Equal(t, tc.title, title, tc.name)
+	}
 }

@@ -85,3 +85,14 @@ func TestRunHelp_DocumentsRateLimitedExit(t *testing.T) {
 	require.Contains(t, long, "code 1")
 	require.Contains(t, long, "bounded spread")
 }
+
+// TestRunHelp_MentionsIncompleteStreamExitReason pins the help prose for the
+// incomplete-stream exit: an operator reading `rush run --help` must learn
+// that a provider stream closing without a finish reason is retried within
+// the stream_stall_retries budget and that exhausting it surfaces
+// exit_reason "incomplete_stream".
+func TestRunHelp_MentionsIncompleteStreamExitReason(t *testing.T) {
+	long := oneLine(NewRunCmd().Long)
+	require.Contains(t, long, "incomplete_stream")
+	require.Contains(t, long, "stream_stall_retries")
+}

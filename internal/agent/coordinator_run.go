@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
@@ -33,23 +34,11 @@ import (
 )
 
 const (
-	// streamStallRetriesDefault is the default Options.StreamStallRetries
-	// when the config key is absent or zero. We default to 2 (3 total
-	// attempts per turn) rather than 0 because the user-visible failure
-	// mode of a single transient provider error is a hard turn-error that
-	// the orchestrator then has to handle — silently absorbing 1-2
-	// provider hiccups is almost always what an operator wants. This bounds
-	// retries for ALL transient turn failures (stream stall, empty stream,
-	// overload, 5xx, network), not just stalls.
-	streamStallRetriesDefault = 2
-	// streamStallRetryBackoffMultiplier shapes exponential backoff: 10s →
-	// 30s → 90s. Long enough to let a rate-limit window roll over, short
-	// enough to keep one turn under ~5 min including the prior watchdog
-	// timeout.
-	streamStallRetryBackoffMultiplier = 3.0
 	// streamStalledFinishTitle aliases the leaf constant in
 	// internal/agent/runtime/exec/watchdog (stream_titles.go): retries and
-	// cross-layer tests match against it, so the root keeps this name.
+	// cross-layer tests match against it, so the root keeps this name. The
+	// retry budget/backoff constants now live in retrycls
+	// (StreamStallRetriesDefault, StreamStallRetryBackoffMultiplier).
 	streamStalledFinishTitle = watchdog.StreamStalledFinishTitle
 )
 
@@ -564,7 +553,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 	// wrote, identified by the OnAssistantMessageCreated callback
 	// (attemptAssistantMsgID below); the session-wide last row is never
 	// consulted.
-	maxRetries := streamStallRetriesDefault
+	maxRetries := retrycls.StreamStallRetriesDefault
 	if opts := c.cfg.Config().Options; opts != nil && opts.StreamStallRetries != nil {
 		// Explicit override (including explicit 0 to disable entirely).
 		maxRetries = *opts.StreamStallRetries
@@ -572,9 +561,9 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			maxRetries = 0
 		}
 	}
-	drainRetriesDisabled := agentCall.IsDrain && maxRetries > 0
+	drainRetries := 0
 	if agentCall.IsDrain {
-		maxRetries = 0 // one attempt, see above
+		drainRetries, maxRetries = maxRetries, 0 // one attempt, see above
 	}
 	rateLimitWaits, lastRetryAfter, rateLimitSpent := 0, time.Duration(0), time.Duration(0)
 	for attempt := 1; ; {
@@ -623,7 +612,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			// A non-quota 429 retries on its OWN budget: Retry-After if
 			// sent, else exponential; not counted against maxRetries. Off
 			// for stream_stall_retries=0; a Drain only once tools ran.
-			if maxRetries == 0 && !(drainRetriesDisabled && c.drainRateLimitWaitAllowed(ctx, sessionID, attemptAssistantMsgID)) {
+			if maxRetries == 0 && !(drainRetries > 0 && c.drainRateLimitWaitAllowed(ctx, sessionID, attemptAssistantMsgID)) {
 				break
 			}
 			wait := rateLimitWaitFor(originalErr, rateLimitWaits)
@@ -648,18 +637,28 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			}
 			rateLimitWaits++
 		} else {
-			if attempt > maxRetries {
+			// The launch gate re-runs a Drain only while its notice is unreacted;
+			// a stream cut after a completed tool step has no other retry.
+			if attempt > maxRetries && (attempt > drainRetries || !c.drainIncompleteStep(ctx, sessionID, attemptAssistantMsgID)) {
+				// Budget exhausted: an incomplete stream surfaces as the typed
+				// error behind exit_reason "incomplete_stream". The row stays:
+				// the operator should see what the provider did send.
+				originalErr = retrycls.IncompleteStreamExhausted(ctx, c.messages, sessionID, attemptAssistantMsgID, attempt-1, originalErr, providerCfg.ID, model.ModelCfg.Model)
 				break
 			}
+			// A retry WILL happen: discard the incomplete attempt's streamed
+			// text/reasoning (keeping tool calls) so the blind resend cannot
+			// duplicate the partial work. Non-incomplete rows are untouched.
+			retrycls.DiscardIncompleteAttempt(ctx, c.messages, sessionID, attemptAssistantMsgID)
 			backoff := modelkit.StreamStallRetryBaseBackoff
 			for i := 1; i < attempt; i++ {
-				backoff = time.Duration(float64(backoff) * streamStallRetryBackoffMultiplier)
+				backoff = time.Duration(float64(backoff) * retrycls.StreamStallRetryBackoffMultiplier)
 			}
 			slog.Warn(
 				"coordinator: retrying transient turn failure",
 				"session_id", sessionID,
 				"attempt", attempt+1,
-				"max_attempts", maxRetries+1,
+				"max_attempts", max(maxRetries, drainRetries)+1,
 				"backoff", backoff.String(),
 				"continuation", isContinuation,
 			)

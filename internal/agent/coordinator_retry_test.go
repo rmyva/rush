@@ -320,6 +320,18 @@ func TestShouldRetryTurn(t *testing.T) {
 		assert.False(t, coord.shouldRetryTurn(t.Context(), sid, quotaErr, ownMsgID /* the attempt's own assistant row */))
 	})
 
+	t.Run("incomplete-stream finish with reasoning and tool call retries", func(t *testing.T) {
+		// A stream that closed without a finish reason AFTER content arrived
+		// is an INCOMPLETE step (its tool calls never ran): it must be
+		// retried as a blind resend despite having made progress.
+		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{
+			message.ReasoningContent{Thinking: "x"},
+			message.ToolCall{ID: "1", Name: "bash", Finished: true},
+			message.Finish{Reason: message.FinishReasonError, Message: retrycls.IncompleteStreamFinishTitle},
+		})
+		assert.True(t, coord.shouldRetryTurn(t.Context(), sid, nil, ownMsgID /* the attempt's own assistant row */))
+	})
+
 	t.Run("turn with content does not retry even on transient error", func(t *testing.T) {
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{
 			message.TextContent{Text: "partial answer"},
@@ -392,6 +404,18 @@ func TestShouldContinueTurn(t *testing.T) {
 		})
 		_, ok := coord.shouldContinueTurn(t.Context(), sid, overloadErr, ownMsgID /* the attempt's own assistant row */)
 		assert.True(t, ok)
+	})
+
+	t.Run("incomplete-stream finish never continues", func(t *testing.T) {
+		// shouldRetryTurn's blind resend owns the incomplete-stream case:
+		// its tool calls never ran, so a continuation prompt would be wrong.
+		env := testEnv(t)
+		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{
+			message.TextContent{Text: "partial answer"},
+			message.Finish{Reason: message.FinishReasonError, Message: retrycls.IncompleteStreamFinishTitle},
+		})
+		_, ok := coord.shouldContinueTurn(t.Context(), sid, context.Canceled, ownMsgID /* the attempt's own assistant row */)
+		assert.False(t, ok)
 	})
 
 	t.Run("terminal (quota) error with partial text does not continue", func(t *testing.T) {

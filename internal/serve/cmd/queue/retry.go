@@ -20,7 +20,8 @@ const (
 	// OutcomeFailed is a terminal failure: no retry, no quota wait.
 	OutcomeFailed OutcomeClass = iota
 	// OutcomeTransient is a retryable failure (e.g. HTTP 429 text without a
-	// provider-reported reset time): retry with BackoffDelay.
+	// provider-reported reset time, or an incomplete_stream exit): retry
+	// with BackoffDelay.
 	OutcomeTransient
 	// OutcomeQuotaKnown is a quota limit with a known reset time: wait until
 	// that instant (StateWaitingQuota).
@@ -30,9 +31,13 @@ const (
 )
 
 // ClassifyRunOutcome maps a failed (non-zero) child run to an outcome class
-// and, for OutcomeQuotaKnown, the instant the provider quota resets.
+// and, for OutcomeQuotaKnown, the instant the provider quota resets. A
+// rate_limited or incomplete_stream exit is transient.
 func ClassifyRunOutcome(exitReason, errorText, quotaResetAt string) (OutcomeClass, time.Time) {
 	if exitReason == "rate_limited" {
+		return OutcomeTransient, time.Time{}
+	}
+	if exitReason == "incomplete_stream" {
 		return OutcomeTransient, time.Time{}
 	}
 	if exitReason == "provider_limit" {

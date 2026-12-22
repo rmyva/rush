@@ -11,8 +11,11 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -72,7 +75,7 @@ func batchScopeInterruptedRoots(t *testing.T, conn *sql.DB, rootIDs ...string) i
 
 // TestBatchScopeRecovery_CLIScopeRecoversDeadCandidate pins runningWorkOpen's
 // H4 W2 hook: CLIScope recovers the dead-host root BEFORE the fresh live
-// read, so a recovered root (wake=0) with nothing else outstanding closes
+// read, so a recovered root (wake=1) with nothing else outstanding closes
 // the scope.
 func TestBatchScopeRecovery_CLIScopeRecoversDeadCandidate(t *testing.T) {
 	t.Parallel()
@@ -82,7 +85,8 @@ func TestBatchScopeRecovery_CLIScopeRecoversDeadCandidate(t *testing.T) {
 
 	st, err := c.CLIScope(ctx, "sess-scope")
 	require.NoError(t, err)
-	require.False(t, st.WorkOpen, "a recovered root (wake=0) with nothing else outstanding must close the scope")
+	require.False(t, st.WorkOpen, "a recovered root (wake=1) with nothing else outstanding must close the scope")
+	require.Equal(t, DrainOwed, st.Drain)
 
 	state, outcome := batchScopeRootState(t, conn, root)
 	require.Equal(t, "interrupted", state)
@@ -90,7 +94,7 @@ func TestBatchScopeRecovery_CLIScopeRecoversDeadCandidate(t *testing.T) {
 
 	count, wake := batchScopeSelectedNotices(t, conn, root)
 	require.Equal(t, 1, count)
-	require.Equal(t, 0, wake)
+	require.Equal(t, 1, wake, "the settled root's notice wakes the owning session's model")
 }
 
 // TestBatchScopeRecovery_CLIActiveWorkRecoversDeadCandidate pins
@@ -110,54 +114,20 @@ func TestBatchScopeRecovery_CLIActiveWorkRecoversDeadCandidate(t *testing.T) {
 	require.Equal(t, "interrupted", state)
 }
 
-// TestBatchScopeRecovery_BudgetExhaustionStaysLiveThenBackgroundCompletes
-// pins the one-root scope budget: with TWO roots on one dead host the first
-// scope call recovers exactly one and stays conservatively live; the
-// background BatchRecoverPass (the App maintenance primitive) completes the
-// rest, and a second scope call then reports inactive.
-func TestBatchScopeRecovery_BudgetExhaustionStaysLiveThenBackgroundCompletes(t *testing.T) {
+// TestBatchScopeRecovery_AllDeadHostRootsSettleInOneCall: every live root on a
+// provably dead host settles in ONE scope call; there is no one-root budget
+// that could leave a dead host's root keeping the scope open.
+func TestBatchScopeRecovery_AllDeadHostRootsSettleInOneCall(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	c, conn, dataDir := batchScopeRecoveryFixture(t, "scope-budget-dead")
+	c, conn, _ := batchScopeRecoveryFixture(t, "scope-budget-dead")
 	root1, _ := b1SeedBatchRootOnHost(t, conn, "sess-budget", "call-b1", "scope-budget-dead", "running")
 	root2, _ := b1SeedBatchRootOnHost(t, conn, "sess-budget", "call-b2", "scope-budget-dead", "running")
 
 	active, err := c.CLIActiveWork(ctx, "sess-budget")
 	require.NoError(t, err)
-	require.True(t, active, "the one-root scope budget must leave the second root conservatively live")
-	require.Equal(t, 1, batchScopeInterruptedRoots(t, conn, root1, root2))
-
-	_, _, done, err := session.NewBatchStore(conn).BatchRecoverPass(context.Background(), session.BatchSharedHostProbe(dataDir),
-		session.BatchRecoveryLimits{MaxRoots: 64, PageSize: 64}, session.BatchRecoveryCursorStart)
-	require.NoError(t, err)
-	require.True(t, done, "the background pass must have scanned the whole candidate set")
-
-	active, err = c.CLIActiveWork(ctx, "sess-budget")
-	require.NoError(t, err)
-	require.False(t, active, "the background maintenance pass must complete what the scope budget deferred")
+	require.False(t, active, "every dead-host root settles in one scope call")
 	require.Equal(t, 2, batchScopeInterruptedRoots(t, conn, root1, root2))
-}
-
-// TestBatchScopeRecovery_ZeroBudgetWritesNothing is SEQUENTIAL (no
-// t.Parallel) because it mutates the package-level budget var while other
-// tests may read it; sequential top-level tests complete before the deferred
-// parallel group resumes, so this is race-free.
-func TestBatchScopeRecovery_ZeroBudgetWritesNothing(t *testing.T) {
-	old := batchScopeRecoveryBudget
-	batchScopeRecoveryBudget = 0
-	t.Cleanup(func() { batchScopeRecoveryBudget = old })
-	ctx := context.Background()
-	c, conn, _ := batchScopeRecoveryFixture(t, "scope-zero-dead")
-	root, _ := b1SeedBatchRootOnHost(t, conn, "sess-zero", "call-zero", "scope-zero-dead", "running")
-
-	st, err := c.CLIScope(ctx, "sess-zero")
-	require.NoError(t, err)
-	require.True(t, st.WorkOpen, "an expired recovery budget must leave the scope conservatively live")
-
-	state, _ := batchScopeRootState(t, conn, root)
-	require.Equal(t, "running", state, "a zero (immediately expired) recovery budget must write nothing")
-	count, _ := batchScopeSelectedNotices(t, conn, root)
-	require.Zero(t, count, "a zero recovery budget must select no notice")
 }
 
 // TestBatchScopeRecovery_NegativeVerdictsWriteNothing pins the dead-only
@@ -260,7 +230,7 @@ func TestBatchScopeRecovery_DeadHostMissingLock(t *testing.T) {
 	require.Equal(t, "host_lost", outcome)
 	count, wake := batchScopeSelectedNotices(t, conn, root)
 	require.Equal(t, 1, count)
-	require.Zero(t, wake)
+	require.Equal(t, 1, wake)
 }
 
 // TestBatchScopeRecovery_PreambleHookRecoversBeforePull pins the turn
@@ -347,4 +317,218 @@ func TestBatchNoticeClassification_RecoveredNodeIsInterruption(t *testing.T) {
 		require.Contains(t, text, "failed")
 		require.NotContains(t, text, "was interrupted", "no over-classification: a plain failure is not an interruption")
 	})
+}
+
+// b1SeedBatchRootKindOnHost seeds an announced live root whose sole task leaf
+// carries taskKind on an explicit host id.
+func b1SeedBatchRootKindOnHost(t *testing.T, conn *sql.DB, owner, callID, host, state, taskKind string) (root, child string) {
+	t.Helper()
+	ctx := context.Background()
+	ensureFixtureSession(t, conn, owner)
+	store := session.NewBatchStore(conn)
+	res, err := store.Reserve(ctx, session.BatchReservation{
+		Owner: owner, Host: host, RunnerID: "fixture-runner", ToolCallID: callID,
+		InputHash: "fixture-hash-" + callID, Sequence: 1,
+		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
+			Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: state, ControlState: "none",
+		}, Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{
+			Kind: "task", TaskKind: sql.NullString{String: taskKind, Valid: true}, State: state, ControlState: "none",
+		}}}},
+	})
+	require.NoError(t, err)
+	root, child = res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
+	start, err := store.BatchAnnounceStarted(ctx, message.NewService(db.New(conn)), owner, root, batchFixtureMessage("fixture started"))
+	require.NoError(t, err)
+	require.NotEmpty(t, start.ID)
+	return root, child
+}
+
+// deadHostRootFixture binds a full coordinator (sessions, messages, node
+// facts over env.workingDir) and leaves deadHost's lock file released.
+func deadHostRootFixture(t *testing.T, deadHost string) (*coordinator, fakeEnv, *sql.DB) {
+	t.Helper()
+	coord, _, conn, getEnv := newChildPolicyTestCoordinator(t)
+	env := getEnv(context.Background())
+	lk, err := sessionlock.TryAcquireFileLock(sessionhosts.HostLockPath(env.workingDir, deadHost))
+	require.NoError(t, err)
+	require.NoError(t, lk.Release())
+	return coord, env, conn
+}
+
+// TestDeadHostRoot_DeadAgentRootSettlesAndWakesModel: a running agent root on
+// a provably dead host must not keep the CLI scope open; it settles terminal
+// (host_lost) and the model gets a turn naming the call, its age, the reason
+// and that files left on disk are kept.
+func TestDeadHostRoot_DeadAgentRootSettlesAndWakesModel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	coord, env, conn := deadHostRootFixture(t, "dead-agent-host")
+	sess, err := env.sessions.Create(ctx, "dead-agent")
+	require.NoError(t, err)
+	root, _ := b1SeedBatchRootKindOnHost(t, conn, sess.ID, "call-dead-agent", "dead-agent-host", "running", "agent")
+	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET created_at = ? WHERE node_id = ?`, time.Now().Add(-90*time.Second).Unix(), root)
+	require.NoError(t, err)
+
+	st, err := coord.CLIScope(ctx, sess.ID)
+	require.NoError(t, err)
+	require.False(t, st.WorkOpen, "a provably dead host's root must not keep the scope open")
+	require.Equal(t, DrainOwed, st.Drain, "the model must get a turn naming the lost root")
+
+	var state, outcome string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT state, outcome_code FROM batch_nodes WHERE node_id = ?`, root).Scan(&state, &outcome))
+	require.Equal(t, "interrupted", state)
+	require.Equal(t, "host_lost", outcome)
+	var wake int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT wake FROM batch_nodes WHERE node_id = ?`, root).Scan(&wake))
+	require.Equal(t, 1, wake, "the settled root's notice must wake the waiting model")
+
+	pulled, err := coordinatorBatchCutoverFacts(coord).PullBatchNotices(ctx, env.messages, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, pulled, 1)
+	text := pulled[0].Message.Parts[0].(message.TextContent).Text
+	require.Contains(t, text, "call-dead-agent")
+	require.Regexp(t, `after 1m3\ds`, text, "the turn names the root's age")
+	require.Contains(t, text, "host process ended", "the turn names the reason")
+	require.Contains(t, text, "Files left on disk are kept.")
+}
+
+// TestDeadHostRoot_DeadShellRootSettlesAndWakesModel is the shell twin.
+func TestDeadHostRoot_DeadShellRootSettlesAndWakesModel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	coord, env, conn := deadHostRootFixture(t, "dead-shell-host")
+	sess, err := env.sessions.Create(ctx, "dead-shell")
+	require.NoError(t, err)
+	root, _ := b1SeedBatchRootKindOnHost(t, conn, sess.ID, "call-dead-shell", "dead-shell-host", "running", "shell")
+
+	st, err := coord.CLIScope(ctx, sess.ID)
+	require.NoError(t, err)
+	require.False(t, st.WorkOpen, "a provably dead host's shell root must not keep the scope open")
+	require.Equal(t, DrainOwed, st.Drain, "the model must get a turn naming the lost shell root")
+
+	var state, outcome string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT state, outcome_code FROM batch_nodes WHERE node_id = ?`, root).Scan(&state, &outcome))
+	require.Equal(t, "interrupted", state)
+	require.Equal(t, "host_lost", outcome)
+	var wake int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT wake FROM batch_nodes WHERE node_id = ?`, root).Scan(&wake))
+	require.Equal(t, 1, wake)
+
+	pulled, err := coordinatorBatchCutoverFacts(coord).PullBatchNotices(ctx, env.messages, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, pulled, 1)
+	text := pulled[0].Message.Parts[0].(message.TextContent).Text
+	require.Contains(t, text, "call-dead-shell")
+	require.Contains(t, text, "host process ended")
+	require.Contains(t, text, "Files left on disk are kept.")
+}
+
+// TestDeadHostRoot_LiveHostKeepsScopeOpen pins unchanged behavior for a live host.
+func TestDeadHostRoot_LiveHostKeepsScopeOpen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	coord, _, conn, getEnv := newChildPolicyTestCoordinator(t)
+	env := getEnv(ctx)
+	sess, err := env.sessions.Create(ctx, "live-host-sess")
+	require.NoError(t, err)
+	holder, err := sessionlock.TryAcquireFileLock(sessionhosts.HostLockPath(env.workingDir, "live-host-x"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Release() })
+	root, _ := b1SeedBatchRootKindOnHost(t, conn, sess.ID, "call-live", "live-host-x", "running", "agent")
+
+	st, err := coord.CLIScope(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, st.WorkOpen, "a live host's root keeps the scope open")
+	require.Equal(t, DrainNone, st.Drain)
+	state, outcome := batchScopeRootState(t, conn, root)
+	require.Equal(t, "running", state, "a live host's root must never be settled")
+	require.Empty(t, outcome)
+}
+
+// TestDeadHostRoot_UnknownHostKeepsScopeOpen pins unchanged behavior for an
+// unprovable host: Unknown is NOT dead.
+func TestDeadHostRoot_UnknownHostKeepsScopeOpen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	coord, _, conn, getEnv := newChildPolicyTestCoordinator(t)
+	env := getEnv(ctx)
+	sess, err := env.sessions.Create(ctx, "unknown-host-sess")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(sessionhosts.HostLockPath(env.workingDir, "unknown-host-x"), 0o755))
+	root, _ := b1SeedBatchRootKindOnHost(t, conn, sess.ID, "call-unknown", "unknown-host-x", "running", "agent")
+
+	st, err := coord.CLIScope(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, st.WorkOpen, "an unprovable host keeps the scope open")
+	state, outcome := batchScopeRootState(t, conn, root)
+	require.Equal(t, "running", state, "an unknown host's root must never be settled")
+	require.Empty(t, outcome)
+}
+
+// TestDeadHostRoot_DeadHostIsNotOpenWorkWithoutSettle pins the decision layer:
+// a root on a provably dead host is settleable, never open work, even before
+// any settlement write runs.
+func TestDeadHostRoot_DeadHostIsNotOpenWorkWithoutSettle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	coord, env, conn := deadHostRootFixture(t, "dead-nowork-host")
+	sess, err := env.sessions.Create(ctx, "dead-nowork")
+	require.NoError(t, err)
+	root, _ := b1SeedBatchRootKindOnHost(t, conn, sess.ID, "call-dead-nowork", "dead-nowork-host", "running", "agent")
+
+	entries, err := coordinatorBatchCutoverFacts(coord).LiveScopeForOwners(ctx, []string{sess.ID})
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.False(t, entries[0].Live, "a root on a provably dead host is settleable, never open work")
+	state, _ := batchScopeRootState(t, conn, root)
+	require.Equal(t, "running", state, "the decision read must not write")
+}
+
+// deadHostStopRunner satisfies modelcontrol.ReadStopRunner; a dead-host stop
+// never reaches it.
+type deadHostStopRunner struct{}
+
+func (deadHostStopRunner) Snapshot(context.Context, jobbatch.ID) (jobbatch.BatchView, error) {
+	return jobbatch.BatchView{}, nil
+}
+
+func (deadHostStopRunner) Output(context.Context, jobbatch.ID, uint64) (jobbatch.OutputChunk, error) {
+	return jobbatch.OutputChunk{}, nil
+}
+
+func (deadHostStopRunner) Stop(context.Context, jobbatch.ID) error { return nil }
+
+// TestDeadHostRoot_ModelBatchStopSettlesThroughSharedSettle: the in-session
+// batch_stop tool settles a root of a provably dead foreign host through the
+// same shared dead-host settlement the scope path uses.
+func TestDeadHostRoot_ModelBatchStopSettlesThroughSharedSettle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, env, conn := deadHostRootFixture(t, "dead-model-stop-host")
+	sess, err := env.sessions.Create(ctx, "dead-model-stop")
+	require.NoError(t, err)
+	root, _ := b1SeedBatchRootKindOnHost(t, conn, sess.ID, "call-dead-stop", "dead-model-stop-host", "running", "agent")
+	store := session.NewBatchStore(conn)
+	probe := func(host string) (sessionhosts.HostLockStatus, error) {
+		return sessionhosts.ProbeHostShared(env.workingDir, host)
+	}
+	access := modelcontrol.NewAccess(store, nil, env.sessions, deadHostStopRunner{}, nil, "other-host", "runner")
+	access.HostStatus = probe
+	access.SettleDeadHostRoot = func(ctx context.Context, owner, root string) (bool, error) {
+		out, err := store.BatchSettleDeadHostRoot(ctx, owner, root, probe, true)
+		return out.Interrupted > 0 || out.DeletedRoots > 0, err
+	}
+	res, err := access.Stop(ctx, sess.ID, root, root)
+	require.NoError(t, err)
+	got, ok := res.(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, true, got["accepted"])
+	require.Equal(t, "interrupted", got["state"])
+	var state, outcome string
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT state, outcome_code FROM batch_nodes WHERE node_id = ?`, root).Scan(&state, &outcome))
+	require.Equal(t, "interrupted", state)
+	require.Equal(t, "host_lost", outcome)
+	var wake int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT wake FROM batch_nodes WHERE node_id = ?`, root).Scan(&wake))
+	require.Equal(t, 1, wake)
 }
