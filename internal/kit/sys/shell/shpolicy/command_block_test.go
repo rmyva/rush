@@ -434,3 +434,70 @@ func TestNestedCandidatesFailClosedAtDepthAndOnUnknownSyntax(t *testing.T) {
 	require.False(t, CommandBlocked("blocked=echo; $blocked"))
 	require.False(t, CommandBlocked("bash -lc 'echo value'"))
 }
+
+func TestRushWorktreeReadCommand(t *testing.T) {
+	allowed := []struct {
+		args []string
+		slug string
+		all  bool
+	}{
+		{[]string{"rush", "worktree", "status", "task-a"}, "task-a", false},
+		{[]string{"rush", "worktree", "status", "task-a", "--json"}, "task-a", false},
+		{[]string{"rush", "worktree", "status", "task-a", "--base", "origin/main"}, "task-a", false},
+		{[]string{"rush", "worktree", "status", "task-a", "--base=origin/main"}, "task-a", false},
+		{[]string{"rush", "worktree", "status", "--all", "--json"}, "", true},
+		{[]string{"rush", "worktree", "status", "--all", "--base", "main"}, "", true},
+		{[]string{"rush", "worktree", "diff", "task-a"}, "task-a", false},
+		{[]string{"rush", "worktree", "diff", "task-a", "--stat", "--base", "main", "--", "internal/x.go", "extra.txt"}, "task-a", false},
+		{[]string{"rush", "worktree", "log", "task-a"}, "task-a", false},
+		{[]string{"rush", "worktree", "log", "task-a", "-n", "5", "--json"}, "task-a", false},
+		{[]string{"rush", "worktree", "log", "task-a", "--n=5", "--range", "a..b", "--base", "main"}, "task-a", false},
+		{[]string{"rush", "--cwd", "X", "worktree", "status", "task-a"}, "task-a", false},
+		// `diff` accepts paths after `--` verbatim.
+		{[]string{"rush", "worktree", "diff", "task-a", "--", "extra"}, "task-a", false},
+	}
+	for _, tc := range allowed {
+		t.Run("allowed/"+strings.Join(tc.args, " "), func(t *testing.T) {
+			slug, all, ok := RushWorktreeReadCommand(tc.args, false)
+			require.True(t, ok, "expected allowed: %v", tc.args)
+			require.Equal(t, tc.slug, slug)
+			require.Equal(t, tc.all, all)
+		})
+	}
+
+	// Canonical executable resolution still applies (uppercase / .exe).
+	slug, all, ok := RushWorktreeReadCommand([]string{"RUSH.EXE", "worktree", "status", "task-a"}, true)
+	require.True(t, ok)
+	require.Equal(t, "task-a", slug)
+	require.False(t, all)
+
+	refused := [][]string{
+		{"rush", "worktree", "status"},
+		{"rush", "worktree", "status", "--all", "task-a"},
+		{"rush", "worktree", "status", "task-a", "other"},
+		{"rush", "worktree", "status", "task-a", "--bogus"},
+		{"rush", "worktree", "status", "--all", "--name-only"},
+		{"rush", "worktree", "diff", "task-a", "--"},
+		{"rush", "worktree", "diff", "--", "task-a"},
+		{"rush", "worktree", "diff", "--base", "main", "--", "task-a"},
+		{"rush", "worktree", "diff", "--stat", "task-a", "extra"},
+		{"rush", "worktree", "diff", "task-a", "--stat=1"},
+		{"rush", "worktree", "log", "task-a", "-n"},
+		{"rush", "worktree", "log", "task-a", "-n", "-5"},
+		{"rush", "worktree", "log", "task-a", "--range", "-x"},
+		{"rush", "worktree", "log"},
+		{"rush", "worktree", "merge", "task-a", "--into", "main"},
+		{"rush", "worktree", "list"},
+		{"rush", "worktree", "remove", "task-a"},
+		{"git", "status"},
+		{"rush", "run", "--worktree", "task-a"},
+	}
+	for _, args := range refused {
+		t.Run("refused/"+strings.Join(args, " "), func(t *testing.T) {
+			slug, all, ok := RushWorktreeReadCommand(args, false)
+			require.False(t, ok, "expected refused: %v", args)
+			require.Empty(t, slug)
+			require.False(t, all)
+		})
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -44,6 +42,28 @@ func queueLockName(workspaceRoot string) string {
 	}
 	sum := sha256.Sum256([]byte(workspaceRoot))
 	return fmt.Sprintf("queue-%s.lock", hex.EncodeToString(sum[:])[:16])
+}
+
+// queueVerifyFlags carries the parsed `rush queue add` verify flags.
+type queueVerifyFlags struct {
+	commands []string
+	rows     []string
+	wrap     string
+	rounds   int
+	lock     string
+	env      []string
+	timeout  time.Duration
+}
+
+// registerQueueAddVerifyFlags registers the `rush queue add` verify flags.
+func registerQueueAddVerifyFlags(cmd *cobra.Command) {
+	cmd.Flags().StringArray("verify", nil, "Verification row forwarded verbatim to the spawned `rush run` (same semantics as `rush run --verify`). Repeatable: each occurrence is one row, run strictly sequentially under one machine lock; the first failing row stops the round and feeds its tail as a fix turn. A single --verify keeps today's behavior. Mutually exclusive with --verify-row.")
+	cmd.Flags().StringArray("verify-row", nil, "Verification row with per-row settings forwarded verbatim to `rush run --verify-row` (repeatable; mutually exclusive with --verify). Syntax: name=<n>;timeout=<d>;cwd=<rel>;env=K=V;cmd=<command> (cmd= is required and must be the last field; cwd is relative to the run root, no '..' or absolute path).")
+	cmd.Flags().String("verify-wrap", "", "Shell prefix prepended to every verification row command (forwarded verbatim to `rush run --verify-wrap`). Requires --verify or --verify-row.")
+	cmd.Flags().Int("verify-rounds", 3, "Fix-turn budget for --verify (0 = verify once); default 3, matching `rush run`")
+	cmd.Flags().String("verify-lock", "verify", "Machine lock name for --verify rounds; default verify, matching `rush run`")
+	cmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for every --verify/--verify-row command (repeatable)")
+	cmd.Flags().Duration("verify-timeout", 0, "Per-row wall-clock deadline for the --verify/--verify-row commands (e.g. 5m, 300ms)")
 }
 
 var queueCmd = &cobra.Command{
@@ -75,13 +95,13 @@ var queueAddCmd = &cobra.Command{
 		base, _ := cmd.Flags().GetString("base")
 		branch, _ := cmd.Flags().GetString("branch")
 		fetch, _ := cmd.Flags().GetBool("fetch")
-		// Fork patch (verify): forward the `rush run --verify*` flags verbatim
-		// to the spawned rush run.
-		verifyCommand, _ := cmd.Flags().GetString("verify")
-		verifyRounds, _ := cmd.Flags().GetInt("verify-rounds")
-		verifyLock, _ := cmd.Flags().GetString("verify-lock")
-		verifyEnvPairs, _ := cmd.Flags().GetStringArray("verify-env")
-		verifyTimeout, _ := cmd.Flags().GetDuration("verify-timeout")
+		// Fork patch (verify): read and validate the `rush run --verify*` flags
+		// (including repeatable --verify / --verify-row / --verify-wrap) before
+		// any stdin read so a malformed invocation fails fast.
+		verifyFlags, err := readQueueAddVerifyFlags(cmd)
+		if err != nil {
+			return err
+		}
 
 		// Flag-shape validation happens BEFORE any stdin read or app setup so a
 		// malformed invocation fails fast instead of blocking on a pipe.
@@ -95,14 +115,6 @@ var queueAddCmd = &cobra.Command{
 			if err := wtree.ValidateWorktreeSlug(worktree); err != nil {
 				return err
 			}
-		}
-		if verifyRounds < 0 {
-			return fmt.Errorf("--verify-rounds: must be zero or greater")
-		}
-		// Same KEY=VAL validation as `rush run --verify-env` so a malformed
-		// pair fails at add time, not in the spawned child hours later.
-		if _, err := apprun.ParseVerifyEnv(verifyEnvPairs); err != nil {
-			return err
 		}
 
 		var prompt string
@@ -156,23 +168,7 @@ var queueAddCmd = &cobra.Command{
 			WorktreeBranch: branch,
 			WorktreeFetch:  fetch,
 		}
-		if verifyCommand != "" {
-			task.VerifyCommand = verifyCommand
-			// Explicitly-passed rounds/lock are stored and forwarded; an
-			// unpassed flag is left unset so the spawned run's own default
-			// applies (cobra Changed distinguishes "not passed" from an
-			// explicit 0 / non-default value).
-			if cmd.Flags().Changed("verify-rounds") || verifyRounds != 3 {
-				task.VerifyRounds = sql.NullInt64{Int64: int64(verifyRounds), Valid: true}
-			}
-			if cmd.Flags().Changed("verify-lock") || (verifyLock != "verify" && verifyLock != "") {
-				task.VerifyLock = verifyLock
-			}
-			task.VerifyEnv = strings.Join(verifyEnvPairs, "\n")
-			if verifyTimeout > 0 {
-				task.VerifyTimeout = verifyTimeout.String()
-			}
-		}
+		applyQueueAddVerifyFlags(cmd, &task, verifyFlags)
 		id, err := q.AddTask(cmd.Context(), task)
 		if err != nil {
 			return err
@@ -855,11 +851,7 @@ func NewQueueCmd() *cobra.Command {
 		queueAddCmd.Flags().Bool("fetch", false, "Forwarded as `rush run --fetch`: fetch the remote of the resolved --worktree base before creating a new branch; requires --worktree")
 		queueAddCmd.Flags().String("branch", "", "Branch forwarded verbatim to `rush run --branch <branch>`; requires --worktree")
 		// Fork patch (verify): forwarded verbatim to the spawned `rush run`.
-		queueAddCmd.Flags().String("verify", "", "After the queued run's agent turn ends cleanly, run this shell command (same semantics as `rush run --verify`); the output tail of a failing round feeds a fix turn")
-		queueAddCmd.Flags().Int("verify-rounds", 3, "Fix-turn budget for --verify (0 = verify once); default 3, matching `rush run`")
-		queueAddCmd.Flags().String("verify-lock", "verify", "Machine lock name for --verify rounds; default verify, matching `rush run`")
-		queueAddCmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for the --verify command (repeatable)")
-		queueAddCmd.Flags().Duration("verify-timeout", 0, "Per-round wall-clock deadline for the --verify command (e.g. 5m, 300ms)")
+		registerQueueAddVerifyFlags(queueAddCmd)
 
 		queueListCmd.Flags().String("status", "", "Filter by status: pending|waiting_retry|waiting_quota|running|done|failed|cancelled")
 		queueListCmd.Flags().Bool("json", false, "Emit NDJSON (one object per line)")

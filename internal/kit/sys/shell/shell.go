@@ -86,6 +86,7 @@ var (
 	CommandCandidatesForPlatform   = shpolicy.CommandCandidatesForPlatform
 	RushLockCommand                = shpolicy.RushLockCommand
 	RushResultCommand              = shpolicy.RushResultCommand
+	RushWorktreeReadCommand        = shpolicy.RushWorktreeReadCommand
 	SkipLauncherPrefixes           = shpolicy.SkipLauncherPrefixes
 	DecodePowerShellEncodedCommand = shpolicy.DecodePowerShellEncodedCommand
 	IsNoOpCommand                  = shpolicy.IsNoOpCommand

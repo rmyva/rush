@@ -197,6 +197,17 @@ func gitWriteDecision(sub string, rest []string, segment string) error {
 // rooted in a linked worktree are delegated runs whose contract says the
 // orchestrator commits; main-checkout runs keep today's behavior.
 func IsLinkedWorktree(dir string) bool {
+	return linkedWorktreeRoot(dir) != ""
+}
+
+// linkedWorktreeRoot walks up from dir looking for a `.git` FILE whose
+// content (with `\` normalized to `/`) contains `/worktrees/`, and returns
+// the directory containing that `.git` file — i.e. the linked worktree's
+// root — or "" when dir is not inside a linked worktree. This is the
+// gating predicate for the git-write guard: runs rooted in a linked
+// worktree are delegated runs whose contract says the orchestrator
+// commits; main-checkout runs keep today's behavior.
+func linkedWorktreeRoot(dir string) string {
 	current := dir
 	for {
 		gitPath := filepath.Join(current, ".git")
@@ -208,14 +219,30 @@ func IsLinkedWorktree(dir string) bool {
 			if readErr == nil && strings.Contains(
 				strings.ReplaceAll(string(data), "\\", "/"), "/worktrees/",
 			) {
-				return true
+				return current
 			}
-			return false
+			return ""
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return false
+			return ""
 		}
 		current = parent
 	}
+}
+
+// ownWorktreeSlug returns the lane slug of the linked worktree containing
+// the current working directory, or "" when not inside one. A
+// rush-managed lane worktree sits at `<main>/worktrees/<slug>`, so the
+// root's base name is its slug.
+func ownWorktreeSlug() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	root := linkedWorktreeRoot(cwd)
+	if root == "" {
+		return ""
+	}
+	return filepath.Base(root)
 }

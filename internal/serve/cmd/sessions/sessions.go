@@ -11,6 +11,7 @@ import (
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
 	sesscost "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/cost"
 	sessstate "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/state"
+	sessverify "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/verify"
 	sessview "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/view"
 	sessscan "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/view/scan"
 	"github.com/spf13/cobra"
@@ -35,6 +36,7 @@ Search:      grep <pattern> (message text), diff <id> (files touched),
              cache [id] (prompt-cache effectiveness)
 Orchestrate: cancel <id> (graceful DB-flag stop), fork <id> [--at N],
              inject <id> (message into a session from another process),
+             verify <id> (run --verify rows in a finished lane's worktree, parent-only),
              tree (parent-child hierarchy), gc (garbage-collect stale)
 Cleanup:     expire [--dry-run] [--age <duration>] [--yes] (finished inactive trees), purge <age> [--matching <glob>] [--no-reclaim], kill <id> (force-unlock),
              reap (remove all orphan locks), gc [--no-reclaim],
@@ -102,6 +104,7 @@ func NewSessionsCmd() *cobra.Command {
 			sessionsTreeCmd,
 			sessionsAuditCmd,
 			sessionsCompactCmd,
+			sessverify.NewSessionsVerifyCmd(cmdkit.SetupAppLite),
 		)
 		// Keep Inject and Jobs appended after the existing sessions command set.
 		sessionsCmd.AddCommand(sessionsInjectCmd)

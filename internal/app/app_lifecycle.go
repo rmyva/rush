@@ -733,40 +733,49 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 		return cliStepResult{}, true
 	}
 	usageBefore := l.sessionUsage()
-	round, verifyErr := apprun.RunVerifyRound(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
+	entries, failed, verifyErr := apprun.RunVerifyRoundRows(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
 	// A cancelled or deadline-expired run NEVER looks successful: the
 	// classification is checked before any other handling, including a
 	// lock error (a cancelled lock wait is a cancellation, not a failure).
-	if res, ended := l.verifyCanceledExit(usageBefore, &round); ended {
+	if res, ended := l.verifyCanceledExit(usageBefore, entries); ended {
 		return res, false
+	}
+	last := apprun.VerifyRound{Round: l.verifyRoundsRun + 1, RC: -1}
+	if len(entries) > 0 {
+		last = entries[len(entries)-1]
 	}
 	if verifyErr != nil {
 		// Fail-closed: the lock could not be acquired within the wait (or
 		// another setup error hit) — the run ends verify_failed with the
 		// reason in the verify entry, never as a survived warning.
-		round.Tail = verifyErr.Error()
-		l.recordVerifyRound(round)
-		verifyFail := fmt.Errorf("verify command failed after %d round(s): %s: lock: %v", l.verifyRoundsRun, cfg.Command, verifyErr)
+		if len(entries) == 0 {
+			entries = []apprun.VerifyRound{last}
+		}
+		entries[len(entries)-1].Tail = verifyErr.Error()
+		l.recordVerifyRounds(entries)
+		verifyFail := apprun.VerifyLockError(*cfg, l.verifyRoundsRun, entries[len(entries)-1], verifyErr)
 		final, exitErr := l.exit(verifyFail, "verify_failed")
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
 	}
-	l.recordVerifyRound(round)
+	l.recordVerifyRounds(entries)
 	// An operator stop recorded between rounds is honored before the
 	// outcome decision — including before a passing round returns success.
 	if stopErr := l.stopError(); stopErr != nil {
 		final, exitErr := l.exitPrecheck(stopErr)
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
 	}
-	if round.RC == 0 {
+	if !failed {
 		return cliStepResult{}, true
 	}
+	// The first failing row is the last executed entry.
+	failing := entries[len(entries)-1]
 	if l.verifyRoundsRun <= cfg.Rounds {
 		// A fix turn remains: the tail goes back into the SAME session
 		// as a new agent turn, then the loop verifies again.
-		l.prompt, l.continueSessionID, l.useLast = apprun.VerifyFixPrompt(*cfg, round), l.sessionID, false
+		l.prompt, l.continueSessionID, l.useLast = apprun.VerifyFixPrompt(*cfg, failing), l.sessionID, false
 		return cliStepResult{ev: evVerifyFix}, false
 	}
-	verifyFail := fmt.Errorf("verify command failed after %d round(s): %s", l.verifyRoundsRun, cfg.Command)
+	verifyFail := apprun.VerifyFailureError(*cfg, l.verifyRoundsRun, failing)
 	if l.final != nil {
 		l.final.ExitReason = "verify_failed"
 		l.final.Error = verifyFail.Error()
@@ -783,13 +792,13 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 // branch: the round's usage deltas are kept). The partial round (RC -1), if
 // one came back, stays in the envelope; a success is never invented. Returns
 // ended=false when the ctx is still alive.
-func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, round *apprun.VerifyRound) (cliStepResult, bool) {
+func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, entries []apprun.VerifyRound) (cliStepResult, bool) {
 	ctxErr := l.ctx.Err()
 	if ctxErr == nil {
 		return cliStepResult{}, false
 	}
-	if round != nil {
-		l.recordVerifyRound(*round)
+	if len(entries) > 0 {
+		l.recordVerifyRounds(entries)
 	}
 	if errors.Is(ctxErr, context.DeadlineExceeded) {
 		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, l.resumeRole())
@@ -802,13 +811,16 @@ func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, round *apprun.Verify
 	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
 }
 
-// recordVerifyRound keeps a round (a completed one or the interrupted
+// recordVerifyRounds keeps the round's entries (completed or the interrupted
 // partial) in the loop's accumulated list and the current envelope: every
 // turn replaces l.final, and attachVerifyRounds carries the list forward.
-func (l *cliLoop) recordVerifyRound(round apprun.VerifyRound) {
+func (l *cliLoop) recordVerifyRounds(entries []apprun.VerifyRound) {
+	if len(entries) == 0 {
+		return
+	}
 	l.verifyRoundsRun++
-	l.verifyRoundsAll = append(l.verifyRoundsAll, round)
+	l.verifyRoundsAll = append(l.verifyRoundsAll, entries...)
 	if l.final != nil {
-		l.final.Verify = append(l.final.Verify, round)
+		l.final.Verify = append(l.final.Verify, entries...)
 	}
 }

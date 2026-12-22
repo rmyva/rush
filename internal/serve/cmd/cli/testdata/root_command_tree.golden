@@ -83,6 +83,14 @@ batch validate|--json||bool|false
 batch validate|--spec|f|string|-
 batch validate|validate [FILE|-]
 batch|batch
+ci wait|--allow-fail||stringArray|[]
+ci wait|--interval||duration|5m0s
+ci wait|--json||bool|false
+ci wait|--repo||string|
+ci wait|--rerun-unacquired||int|0
+ci wait|--timeout||duration|0s
+ci wait|wait <pr-number | run-id | head-sha>
+ci|ci
 claude-del|--global||bool|false
 claude-del|--local||bool|false
 claude-del|claude-del
@@ -344,8 +352,10 @@ queue add|--timeout||duration|0s
 queue add|--verify-env||stringArray|[]
 queue add|--verify-lock||string|verify
 queue add|--verify-rounds||int|3
+queue add|--verify-row||stringArray|[]
 queue add|--verify-timeout||duration|0s
-queue add|--verify||string|
+queue add|--verify-wrap||string|
+queue add|--verify||stringArray|[]
 queue add|--worktree||string|
 queue add|add
 queue clear|--status||string|
@@ -389,6 +399,7 @@ run|--base||string|
 run|--branch||string|
 run|--continue|C|bool|false
 run|--effort||string|
+run|--err||string|
 run|--fail-on-review||bool|false
 run|--fast-model||string|
 run|--fetch||bool|false
@@ -404,6 +415,7 @@ run|--max-tokens||string|
 run|--model|m|string|
 run|--no-supervision||bool|false
 run|--on-finish||string|
+run|--out||string|
 run|--quiet|q|bool|false
 run|--report-retry||int|1
 run|--role||string|
@@ -421,8 +433,10 @@ run|--verbose|v|bool|false
 run|--verify-env||stringArray|[]
 run|--verify-lock||string|verify
 run|--verify-rounds||int|3
+run|--verify-row||stringArray|[]
 run|--verify-timeout||string|20m0s
-run|--verify||string|
+run|--verify-wrap||string|
+run|--verify||stringArray|[]
 run|--wait-quota-reset||bool|false
 run|--worktree||string|
 run|run [prompt...]
@@ -541,6 +555,16 @@ sessions tail|tail <id>
 sessions tree|--depth||int|0
 sessions tree|--json||bool|false
 sessions tree|tree [<root-id>]
+sessions verify|--json||bool|false
+sessions verify|--rounds||int|0
+sessions verify|--verify-env||stringArray|[]
+sessions verify|--verify-lock||string|verify
+sessions verify|--verify-rounds||int|0
+sessions verify|--verify-row||stringArray|[]
+sessions verify|--verify-timeout||string|20m0s
+sessions verify|--verify-wrap||string|
+sessions verify|--verify||stringArray|[]
+sessions verify|verify <session-id>
 sessions watch|--interval||duration|1s
 sessions watch|watch [session-id]
 sessions why|--store||stringSlice|[]
@@ -585,13 +609,42 @@ verify guards|guards [path]
 verify tree|--json||bool|false
 verify tree|tree <directory>
 verify|verify
+wait|--all||bool|false
+wait|--any||bool|false
+wait|--json||bool|false
+wait|--store||stringSlice|[]
+wait|--timeout||string|0
+wait|wait <session-id>...
 web|--allow-cleartext||bool|false
 web|--host|H|string|localhost
 web|--no-open||bool|false
 web|--port|p|int|0
 web|web
+whatsnew|--json||bool|false
+whatsnew|--since||string|
+whatsnew|whatsnew
+worktree commit|--allow-empty-never||bool|false
+worktree commit|--all||bool|false
+worktree commit|--exclude||stringArray|[]
+worktree commit|--force||bool|false
+worktree commit|--from-last-run||bool|false
+worktree commit|--json||bool|false
+worktree commit|--message-file||string|
+worktree commit|--message|m|string|
+worktree commit|--paths||stringArray|[]
+worktree commit|--trailer||stringArray|[]
+worktree commit|commit <slug>
+worktree diff|--base||string|
+worktree diff|--name-only||bool|false
+worktree diff|--stat||bool|false
+worktree diff|diff <slug> [--stat] [--name-only] [--base <ref>] [-- <paths>...]
 worktree exec|exec <slug> -- <command> [args...]
 worktree list|list
+worktree log|--base||string|
+worktree log|--json||bool|false
+worktree log|--n|n|int|20
+worktree log|--range||string|
+worktree log|log <slug>
 worktree merge|--dry-run||bool|false
 worktree merge|--ff||bool|false
 worktree merge|--force||bool|false
@@ -600,7 +653,17 @@ worktree merge|--json||bool|false
 worktree merge|--keep-conflicts||bool|false
 worktree merge|--message||string|
 worktree merge|merge <slug> --into <branch>
+worktree prune|--dry-run||bool|false
+worktree prune|--json||bool|false
+worktree prune|--keep-branch||bool|false
+worktree prune|--merged-into||string|
+worktree prune|--older-than||string|
+worktree prune|prune --merged-into <branch> [--older-than <duration>] [--dry-run] [--keep-branch] [--json]
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
+worktree status|--all||bool|false
+worktree status|--base||string|
+worktree status|--json||bool|false
+worktree status|status [<slug>] [--all]
 worktree|worktree

@@ -14,6 +14,8 @@ import (
 	"text/tabwriter"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtprune"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -29,7 +31,17 @@ var worktreeCmd = &cobra.Command{
 		"  merge <slug> --into <branch>\n" +
 		"                 Merge a rush-managed worktree's branch into a target branch.\n" +
 		"  exec <slug> -- <cmd> [args...]\n" +
-		"                 Run a read-only allow-listed command in the worktree (no shell).",
+		"                 Run a read-only allow-listed command in the worktree (no shell).\n" +
+		"  commit <slug> (--all | --paths <p>... | --from-last-run) -m <text>\n" +
+		"                 Commit a lane's changes from the parent; never pushes.\n" +
+		"  status <slug> [--json] [--base <ref>]\n" +
+		"                 Show a lane's read-only git status; --all for every lane.\n" +
+		"  diff <slug> [--stat] [--name-only] [--base <ref>] [-- <paths>...]\n" +
+		"                 Show a lane's read-only diff.\n" +
+		"  log <slug> [-n N] [--range <a>..<b>] [--json]\n" +
+		"                 Show a lane's read-only commit log.\n" +
+		"  prune --merged-into <branch> [--older-than <duration>] [--dry-run]\n" +
+		"                 Remove every rush-managed worktree fully merged into a target branch.",
 }
 
 var worktreeRemoveCmd = &cobra.Command{
@@ -241,15 +253,22 @@ func wtSessionKillCommand(sessionID, dataDir string, isolated bool) string {
 // worktreeLiveSession reports info on a session whose OS-level lock is
 // held right now for this worktree: the slug-named session in the MAIN
 // checkout's shared data directory (<mainRoot>/.rush — a run inside the
-// worktree resolves its data directory there), plus EVERY session lock
-// in the worktree's own local <wt>/.rush/locks when that legacy-local
-// store exists. Probing is a real OS lock attempt (TryAcquireSessionLock):
+// worktree resolves its data directory there), the slug's isolated store,
+// the top-level sessions the shared or any isolated store records against this
+// worktree (live by their lock or their `rush run` driver), plus EVERY session lock in the worktree's own local
+// <wt>/.rush/locks when that legacy-local store exists. Probing is a real OS lock attempt (TryAcquireSessionLock):
 // busy means live (the session id is returned); a successful acquisition
 // is released immediately (not live); any other error is propagated so
 // callers fail closed.
 func worktreeLiveSession(ctx context.Context, wtPath, mainRoot string) (worktreeLiveSessionInfo, error) {
-	_ = ctx // Probing uses no git; ctx is kept for signature symmetry.
+	return worktreeLiveSessionIn(wtPath, mainRoot, func() ([]recordedLiveRun, error) {
+		return recordedLiveRuns(ctx, mainRoot)
+	})
+}
 
+// worktreeLiveSessionIn is worktreeLiveSession over a given reader of the
+// recorded live runs, so a listing reads the stores once for every row.
+func worktreeLiveSessionIn(wtPath, mainRoot string, recorded func() ([]recordedLiveRun, error)) (worktreeLiveSessionInfo, error) {
 	// The default naming of `rush run --worktree <slug>` is a session
 	// named after the slug, in the MAIN checkout's shared data dir.
 	probeID := filepath.Base(filepath.Clean(wtPath))
@@ -273,6 +292,27 @@ func worktreeLiveSession(ctx context.Context, wtPath, mainRoot string) (worktree
 	if err := lock.Release(); err != nil {
 		return worktreeLiveSessionInfo{}, fmt.Errorf("could not release probe lock for %s: %w",
 			probeID, err)
+	}
+
+	// Runs recorded against this worktree: a custom session id, or a run
+	// between turns, which holds no session lock at all.
+	runs, err := recorded()
+	if err != nil {
+		return worktreeLiveSessionInfo{}, err
+	}
+	for _, run := range runs {
+		if !sameWorktreePath(run.root, wtPath) {
+			continue
+		}
+		store := wtStoreSharedMain
+		if run.isolated {
+			store = wtStoreIsolated
+		}
+		return worktreeLiveSessionInfo{
+			SessionID:   run.id,
+			Store:       store,
+			KillCommand: wtSessionKillCommand(run.id, run.dataDir, run.isolated),
+		}, nil
 	}
 
 	// Isolated store (`--isolated-store` run): applyRunWorktreeDataDir
@@ -420,6 +460,19 @@ func worktreeSlugOf(mainRoot, path string) (string, bool) {
 	return slug, true
 }
 
+// rushManagedEntries filters entries down to the rush-managed worktrees
+// (paths directly under <mainRoot>/worktrees with a valid slug), the
+// same containment filter `rush worktree list` has always applied.
+func rushManagedEntries(entries []WorktreeEntry, mainRoot string) []WorktreeEntry {
+	var rows []WorktreeEntry
+	for _, entry := range entries {
+		if slug, ok := worktreeSlugOf(mainRoot, entry.Path); ok && slug != "" {
+			rows = append(rows, entry)
+		}
+	}
+	return rows
+}
+
 // runWorktreeList implements `rush worktree list`.
 func runWorktreeList(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
@@ -444,12 +497,7 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	}
 
 	out := cmd.OutOrStdout()
-	var rows []WorktreeEntry
-	for _, entry := range entries {
-		if slug, ok := worktreeSlugOf(mainRoot, entry.Path); ok && slug != "" {
-			rows = append(rows, entry)
-		}
-	}
+	rows := rushManagedEntries(entries, mainRoot)
 	if len(rows) == 0 {
 		fmt.Fprintf(out, "no rush-managed worktrees under %s\n",
 			filepath.Join(mainRoot, WorktreeDirName))
@@ -458,10 +506,11 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(writer, "SLUG\tBRANCH\tSESSION\tKILL\tPATH")
+	recorded := sync.OnceValues(func() ([]recordedLiveRun, error) { return recordedLiveRuns(ctx, mainRoot) })
 	for _, entry := range rows {
 		session := "-"
 		kill := "-"
-		if live, err := worktreeLiveSession(ctx, entry.Path, mainRoot); err != nil {
+		if live, err := worktreeLiveSessionIn(entry.Path, mainRoot, recorded); err != nil {
 			session = fmt.Sprintf("? (probe failed: %v)", err)
 		} else if live.SessionID != "" {
 			session = live.SessionID
@@ -475,6 +524,51 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n", slug, branch, session, kill, entry.Path)
 	}
 	return writer.Flush()
+}
+
+// commitLiveProbe gives `rush worktree commit` the same live-run check merge
+// and remove use.
+func commitLiveProbe(ctx context.Context, wtPath, mainRoot string) (sessionID, killCommand string, err error) {
+	live, err := worktreeLiveSession(ctx, wtPath, mainRoot)
+	return live.SessionID, live.KillCommand, err
+}
+
+// pruneDeps wires wtprune to wtree's real implementations, which keeps
+// wtprune free of any wtree import (wtree imports wtprune to register
+// the command, so the reverse import would cycle).
+func pruneDeps() wtprune.Deps {
+	// One read of the stores per listing; each removal checks again on its own.
+	var recorded func() ([]recordedLiveRun, error)
+	return wtprune.Deps{
+		MainRoot: MainCheckoutRoot,
+		List: func(ctx context.Context, mainRoot string) ([]wtprune.Entry, error) {
+			entries, err := ListGitWorktrees(ctx, mainRoot)
+			if err != nil {
+				return nil, err
+			}
+			recorded = sync.OnceValues(func() ([]recordedLiveRun, error) { return recordedLiveRuns(ctx, mainRoot) })
+			out := make([]wtprune.Entry, 0, len(entries))
+			for _, e := range entries {
+				slug, ok := worktreeSlugOf(mainRoot, e.Path)
+				if !ok || slug == "" {
+					continue
+				}
+				out = append(out, wtprune.Entry{
+					Slug: slug, Path: e.Path, Branch: e.Branch,
+					Head: e.Head, Detached: e.Detached,
+				})
+			}
+			return out, nil
+		},
+		LiveSession: func(_ context.Context, wtPath, mainRoot string) (string, error) {
+			live, err := worktreeLiveSessionIn(wtPath, mainRoot, recorded)
+			if err != nil {
+				return "", err
+			}
+			return live.SessionID, nil
+		},
+		IsDirty: worktreeIsDirty,
+	}
 }
 
 // NewWorktreeCmd returns the rush worktreeCmd command tree, registering its flags and children
@@ -505,8 +599,27 @@ func NewWorktreeCmd() *cobra.Command {
 		worktreeMergeCmd.Flags().Bool("force", false,
 			"Merge even when a live session lock is held for the lane worktree")
 		worktreeMergeCmd.Flags().Bool("json", false, "Print the merge result as JSON")
+		worktreeStatusCmd.Flags().Bool("json", false,
+			"Print the status as JSON (a single object, or a JSON array with --all)")
+		worktreeStatusCmd.Flags().Bool("all", false,
+			"Show every rush-managed worktree with its live session column")
+		worktreeStatusCmd.Flags().String("base", "",
+			"Base ref to compare ahead/behind against (default: "+
+				"options.worktree.default_base, else origin/main when it exists)")
+		worktreeDiffCmd.Flags().Bool("stat", false, "Show a diffstat instead of the full patch")
+		worktreeDiffCmd.Flags().Bool("name-only", false, "Show only the changed file names")
+		worktreeDiffCmd.Flags().String("base", "",
+			"Diff against the merge base with this ref (default: HEAD)")
+		worktreeLogCmd.Flags().IntP("n", "n", 20,
+			"Maximum number of commits to show (default 20)")
+		worktreeLogCmd.Flags().String("range", "", "Commit range to log (e.g. <a>..<b>)")
+		worktreeLogCmd.Flags().String("base", "",
+			"Base ref the lane commits are compared against (default: "+
+				"options.worktree.default_base, else origin/main when it exists)")
+		worktreeLogCmd.Flags().Bool("json", false, "Print the log as a JSON array")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
-			worktreeMergeCmd)
+			worktreeMergeCmd, worktreeStatusCmd, worktreeDiffCmd, worktreeLogCmd,
+			wtcommit.NewCommitCmd(commitLiveProbe), wtprune.NewPruneCmd(pruneDeps()))
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }

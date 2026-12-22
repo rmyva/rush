@@ -24,6 +24,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/queuecmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/serve"
 	settingsctl "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/settings"
+	whatsnew "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/whatsnew"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/ci"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	journal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	out "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
@@ -34,6 +36,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions"
+	wait "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/wait"
 	"github.com/PHPCraftdream/rush/internal/serve/ops/verify"
 	"github.com/PHPCraftdream/rush/internal/serve/server/server"
 	rushweb "github.com/PHPCraftdream/rush/web"
@@ -67,7 +70,8 @@ Companion CLI subcommands for scripting and CI:
   - ` + "`rush sessions`" + `        list / show / delete / reset / last / tail / locks /
                           watch / pick / status / why / jobs / audit / grep /
                           diff / cost / cache / fork / cancel / inject /
-                          tree / gc / expire / purge / kill / reap / compact.
+                          verify / tree / gc / expire / purge / kill / reap /
+                          compact.
   - ` + "`rush queue`" + `           batch task queue — add / list / run / rm / clear / show.
   - ` + "`rush models`" + `          use / list / state / unset / bump / efforts /
                           cache — atom-based model selection with
@@ -84,13 +88,13 @@ Companion CLI subcommands for scripting and CI:
 
 Full inventory of registered commands (see each command's --help for
 details; the bullets above only highlight the scripting/CI ones):
-  api, batch, claude-del, claude-init, cli-refresh, codex-del,
-  codex-init, dirs, gemini-del, gemini-init, grok-del, grok-init, limits,
-  lock, login, logs, mcp, migrate, models, omp-del, omp-init, opencode-del,
-  opencode-init, ping, ping-fast, projects, providers, ps, queue,
-  qwen-del, qwen-init, result, roles, run, schema, serve, sessions, stats,
-  stop, system-prompt, tokens, unlock, update-providers, verify, web,
-  worktree.
+  api, batch, ci, claude-del, claude-init, cli-refresh, codex-del,
+  codex-init, dirs, gemini-del, gemini-init, grok-del, grok-init,
+  limits, lock, login, logs, mcp, migrate, models, omp-del, omp-init,
+  opencode-del, opencode-init, ping, ping-fast, projects, providers,
+  ps, queue, qwen-del, qwen-init, result, roles, run, schema, serve,
+  sessions, stats, stop, system-prompt, tokens, unlock,
+  update-providers, verify, wait, web, whatsnew, worktree.
 
 See the FLAGS section below for every top-level flag (--color-scheme,
 --cwd, --data-dir, --debug, ...) — each is documented once, on its own
@@ -274,6 +278,8 @@ authenticate — it is never transmitted as part of the URL.
 		tokensCmd,
 		apiCmd,
 		sessions.NewSessionsCmd(),
+		wait.NewWaitCmd(),
+		ci.NewCICmd(),
 		serveCmd,
 		models.NewModelsCmd(),
 		ping.NewPingCmd(),
@@ -306,6 +312,7 @@ authenticate — it is never transmitted as part of the URL.
 		web,
 		verify.NewCommand(),
 	)
+	whatsnew.Register(root)
 	return root
 }
 

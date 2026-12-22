@@ -134,6 +134,13 @@ func checkArgvCandidate(args []string, snippet string) error {
 		if shell.RushResultCommand(args, true) {
 			return nil
 		}
+		// Read-only `rush worktree status|diff|log` is allowed ONLY for the
+		// agent's OWN lane worktree (slug == basename of the linked worktree
+		// containing the cwd); `--all`, another lane's slug, calling from a
+		// non-linked checkout, and every other rush form stay refused.
+		if slug, all, ok := shell.RushWorktreeReadCommand(args, true); ok && !all && slug != "" && slug == ownWorktreeSlug() {
+			return nil
+		}
 		return rushDenial(snippet)
 	}
 	if head == "&" {
@@ -316,6 +323,13 @@ func checkSegment(segment string) error {
 			return nil
 		}
 		if shell.RushResultCommand(rushInvocationTokens(tokens), true) {
+			return nil
+		}
+		// Read-only `rush worktree status|diff|log` is allowed ONLY for the
+		// agent's OWN lane worktree (slug == basename of the linked worktree
+		// containing the cwd); `--all`, another lane's slug, calling from a
+		// non-linked checkout, and every other rush form stay refused.
+		if slug, all, ok := shell.RushWorktreeReadCommand(rushInvocationTokens(tokens), true); ok && !all && slug != "" && slug == ownWorktreeSlug() {
 			return nil
 		}
 		return rushDenial(segment)

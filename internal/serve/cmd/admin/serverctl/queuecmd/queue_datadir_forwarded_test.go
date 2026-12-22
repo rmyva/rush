@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -345,4 +346,222 @@ func TestQueueTaskVerifyPersistenceRoundTrip(t *testing.T) {
 	require.False(t, storedPlain.VerifyRounds.Valid)
 	require.Equal(t, []string{"run"}, appendVerifyTaskArgs([]string{"run"}, storedPlain),
 		"a task without --verify forwards no verify flags")
+}
+
+// TestAppendVerifyTaskArgsRowsAndWrap covers the chunk-2b extension of
+// appendVerifyTaskArgs: stored --verify-row specs and --verify-wrap are
+// forwarded verbatim (--verify-rounds, --verify-lock, [--verify-env...],
+// --verify-timeout, --verify-row xN, --verify-wrap), as are additional
+// stored --verify commands; a legacy single --verify task keeps the exact
+// pre-2b argv.
+func TestAppendVerifyTaskArgsRowsAndWrap(t *testing.T) {
+	got := appendVerifyTaskArgs([]string{"run"}, queue.Task{
+		VerifyRows:   `["name=lint;cmd=echo a","name=fmt;cmd=echo b"]`,
+		VerifyWrap:   "capc 10",
+		VerifyRounds: sql.NullInt64{Int64: 2, Valid: true},
+		VerifyLock:   "lk",
+		VerifyEnv:    "A=1",
+	})
+	assert.Equal(t, []string{
+		"run",
+		"--verify-rounds", "2",
+		"--verify-lock", "lk",
+		"--verify-env", "A=1",
+		"--verify-row", "name=lint;cmd=echo a",
+		"--verify-row", "name=fmt;cmd=echo b",
+		"--verify-wrap", "capc 10",
+	}, got)
+
+	got = appendVerifyTaskArgs([]string{"run"}, queue.Task{
+		VerifyCommand:  "echo a",
+		VerifyCommands: `["echo b"]`,
+	})
+	assert.Equal(t, []string{"run", "--verify", "echo a", "--verify", "echo b"}, got)
+
+	assert.Equal(t, []string{"run"}, appendVerifyTaskArgs([]string{"run"}, queue.Task{}))
+}
+
+// TestQueueTaskVerifyRowsPersistenceRoundTrip checks that the JSON-array
+// verify_commands/verify_rows columns and verify_wrap round-trip through
+// AddTask/Get.
+func TestQueueTaskVerifyRowsPersistenceRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	q := queue.NewService(db)
+
+	id, err := q.AddTask(ctx, queue.Task{
+		Prompt:         "rows task",
+		VerifyCommand:  "echo a",
+		VerifyCommands: queue.EncodeVerifyList([]string{"echo b"}),
+		VerifyRows:     queue.EncodeVerifyList([]string{"name=lint;cmd=echo a", "name=fmt;cmd=echo b"}),
+		VerifyWrap:     "capc 10",
+	})
+	require.NoError(t, err)
+	stored, err := q.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, []string{"echo b"}, stored.VerifyCommandList())
+	require.Equal(t, []string{"name=lint;cmd=echo a", "name=fmt;cmd=echo b"}, stored.VerifyRowSpecs())
+	require.Equal(t, "capc 10", stored.VerifyWrap)
+
+	rowsOnly, err := q.AddTask(ctx, queue.Task{
+		Prompt:     "rows only",
+		VerifyRows: queue.EncodeVerifyList([]string{"name=x;cmd=echo hi"}),
+	})
+	require.NoError(t, err)
+	storedRows, err := q.Get(ctx, rowsOnly)
+	require.NoError(t, err)
+	require.Empty(t, storedRows.VerifyCommand)
+	require.Equal(t, []string{"name=x;cmd=echo hi"}, storedRows.VerifyRowSpecs())
+	require.Nil(t, storedRows.VerifyCommandList())
+}
+
+// TestQueueAddVerifyRowsValidationFailsFast: readQueueAddVerifyFlags must
+// reject malformed flag shapes BEFORE any stdin read (no stdin is installed
+// here; a blocking read would hang the test).
+func TestQueueAddVerifyRowsValidationFailsFast(t *testing.T) {
+	tmp := isolateConfigEnvForTests(t)
+	_ = tmp
+
+	buildAdd := func() *cobra.Command {
+		root := NewQueueCmd()
+		addCmd := queueChild(t, root, "add")
+		ensureRootFlagStandIns(addCmd, filepath.Join(tmp, "datadir"))
+		addCmd.SetContext(context.Background())
+		return addCmd
+	}
+
+	addCmd := buildAdd()
+	require.NoError(t, addCmd.Flags().Set("verify", "echo a"))
+	require.NoError(t, addCmd.Flags().Set("verify-row", "name=x;cmd=echo b"))
+	err := addCmd.RunE(addCmd, nil)
+	require.ErrorContains(t, err, "mutually exclusive")
+
+	addCmd = buildAdd()
+	require.NoError(t, addCmd.Flags().Set("verify-row", "cwd=../x;cmd=echo hi"))
+	err = addCmd.RunE(addCmd, nil)
+	require.ErrorContains(t, err, "cwd")
+
+	addCmd = buildAdd()
+	require.NoError(t, addCmd.Flags().Set("verify-wrap", "capc 10"))
+	err = addCmd.RunE(addCmd, nil)
+	require.ErrorContains(t, err, "--verify-wrap requires")
+}
+
+// TestQueueAddVerifyRowsForwardedToSpawnedRun: `queue add` with repeatable
+// --verify-row / --verify-wrap / repeatable --verify stores them on the row
+// and `queue run` forwards them verbatim, in order, at the spawned argv tail.
+func TestQueueAddVerifyRowsForwardedToSpawnedRun(t *testing.T) {
+	tmp := isolateConfigEnvForTests(t)
+
+	origCwd, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(origCwd) })
+	projectDir := filepath.Join(tmp, "project")
+	require.NoError(t, os.MkdirAll(projectDir, 0o755))
+	dataDir := filepath.Join(tmp, "rows-datadir")
+
+	// buildCmds constructs a FRESH queue command tree per subcase: cobra
+	// StringArray flags append on every Set and cannot be reset.
+	buildCmds := func(setFlags func(addCmd *cobra.Command)) (*cobra.Command, *cobra.Command) {
+		root := NewQueueCmd()
+		addCmd := queueChild(t, root, "add")
+		runCmd := queueChild(t, root, "run")
+
+		ensureRootFlagStandIns(runCmd, dataDir)
+		if f := runCmd.Flags().Lookup("cwd"); f == nil {
+			runCmd.Flags().StringP("cwd", "c", "", "")
+		}
+		require.NoError(t, runCmd.Flags().Set("cwd", projectDir))
+		require.NoError(t, runCmd.Flags().Set("concurrent", "1"))
+		require.NoError(t, runCmd.Flags().Set("stop-on-fail", "false"))
+		require.NoError(t, runCmd.Flags().Set("max-tasks", "0"))
+		runCmd.SetContext(context.Background())
+
+		ensureRootFlagStandIns(addCmd, dataDir)
+		if f := addCmd.Flags().Lookup("cwd"); f == nil {
+			addCmd.Flags().StringP("cwd", "c", "", "")
+		}
+		require.NoError(t, addCmd.Flags().Set("cwd", projectDir))
+		setFlags(addCmd)
+		addCmd.SetContext(context.Background())
+		return addCmd, runCmd
+	}
+
+	addTask := func(addCmd *cobra.Command) {
+		oldStdin := os.Stdin
+		r, w, perr := os.Pipe()
+		require.NoError(t, perr)
+		_, werr := w.WriteString("rows forwarding task")
+		require.NoError(t, werr)
+		require.NoError(t, w.Close())
+		os.Stdin = r
+		addErr := addCmd.RunE(addCmd, nil)
+		os.Stdin = oldStdin
+		require.NoError(t, r.Close())
+		require.NoError(t, addErr)
+	}
+
+	runAndCapture := func(runCmd *cobra.Command) {
+		stderr := cmdtest.CaptureStderr(t, func() {
+			runErr := runCmd.RunE(runCmd, nil)
+			require.NoError(t, runErr)
+		})
+		require.Contains(t, stderr, "processed 1 task(s)")
+	}
+
+	var mu sync.Mutex
+	var capturedArgs []string
+	queueTaskExecOverride = func(args []string, cwd, prompt string) ([]byte, error) {
+		mu.Lock()
+		capturedArgs = append([]string(nil), args...)
+		mu.Unlock()
+		out, _ := json.Marshal(map[string]any{"exit_reason": "done"})
+		return out, nil
+	}
+	t.Cleanup(func() { queueTaskExecOverride = nil })
+
+	// Subcase 1: two --verify-row specs plus --verify-wrap/--verify-lock/--verify-rounds.
+	addCmd, runCmd := buildCmds(func(addCmd *cobra.Command) {
+		require.NoError(t, addCmd.Flags().Set("verify-row", "name=lint;cmd=echo a"))
+		require.NoError(t, addCmd.Flags().Set("verify-row", "name=fmt;cmd=echo b"))
+		require.NoError(t, addCmd.Flags().Set("verify-wrap", "capc 10"))
+		require.NoError(t, addCmd.Flags().Set("verify-lock", "w542"))
+		require.NoError(t, addCmd.Flags().Set("verify-rounds", "2"))
+	})
+	addTask(addCmd)
+	runAndCapture(runCmd)
+
+	mu.Lock()
+	want := []string{
+		"--verify-rounds", "2",
+		"--verify-lock", "w542",
+		"--verify-row", "name=lint;cmd=echo a",
+		"--verify-row", "name=fmt;cmd=echo b",
+		"--verify-wrap", "capc 10",
+	}
+	require.Equal(t, want, capturedArgs[len(capturedArgs)-len(want):],
+		"--verify-row/--verify-wrap must be forwarded verbatim, in order, at the argv tail: %v", capturedArgs)
+	mu.Unlock()
+
+	// Subcase 2: repeatable --verify keeps the first command in the legacy
+	// verify_command column and the rest as --verify, in order.
+	capturedArgs = nil
+	addCmd, runCmd = buildCmds(func(addCmd *cobra.Command) {
+		require.NoError(t, addCmd.Flags().Set("verify", "echo a"))
+		require.NoError(t, addCmd.Flags().Set("verify", "echo b"))
+	})
+	addTask(addCmd)
+	runAndCapture(runCmd)
+
+	mu.Lock()
+	want2 := []string{
+		"--verify", "echo a",
+		"--verify", "echo b",
+	}
+	require.Equal(t, want2, capturedArgs[len(capturedArgs)-len(want2):],
+		"repeatable --verify must be forwarded in order: %v", capturedArgs)
+	mu.Unlock()
+
+	waitForSQLiteHandleRelease(t, dataDir)
 }

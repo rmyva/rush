@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
+	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -646,10 +647,12 @@ func appendWorktreeTaskArgs(args []string, t queue.Task) []string {
 // stored as a non-NULL 0). Lives here instead of queue.go to keep that file
 // under its 880-line cap.
 func appendVerifyTaskArgs(args []string, t queue.Task) []string {
-	if t.VerifyCommand == "" {
+	if t.VerifyCommand == "" && t.VerifyCommands == "" && t.VerifyRows == "" && t.VerifyWrap == "" {
 		return args
 	}
-	args = append(args, "--verify", t.VerifyCommand)
+	if t.VerifyCommand != "" {
+		args = append(args, "--verify", t.VerifyCommand)
+	}
 	if t.VerifyRounds.Valid {
 		args = append(args, "--verify-rounds", strconv.FormatInt(t.VerifyRounds.Int64, 10))
 	}
@@ -664,7 +667,74 @@ func appendVerifyTaskArgs(args []string, t queue.Task) []string {
 	if t.VerifyTimeout != "" {
 		args = append(args, "--verify-timeout", t.VerifyTimeout)
 	}
+	for _, c := range t.VerifyCommandList() {
+		if c != "" {
+			args = append(args, "--verify", c)
+		}
+	}
+	for _, spec := range t.VerifyRowSpecs() {
+		if spec != "" {
+			args = append(args, "--verify-row", spec)
+		}
+	}
+	if t.VerifyWrap != "" {
+		args = append(args, "--verify-wrap", t.VerifyWrap)
+	}
 	return args
+}
+
+// readQueueAddVerifyFlags reads and validates the verify flags of
+// `rush queue add` before any stdin read, using the same parser as
+// `rush run --verify`.
+func readQueueAddVerifyFlags(cmd *cobra.Command) (queueVerifyFlags, error) {
+	f := queueVerifyFlags{}
+	f.commands, _ = cmd.Flags().GetStringArray("verify")
+	f.rows, _ = cmd.Flags().GetStringArray("verify-row")
+	f.wrap, _ = cmd.Flags().GetString("verify-wrap")
+	f.rounds, _ = cmd.Flags().GetInt("verify-rounds")
+	f.lock, _ = cmd.Flags().GetString("verify-lock")
+	f.env, _ = cmd.Flags().GetStringArray("verify-env")
+	f.timeout, _ = cmd.Flags().GetDuration("verify-timeout")
+	timeout := ""
+	if f.timeout > 0 {
+		timeout = f.timeout.String()
+	}
+	if _, err := verifyrows.Resolve(verifyrows.Values{
+		Commands: f.commands, RowSpecs: f.rows, Wrap: f.wrap,
+		Rounds: f.rounds, RoundsName: "--verify-rounds",
+		Lock: f.lock, Env: f.env, Timeout: timeout,
+	}); err != nil {
+		return queueVerifyFlags{}, err
+	}
+	return f, nil
+}
+
+// applyQueueAddVerifyFlags stores the verified flags on the task row (first
+// --verify keeps the legacy verify_command column; extras are JSON arrays).
+func applyQueueAddVerifyFlags(cmd *cobra.Command, task *queue.Task, f queueVerifyFlags) {
+	if len(f.commands) == 0 && len(f.rows) == 0 {
+		return
+	}
+	if len(f.commands) > 0 {
+		task.VerifyCommand = f.commands[0]
+		if len(f.commands) > 1 {
+			task.VerifyCommands = queue.EncodeVerifyList(f.commands[1:])
+		}
+	}
+	if len(f.rows) > 0 {
+		task.VerifyRows = queue.EncodeVerifyList(f.rows)
+	}
+	task.VerifyWrap = f.wrap
+	if cmd.Flags().Changed("verify-rounds") || f.rounds != 3 {
+		task.VerifyRounds = sql.NullInt64{Int64: int64(f.rounds), Valid: true}
+	}
+	if cmd.Flags().Changed("verify-lock") || (f.lock != "verify" && f.lock != "") {
+		task.VerifyLock = f.lock
+	}
+	task.VerifyEnv = strings.Join(f.env, "\n")
+	if f.timeout > 0 {
+		task.VerifyTimeout = f.timeout.String()
+	}
 }
 
 // ---- LOCAL-Q-D: dormant `batch resume ROOT` (fixture composition only;

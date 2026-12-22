@@ -6,9 +6,11 @@ package apprun
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -158,4 +160,153 @@ func TestRunVerifyRound(t *testing.T) {
 		require.Equal(t, -1, round.RC)
 		require.Equal(t, 1, round.Round)
 	})
+}
+
+func TestVerifyRoundSingleJSONShapeUnchanged(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(VerifyRound{Round: 1, RC: 0, Tail: "ok", DurationMS: 5})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"round":1,"rc":0,"tail":"ok","duration_ms":5}`, string(b))
+}
+
+func TestRunVerifyRoundRowsStopsAtFirstFailure(t *testing.T) {
+	cwd := t.TempDir()
+	isolateVerifyLockEnv(t)
+	cfg := VerifyConfig{
+		Lock: uniqueLockName(t),
+		Rows: []VerifyRow{
+			{Name: "one", Command: "echo one >> order.log"},
+			{Name: "two", Command: "echo two | tee -a order.log && exit 5"},
+			{Name: "three", Command: "echo three > should-not-exist"},
+		},
+	}
+	entries, failed, err := RunVerifyRoundRows(context.Background(), cfg, cwd, 1)
+	require.NoError(t, err)
+	require.True(t, failed)
+	require.Len(t, entries, 2)
+	require.Equal(t, 1, entries[0].Round)
+	require.Equal(t, 1, entries[0].Row)
+	require.Equal(t, "one", entries[0].Name)
+	require.Equal(t, "echo one >> order.log", entries[0].Cmd)
+	require.Equal(t, 0, entries[0].RC)
+	require.Equal(t, 2, entries[1].Row)
+	require.Equal(t, "two", entries[1].Name)
+	require.Equal(t, 5, entries[1].RC)
+	require.Contains(t, entries[1].Tail, "two")
+	require.GreaterOrEqual(t, entries[0].DurationMS, int64(0))
+	require.GreaterOrEqual(t, entries[1].DurationMS, int64(0))
+	data, readErr := os.ReadFile(filepath.Join(cwd, "order.log"))
+	require.NoError(t, readErr)
+	require.Equal(t, "one\ntwo\n", string(data))
+	_, statErr := os.Stat(filepath.Join(cwd, "should-not-exist"))
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestRunVerifyRoundRowsAllPass(t *testing.T) {
+	cwd := t.TempDir()
+	isolateVerifyLockEnv(t)
+	cfg := VerifyConfig{
+		Lock: uniqueLockName(t),
+		Rows: []VerifyRow{
+			{Name: "a", Command: "echo a"},
+			{Name: "b", Command: "echo b"},
+		},
+	}
+	entries, failed, err := RunVerifyRoundRows(context.Background(), cfg, cwd, 2)
+	require.NoError(t, err)
+	require.False(t, failed)
+	require.Len(t, entries, 2)
+	require.Equal(t, 1, entries[0].Row)
+	require.Equal(t, 2, entries[1].Row)
+	require.Equal(t, 0, entries[0].RC)
+	require.Equal(t, 0, entries[1].RC)
+}
+
+func TestRunVerifyRoundRowsPerRowSettings(t *testing.T) {
+	cwd := t.TempDir()
+	isolateVerifyLockEnv(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(cwd, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cwd, "sub", "marker"), nil, 0o644))
+	cfg := VerifyConfig{
+		Lock: uniqueLockName(t),
+		Rows: []VerifyRow{
+			{Name: "cwd", Cwd: "sub", Command: "if [ -f marker ]; then echo FOUND; else exit 9; fi"},
+			{Name: "env", Env: []string{"WV_ROW=rowval"}, Command: "echo $WV_ROW"},
+			{Name: "slow", Timeout: 300 * time.Millisecond, Command: "sleep 30"},
+		},
+	}
+	entries, failed, err := RunVerifyRoundRows(context.Background(), cfg, cwd, 1)
+	require.NoError(t, err)
+	require.True(t, failed)
+	require.Len(t, entries, 3)
+	require.Equal(t, 0, entries[0].RC)
+	require.Contains(t, entries[0].Tail, "FOUND")
+	require.Contains(t, entries[1].Tail, "rowval")
+	require.Equal(t, -1, entries[2].RC)
+	require.Contains(t, entries[2].Tail, "timed out")
+	require.Contains(t, entries[2].Tail, "slow")
+	require.Less(t, entries[2].DurationMS, int64(15_000))
+
+	t.Run("wrap prefixes every row command", func(t *testing.T) {
+		wcfg := VerifyConfig{
+			Lock: uniqueLockName(t),
+			Wrap: "echo PRE &&",
+			Rows: []VerifyRow{{Name: "w", Command: "echo BODY"}},
+		}
+		entries, failed, err := RunVerifyRoundRows(context.Background(), wcfg, t.TempDir(), 1)
+		require.NoError(t, err)
+		require.False(t, failed)
+		require.Len(t, entries, 1)
+		require.Equal(t, 0, entries[0].RC)
+		require.Contains(t, entries[0].Tail, "PRE")
+		require.Contains(t, entries[0].Tail, "BODY")
+	})
+}
+
+func TestRunVerifyRoundRowsRejectsBadCwd(t *testing.T) {
+	cwd := t.TempDir()
+	isolateVerifyLockEnv(t)
+	for _, bad := range []string{"../escape", "/abs", `C:\abs`} {
+		cfg := VerifyConfig{Lock: uniqueLockName(t), Rows: []VerifyRow{{Name: "bad", Command: "echo x", Cwd: bad}}}
+		entries, _, err := RunVerifyRoundRows(context.Background(), cfg, cwd, 1)
+		require.Error(t, err, "cwd %q must be rejected", bad)
+		require.Contains(t, err.Error(), "cwd")
+		require.Nil(t, entries)
+	}
+}
+
+func TestVerifyFixPromptRowMode(t *testing.T) {
+	t.Parallel()
+	cfg := VerifyConfig{
+		Command: "unused",
+		Rounds:  2,
+		Lock:    "secret-lock-name",
+		Env:     []string{"WV_SECRET_TOKEN=hunter2"},
+	}
+	prompt := VerifyFixPrompt(cfg, VerifyRound{Round: 1, Row: 2, Name: "lint", Cmd: "cargo clippy", RC: 5, Tail: "boom"})
+	require.Contains(t, prompt, "row 2")
+	require.Contains(t, prompt, "lint")
+	require.Contains(t, prompt, "cargo clippy")
+	require.Contains(t, prompt, "exit code 5")
+	require.Contains(t, prompt, "boom")
+	require.NotContains(t, prompt, "secret-lock-name")
+	require.NotContains(t, prompt, "hunter2")
+}
+
+func TestRunVerifyRoundSingleModeWithWrap(t *testing.T) {
+	cwd := t.TempDir()
+	isolateVerifyLockEnv(t)
+	cfg := VerifyConfig{Command: "echo BODY", Wrap: "echo PRE &&", Lock: uniqueLockName(t)}
+	round, err := RunVerifyRound(context.Background(), cfg, cwd, 1)
+	require.NoError(t, err)
+	require.Equal(t, 0, round.RC)
+	require.Contains(t, round.Tail, "PRE")
+	require.Contains(t, round.Tail, "BODY")
+	entries, failed, err := RunVerifyRoundRows(context.Background(), cfg, cwd, 1)
+	require.NoError(t, err)
+	require.False(t, failed)
+	require.Len(t, entries, 1)
+	require.Equal(t, 0, entries[0].Row)
+	require.Empty(t, entries[0].Name)
+	require.Empty(t, entries[0].Cmd)
 }

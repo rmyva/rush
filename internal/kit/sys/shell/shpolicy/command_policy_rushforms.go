@@ -139,6 +139,115 @@ func rushRunParse(argv []string) ([]string, bool) {
 	return nil, false
 }
 
+// rushWorktreeReadValueFlags maps each read-only worktree subcommand to
+// the value flags it accepts.
+var rushWorktreeReadValueFlags = map[string][]string{
+	"status": {"--base"},
+	"diff":   {"--base"},
+	"log":    {"--range", "--base"},
+}
+
+// rushWorktreeReadBoolFlags maps each read-only worktree subcommand to
+// its bare boolean flags.
+var rushWorktreeReadBoolFlags = map[string][]string{
+	"status": {"--json", "--all"},
+	"diff":   {"--stat", "--name-only"},
+	"log":    {"--json"},
+}
+
+// RushWorktreeReadCommand recognizes the read-only `rush worktree
+// status|diff|log` forms for the agent guard. It returns the requested
+// lane slug (empty when `--all` was given) and ok; all is true only for
+// `status --all`. Any other shape, flag or extra positional is refused so
+// the agent's allow-list cannot widen.
+func RushWorktreeReadCommand(args []string, windows bool) (slug string, all bool, ok bool) {
+	refuse := func() (string, bool, bool) {
+		return "", false, false
+	}
+	if len(args) < 3 || canonicalExecutableForPlatform(args[0], windows) != "rush" {
+		return refuse()
+	}
+	rest, ok := rushGlobals(args[1:])
+	if !ok || len(rest) < 3 || rest[0] != "worktree" {
+		return refuse()
+	}
+	sub := rest[1]
+	boolFlags, isRead := rushWorktreeReadBoolFlags[sub]
+	if !isRead {
+		return refuse()
+	}
+	valueFlags := rushWorktreeReadValueFlags[sub]
+	argv := rest[2:]
+	slug = ""
+	all = false
+	positionals := 0
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		if sub == "diff" && tok == "--" {
+			// Everything after `--` is paths; require at least one. The slug
+			// must come before it: cobra would read the first path as the slug.
+			if slug != "" && i+1 < len(argv) {
+				return slug, all, true
+			}
+			return refuse()
+		}
+		// Boolean flags are accepted as bare tokens only, never with `=`.
+		bare := false
+		for _, name := range boolFlags {
+			if tok == name {
+				bare = true
+				if sub == "status" && tok == "--all" {
+					all = true
+				}
+				break
+			}
+		}
+		if bare {
+			continue
+		}
+		if sub == "log" && (tok == "-n" || tok == "--n") {
+			if i+1 >= len(argv) || argv[i+1] == "" || strings.HasPrefix(argv[i+1], "-") {
+				return refuse()
+			}
+			i++
+			continue
+		}
+		if sub == "log" && (strings.HasPrefix(tok, "-n=") || strings.HasPrefix(tok, "--n=")) &&
+			len(tok) > 3 {
+			continue
+		}
+		switch n := rushFlagValue(tok, valueFlags); n {
+		case 2:
+			if i+1 >= len(argv) || argv[i+1] == "" || strings.HasPrefix(argv[i+1], "-") {
+				return refuse()
+			}
+			i++
+		case 1:
+		default:
+			if tok == "" || strings.HasPrefix(tok, "-") {
+				return refuse()
+			}
+			positionals++
+			if positionals > 1 {
+				return refuse()
+			}
+			slug = tok
+		}
+	}
+	if sub == "diff" && slug == "" {
+		return refuse()
+	}
+	if sub == "log" && slug == "" {
+		return refuse()
+	}
+	if sub == "status" && all == (slug != "") {
+		// Either `--all` with no slug, or exactly one slug: not both,
+		// not neither.
+		return refuse()
+	}
+	return slug, all, true
+}
+
 // RushResultCommand recognizes the read-only `rush result` forms
 // (internal/serve/cmd/admin/reports/result.go): exactly one positional
 // session-id-or-path plus render-only flags in any order. It writes

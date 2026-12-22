@@ -175,6 +175,12 @@ type VerifyRound struct {
 	RC         int    `json:"rc"`
 	Tail       string `json:"tail"`
 	DurationMS int64  `json:"duration_ms"`
+
+	// Name, Row and Cmd identify the row in multi-row verify mode. They are
+	// omitted for the single-command form so its envelope stays unchanged.
+	Name string `json:"name,omitempty"`
+	Row  int    `json:"row,omitempty"`
+	Cmd  string `json:"cmd,omitempty"`
 }
 
 // FinishedWork preserves durable results without consuming their pending notices.

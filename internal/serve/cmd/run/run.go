@@ -25,6 +25,8 @@ import (
 	clijournal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	runfinish "github.com/PHPCraftdream/rush/internal/serve/cmd/run/finish"
+	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -110,22 +112,12 @@ var runCmd = &cobra.Command{
 			worktreeBranch, _ = cmd.Flags().GetString("branch")
 			slotWaitFlag, _   = cmd.Flags().GetString("slot-wait")
 			worktreeFetch, _  = cmd.Flags().GetBool("fetch")
-			// Fork patch (verify): --verify runs the command after the
-			// agent's turn ends cleanly; a failing round feeds its tail
-			// back as a fix turn. See apprun.VerifyConfig.
-			verifyCommand, _  = cmd.Flags().GetString("verify")
-			verifyRounds, _   = cmd.Flags().GetInt("verify-rounds")
-			verifyLock, _     = cmd.Flags().GetString("verify-lock")
-			verifyEnvPairs, _ = cmd.Flags().GetStringArray("verify-env")
-			verifyTimeout, _  = cmd.Flags().GetString("verify-timeout")
 		)
 
 		if maxAgentDepth < 0 || maxAgentDepth > 32 {
 			return fmt.Errorf("--max-agent-depth: must be between 0 and 32")
 		}
-		verifyCfg, err := resolveVerifyFlags(apprun.VerifyConfig{
-			Command: verifyCommand, Rounds: verifyRounds, Lock: verifyLock, Env: verifyEnvPairs,
-		}, verifyTimeout)
+		verifyCfg, err := verifyrows.FromFlags(cmd)
 		if err != nil {
 			return err
 		}
@@ -281,6 +273,14 @@ var runCmd = &cobra.Command{
 			return err
 		}
 
+		// Fork patch (out/err files): pure --out/--err validation runs
+		// before the machine run-slot gate and before any worktree
+		// creation, so a refusal changes nothing.
+		outFiles, err := wtree.ResolveOutFiles(cmd)
+		if err != nil {
+			return err
+		}
+
 		ctx, cancel := cliproc.CommandSignalContext(context.Background(), cliproc.CancelSignals()...)
 		defer cancel()
 
@@ -345,6 +345,20 @@ var runCmd = &cobra.Command{
 				return err
 			}
 		}
+
+		// Fork patch (out/err files): start the file mirror after the
+		// worktree swap so both mirrors nest; the deferred Finish runs
+		// before wt.finishWithExit (LIFO), draining the nested pipes in
+		// order. Both Start and Finish are nil-safe when neither flag
+		// is set; the closure reads runErr/wtExitRes/sessionID at return
+		// time.
+		if err := outFiles.Start(); err != nil {
+			return err
+		}
+		defer func() {
+			ex := runWorktreeExitFromResult(wtExitRes, runErr)
+			outFiles.Finish(sessionID, ex.reason, ex.code, ex.codeKnown)
+		}()
 
 		a, err := setupRunApp(cmd, asJSON, sessionID)
 		if err != nil {
@@ -500,34 +514,6 @@ var runCmd = &cobra.Command{
 	},
 }
 
-// parseJobTimeoutFlag parses --job-timeout into the per-call wall/idle
-// sentinel consumed by CallOptions.BackgroundJobDefaultTimeout:
-//   - "" = unset (no per-call override; config/safe defaults apply);
-//   - "off" (case-insensitive/trimmed) or any zero duration ("0", "0s") =
-//     explicit off sentinel -1 (disables both wall and idle defaults);
-//   - positive duration = wall override (idle default survives);
-//   - negative or otherwise invalid = error.
-func parseJobTimeoutFlag(raw string) (time.Duration, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	if trimmed == "" {
-		return 0, nil
-	}
-	if trimmed == "off" {
-		return -1, nil
-	}
-	d, err := parseDurationFlexible(trimmed)
-	if err != nil {
-		return 0, err
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("must be a positive duration, 0, 0s or off (got %q)", raw)
-	}
-	if d == 0 {
-		return -1, nil
-	}
-	return d, nil
-}
-
 // applyReportRetryOverride validates and applies the parsed CLI flag to the run options.
 func applyReportRetryOverride(cmd *cobra.Command, overrides *app.RunOverrides) error {
 	retries, err := cmd.Flags().GetInt("report-retry")
@@ -613,12 +599,11 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().String("base", "", "With --worktree: the ref the worktree's branch is created from (default: options.worktree.default_base, or the main checkout's HEAD when unset). An unresolvable options.worktree.default_base refuses the run instead of falling back; when the base used lags or is not contained in its locally known upstream, a stderr warning names how far and the fix (no network). Ignored when the branch already exists. Requires --worktree.")
 		runCmd.Flags().Bool("fetch", false, "Fetch the remote of the resolved --worktree base before creating a new branch; the base ref itself is unchanged (default remains the main checkout's HEAD when no --base/default_base is set). Never fetches when the branch already exists. Requires --worktree.")
 		runCmd.Flags().String("branch", "", "With --worktree: the branch the worktree uses, created when missing (default: the slug). Required to match when reusing a worktree that sits on a different branch. Requires --worktree.")
-		// Fork patch (verify): the harness, not the agent, runs the check.
-		runCmd.Flags().String("verify", "", "After the agent's turn ends cleanly, run this shell command in the run's working directory under the machine lock --verify-lock names (exit 0 = verified). On failure the output tail is fed back to the SAME session as a fix turn, then verified again, up to --verify-rounds fix rounds. The last failing round sets exit_reason=verify_failed and a non-zero exit. Example: rush run --role smart --verify \"go test ./...\" \"implement X\"")
-		runCmd.Flags().Int("verify-rounds", apprun.DefaultVerifyRounds, "Fix-turn budget for --verify: how many failing rounds get a fix turn before the run exits verify_failed. Default 3; 0 verifies once with no fix turn.")
-		runCmd.Flags().String("verify-lock", apprun.DefaultVerifyLock, "Machine-wide lock name serializing --verify rounds (same namespace as `rush lock run <name>`). Default: verify.")
-		runCmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for the --verify command (repeatable). Example: --verify-env GOFLAGS=-count=1")
-		runCmd.Flags().String("verify-timeout", apprun.DefaultVerifyTimeout.String(), "Per-round wall-clock deadline for the --verify command (e.g. 5m, 300 — plain number = seconds). A timed-out round counts as failing. Default 20m.")
+		verifyrows.RegisterFlags(runCmd)
+		// Fork patch (out/err files): mirror stdout/stderr into named files
+		// without shell redirection. See wtree/run_outfile_mirror.go.
+		runCmd.Flags().String("out", "", "Mirror stdout into this file WITHOUT shell redirection. Created/truncated by rush and written live as output is produced (tail -f works). Relative paths resolve against the invocation cwd; the parent directory must exist (the run is refused before it starts otherwise). Previous content is archived as <name>.<stamp><ext> before truncation. If the run's stdout is empty, the file is replaced by a synthesized envelope {exit_reason, exit_code, stderr_tail, session_id, synthesized}. --out and --err may not name the same file. Works with or without --worktree (with --worktree both these files and <main>/.rush/stdin/<session>.{out,err} are written); without --worktree this replaces '> file' shell redirection. Does not affect the process exit code.")
+		runCmd.Flags().String("err", "", "Mirror stderr into this file live (written as output is produced, so tail -f works), with the same truncation, relative-path, parent-directory and same-file rules as --out. --err alone never synthesizes an envelope; when only --out is set, stderr is still observed to fill the synthesized envelope's stderr_tail.")
 		runCmd.MarkFlagsMutuallyExclusive("session", "continue")
 		runCmd.Flags().String("slot-wait", "4h", "Maximum wait for a machine-wide run slot when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a ceiling, e.g. 4h, 30m, 90 (bare number = minutes), 0 = no bound. The wait is NOT counted in --timeout: the run's clocks start when the slot is granted. Default 4h.")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")

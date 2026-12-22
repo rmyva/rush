@@ -319,19 +319,57 @@ Lifecycle hooks:
                       RUSH_COST_USD, RUSH_TOKENS, RUSH_DURATION_SEC.
 
 == Verification ==
-Flags: --verify, --verify-rounds, --verify-lock, --verify-env, --verify-timeout
+Flags: --verify, --verify-row, --verify-wrap, --verify-rounds,
+       --verify-lock, --verify-env, --verify-timeout
 
-  --verify "cmd"      run this shell command after the agent's turn ends
-                      cleanly (before the reviewer pass), under the machine
-                      lock --verify-lock names (default verify). Exit 0
-                      continues; a failing round feeds the output tail back
-                      to the SAME session as a fix turn, then verifies
-                      again, up to --verify-rounds fix rounds (default 3;
+The harness runs the verification commands after the agent's turn ends
+cleanly (before the reviewer pass) — the agent never does.
+
+  --verify "cmd"      repeatable; each occurrence is one verification row.
+                      Rows run in order, STRICTLY sequentially, never in
+                      parallel, under ONE machine lock per round named by
+                      --verify-lock (default verify, same namespace as
+                      ` + "`" + `rush lock run` + "`" + `). The first failing row stops the round and
+                      its output tail goes back to the SAME session as a
+                      fix turn; the next round starts again from row 1
+                      (a fix to a later row can regress an earlier one).
+                      Up to --verify-rounds fix rounds (default 3;
                       0 = verify once). The last failing round exits with
-                      exit_reason=verify_failed and a non-zero code. The
-                      harness runs the command — the agent never does.
-                      Each round is bounded by --verify-timeout (default
-                      20m); --verify-env adds KEY=VAL entries.
+                      exit_reason=verify_failed and a non-zero code.
+                      A single --verify "<cmd>" keeps today's behavior
+                      and envelope shape. Mutually exclusive with
+                      --verify-row.
+  --verify-row "..."  row with per-row settings (repeatable; mutually
+                      exclusive with --verify). Syntax:
+                      name=<n>;timeout=<d>;cwd=<rel>;env=K=V;cmd=<command>
+                      Fields separated by ';'. cmd= is required and must
+                      be LAST: everything after cmd= is the command
+                      verbatim, so ';' and '=' inside it are safe.
+                      name defaults to row-<index>; timeout defaults to
+                      --verify-timeout; cwd is relative to the run root
+                      (absolute paths and ".." are refused); env=K=V may
+                      repeat.
+  --verify-wrap "pfx" shell prefix prepended to every row command
+                      (e.g. capc 10 runs ` + "`" + `capc 10 <row-cmd>` + "`" + `). Composes
+                      with --verify-lock: the lock is held once for the
+                      whole sequential round while the wrapper limits
+                      each row's CPU/memory.
+  --verify-env K=V    extra env for every row (repeatable; never shown
+                      to the agent).
+  --verify-timeout d  per-row wall-clock deadline (default 20m; plain
+                      number = seconds). A timed-out row counts as
+                      failing (rc -1). A --verify-row timeout=<d>
+                      overrides it for that row.
+  --verify-lock name  machine lock serializing verify rounds.
+  --verify-rounds n   fix-turn budget (default 3; 0 = verify once;
+                      each fix turn restarts the round at row 1).
+
+Envelope: one verify entry per executed row with round, rc, tail and
+duration_ms and, in row mode, name, row (1-based index) and cmd; the
+failing round reports which row failed.
+
+Example: rush run --role smart --verify "go build ./..." --verify "go test ./..." "implement X"
+Example: rush run --verify-row "name=tsc;cwd=web;cmd=npx tsc --noEmit" --verify-row "name=fmt;cmd=gofumpt -l ." --verify-wrap "capc 10" "fix the types"
 
 == Git-worktree isolation ==
 Flags: --worktree, --base, --branch; also "rush worktree list" / "rush worktree remove"
