@@ -380,6 +380,86 @@ jobs:
       - name: production build (rsbuild build)
         working-directory: web
         run: pnpm build
+  web-e2e:
+    needs: plan
+    # Full tier only: the affected (quick) tier never runs the browser suite.
+    if: (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci') && needs.plan.outputs.heavy_allowed == 'true' && needs.plan.outputs.mode == 'full'
+    # The locked Playwright has no browsers for ubuntu 26.04 (ubuntu-latest).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - name: Enable pnpm via corepack
+        run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Install dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      # reasoning-effort.spec.ts runs `go test` to get a real wire payload.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: resolve Go cache paths
+        id: go-cache
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+      - name: restore Go module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.gomodcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+      - name: restore Go build cache (shared with test-ubuntu, restore only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-test-ubuntu-${{ github.sha }}
+          restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-test-ubuntu-
+      # A cold compile inside the spec can exceed its own timeout.
+      - name: compile the package the wire probe tests
+        run: go test -run '^$' -count=1 ./internal/serve/server/wire/
+      - name: resolve the Playwright version from the lockfile
+        id: playwright
+        run: |
+          set -euo pipefail
+          version="$(sed -nE '/^  playwright-core@/{s/^  playwright-core@([^:(]+).*/\1/p;q}' web/pnpm-lock.yaml)"
+          if [ -z "$version" ]; then echo '::error::playwright-core version not found in web/pnpm-lock.yaml'; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: restore browser cache
+        id: browser-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+      - name: install Chromium and its system libraries
+        working-directory: web
+        run: pnpm exec playwright install --with-deps chromium
+      # Saved by any run: the full tier never runs on a push to main.
+      - name: save browser cache
+        if: steps.browser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+      - name: browser tests (mock backend)
+        working-directory: web
+        # The global timeout is below the job's, so a hang still leaves a report.
+        run: pnpm run test --forbid-only --reporter=list,html --trace=retain-on-failure --global-timeout=1200000
+      - name: upload the report and traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-e2e-report-${{ github.run_attempt }}
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
   ktav-purity:
     needs: plan
     if: (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci') && needs.plan.outputs.heavy_allowed == 'true'
@@ -419,7 +499,7 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: python3 .github/scripts/ci_gate_decide.py cancel-full
   ci-gate:
-    needs: [plan, checks, native-lint, tests, web, security, ktav-purity, licenses]
+    needs: [plan, checks, native-lint, tests, web, web-e2e, security, ktav-purity, licenses]
     if: always()
     permissions: {actions: read, contents: read, pull-requests: read}
     runs-on: ubuntu-latest
@@ -463,7 +543,7 @@ jobs:
           VALIDATED_HEAD: ${{ needs.plan.outputs.validated_head }}
           VALIDATED_BASE: ${{ needs.plan.outputs.validated_base }}
           PLAN_OUTPUTS_JSON: ${{ toJSON(needs.plan.outputs) }}
-          NEEDS_JSON: '{"plan":"${{ needs.plan.result }}","checks":"${{ needs.checks.result }}","native-lint":"${{ needs.native-lint.result }}","tests":"${{ needs.tests.result }}","web":"${{ needs.web.result }}","security":"${{ needs.security.result }}","ktav-purity":"${{ needs.ktav-purity.result }}","licenses":"${{ needs.licenses.result }}"}'
+          NEEDS_JSON: '{"plan":"${{ needs.plan.result }}","checks":"${{ needs.checks.result }}","native-lint":"${{ needs.native-lint.result }}","tests":"${{ needs.tests.result }}","web":"${{ needs.web.result }}","web-e2e":"${{ needs.web-e2e.result }}","security":"${{ needs.security.result }}","ktav-purity":"${{ needs.ktav-purity.result }}","licenses":"${{ needs.licenses.result }}"}'
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}

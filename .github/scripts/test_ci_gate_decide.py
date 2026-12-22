@@ -98,7 +98,7 @@ class JobPlanTests(unittest.TestCase):
     def test_exact_full_leaf_inventory(self):
         p={"mode":"full"}; outputs={k:True for k in ("ubuntu_needed","macos_needed","windows_needed","agent_selected","race_needed","web_changed","security_full","security_actions","security_deps")}
         jobs,not_run=gate.expected_jobs(p,outputs)
-        expected=["plan","checks","web","tests / test-ubuntu","tests / agent-ubuntu","tests / race-ubuntu","tests / test-native (macos-latest)","tests / windows-full-shards / plan-shards",*[f"tests / windows-full-shards / windows-shard ({x})" for x in "ABCD"],"tests / windows-full-shards / windows-agent","tests / windows-full-shards / shards-summary","security / codeql-go","security / codeql-actions","security / govulncheck","security / grype"]
+        expected=["plan","checks","web","web-e2e","tests / test-ubuntu","tests / agent-ubuntu","tests / race-ubuntu","tests / test-native (macos-latest)","tests / windows-full-shards / plan-shards",*[f"tests / windows-full-shards / windows-shard ({x})" for x in "ABCD"],"tests / windows-full-shards / windows-agent","tests / windows-full-shards / shards-summary","security / codeql-go","security / codeql-actions","security / govulncheck","security / grype"]
         self.assertEqual(jobs,expected); self.assertFalse(any("windows-latest" in x["job"] for x in not_run))
     def test_native_required_prepare_cli_exports_both_lanes(self):
         plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":True},"head":SHA,"base":SHA}
@@ -456,5 +456,69 @@ class AdapterTests(unittest.TestCase):
         runs={"workflow_runs":[{"id":10,"status":"in_progress","display_title":"ci [full]","workflow_id":5,"pull_requests":[{"number":4}]},{"id":11,"status":"in_progress","display_title":"ci [full]","workflow_id":5,"pull_requests":[]}]}
         with patch.dict("os.environ",env,clear=True),patch.object(gate,"run_json",side_effect=[{"labels":[]},runs]),patch.object(gate.subprocess,"run") as cancel:
             msg=gate.cancel_full_cli(); self.assertIn("WARNING",msg); cancel.assert_not_called()
+
+class BrowserTestTierTests(unittest.TestCase):
+    def full_case(self, td):
+        adapter=AdapterTests()
+        plan,outputs,args,env=adapter.setup_contract(td)
+        outputs.update(mode="full",ubuntu_needed=True,windows_needed=True,agent_selected=True,race_needed=True,web_changed=True,security_full=True,security_actions=True,security_deps=True,native_required=True,
+                       linux_packages=" ".join(FULL_PACKAGES),darwin_packages=" ".join(FULL_PACKAGES),windows_packages=" ".join(FULL_PACKAGES),race_packages=MODULE+"/internal/agent/tools/hooks")
+        plan.update(mode="full",per_os={o:[{"package":p} for p in FULL_PACKAGES] for o in gate.OS_NAMES},race_packages=[MODULE+"/internal/agent/tools/hooks"],expected_outputs=outputs)
+        pathlib.Path(args.plan).write_text(json.dumps(plan))
+        assignment=pathlib.Path(td)/"assignment.json"; assignment.write_text(json.dumps(adapter.assignment())); args.assignment=str(assignment)
+        env["PLAN_OUTPUTS_JSON"]=json.dumps(outputs)
+        return plan,outputs,args,env
+
+    def run_gate(self, args, env, needs, rows):
+        env["NEEDS_JSON"]=json.dumps(needs)
+        with patch.dict("os.environ",env,clear=True),patch.object(gate,"run_json",side_effect=[AdapterTests().pr(),[{"jobs":rows}]]):
+            return gate.gate_cli(args)
+
+    # Revert-check: dropping `jobs.append("web-e2e")` (or its mode condition)
+    # in expected_jobs, the "web-e2e" flag in gate_cli, or "web-e2e" from
+    # gate_cli's tuple of top-level needs that may fail late, fails this test.
+    def test_full_mode_requires_the_browser_job(self):
+        for receipt,need,reason in (("success","success",None),
+                                    (None,"success","missing jobs: web-e2e"),
+                                    ("skipped","skipped","required top-level web-e2e result: skipped"),
+                                    ("failure","failure","required top-level web-e2e result: failure"),
+                                    ("cancelled","success","required jobs not successful: web-e2e (cancelled)")):
+            with self.subTest(receipt=receipt,need=need),tempfile.TemporaryDirectory() as td:
+                plan,outputs,args,env=self.full_case(td)
+                jobs,_=gate.expected_jobs(plan,outputs)
+                rows=[{"name":n,"conclusion":"success","run_attempt":2} for n in jobs if n!="web-e2e"]
+                if receipt: rows.append({"name":"web-e2e","conclusion":receipt,"run_attempt":2})
+                needs={"plan":"success","checks":"success","tests":"success","web":"success","web-e2e":need,"security":"success"}
+                result=self.run_gate(args,env,needs,rows)
+                if reason is None: self.assertEqual(result["verdict"],"pass",result["reason"])
+                else: self.assertEqual(result["verdict"],"fail"); self.assertIn(reason,result["reason"])
+
+    # Revert-check: adding "web-e2e" to the quick job list unconditionally in
+    # expected_jobs fails this test.
+    def test_quick_mode_passes_with_the_browser_job_skipped(self):
+        for status,want in (("skipped","pass"),("failure","fail")):
+            with self.subTest(status=status),tempfile.TemporaryDirectory() as td:
+                adapter=AdapterTests()
+                plan,outputs,args,env=adapter.setup_contract(td)
+                outputs["web_changed"]=True; plan["expected_outputs"]=outputs
+                pathlib.Path(args.plan).write_text(json.dumps(plan)); env["PLAN_OUTPUTS_JSON"]=json.dumps(outputs)
+                jobs,_=gate.expected_jobs(plan,outputs)
+                self.assertEqual(jobs,["plan","checks","web"])
+                rows=adapter.jobs_api(outputs=outputs)[0]["jobs"]+[{"name":"web-e2e","conclusion":status,"run_attempt":2}]
+                needs={"plan":"success","checks":"success","tests":"skipped","web":"success","web-e2e":status,"security":"skipped"}
+                result=self.run_gate(args,env,needs,rows)
+                self.assertEqual(result["verdict"],want,result["reason"])
+
+    # Revert-check: removing `needs.plan.outputs.mode == 'full'` from the
+    # web-e2e job, or web-e2e from ci-gate's needs / NEEDS_JSON, fails here.
+    def test_workflow_runs_browser_tests_in_full_mode_and_gates_on_them(self):
+        ci=(pathlib.Path(__file__).resolve().parents[1]/"workflows"/"ci.yml").read_text(encoding="utf-8")
+        job=ci.split("\n  web-e2e:\n",1)[1].split("\n  ktav-purity:\n",1)[0]
+        condition=next(line for line in job.splitlines() if line.startswith("    if: "))
+        self.assertIn("&& needs.plan.outputs.mode == 'full'",condition)
+        gate_job=ci.split("\n  ci-gate:\n",1)[1]
+        needs=next(line for line in gate_job.splitlines() if line.startswith("    needs: "))
+        self.assertIn(" web-e2e,",needs)
+        self.assertIn('"web-e2e":"${{ needs.web-e2e.result }}"',gate_job)
 
 if __name__=="__main__": unittest.main()

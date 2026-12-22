@@ -89,6 +89,8 @@ def expected_jobs(plan, outputs):
     mode = plan["mode"]
     if yes("web_changed"): jobs.append("web")
     else: skipped.append({"job": "web", "reason": "web not selected"})
+    if mode == "full": jobs.append("web-e2e")
+    else: skipped.append({"job": "web-e2e", "reason": "browser tests run in full mode only"})
     if yes("ubuntu_needed"): jobs.append("tests / test-ubuntu")
     else: skipped.append({"job": "tests / test-ubuntu", "reason": "not selected by validated plan"})
     if yes("agent_selected"): jobs.append("tests / agent-ubuntu")
@@ -302,7 +304,7 @@ def gate_cli(args):
         outputs = json.loads(os.environ["PLAN_OUTPUTS_JSON"]); needs = json.loads(os.environ["NEEDS_JSON"])
         if not isinstance(needs, dict) or not all(needs.get(k) == "success" for k in ("plan", "checks")): raise ValueError("plan/checks dependency did not succeed")
         for name,status in needs.items():
-            if name not in ("tests","web","security") and status not in ("success","skipped"): raise ValueError(f"unexpected top-level need {name}: {status}")
+            if name not in ("tests","web","web-e2e","security") and status not in ("success","skipped"): raise ValueError(f"unexpected top-level need {name}: {status}")
         if plan.get("schema_version") != 1 or plan.get("mode") not in ("tier1", "full") or not isinstance(plan.get("per_os"), dict) or not isinstance(plan.get("race_packages"), list) or not isinstance(plan.get("not_run"), list): raise ValueError("malformed plan schema")
         if any(not isinstance(x, dict) or not all(k in x for k in ("os","package_or_suite","reason")) for x in plan["not_run"]): raise ValueError("malformed not_run table")
         for os_name in OS_NAMES:
@@ -319,8 +321,8 @@ def gate_cli(args):
         if validated_head != plan.get("head") or validated_base != plan.get("base"): raise ValueError("validated SHA inputs disagree with plan")
         needed, not_needed = expected_jobs(plan, outputs)
         for name, status in needs.items():
-            if name in ("tests", "web", "security"):
-                flag = {"tests": any(str(outputs.get(k, "false")).lower() == "true" for k in ("ubuntu_needed","macos_needed","windows_needed","agent_selected","race_needed")), "web": str(outputs.get("web_changed")).lower()=="true", "security": any(str(outputs.get(k)).lower()=="true" for k in ("security_full","security_deps","security_actions"))}[name]
+            if name in ("tests", "web", "web-e2e", "security"):
+                flag = {"tests": any(str(outputs.get(k, "false")).lower() == "true" for k in ("ubuntu_needed","macos_needed","windows_needed","agent_selected","race_needed")), "web": str(outputs.get("web_changed")).lower()=="true", "web-e2e": plan["mode"]=="full", "security": any(str(outputs.get(k)).lower()=="true" for k in ("security_full","security_deps","security_actions"))}[name]
                 if flag and status != "success": raise ValueError(f"required top-level {name} result: {status}")
                 if not flag and status not in ("success", "skipped"): raise ValueError(f"unexpected top-level {name} result: {status}")
         runid, attempt = os.environ["GITHUB_RUN_ID"], os.environ.get("GITHUB_RUN_ATTEMPT", "1")

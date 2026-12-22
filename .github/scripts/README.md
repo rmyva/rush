@@ -8,7 +8,7 @@
 - **full** — exact causes only:
   1. CI machinery exactly `.github/workflows/ci.yml`, `.github/scripts/`, `.github/ci-policy.toml` (the `always_run` policy list);
   2. `go.mod` or `go.sum` (dependency manifests; `go.work*`/toolchain files are NOT causes);
-  3. explicit operator trigger: `workflow_dispatch` with `full=true`, or the `full-ci` label on a main-bound PR (both set `--force-full` in the `choose validation lane` step, and `promote_plan` expands the plan to the complete per-OS inventory, full Windows shards, agent, race, web, and security lanes).
+  3. explicit operator trigger: `workflow_dispatch` with `full=true`, or the `full-ci` label on a main-bound PR (both set `--force-full` in the `choose validation lane` step, and `promote_plan` expands the plan to the complete per-OS inventory, full Windows shards, agent, race, web, browser-test (`web-e2e`, full mode only), and security lanes).
   There is NO full on ordinary main pushes, NO `CI: full` commit-message directive (that helper was removed from `ci_gate_decide.py`), no guard/selftest causes, no tools/docs/web unknowns, and CI machinery is NOT broadened to other workflow files.
 
 ## Files
