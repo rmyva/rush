@@ -21,6 +21,10 @@ Assignment rules:
   * Shard D's catch_all group gets the sorted remainder. A stale prefix that
     matches no input package is a stderr warning, not an error (removing a
     package must not break CI); a DUPLICATE prefix across groups is an error.
+  * --selection plans a selected SUBSET of packages (the quick tier's
+    windows_packages): same shards are reused, stale-prefix warnings are
+    suppressed, and "parts" lists only the shards that must run as parallel
+    jobs. In full mode "parts" lists every shard.
 """
 
 from __future__ import annotations
@@ -83,7 +87,7 @@ def all_groups(cfg: dict) -> list[tuple[str, dict]]:
     return out
 
 
-def assign(cfg: dict, packages: list[str]) -> dict:
+def assign(cfg: dict, packages: list[str], selection: bool = False) -> dict:
     module = cfg.get("module")
     if not module:
         die("shards.toml: missing 'module'")
@@ -128,14 +132,15 @@ def assign(cfg: dict, packages: list[str]) -> dict:
                 break
         group_pkgs.setdefault(id(g), []).append(pkg)
 
-    for s, g in groups:
-        for p in g.get("packages", []) or []:
-            if p not in matched_prefixes:
-                print(
-                    f"assign_shards: warning: prefix {p!r} "
-                    f"(shard {s}, group {g['name']!r}) matches no input package",
-                    file=sys.stderr,
-                )
+    if not selection:
+        for s, g in groups:
+            for p in g.get("packages", []) or []:
+                if p not in matched_prefixes:
+                    print(
+                        f"assign_shards: warning: prefix {p!r} "
+                        f"(shard {s}, group {g['name']!r}) matches no input package",
+                        file=sys.stderr,
+                    )
 
     out_shards: dict[str, dict] = {k: {"groups": []} for k in cfg.get("shards", {})}
     for s, g in groups:
@@ -156,12 +161,24 @@ def assign(cfg: dict, packages: list[str]) -> dict:
         },
         "total": len(packages),
     }
+    shard_letters = list(cfg.get("shards", {}).keys())
+    if selection:
+        parts = [
+            s
+            for s in shard_letters
+            if sum(len(g["packages"]) for g in out_shards[s]["groups"]) > 0
+        ]
+        if not parts:
+            parts = [shard_letters[0]]
+    else:
+        parts = shard_letters
     return {
         "module": module,
         "shards": out_shards,
         "agent": sorted(agent_list),
         "unassigned": [],
         "counts": counts,
+        "parts": parts,
     }
 
 
@@ -245,6 +262,8 @@ def main() -> None:
     ap.add_argument("--check-coverage", action="store_true")
     ap.add_argument("--workflow", help="path to ci-windows-shards.yml (with --check-coverage)")
     ap.add_argument("--assignment", help="path to assignment JSON (with --check-coverage)")
+    ap.add_argument("--selection", action="store_true",
+                    help="plan a selected subset; parts = non-empty shards")
     args = ap.parse_args()
 
     cfg = load_shards(args.shards)
@@ -264,7 +283,7 @@ def main() -> None:
             lines = f.read().splitlines()
     packages = [ln.strip() for ln in lines if ln.strip()]
 
-    json.dump(assign(cfg, packages), sys.stdout, sort_keys=True)
+    json.dump(assign(cfg, packages, selection=args.selection), sys.stdout, sort_keys=True)
     sys.stdout.write("\n")
 
 

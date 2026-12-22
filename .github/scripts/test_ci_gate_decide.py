@@ -183,7 +183,7 @@ class JobPlanTests(unittest.TestCase):
     def assignment(self,packages=None):
         packages=FULL_PACKAGES if packages is None else packages
         shards={x:{"groups":[]} for x in "ABCD"}; shards["A"]["groups"]=[{"name":"a","packages":packages[1:]}]
-        return {"module":MODULE,"agent":[MODULE+"/internal/agent"],"shards":shards,"unassigned":[],"counts":{"agent":1,"A":len(packages)-1,"B":0,"C":0,"D":0,"total":len(packages)}}
+        return {"module":MODULE,"agent":[MODULE+"/internal/agent"],"shards":shards,"unassigned":[],"parts":["A","B","C","D"],"counts":{"agent":1,"A":len(packages)-1,"B":0,"C":0,"D":0,"total":len(packages)}}
     def test_assignment_requires_exact_inventory_and_consistent_counts(self):
         a=self.assignment(); self.assertTrue(gate.validate_assignment(a,FULL_PACKAGES))
         cases=[]
@@ -192,6 +192,11 @@ class JobPlanTests(unittest.TestCase):
         empty=self.assignment([]); cases.append(("empty fake",empty))
         wrong_total=self.assignment(); wrong_total["counts"]["total"]+=1; cases.append(("wrong total",wrong_total))
         wrong_agent=self.assignment(); wrong_agent["agent"]=[MODULE+"/internal/other"]; cases.append(("wrong agent",wrong_agent))
+        no_parts=self.assignment(); no_parts.pop("parts"); cases.append(("missing parts",no_parts))
+        unfilled_part=self.assignment(); unfilled_part["shards"]["C"]["groups"]=[{"packages":[FULL_PACKAGES[1]]}]; unfilled_part["counts"]["C"]=1; unfilled_part["counts"]["total"]+=1; unfilled_part["parts"]=["A","B","D"]; cases.append(("filled shard not in parts",unfilled_part))
+        dup_part=self.assignment(); dup_part["parts"]=["A","A","B","C","D"]; cases.append(("duplicate shard letter",dup_part))
+        unknown_part=self.assignment(); unknown_part["parts"]=["A","B","C","D","Z"]; cases.append(("unknown shard letter",unknown_part))
+        missing_shard=self.assignment(); del missing_shard["shards"]["D"]; missing_shard["parts"]=["A","B","C"]; del missing_shard["counts"]["D"]; cases.append(("missing shard",missing_shard))
         for name,bad in cases:
             with self.subTest(name=name),self.assertRaises(ValueError): gate.validate_assignment(bad,FULL_PACKAGES)
 
@@ -199,7 +204,7 @@ class AdapterTests(unittest.TestCase):
     def assignment(self):
         packages=FULL_PACKAGES
         shards={x:{"groups":[]} for x in "ABCD"}; shards["A"]["groups"]=[{"name":"a","packages":packages[1:]}]
-        return {"module":MODULE,"agent":[MODULE+"/internal/agent"],"shards":shards,"unassigned":[],"counts":{"agent":1,"A":len(packages)-1,"B":0,"C":0,"D":0,"total":len(packages)}}
+        return {"module":MODULE,"agent":[MODULE+"/internal/agent"],"shards":shards,"unassigned":[],"parts":["A","B","C","D"],"counts":{"agent":1,"A":len(packages)-1,"B":0,"C":0,"D":0,"total":len(packages)}}
     def setup_contract(self,td,base_ref="feature"):
         outputs={"mode":"tier1","ubuntu_needed":False,"macos_needed":False,"windows_needed":False,"linux_packages":"","darwin_packages":"","windows_packages":"","race_packages":"","race_needed":False,"agent_selected":False,"web_changed":False,"security_full":False,"security_actions":False,"security_deps":False,"heavy_allowed":True,"native_required":False,"validated_head":SHA,"validated_base":SHA}
         plan={"schema_version":1,"mode":"tier1","head":SHA,"base":SHA,"not_run":[{"os":"linux","package_or_suite":"docs","reason":"not selected"}],"per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"native_required":{"required":False},"expected_outputs":outputs}
@@ -320,6 +325,13 @@ class AdapterTests(unittest.TestCase):
                 pathlib.Path(args.plan).write_text(json.dumps(plan))
                 env["PLAN_OUTPUTS_JSON"] = json.dumps(outputs)
                 needs, skipped = gate.expected_jobs(plan, outputs)
+                if str(outputs.get("windows_needed")).lower() == "true":
+                    assignment = pathlib.Path(td) / "assignment.json"
+                    assignment.write_text(json.dumps(gate.windows_selection_assignment(
+                        [x["package"] for x in plan["per_os"]["windows"]])))
+                    args.assignment = str(assignment)
+                else:
+                    args.assignment = None
                 env["NEEDS_JSON"] = json.dumps({
                     "plan": "success", "checks": "success",
                     "tests": "success" if any(x.startswith("tests /") for x in needs) else "skipped",
@@ -349,6 +361,91 @@ class AdapterTests(unittest.TestCase):
             result = run_case((), {"race_packages": "internal/x"})
             self.assertEqual(result["verdict"], "fail")
             self.assertIn("plan output drift: race_packages", result["reason"])
+
+    def quick_windows_case(self, td, windows_packages):
+        outputs={"mode":"tier1","ubuntu_needed":False,"macos_needed":False,"windows_needed":True,"linux_packages":"","darwin_packages":"","windows_packages":" ".join(windows_packages),"race_packages":"","race_needed":False,"agent_selected":False,"web_changed":False,"security_full":False,"security_actions":False,"security_deps":False,"heavy_allowed":True,"native_required":False,"validated_head":SHA,"validated_base":SHA}
+        plan={"schema_version":1,"mode":"tier1","head":SHA,"base":SHA,"not_run":[],"per_os":{"linux":[],"darwin":[],"windows":[{"package":p} for p in windows_packages]},"race_packages":[],"native_required":{"required":False},"expected_outputs":outputs}
+        pp=pathlib.Path(td)/"plan.json"; pp.write_text(json.dumps(plan)); out=pathlib.Path(td)/"out.json"
+        args=type("A",(),{"plan":str(pp),"output":str(out),"base_ref":"feature","assignment":None})()
+        env={"GITHUB_EVENT_NAME":"pull_request","GITHUB_EVENT_ACTION":"synchronize","GITHUB_EVENT_LABEL":"","GITHUB_BASE_REF":"feature","GITHUB_REPOSITORY":"org/repo","GITHUB_RUN_ID":"9","GITHUB_RUN_ATTEMPT":"2","PR_NUMBER":"12","PLAN_OUTPUTS_JSON":json.dumps(outputs),"NEEDS_JSON":json.dumps({"plan":"success","checks":"success","tests":"success","web":"skipped","security":"skipped"}),"VALIDATED_HEAD":SHA,"VALIDATED_BASE":SHA,"PR_DRAFT":"false"}
+        return plan,outputs,args,env
+
+    def test_quick_windows_selection_expects_one_job_per_filled_shard(self):
+        windows=[MODULE+"/internal/agent",MODULE+"/internal/serve/server",MODULE+"/internal/store/db"]
+        jobs,not_run=gate.expected_jobs({"mode":"tier1","per_os":{"windows":windows}},{"windows_needed":True})
+        self.assertEqual(jobs,["plan","checks","tests / windows-quick-shards / plan-shards","tests / windows-quick-shards / windows-shard (C)","tests / windows-quick-shards / windows-shard (D)","tests / windows-quick-shards / shards-summary"])
+        self.assertFalse(any("windows-latest" in (x["job"] if isinstance(x, dict) else x) for x in not_run+jobs))
+
+    def test_small_windows_selection_is_one_part(self):
+        jobs,_=gate.expected_jobs({"mode":"tier1","per_os":{"windows":[MODULE+"/internal/serve/server"]}},{"windows_needed":True})
+        self.assertEqual([x for x in jobs if "windows-shard (" in x],["tests / windows-quick-shards / windows-shard (C)"])
+
+    def test_unknown_windows_package_still_lands_in_a_required_part(self):
+        jobs,_=gate.expected_jobs({"mode":"tier1","per_os":{"windows":[MODULE+"/internal/zzz/unknown"]}},{"windows_needed":True})
+        self.assertIn("tests / windows-quick-shards / windows-shard (D)",jobs)
+
+    def test_missing_or_skipped_windows_part_fails_gate(self):
+        windows=[MODULE+"/internal/agent",MODULE+"/internal/serve/server",MODULE+"/internal/store/db"]
+        for scenario in ("pass","missing","skipped","failure"):
+            with self.subTest(scenario=scenario),tempfile.TemporaryDirectory() as td:
+                plan,outputs,args,env=self.quick_windows_case(td,windows)
+                needed,skipped=gate.expected_jobs(plan,outputs)
+                assignment=pathlib.Path(td)/"assignment.json"; assignment.write_text(json.dumps(gate.windows_selection_assignment(windows))); args.assignment=str(assignment)
+                api_jobs=[{"name":n,"conclusion":"success","run_attempt":2} for n in needed]
+                part_job="tests / windows-quick-shards / windows-shard (D)"
+                if scenario=="missing": api_jobs=[j for j in api_jobs if j["name"]!=part_job]
+                elif scenario in ("skipped","failure"): [j for j in api_jobs if j["name"]==part_job][0]["conclusion"]=scenario
+                with patch.dict("os.environ",env,clear=True),patch.object(gate,"run_json",side_effect=[self.pr(),[{"jobs":api_jobs}]]): result=gate.gate_cli(args)
+                if scenario=="pass": self.assertEqual(result["verdict"],"pass",result["reason"])
+                elif scenario=="missing": self.assertEqual(result["verdict"],"fail"); self.assertEqual(result["reason"],f"missing jobs: {part_job}")
+                else: self.assertEqual(result["verdict"],"fail"); self.assertEqual(result["reason"],f"required jobs not successful: {part_job} ({scenario})")
+
+    def test_quick_gate_requires_assignment_covering_selection(self):
+        windows=[MODULE+"/internal/serve/server",MODULE+"/internal/store/db"]
+        for scenario in ("missing","partial","valid"):
+            with self.subTest(scenario=scenario),tempfile.TemporaryDirectory() as td:
+                plan,outputs,args,env=self.quick_windows_case(td,windows)
+                needed,skipped=gate.expected_jobs(plan,outputs)
+                api_jobs=[{"name":n,"conclusion":"success","run_attempt":2} for n in needed]
+                if scenario=="valid":
+                    assignment=pathlib.Path(td)/"assignment.json"; assignment.write_text(json.dumps(gate.windows_selection_assignment(windows))); args.assignment=str(assignment)
+                elif scenario=="partial":
+                    a=gate.windows_selection_assignment(windows[:1]); assignment=pathlib.Path(td)/"assignment.json"; assignment.write_text(json.dumps(a)); args.assignment=str(assignment)
+                with patch.dict("os.environ",env,clear=True),patch.object(gate,"run_json",side_effect=[self.pr(),[{"jobs":api_jobs}]]): result=gate.gate_cli(args)
+                if scenario=="valid": self.assertEqual(result["verdict"],"pass",result["reason"])
+                else:
+                    self.assertEqual(result["verdict"],"fail")
+                    self.assertIn("missing assignment" if scenario=="missing" else "does not cover the Windows selection",result["reason"])
+
+    def test_string_outputs_need_the_assignment_only_with_windows(self):
+        # Actions job outputs are strings: "false" is truthy in Python.
+        windows=[MODULE+"/internal/serve/server"]
+        for needed_flag in (False,True):
+            with self.subTest(windows=needed_flag),tempfile.TemporaryDirectory() as td:
+                plan,outputs,args,env=self.quick_windows_case(td,windows if needed_flag else [])
+                outputs["windows_needed"]=needed_flag; plan["expected_outputs"]=outputs
+                pathlib.Path(args.plan).write_text(json.dumps(plan))
+                strings={k:str(v).lower() if isinstance(v,bool) else v for k,v in outputs.items()}
+                env["PLAN_OUTPUTS_JSON"]=json.dumps(strings)
+                if not needed_flag: env["NEEDS_JSON"]=json.dumps({"plan":"success","checks":"success","tests":"skipped","web":"skipped","security":"skipped"})
+                assignment=pathlib.Path(td)/"assignment.json"; args.assignment=str(assignment)
+                if needed_flag: assignment.write_text(json.dumps(gate.windows_selection_assignment(windows)))
+                needed,_=gate.expected_jobs(plan,strings)
+                api_jobs=[{"name":n,"conclusion":"success","run_attempt":2} for n in needed]
+                with patch.dict("os.environ",env,clear=True),patch.object(gate,"run_json",side_effect=[self.pr(),[{"jobs":api_jobs}]]): result=gate.gate_cli(args)
+                self.assertEqual(result["verdict"],"pass",result["reason"])
+
+    def test_validate_assignment_selection_mode_allows_no_agent_and_requires_parts(self):
+        sel=[MODULE+"/internal/serve/server",MODULE+"/internal/store/db"]
+        a=gate.windows_selection_assignment(sel)
+        self.assertEqual(a["agent"],[])
+        self.assertTrue(gate.validate_assignment(a,sel,selection=True))
+        misplaced=json.loads(json.dumps(a)); misplaced["shards"]["B"]["groups"]=[{"packages":[MODULE+"/internal/store/db"]}]; misplaced["counts"]["B"]=1; misplaced["counts"]["D"]=misplaced["counts"]["D"]-1
+        with self.assertRaises(ValueError): gate.validate_assignment(misplaced,sel,selection=True)
+        omits=json.loads(json.dumps(a)); omits["parts"]=omits["parts"][:-1]
+        with self.assertRaises(ValueError): gate.validate_assignment(omits,sel,selection=True)
+        extra=json.loads(json.dumps(a)); extra["parts"]=["A","B","C","D"]
+        with self.assertRaises(ValueError): gate.validate_assignment(extra,sel,selection=True)
 
     def test_output_drift_and_missing_plan_fail(self):
         with tempfile.TemporaryDirectory() as td:

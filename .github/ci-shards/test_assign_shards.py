@@ -296,6 +296,149 @@ class AssignShardsTests(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertEqual(p1.stdout, p2.stdout)
 
+    # ---- selection mode (--selection) tests ----
+
+    REAL_TOML = os.path.join(HERE, "shards.toml")
+    MODULE = "github.com/PHPCraftdream/rush"
+
+    def _run_real(self, packages: list[str], *extra: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as td:
+            in_path = os.path.join(td, "packages.txt")
+            with open(in_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(packages) + "\n")
+            return subprocess.run(
+                [sys.executable, SCRIPT, "--shards", self.REAL_TOML, "--input", in_path, *extra],
+                capture_output=True, text=True,
+            )
+
+    def _shard_pkgs(self, out: dict) -> dict[str, list[str]]:
+        return {
+            s: [x for g in gs["groups"] for x in g["packages"]]
+            for s, gs in out["shards"].items()
+        }
+
+    def test_selection_union_nothing_lost(self):
+        sel = [
+            self.MODULE + "/internal/app",
+            self.MODULE + "/internal/serve/cmd/server",
+            self.MODULE + "/internal/agent",
+            self.MODULE + "/internal/agent/tools",
+            self.MODULE + "/internal/store/db",
+        ]
+        p = self._run_real(sel, "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        parts = out["parts"]
+        spkgs = self._shard_pkgs(out)
+        union = sorted(x for s in parts for x in spkgs[s])
+        self.assertEqual(sorted(out["agent"]), [self.MODULE + "/internal/agent"])
+        self.assertEqual(sorted(set(union + out["agent"])), sorted(sel))
+
+    def test_selection_disjoint_and_unnamed_shards_empty(self):
+        sel = [
+            self.MODULE + "/internal/app",
+            self.MODULE + "/internal/serve/cmd",
+            self.MODULE + "/internal/agent/tools",
+            self.MODULE + "/internal/store/db",
+        ]
+        p = self._run_real(sel, "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        spkgs = self._shard_pkgs(out)
+        flat = [x for s in spkgs for x in spkgs[s]]
+        self.assertEqual(len(flat), len(set(flat)))
+        for s, pkgs in spkgs.items():
+            if s not in out["parts"]:
+                self.assertEqual(pkgs, [])
+
+    def test_selection_small_and_large_spread(self):
+        p = self._run_real([self.MODULE + "/internal/serve/server"], "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(len(out["parts"]), 1)
+        self.assertEqual(out["parts"], ["C"])
+        spread = [
+            self.MODULE + "/internal/app",       # A
+            self.MODULE + "/internal/serve/cmd", # B
+            self.MODULE + "/internal/agent/tools",  # C
+            self.MODULE + "/internal/store/db",  # D
+        ]
+        p = self._run_real(spread, "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertLessEqual(len(out["parts"]), 4)
+        self.assertEqual(len(set(out["parts"])), 4)
+
+    def test_selection_unknown_package_lands_in_catch_all(self):
+        sel = [self.MODULE + "/internal/zzz/unknown"]
+        p = self._run_real(sel, "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        d = self._shard_pkgs(out)["D"]
+        self.assertIn(self.MODULE + "/internal/zzz/unknown", d)
+        self.assertIn("D", out["parts"])
+        self.assertEqual(out["unassigned"], [])
+
+    def test_selection_empty_and_agent_only(self):
+        for sel in ([], [self.MODULE + "/internal/agent"]):
+            p = self._run_real(sel, "--selection")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["parts"], ["A"])
+            spkgs = self._shard_pkgs(out)
+            for s, pkgs in spkgs.items():
+                self.assertEqual(pkgs, [], f"shard {s} not empty")
+        p = self._run_real([self.MODULE + "/internal/agent"], "--selection")
+        out = json.loads(p.stdout)
+        self.assertEqual(out["agent"], [self.MODULE + "/internal/agent"])
+
+    def test_selection_suppresses_stale_prefix_warnings(self):
+        sel = [self.MODULE + "/internal/app"]
+        p = self._run_real(sel, "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        p2 = self._run_real(sel)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("matches no input package", p2.stderr)
+
+    def test_full_mode_parts_all_shards(self):
+        p = self._run_real([])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["parts"], ["A", "B", "C", "D"])
+
+    def test_selection_determinism_reversed_input(self):
+        sel = [
+            self.MODULE + "/internal/app",
+            self.MODULE + "/internal/agent",
+            self.MODULE + "/internal/agent/tools",
+            self.MODULE + "/internal/store/db",
+            self.MODULE + "/internal/serve/cmd",
+        ]
+        p1 = self._run_real(sel, "--selection")
+        p2 = self._run_real(list(reversed(sel)), "--selection")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(p1.stdout, p2.stdout)
+
+    def test_selection_check_coverage_succeeds(self):
+        sel = [self.MODULE + "/internal/app", self.MODULE + "/internal/agent"]
+        p = self._run_real(sel, "--selection")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        root = os.path.dirname(os.path.dirname(HERE))
+        workflow_path = os.path.join(root, ".github", "workflows", "ci-windows-shards.yml")
+        with tempfile.TemporaryDirectory() as td:
+            assignment_path = os.path.join(td, "assignment.json")
+            with open(assignment_path, "w", encoding="utf-8") as f:
+                f.write(p.stdout)
+            p2 = subprocess.run(
+                [sys.executable, SCRIPT, "--shards", self.REAL_TOML, "--check-coverage",
+                 "--workflow", workflow_path, "--assignment", assignment_path],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("coverage OK", p2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

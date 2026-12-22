@@ -14,9 +14,13 @@ Reusable Windows full-suite shards called by `ci-tests.yml`; this is not the rem
 
 `plan-shards` checks exact-once package assignment and workflow group names against the manifest and live assignment. Planning and `shards-summary` both validate coverage.
 
+## Selection mode
+
+The quick tier calls this same workflow with `mode: selection` and `selection: ${{ inputs.windows_packages }}`: `assign_shards.py --selection` emits `parts`, the shard letters that hold at least one selected package (all shards in full mode), and the matrix runs one `windows-shard (<letter>)` job per part. npm wrapper checks run on the first part; `go mod tidy` stays full-tier only; `windows-agent` is full-tier only.
+
 ## Timing summary
 
-Test steps record start/end epochs in `timings.txt`; rebalance whole group entries while retaining max-parallel 2.
+Test steps record start/end epochs in `timings.txt`; rebalance whole group entries while retaining max-parallel 2. Selection mode runs all parts at once (no max-parallel 2 cap there); full mode keeps the sequential cap.
 
 ## Caching
 

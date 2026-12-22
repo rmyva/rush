@@ -18,6 +18,20 @@ MODULE = "github.com/PHPCraftdream/rush"
 # Re-enable: set True and restore macos-latest in the native-lint matrix of
 # ci.yml and the purity matrix of ktav-purity.yml.
 MACOS_LANE_ENABLED = False
+SHARD_MANIFEST = Path(__file__).resolve().parent.parent / "ci-shards" / "shards.toml"
+
+
+def windows_selection_assignment(packages):
+    sys.path.insert(0, str(SHARD_MANIFEST.parent))
+    import assign_shards
+    try:
+        return assign_shards.assign(assign_shards.load_shards(SHARD_MANIFEST), list(packages), selection=True)
+    except SystemExit:
+        raise ValueError("Windows shard planning failed for the selection")
+
+
+def windows_selection_parts(packages):
+    return windows_selection_assignment(packages)["parts"]
 
 
 def decide(event_name, base_ref, labels, mode, needed_job_results, validated_sha,
@@ -83,14 +97,20 @@ def expected_jobs(plan, outputs):
     else: skipped.append({"job": "tests / race-ubuntu", "reason": "no race packages selected"})
     if yes("macos_needed"): jobs.append("tests / test-native (macos-latest)")
     else: skipped.append({"job": "tests / test-native (macos-latest)", "reason": "Darwin not selected"})
-    if yes("windows_needed") and mode != "full": jobs.append("tests / test-native (windows-latest)")
-    elif yes("windows_needed"): pass
-    else: skipped.append({"job": "tests / test-native (windows-latest)", "reason": "Windows not selected"})
-    if yes("windows_needed") and mode == "full":
+    if yes("windows_needed") and mode != "full":
+        windows_packages = [x["package"] if isinstance(x, dict) else x for x in (plan.get("per_os") or {}).get("windows") or []]
+        parts = windows_selection_parts(windows_packages)
+        jobs.append("tests / windows-quick-shards / plan-shards")
+        jobs += [f"tests / windows-quick-shards / windows-shard ({letter})" for letter in parts]
+        jobs.append("tests / windows-quick-shards / shards-summary")
+        skipped.append({"job": "tests / windows-full-shards", "reason": "full Windows shard suite not selected"})
+    elif yes("windows_needed"):
         jobs += ["tests / windows-full-shards / plan-shards"]
         jobs += [f"tests / windows-full-shards / windows-shard ({letter})" for letter in "ABCD"]
         jobs += ["tests / windows-full-shards / windows-agent", "tests / windows-full-shards / shards-summary"]
-    else: skipped.append({"job": "tests / windows-full-shards", "reason": "full Windows shard suite not selected"})
+    else:
+        skipped.append({"job": "tests / windows-quick-shards", "reason": "Windows not selected"})
+        skipped.append({"job": "tests / windows-full-shards", "reason": "full Windows shard suite not selected"})
     if yes("security_full"): jobs.append("security / codeql-go")
     else: skipped.append({"job": "security / codeql-go", "reason": "security not selected"})
     if yes("security_actions"): jobs.append("security / codeql-actions")
@@ -207,16 +227,20 @@ def _page_payloads(value):
         yield value
 
 
-def validate_assignment(assignment, expected_packages=None):
+def validate_assignment(assignment, expected_packages=None, selection=False):
     if not isinstance(assignment, dict) or assignment.get("module") != MODULE or not isinstance(assignment.get("shards"), dict) or not isinstance(assignment.get("agent"), list): raise ValueError("malformed Windows shard assignment")
     seen = list(assignment["agent"])
     agent_package = MODULE + "/internal/agent"
-    if assignment["agent"] != [agent_package]: raise ValueError("Windows assignment agent package mismatch")
+    if selection:
+        if assignment["agent"] not in ([], [agent_package]): raise ValueError("Windows assignment agent package mismatch")
+    elif assignment["agent"] != [agent_package]: raise ValueError("Windows assignment agent package mismatch")
     counts = assignment.get("counts")
     if not isinstance(counts, dict): raise ValueError("malformed Windows assignment counts")
+    if sorted(assignment["shards"]) != ["A", "B", "C", "D"]: raise ValueError("malformed Windows shard assignment")
+    shard_letters = list(assignment["shards"])
     for letter in "ABCD":
         shard = assignment["shards"].get(letter)
-        if not isinstance(shard, dict) or not isinstance(shard.get("groups"), list): raise ValueError("missing shard " + letter)
+        if not isinstance(shard, dict) or not isinstance(shard.get("groups"), list): raise ValueError("missing shard " + str(letter))
         shard_total = 0
         for group in shard["groups"]:
             if not isinstance(group, dict) or not isinstance(group.get("packages"), list): raise ValueError("malformed shard group")
@@ -225,8 +249,18 @@ def validate_assignment(assignment, expected_packages=None):
             seen.extend(packages); shard_total += len(packages)
         if counts.get(letter) != shard_total: raise ValueError("shard count mismatch: " + letter)
     if any(not isinstance(x, str) for x in assignment["agent"]) or len(seen) != len(set(seen)) or assignment.get("unassigned") != []: raise ValueError("duplicate or unassigned shard package")
-    if counts.get("agent") != 1 or counts.get("total") != len(seen): raise ValueError("shard assignment total mismatch")
-    if expected_packages is not None and set(seen) != set(expected_packages): raise ValueError("shard assignment does not cover full Windows plan inventory")
+    if counts.get("agent") != len(assignment["agent"]) or counts.get("total") != len(seen): raise ValueError("shard assignment total mismatch")
+    parts = assignment.get("parts")
+    if not isinstance(parts, list) or not parts or any(not isinstance(x, str) for x in parts) or len(parts) != len(set(parts)) or any(x not in assignment["shards"] for x in parts): raise ValueError("malformed Windows shard parts")
+    filled = [letter for letter in shard_letters if sum(len(g["packages"]) for g in assignment["shards"][letter]["groups"]) > 0]
+    if selection:
+        expected_parts = filled if filled else [shard_letters[0]]
+    else:
+        expected_parts = shard_letters
+    if parts != expected_parts: raise ValueError("malformed Windows shard parts")
+    if any(letter not in parts and counts.get(letter) != 0 for letter in shard_letters): raise ValueError("shard not listed in parts holds packages")
+    if expected_packages is not None and set(seen) != set(expected_packages):
+        raise ValueError("shard assignment does not cover the Windows selection" if selection else "shard assignment does not cover full Windows plan inventory")
     return True
 
 
@@ -303,9 +337,9 @@ def gate_cli(args):
             status = current.get(item["job"])
             if status not in (None, "success", "skipped"): raise ValueError(f"unexpected non-needed job result {item['job']}: {status}")
         not_run = list(plan["not_run"]) + [item for item in not_needed if current.get(item["job"]) != "success"]
-        if plan["mode"] == "full" and outputs.get("windows_needed"):
-            if not args.assignment: raise ValueError("full Windows plan missing assignment file")
-            with open(args.assignment, encoding="utf-8") as f: validate_assignment(json.load(f), [x["package"] for x in plan["per_os"]["windows"]])
+        if str(outputs.get("windows_needed")).lower() == "true":  # Actions outputs are strings
+            if not args.assignment: raise ValueError("Windows plan missing assignment file")
+            with open(args.assignment, encoding="utf-8") as f: validate_assignment(json.load(f), [x["package"] for x in plan["per_os"]["windows"]], selection=plan["mode"] != "full")
         output = decide(event, base_ref, labels, plan.get("mode"), result_map, validated_head, live_head, validated_base, live_base, needed, plan_valid=True, jobs_not_needed=not_run, event_action=action, event_label=event_label, draft=os.environ.get("PR_DRAFT", "false").lower() == "true")
         output["jobs"] = current; output["not_run"] = not_run
     except Exception as exc:

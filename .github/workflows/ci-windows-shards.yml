@@ -9,6 +9,15 @@ name: ci-windows-shards
 
 on:
   workflow_call:
+    inputs:
+      mode:
+        description: "full (all packages) or selection (only inputs.selection)"
+        type: string
+        default: "full"
+      selection:
+        description: "Windows-selected packages, space-separated (mode=selection)"
+        type: string
+        default: ""
   push:
     branches: ["ci-shards-shadow/**"]
 
@@ -36,20 +45,24 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       assignment: ${{ steps.plan.outputs.assignment }}
+      parts: ${{ steps.plan.outputs.parts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.mode != 'selection'
         with:
           go-version-file: go.mod
           cache: false
       - name: resolve Go cache paths
+        if: inputs.mode != 'selection'
         id: go-cache
         shell: bash
         run: |
           echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
       - name: restore Go module cache
+        if: inputs.mode != 'selection'
         id: go-mod-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -57,11 +70,20 @@ jobs:
           key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
       - name: list packages and assign shards
         id: plan
+        env:
+          SELECTION: ${{ inputs.selection }}
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=1 go list ./... > packages.txt
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.mode }}" = "selection" ]; then
+            printf '%s\n' $SELECTION > packages.txt
+            extra=(--selection)
+          else
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=1 go list ./... > packages.txt
+          fi
           # Nonzero exit (unassigned / double-assigned / bad prefix) fails the run.
           python3 .github/ci-shards/assign_shards.py \
-            --shards .github/ci-shards/shards.toml --input packages.txt > assignment.json
+            --shards .github/ci-shards/shards.toml --input packages.txt "${extra[@]}" > assignment.json
           # Coverage of the active Windows shard groups: the workflow names
           # are checked against [windows_leg] and the resulting assignment.
           python3 .github/ci-shards/assign_shards.py \
@@ -71,8 +93,9 @@ jobs:
           # Job outputs must be single-line: emit compact JSON verbatim
           # (json.dump already emits no newlines).
           echo "assignment=$(cat assignment.json)" >> "$GITHUB_OUTPUT"
+          echo "parts=$(python3 -c 'import json; print(json.dumps(json.load(open("assignment.json"))["parts"], separators=(",", ":")))')" >> "$GITHUB_OUTPUT"
       - name: save Go module cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true' && inputs.mode != 'selection'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go-cache.outputs.gomodcache }}
@@ -87,9 +110,10 @@ jobs:
     needs: plan-shards
     strategy:
       fail-fast: false
-      max-parallel: 2
+      # Full plan: 2 shards at a time; a selection runs every part at once.
+      max-parallel: ${{ inputs.mode == 'selection' && 4 || 2 }}
       matrix:
-        shard: [A, B, C, D]
+        shard: ${{ fromJSON(needs.plan-shards.outputs.parts) }}
     runs-on: windows-latest
     # Runaway backstop only. Shards A and D usually take 25-40 min; a slow runner
     # took 60 min on shard A (run 41017535293) and the job was cancelled mid-suite.
@@ -201,12 +225,14 @@ jobs:
           exit $rc
 
       - name: "test: npm wrapper cache logic"
-        if: matrix.shard == 'A'
+        # First part always runs the npm wrapper checks (full: A; selection:
+        # the first filled shard, so an unfilled A still runs them).
+        if: matrix.shard == fromJSON(needs.plan-shards.outputs.parts)[0]
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
       - name: "test: npm wrapper cache logic"
-        if: matrix.shard == 'A'
+        if: matrix.shard == fromJSON(needs.plan-shards.outputs.parts)[0]
         shell: bash
         run: |
           t0=$(date +%s)
@@ -215,7 +241,7 @@ jobs:
           echo "${{ matrix.shard }}|test: npm wrapper cache logic|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
 
       - name: go mod tidy produces no diff
-        if: matrix.shard == 'A'
+        if: matrix.shard == 'A' && inputs.mode != 'selection'
         shell: bash
         run: |
           t0=$(date +%s)
@@ -353,6 +379,8 @@ jobs:
   # history (VirtualAlloc errno=1455), see the former build workflow's test-agent job for
   # the full investigation and rationale of batches/parallel/GOMEMLIMIT.
   windows-agent:
+    # Full plan only: the quick tier runs internal/agent on Ubuntu instead.
+    if: inputs.mode != 'selection'
     runs-on: windows-latest
     # Runaway backstop only — the Windows branch of the former build workflow's test-agent.
     timeout-minutes: 75
@@ -492,14 +520,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.mode != 'selection'
         with:
           go-version-file: go.mod
           cache: false
       - name: resolve Go cache paths
+        if: inputs.mode != 'selection'
         id: go-cache
         shell: bash
         run: echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
       - name: restore Go module cache
+        if: inputs.mode != 'selection'
         id: go-mod-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -510,10 +541,19 @@ jobs:
         with:
           path: artifacts
       - name: assert total coverage (no package left unrun)
+        env:
+          SELECTION: ${{ inputs.selection }}
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=1 go list ./... > packages.txt
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.mode }}" = "selection" ]; then
+            printf '%s\n' $SELECTION > packages.txt
+            extra=(--selection)
+          else
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=1 go list ./... > packages.txt
+          fi
           python3 .github/ci-shards/assign_shards.py \
-            --shards .github/ci-shards/shards.toml --input packages.txt > recomputed.json
+            --shards .github/ci-shards/shards.toml --input packages.txt "${extra[@]}" > recomputed.json
           python3 .github/ci-shards/assign_shards.py \
             --shards .github/ci-shards/shards.toml \
             --check-coverage --workflow .github/workflows/ci-windows-shards.yml \
@@ -524,7 +564,7 @@ jobs:
           diff <(python3 -c "import json,sys;print(json.dumps(json.load(open('recomputed.json')),sort_keys=True))") \
                <(python3 -c "import json,sys;print(json.dumps(json.load(open('artifacts/shard-assignment/assignment.json')),sort_keys=True))")
       - name: save Go module cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true' && inputs.mode != 'selection'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go-cache.outputs.gomodcache }}

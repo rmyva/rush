@@ -6,7 +6,9 @@
 # sequential internal/agent batches with their GOMEMLIMIT/parallel history,
 # the -race batches) and lint lanes. For a FULL Windows plan
 # the reusable .github/workflows/ci-windows-shards.yml is CALLED instead of
-# re-running a sequential package list — its logic is never duplicated here.
+# re-running a sequential package list; in `selection` mode the same workflow
+# is called for a non-full Windows selection (only the filled shards run).
+# Its logic is never duplicated here.
 #
 # Package lists come from the plan job in ci.yml (space-separated module
 # paths). Empty group files mean "plan selected nothing here" and each step
@@ -445,42 +447,20 @@ jobs:
           key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ github.sha }}
 
   # ── the former build workflow `build`/`test-agent` native legs, reduced to the plan's
-  #    selection. A lane is skipped entirely when the plan says that OS is
-  #    not needed. On a FULL Windows plan the reusable shards workflow is
-  #    called instead (windows-full-shards below). ──
+  #    selection. Only the macOS leg remains here; Windows runs via the shards
+  #    workflow calls below. ──
   test-native:
-    if: inputs.macos_needed || (inputs.windows_needed && inputs.mode != 'full')
-    # A step-level `exit 0` ends only that step, so the old "no-op when this OS
-    # lane is not needed" step let a FULL plan run the whole Windows suite here
-    # sequentially (~100 min) on top of windows-full-shards. The legs a plan
-    # does not need are now never created. Windows runs here only on a
-    # non-full plan; macOS whenever it is needed. When neither is needed the
-    # job-level `if` skips the job, so the fallback leg is never scheduled.
-    # 100 min: the selected-packages step alone took 73.5 min on a Windows runner
-    # for a server+permission change, and the old 75 min cancelled a job whose
-    # every step had passed.
-    #
-    # 180 min (Task #274): run #47711784213 Windows native attempt1 with 141
-    # packages timed out at this 100m limit even though the last package's
-    # tests were still progressing around the 93m mark — the limit had no
-    # margin for setup/cache/restore plus npm steps on top of ~93m of test
-    # time. The same suite's retry (attempt2) completed in ~45m (cache
-    # restored fully), demonstrating the workload is valid and merely needs
-    # headroom. 180 = ~2x the observed 93m worst case, enough for setup +
-    # cache + npm on a slow runner, without changing shard topology or the
-    # sequential group loop. macOS uses the same matrix leg and also benefits
-    # from the extra margin; behavior is otherwise unchanged.
+    if: inputs.macos_needed
+    # The macOS native leg. 180 min is kept as the runaway backstop only.
     timeout-minutes: 180
     strategy:
       # Same rationale as the former build workflow's build matrix: one leg's failure must
       # not cancel the other mid-run.
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.windows_needed && inputs.mode != 'full') && (inputs.macos_needed && '["macos-latest","windows-latest"]' || '["windows-latest"]') || '["macos-latest"]') }}
+        os: ${{ fromJSON(inputs.macos_needed && '["macos-latest"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - run: git config --global core.autocrlf input
-        if: matrix.os == 'windows-latest'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -512,7 +492,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GROUP_DIR"
-          if [ "${{ matrix.os }}" = "macos-latest" ]; then pkgs="${{ inputs.darwin_packages }}"; else pkgs="${{ inputs.windows_packages }}"; fi
+          pkgs="${{ inputs.darwin_packages }}"
           python3 - "$GROUP_DIR" "$pkgs" <<'PY'
           import os, sys
           outdir, pkgs = sys.argv[1], sys.argv[2].split()
@@ -564,8 +544,6 @@ jobs:
             case "$(basename "$f" .txt)" in
               n-app|n-server-session|n-perm-config-csync) timeout_flags="-timeout 20m" ;;
             esac
-            # CR-safe: a text-mode writer on Windows emits CRLF, and a stray CR makes
-            # every package path "[setup failed]".
             go test -short -failfast -p 2 $timeout_flags $(tr -d '\r' < "$f")
             rc=$?
             echo "::endgroup::"
@@ -574,14 +552,14 @@ jobs:
           exit $status
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: (matrix.os == 'macos-latest' && inputs.macos_needed) || (matrix.os == 'windows-latest' && inputs.windows_needed && inputs.mode != 'full')
+        if: inputs.macos_needed
         with:
           node-version: "22"
       - name: Test npm wrapper cache logic (crush, legacy package)
-        if: (matrix.os == 'macos-latest' && inputs.macos_needed) || (matrix.os == 'windows-latest' && inputs.windows_needed && inputs.mode != 'full')
+        if: inputs.macos_needed
         run: node npm/crush/bin/crush.cache.test.js
       - name: Test npm wrapper cache logic (rush)
-        if: (matrix.os == 'macos-latest' && inputs.macos_needed) || (matrix.os == 'windows-latest' && inputs.windows_needed && inputs.mode != 'full')
+        if: inputs.macos_needed
         run: node npm/rush/bin/rush.cache.test.js
       - name: go test ./internal/agent/ split into sequential batches (macOS)
         if: matrix.os == 'macos-latest' && inputs.macos_needed && (inputs.mode == 'full' || contains(format(' {0} ', inputs.darwin_packages), ' github.com/PHPCraftdream/rush/internal/agent '))
@@ -652,6 +630,18 @@ jobs:
           path: ${{ steps.go-cache.outputs.gocache }}
           key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-test-native-${{ github.sha }}
 
+  # ── non-full Windows plan: the same reusable shards workflow, limited to
+  # the filled shards, in parallel. ──
+  windows-quick-shards:
+    if: inputs.mode != 'full' && inputs.windows_needed
+    uses: ./.github/workflows/ci-windows-shards.yml
+    permissions:
+      contents: read
+    secrets: inherit
+    with:
+      mode: selection
+      selection: ${{ inputs.windows_packages }}
+
   # ── FULL Windows plan: delegate to the reusable shards workflow ──
   # (a `uses:` job carries no steps — kept thin per ci-structure.md).
   windows-full-shards:
@@ -660,3 +650,5 @@ jobs:
     permissions:
       contents: read
     secrets: inherit
+    with:
+      mode: full

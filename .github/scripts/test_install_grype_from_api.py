@@ -1,4 +1,5 @@
 """CI-only regression проверки fail-closed установки Grype."""
+import os
 import hashlib
 import importlib.util
 import io
@@ -68,7 +69,8 @@ class GrypeAPIInstallerTests(unittest.TestCase):
         result = INSTALLER.install(self.cache, self.work, metadata, download)
         self.assertEqual(self.payload, result.read_bytes())
         self.assertEqual(self.cache / "grype" / "0.118.0" / "x64" / "grype", result)
-        self.assertTrue(result.stat().st_mode & 0o111)
+        if os.name != "nt":  # Windows files have no execute bit
+            self.assertTrue(result.stat().st_mode & 0o111)
         self.assertTrue(self.marker.is_file())
         self.assertEqual([1, 2], self.calls)
 
