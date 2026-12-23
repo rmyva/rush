@@ -186,7 +186,7 @@ func TestLegacyToolRowWithoutStampsReadsZero(t *testing.T) {
 		"legacy-stamp-msg", "legacy-stamp-session", string(Assistant), legacy, 1700000000, 1700000001)
 	require.NoError(t, err)
 
-	got, err := svc.Get(ctx, "legacy-stamp-msg")
+	got, err := svc.Get(ctx, "legacy-stamp-session", "legacy-stamp-msg")
 	require.NoError(t, err)
 	calls := got.ToolCalls()
 	results := got.ToolResults()
@@ -226,7 +226,7 @@ func TestToolEventStampsSurviveCheckpointAndFinish(t *testing.T) {
 	}
 	require.NoError(t, svc.Update(ctx, checkpoint))
 
-	afterCheckpoint, err := svc.Get(ctx, created.ID)
+	afterCheckpoint, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, []ToolCall{
 		{ID: "call_a", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1000},
@@ -242,7 +242,7 @@ func TestToolEventStampsSurviveCheckpointAndFinish(t *testing.T) {
 	}
 	require.NoError(t, svc.Update(ctx, finished))
 
-	afterFinish, err := svc.Get(ctx, created.ID)
+	afterFinish, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, afterFinish.IsFinished())
 	require.Equal(t, []ToolCall{

@@ -46,7 +46,7 @@ func TestSessionsCompactCmdRun_DoesNotRunStartupRecovery(t *testing.T) {
 	require.Contains(t, out, "database: ",
 		"the command body must have run; a setup failure would have returned an error")
 
-	got, err := seed.Messages.Get(ctx, orphan.ID)
+	got, err := seed.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	require.False(t, got.IsFinished(),
 		"compact must not run startup recovery: its setup is setupAppLite, which skips recoverInterruptedTurns")

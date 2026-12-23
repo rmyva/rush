@@ -64,7 +64,7 @@ func HandleTickObserved(tree Tree, durable Durable, ops TickOps, ctx context.Con
 	}
 
 	// Load the message to build call data
-	injMsg, getErr := ops.Messages().Get(ctx, pi.MessageID)
+	injMsg, getErr := ops.Messages().Get(ctx, sessionID, pi.MessageID)
 	if getErr != nil {
 		return false, fmt.Errorf("interrupt inject references missing message %q: %w", pi.MessageID, getErr)
 	}
@@ -337,7 +337,7 @@ func handleActiveNonDurableInterrupt(
 	// Consume the signal before handing off the in-process replacement. If the
 	// owner disappeared in the narrow window, recreate it so the next normal
 	// run remains the durable owner rather than silently losing the inject.
-	if err := ops.Sessions().DeleteInterruptInject(ctx, pi.ID); err != nil {
+	if err := ops.Sessions().DeleteInterruptInject(ctx, pi.SessionID, pi.ID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}

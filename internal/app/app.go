@@ -25,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
@@ -432,8 +433,8 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 			_ = treeStore.Close()
 		}
 	}()
-	sessions := coresession.NewServiceWithWorkspace(q, conn, qRead, readConn, workspaceRoot, workingDir, home, coresession.WithTreeStore(treeStore))
-	messages := message.NewServiceWithReader(q, qRead)
+	base := coresession.NewServiceWithWorkspace(q, conn, qRead, readConn, workspaceRoot, workingDir, home, coresession.WithTreeStore(treeStore))
+	sessions, messages := routed.Wrap(base, treeStore), message.Routed(message.NewServiceWithReader(q, qRead), treeStore, conn, readConn)
 	files := history.NewService(q, conn)
 	if cfg.Permissions != nil && cfg.Permissions.Run != nil {
 		lockwrap.SetLockWrapPatterns(cfg.Permissions.Run.LockWrap)

@@ -97,7 +97,7 @@ test("thinking-row delete inside a cross-message burst addresses the real part",
 
   // The delete_message_part command must use the REAL partIndex (0 in message a2)
   const cmd = await waitForWSSend(page, "delete_message_part");
-  expect(cmd.payload).toEqual({ messageID: "a2", partIndex: 0 });
+  expect(cmd.payload).toEqual({ sessionID: "pidx-sess", messageID: "a2", partIndex: 0 });
 });
 
 // ── Test B: Second thinking row in a burst ─────────────────────────────────
@@ -144,7 +144,7 @@ test("second thinking row in a burst addresses the real part", async ({ page }) 
 
   // The update_message_part command must use the REAL partIndex (0 in message b2)
   const cmd = await waitForWSSend(page, "update_message_part");
-  expect(cmd.payload).toEqual({ messageID: "b2", partIndex: 0, content: "EDITED REASONING" });
+  expect(cmd.payload).toEqual({ sessionID: "pidx-sess", messageID: "b2", partIndex: 0, content: "EDITED REASONING" });
 });
 
 // ── Test C: Thinking row flushed by a narrating text ───────────────────────
@@ -198,7 +198,7 @@ test("thinking row flushed by a narrating text still addresses the real part", a
 
   // The update_message_part command must use the REAL partIndex (0 in message c2)
   const cmd = await waitForWSSend(page, "update_message_part");
-  expect(cmd.payload).toEqual({ messageID: "c2", partIndex: 0, content: "EDITED C" });
+  expect(cmd.payload).toEqual({ sessionID: "pidx-sess", messageID: "c2", partIndex: 0, content: "EDITED C" });
 });
 
 // ── Test D: Edit on a collapsed burst thinking row auto-expands ────────────

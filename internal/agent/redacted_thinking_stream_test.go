@@ -27,7 +27,7 @@ func TestStreamCapturesRedactedMetadataAtStartOrEnd(t *testing.T) {
 		anthropic.Name: &anthropic.ReasoningOptionMetadata{RedactedData: "from-end"},
 	}}))
 
-	persisted, err := f.svc.Get(context.Background(), f.ts.currentAssistant.ID)
+	persisted, err := f.svc.Get(context.Background(), f.ts.currentAssistant.SessionID, f.ts.currentAssistant.ID)
 	require.NoError(t, err)
 	contents := persisted.ReasoningContents()
 	require.Len(t, contents, 2)
@@ -56,7 +56,7 @@ func TestStreamPersistsAndSendsInterleavedRedactedThinking(t *testing.T) {
 	require.NoError(t, f.ts.onTextDelta("text", "visible"))
 	require.NoError(t, f.svc.Update(context.Background(), f.ts.currentAssistant.Clone()))
 
-	persisted, err := f.svc.Get(context.Background(), stepMsg.ID)
+	persisted, err := f.svc.Get(context.Background(), stepMsg.SessionID, stepMsg.ID)
 	require.NoError(t, err)
 	contents := persisted.ReasoningContents()
 	require.Len(t, contents, 3)

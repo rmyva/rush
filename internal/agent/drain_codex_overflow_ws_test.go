@@ -218,7 +218,7 @@ func runCodexWSOverflow(t *testing.T, peer *codexWSPeer) (workers int32, runErr 
 		_, err = f.env.messages.Create(ctx, f.sessID, message.CreateMessageParams{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "historical answer " + strings.Repeat("answer-context-", 30)}}})
 		require.NoError(t, err)
 	}
-	require.NoError(t, f.env.messages.SetPinned(ctx, pinID, true))
+	require.NoError(t, f.env.messages.SetPinned(ctx, f.sessID, pinID, true))
 	_, runErr = f.coord.runInternal(ctx, f.sessID, "Summarize the useful details and continue the current task.", pinned)
 	return workerCount.Load(), runErr
 }

@@ -67,7 +67,7 @@ func TestBatchRoleAdmissionRejectsUnknownInvalidAndForgedSnapshots(t *testing.T)
 }
 
 func TestBatchRoleAdmissionRequiresValidRoleInputBeforeResources(t *testing.T) {
-	for _, input := range []string{`{"role":null}`, `{"role":""}`, `{"role":"custom/name"}`, `{"role":7}`} {
+	for _, input := range []string{`{"role":"custom/name"}`, `{"role":7}`} {
 		t.Run(input, func(t *testing.T) {
 			spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Items: []jobbatch.Spec{{Task: batchCLITaskSpec(modelkit.AgentToolName, json.RawMessage(input))}}}}
 			_, err := AdmitBatchRoleContracts(context.Background(), nil, spec)

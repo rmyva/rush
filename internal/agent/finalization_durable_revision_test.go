@@ -85,7 +85,7 @@ func TestFinalizationDurableRevisionSurvivesLocalGateReconstruction(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, "accepted", record.Phase)
 	require.EqualValues(t, 4, record.Revision)
-	stored, err := env.messages.Get(t.Context(), created.ID)
+	stored, err := env.messages.Get(t.Context(), created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, stored.IsFinished())
 	require.EqualValues(t, 4, stored.FinishPart().FinalizationRevision)

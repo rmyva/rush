@@ -91,7 +91,7 @@ func TestRecoverInterruptedTurns_LiveLockHolder_LeavesSessionAlone(t *testing.T)
 
 	app.recoverInterruptedTurns(ctx)
 
-	got, err := app.Messages.Get(ctx, orphan.ID)
+	got, err := app.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.False(t, got.IsFinished(),
 		"recovery must NOT stamp a session whose lock is held by a live process — "+
@@ -148,7 +148,7 @@ func TestRecoverInterruptedTurns_NoLiveHolder_StillRecovers(t *testing.T) {
 
 	app.recoverInterruptedTurns(ctx)
 
-	got, err := app.Messages.Get(ctx, orphan.ID)
+	got, err := app.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.True(t, got.IsFinished(),
 		"recovery must still rescue a genuinely orphaned turn — the #287 fix must not disable the safety net itself")
@@ -176,7 +176,7 @@ func TestRecoverInterruptedTurns_NoLockFileAtAll_StillRecovers(t *testing.T) {
 
 	app.recoverInterruptedTurns(ctx)
 
-	got, err := app.Messages.Get(ctx, orphan.ID)
+	got, err := app.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.True(t, got.IsFinished(),
 		"a session with no lock file at all has no live owner — recovery must proceed")
@@ -206,11 +206,11 @@ func TestRecoverInterruptedTurns_LiveAndDeadSessions_OnlyDeadRecovered(t *testin
 
 	app.recoverInterruptedTurns(ctx)
 
-	gotLive, err := app.Messages.Get(ctx, liveOrphan.ID)
+	gotLive, err := app.Messages.Get(ctx, liveOrphan.SessionID, liveOrphan.ID)
 	require.NoError(t, err)
 	assert.False(t, gotLive.IsFinished(), "the live-locked session must be skipped")
 
-	gotDead, err := app.Messages.Get(ctx, deadOrphan.ID)
+	gotDead, err := app.Messages.Get(ctx, deadOrphan.SessionID, deadOrphan.ID)
 	require.NoError(t, err)
 	assert.True(t, gotDead.IsFinished(), "the session with no live holder must still be recovered in the same pass")
 }
@@ -254,7 +254,7 @@ func TestRecoverInterruptedTurns_StatError_FailsClosed(t *testing.T) {
 
 	app.recoverInterruptedTurns(ctx)
 
-	got, err := app.Messages.Get(ctx, orphan.ID)
+	got, err := app.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.False(t, got.IsFinished(),
 		"recovery must fail CLOSED when lock liveness cannot be verified — "+
@@ -315,7 +315,7 @@ func TestRecoverInterruptedTurns_LiveChildLockHolder_LeavesChildAlone(t *testing
 	app.recoverInterruptedTurns(ctx)
 
 	// The live-locked child's orphan must NOT be finished.
-	gotLive, err := app.Messages.Get(ctx, liveOrphan.ID)
+	gotLive, err := app.Messages.Get(ctx, liveOrphan.SessionID, liveOrphan.ID)
 	require.NoError(t, err)
 	assert.False(t, gotLive.IsFinished(),
 		"recovery must NOT stamp a child session whose lock is held by a live process")
@@ -326,7 +326,7 @@ func TestRecoverInterruptedTurns_LiveChildLockHolder_LeavesChildAlone(t *testing
 
 	// The dead child's orphan MUST be finished. This assertion FAILS against the
 	// current code because child sessions are not swept at all.
-	gotDead, err := app.Messages.Get(ctx, deadOrphan.ID)
+	gotDead, err := app.Messages.Get(ctx, deadOrphan.SessionID, deadOrphan.ID)
 	require.NoError(t, err)
 	assert.True(t, gotDead.IsFinished(),
 		"recovery must rescue a genuinely orphaned child session's turn")

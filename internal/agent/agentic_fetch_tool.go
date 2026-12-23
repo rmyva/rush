@@ -800,8 +800,8 @@ func (c *coordinator) reconcileInterruptInjectEnqueue(originalCtx context.Contex
 // pendingInjectPort adapts the coordinator to bground.PendingInjectPort.
 type pendingInjectPort struct{ c *coordinator }
 
-func (a pendingInjectPort) GetMessage(ctx context.Context, id string) (message.Message, error) {
-	return a.c.messages.Get(ctx, id)
+func (a pendingInjectPort) GetMessage(ctx context.Context, sessionID, id string) (message.Message, error) {
+	return a.c.messages.Get(ctx, sessionID, id)
 }
 
 func (a pendingInjectPort) CreatePendingInject(ctx context.Context, inject coresession.PendingInject) error {

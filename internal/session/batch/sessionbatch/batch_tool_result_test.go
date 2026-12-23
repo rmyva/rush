@@ -102,7 +102,7 @@ func TestPdcConsumeToolResultConsumedTuple(t *testing.T) {
 	require.Equal(t, msg.ID, got.Root.AnnounceMessageID.String, "announce_message_id names the actual tool message")
 	require.Equal(t, msg.ID, got.Root.NoticeMessageID.String, "notice_message_id names the actual tool message")
 
-	history, err := m.Get(ctx, msg.ID)
+	history, err := m.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	results := history.ToolResults()
 	require.Len(t, results, 1, "exactly one tool-result part")

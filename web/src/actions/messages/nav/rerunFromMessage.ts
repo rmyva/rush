@@ -1,15 +1,15 @@
 import { ws } from "../../../backend/ws/client";
-import { sessionsCarburetor } from "../../../state/sessions/sessions";
+import { messagesCarburetor } from "../../../state/transcript/messages";
 import { logClientEvent } from "../../../backend/telemetry/logClientEvent";
 
 /**
- * Re-runs the turn that starts at a message in the active session.
+ * Re-runs the turn that starts at a message.
  *
  * @param messageID - message id
  */
 export function rerunFromMessage(messageID: string): void {
-  const sessionID = sessionsCarburetor.getData().activeSessionID;
+  const sessionID = messagesCarburetor.sessionIDOf(messageID);
   if (!sessionID) return;
   logClientEvent("rerun_message", { sessionID, messageID });
-  ws.send("rerun_message", { messageID });
+  ws.send("rerun_message", { sessionID, messageID });
 }

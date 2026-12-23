@@ -171,17 +171,17 @@ func TestSetUsage_RoundTripsThroughDBAndAggregates(t *testing.T) {
 
 	a1, a2, b1 := mk("cli-claude-sonnet"), mk("cli-claude-sonnet"), mk("cli-codex-sol")
 
-	require.NoError(t, svc.SetUsage(ctx, a1.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, a1.SessionID, a1.ID, TokenUsage{
 		InputTokens: 10, CacheReadTokens: 90, CacheCreationTokens: 5, OutputTokens: 3,
 		TotalTokens: 108, CostUSD: 0.10,
 		Provider: "local-cli", Model: "cli-claude-sonnet", CacheSupport: CacheSupportNative,
 	}))
-	require.NoError(t, svc.SetUsage(ctx, a2.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, a2.SessionID, a2.ID, TokenUsage{
 		InputTokens: 20, CacheReadTokens: 80, OutputTokens: 7,
 		TotalTokens: 107, CostUSD: 0.20,
 		Provider: "local-cli", Model: "cli-claude-sonnet", CacheSupport: CacheSupportNative,
 	}))
-	require.NoError(t, svc.SetUsage(ctx, b1.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, b1.SessionID, b1.ID, TokenUsage{
 		InputTokens: 1000, CacheReadTokens: 0, OutputTokens: 5,
 		TotalTokens: 1005, CostUSD: 0,
 		Provider: "local-cli", Model: "cli-codex-sol", CacheSupport: CacheSupportNative,
@@ -241,7 +241,7 @@ func TestSetUsage_MissingUsageIsCountedNotAssumedZero(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	require.NoError(t, svc.SetUsage(ctx, recorded.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, recorded.SessionID, recorded.ID, TokenUsage{
 		InputTokens: 5, TotalTokens: 5, Provider: "zai", Model: "glm-5.3", CacheSupport: CacheSupportNative,
 	}))
 
@@ -268,7 +268,7 @@ func TestSetUsage_IgnoresEmptyUsage(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{}))
+	require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{}))
 
 	report, err := svc.UsageBySession(ctx, sessionID)
 	require.NoError(t, err)
@@ -287,7 +287,7 @@ func TestSetUsage_StoresNativeZeroCacheAsAmbiguousRecorded(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{
 		InputTokens: 1234, CacheReadTokens: 0, OutputTokens: 7, TotalTokens: 1241,
 		Provider: "zai", Model: "glm-5.3", CacheSupport: CacheSupportNative,
 	}))
@@ -321,7 +321,7 @@ func TestUsageBySession_LabelsPreChangeNativeZeroRowAmbiguous(t *testing.T) {
 		1234, 7, 1241, 0.25, "codex", "model-a", msg.ID)
 	require.NoError(t, err)
 
-	got, err := svc.Get(ctx, msg.ID)
+	got, err := svc.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got.Usage)
 	require.True(t, got.Usage.CacheReadAmbiguous)
@@ -355,7 +355,7 @@ func TestUsageByModelInRange_GroupsByProducingModelAcrossSessions(t *testing.T) 
 			Role: Assistant, Parts: []ContentPart{TextContent{Text: "x"}},
 		})
 		require.NoError(t, err)
-		require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{
+		require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{
 			InputTokens: in, CacheReadTokens: cacheRead, TotalTokens: in + cacheRead,
 			CostUSD: cost, Provider: "local-cli", Model: model, CacheSupport: CacheSupportNative,
 		}))
@@ -402,7 +402,7 @@ func TestUsageByModelInRange_ChildSessionCostIsNotDoubleCounted(t *testing.T) {
 			Role: Assistant, Parts: []ContentPart{TextContent{Text: "x"}},
 		})
 		require.NoError(t, err)
-		require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{
+		require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{
 			InputTokens: 100, TotalTokens: 100, CostUSD: 1.0,
 			Provider: "zai", Model: "glm-5.3", CacheSupport: CacheSupportNative,
 		}))
@@ -426,7 +426,7 @@ func TestUsageByModelInRange_WindowExcludesOutsideMessages(t *testing.T) {
 		Role: Assistant, Parts: []ContentPart{TextContent{Text: "x"}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{
 		InputTokens: 500, TotalTokens: 500, Provider: "zai", Model: "glm-5.3",
 		CacheSupport: CacheSupportNative,
 	}))
@@ -457,7 +457,7 @@ func TestUsageByDayInRange_BucketsAndDeclinesToBlendCacheRatios(t *testing.T) {
 			Role: Assistant, Parts: []ContentPart{TextContent{Text: "x"}},
 		})
 		require.NoError(t, err)
-		require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{
+		require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{
 			InputTokens: 10, CacheReadTokens: 90, TotalTokens: 100, CostUSD: 0.5,
 			Provider: "zai", Model: "glm-5.3", CacheSupport: CacheSupportNative,
 		}))
@@ -498,7 +498,7 @@ func TestNullUsageRowsNeverDiluteTheCacheRatio(t *testing.T) {
 		Role: Assistant, Parts: []ContentPart{TextContent{Text: "m"}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, svc.SetUsage(ctx, measured.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, measured.SessionID, measured.ID, TokenUsage{
 		InputTokens: 100, CacheReadTokens: 900, OutputTokens: 10, TotalTokens: 1010,
 		Provider: "zai", Model: "glm-5.3", CacheSupport: CacheSupportNative,
 	}))
@@ -542,7 +542,7 @@ func TestNullUsageRowsExcludedFromPeriodAggregates(t *testing.T) {
 		Role: Assistant, Parts: []ContentPart{TextContent{Text: "m"}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, svc.SetUsage(ctx, m.ID, TokenUsage{
+	require.NoError(t, svc.SetUsage(ctx, m.SessionID, m.ID, TokenUsage{
 		InputTokens: 100, CacheReadTokens: 900, TotalTokens: 1000,
 		Provider: "zai", Model: "glm-5.3", CacheSupport: CacheSupportNative,
 	}))

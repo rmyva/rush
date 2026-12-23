@@ -277,6 +277,7 @@ test("clicking Save commits edit and sends update_message_content", async ({ pag
   const cmd = await waitForWSSend(page, "update_message_content");
   const payload = cmd.payload as { messageID: string; content: string };
   expect(payload.messageID).toBe("sv-1");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBe("edit-sess");
   expect(payload.content).toBe("After save");
 });
 
@@ -304,6 +305,7 @@ test("Ctrl+Enter commits edit for assistant message", async ({ page }) => {
   const cmd = await waitForWSSend(page, "update_message_content");
   const payload = cmd.payload as { messageID: string; content: string };
   expect(payload.messageID).toBe("ce-1");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBe("edit-sess");
   expect(payload.content).toBe("After ctrl-enter");
 });
 

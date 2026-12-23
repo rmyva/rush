@@ -63,7 +63,7 @@ func TestHandleDeleteMessage_RefusesStillStreamingAssistantMessage(t *testing.T)
 	require.False(t, created.IsFinished(), "precondition: freshly created assistant message has no Finish part")
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagePayload{MessageID: created.ID})
+	payload, err := json.Marshal(DeleteMessagePayload{SessionID: created.SessionID, MessageID: created.ID})
 	require.NoError(t, err)
 
 	handleDeleteMessage(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessage, Payload: payload})
@@ -73,7 +73,7 @@ func TestHandleDeleteMessage_RefusesStillStreamingAssistantMessage(t *testing.T)
 		"client was told the delete succeeded (or got no reply) for a message that is still streaming")
 	require.Contains(t, env.Error, "streaming")
 
-	stored, getErr := a.Messages.Get(ctx, created.ID)
+	stored, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "row must still exist: the handler must refuse the delete, not delete-then-detect")
 	require.Equal(t, "still streaming", stored.FullText())
 }
@@ -94,7 +94,7 @@ func TestHandleDeleteMessage_AllowsTerminallyFinishedAssistantMessage(t *testing
 	require.NoError(t, a.Messages.Update(ctx, created))
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagePayload{MessageID: created.ID})
+	payload, err := json.Marshal(DeleteMessagePayload{SessionID: created.SessionID, MessageID: created.ID})
 	require.NoError(t, err)
 
 	handleDeleteMessage(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessage, Payload: payload})
@@ -102,7 +102,7 @@ func TestHandleDeleteMessage_AllowsTerminallyFinishedAssistantMessage(t *testing
 	env := decodeReply(t, c)
 	require.Equal(t, EventResponse, env.Type, "deleting a terminally finished assistant message must succeed")
 
-	_, getErr := a.Messages.Get(ctx, created.ID)
+	_, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "row must actually be gone")
 }
 
@@ -137,7 +137,7 @@ func TestHandleDeleteMessages_PartialFailureDoesNotReportOk(t *testing.T) {
 	require.False(t, streaming.IsFinished(), "precondition: this one has no Finish part yet")
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagesPayload{MessageIDs: []string{finished.ID, streaming.ID}})
+	payload, err := json.Marshal(DeleteMessagesPayload{SessionID: finished.SessionID, MessageIDs: []string{finished.ID, streaming.ID}})
 	require.NoError(t, err)
 
 	handleDeleteMessages(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessages, Payload: payload})
@@ -151,10 +151,10 @@ func TestHandleDeleteMessages_PartialFailureDoesNotReportOk(t *testing.T) {
 	// this is a partial failure, not an all-or-nothing rollback, matching
 	// the pre-existing per-ID loop semantics (each Delete call is
 	// independent; there is no transaction across the batch).
-	_, getErr := a.Messages.Get(ctx, finished.ID)
+	_, getErr := a.Messages.Get(ctx, finished.SessionID, finished.ID)
 	require.Error(t, getErr, "the terminally finished message should have been deleted")
 
-	stillThere, getErr := a.Messages.Get(ctx, streaming.ID)
+	stillThere, getErr := a.Messages.Get(ctx, streaming.SessionID, streaming.ID)
 	require.NoError(t, getErr, "the still-streaming message must not have been deleted")
 	require.Equal(t, "streaming one", stillThere.FullText())
 }
@@ -178,7 +178,7 @@ func TestHandleDeleteMessages_AllSucceedRepliesOk(t *testing.T) {
 	}
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagesPayload{MessageIDs: ids})
+	payload, err := json.Marshal(DeleteMessagesPayload{SessionID: sessionID, MessageIDs: ids})
 	require.NoError(t, err)
 
 	handleDeleteMessages(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessages, Payload: payload})
@@ -187,7 +187,7 @@ func TestHandleDeleteMessages_AllSucceedRepliesOk(t *testing.T) {
 	require.Equal(t, EventResponse, env.Type, "bulk delete of all-deletable IDs must still report success")
 
 	for _, id := range ids {
-		_, getErr := a.Messages.Get(ctx, id)
+		_, getErr := a.Messages.Get(ctx, sessionID, id)
 		require.Error(t, getErr, "message %s should have been deleted", id)
 	}
 }
@@ -253,7 +253,7 @@ func TestHandleRerunMessage_OrphanedStreamingMessageIsForceDeleted(t *testing.T)
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
 
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	// Call handleRerunMessage — this should force-delete the orphaned assistant.
@@ -262,11 +262,11 @@ func TestHandleRerunMessage_OrphanedStreamingMessageIsForceDeleted(t *testing.T)
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
 
 	// The key assertion: the orphaned assistant message must be gone.
-	_, getErr := a.Messages.Get(ctx, assistantMsg.ID)
+	_, getErr := a.Messages.Get(ctx, assistantMsg.SessionID, assistantMsg.ID)
 	require.Error(t, getErr, "orphaned assistant message must be force-deleted")
 
 	// The user message should also be deleted (step 3 of handleRerunMessage).
-	_, getErr = a.Messages.Get(ctx, userMsg.ID)
+	_, getErr = a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.Error(t, getErr, "user message must be deleted (to be recreated by Run)")
 
 	// Verify the session now has exactly the recreated user message.

@@ -140,7 +140,7 @@ func ProviderCacheSupport(provider, providerID string, usage fantasy.Usage) mess
 }
 
 type MessageUsageStore interface {
-	SetUsage(context.Context, string, message.TokenUsage) error
+	SetUsage(ctx context.Context, sessionID, id string, usage message.TokenUsage) error
 }
 
 type MessageUsageHost interface {
@@ -155,7 +155,7 @@ func NewMessageUsageComponent(host MessageUsageHost) *MessageUsageComponent {
 
 func (m *MessageUsageComponent) RecordMessageUsage(
 	ctx context.Context,
-	messageID string,
+	sessionID, messageID string,
 	model agentcall.Model,
 	usage fantasy.Usage,
 	costDelta float64,
@@ -201,7 +201,7 @@ func (m *MessageUsageComponent) RecordMessageUsage(
 	// statistics for exactly the turns whose accounting matters most — the
 	// same failure mode as the cost-transfer bug fixed earlier in
 	// coordinator.go.
-	if err := m.host.RecordMessageUsageStore().SetUsage(context.WithoutCancel(ctx), messageID, tu); err != nil {
+	if err := m.host.RecordMessageUsageStore().SetUsage(context.WithoutCancel(ctx), sessionID, messageID, tu); err != nil {
 		slog.Warn(
 			"agent: failed to record per-message usage",
 			"messageID", messageID,

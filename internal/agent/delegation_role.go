@@ -173,6 +173,10 @@ func (c *coordinator) refreshRequestedDelegationCall(ctx context.Context, parent
 			call.CallOptions = callOptionsFrom(ctx)
 		}
 	}
+	// A model pinned by a run flag survives a wake that lost the run's context.
+	if call.RequestedModelRole.Builtin() && call.RequestedModelSource == callbeat.HbSourcePerCall && call.Credentials == nil && call.SmartModel != nil {
+		return call, nil
+	}
 	cfg, _ := c.cfg.Snapshot()
 	selected, err := c.resolveRequestedDelegationModel(ctx, cfg, parentID, call.RequestedModelRole)
 	if err != nil {
@@ -359,6 +363,9 @@ func (c *coordinator) resolveRequestedDelegationModel(ctx context.Context, cfg *
 		return delegationRoleModel{}, fmt.Errorf("resolve requested role parent: %w", err)
 	}
 	selected, source, err := requestedRoleSlot(cfg, parent, role)
+	if flagged, ok := agentcall.ApplyRunDelegationModel(ctx, config.SelectedModelType(role), selected); ok {
+		selected, source, err = flagged, callbeat.HbSourcePerCall, nil
+	}
 	if err != nil {
 		return delegationRoleModel{}, err
 	}
@@ -827,42 +834,36 @@ func (p *externalMCPProxy) CallTool(ctx context.Context, serverName, toolName, i
 // gets its own pinned registry, which the CLI bridge resolves through the
 // trusted invocation; the registry id is empty for other children.
 // providerID is that of the model this call runs on, which may override the
-// agent's own.
-func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context, providerID string) ([]fantasy.AgentTool, string, error) {
+// agent's own. The caller runs release, set on success, after the child's run.
+func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context, providerID string) ([]fantasy.AgentTool, string, func(), error) {
 	sa, ok := agent.(*sessionAgent)
 	if !ok {
-		return nil, "", nil
+		return nil, "", func() {}, nil
 	}
 	tools, err := buildBatchQuestionTools(sa.tools.Copy(), ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if providerID != cliprovider.ProviderID {
-		return tools, "", nil
+		return tools, "", func() {}, nil
 	}
 	if _, ok := state.BridgeInvocationFrom(ctx); !ok {
-		return nil, "", errors.New("batch child CLI bridge invocation unavailable")
+		return nil, "", nil, errors.New("batch child CLI bridge invocation unavailable")
 	}
 	binding := coordinatorBatchBindingFor(h.coordinator)
 	if binding == nil || binding.ingress == nil || binding.diskBindings == nil {
-		return nil, "", errors.New("batch child CLI bridge ingress unavailable")
+		return nil, "", nil, errors.New("batch child CLI bridge ingress unavailable")
 	}
 	registryID, err := binding.ingress.PinLeafRegistry(toolwrap.NewPolicyToolBuildForContext(ctx, tools).Leaves)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	instance := uuid.NewString()
 	if err := binding.diskBindings.acquireConstruction("", registryID, instance); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	release := func() {
 		binding.diskBindings.release(diskOwnerKey{kind: diskOwnerConstruction, instance: instance, registryID: registryID})
 	}
-	opts := agentcall.CallOptionsFrom(ctx)
-	if opts == nil || agentcall.EnsureCallBuildScope(opts) == nil {
-		release()
-		return nil, "", errors.New("batch child CLI build scope unavailable")
-	}
-	opts.BuildScope.Register(release)
-	return tools, registryID, nil
+	return tools, registryID, release, nil
 }

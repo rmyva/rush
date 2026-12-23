@@ -456,7 +456,7 @@ func TestLiveWorkTitles_InputChangeInvalidates(t *testing.T) {
 	// and the history now carries the new call's text instead of the old.
 	_, err = a.DB().ExecContext(ctx, "UPDATE batch_nodes SET input_hash = 'reused-hash' WHERE tool_call_id = 'tc-reuse'")
 	require.NoError(t, err)
-	require.NoError(t, a.Messages.ForceDelete(ctx, msg.ID))
+	require.NoError(t, a.Messages.ForceDelete(ctx, msg.SessionID, msg.ID))
 	_, err = a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
 		Role:  message.Assistant,
 		Parts: []message.ContentPart{message.ToolCall{ID: "tc-reuse", Name: "bash", Input: `{"command":"echo second"}`}},

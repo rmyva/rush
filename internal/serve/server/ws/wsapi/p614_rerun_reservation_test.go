@@ -239,7 +239,7 @@ func TestHandleRerunMessage_ConcurrentNewTurnCannotRaceReservation(t *testing.T)
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -280,11 +280,11 @@ func TestHandleRerunMessage_ConcurrentNewTurnCannotRaceReservation(t *testing.T)
 	// The decisive assertion: neither the target user message nor the tail
 	// assistant message was touched while the concurrent "new turn" held
 	// ownership.
-	stillTarget, getErr := a.Messages.Get(ctx, userMsg.ID)
+	stillTarget, getErr := a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.NoError(t, getErr, "target user message must NOT have been deleted")
 	require.Equal(t, "rerun me", stillTarget.Content().Text)
 
-	stillTail, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	stillTail, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.NoError(t, getErr, "tail assistant message must NOT have been deleted")
 	require.Equal(t, "old reply", stillTail.Content().Text)
 
@@ -365,7 +365,7 @@ func TestHandleRerunMessage_HeldReservationBlocksConcurrentSend(t *testing.T) {
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -405,10 +405,10 @@ func TestHandleRerunMessage_HeldReservationBlocksConcurrentSend(t *testing.T) {
 	// The tail message must be gone (a normal, uncontested tail delete --
 	// the fake coordinator's RunWithReservedOwnership never touches
 	// a.Messages, so any deletion here came from the handler's own step 2/3).
-	_, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, getErr, "tail message should have been deleted by the uncontested rerun")
 
-	_, getErr = a.Messages.Get(ctx, userMsg.ID)
+	_, getErr = a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.Error(t, getErr, "target user message should have been deleted by the uncontested rerun")
 
 	// After the handler completes (RunWithReservedOwnership released via the

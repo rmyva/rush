@@ -181,7 +181,7 @@ func TestCreateMessage_WithReasoningEffort(t *testing.T) {
 		require.NoError(t, err)
 
 		// Retrieve from database
-		retrieved, err := svc.Get(ctx, created.ID)
+		retrieved, err := svc.Get(ctx, created.SessionID, created.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "high", retrieved.ReasoningEffort)
 		assert.Equal(t, created.Model, retrieved.Model)
@@ -234,7 +234,7 @@ func TestSetSummaryCreatedAt(t *testing.T) {
 	}).SetSummaryCreatedAt(ctx, "summary-timestamp", created.ID, 1)
 	require.NoError(t, err)
 	require.True(t, updated)
-	got, err := svc.Get(ctx, created.ID)
+	got, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), got.CreatedAt)
 
@@ -346,7 +346,7 @@ func TestCreateMessage_AutoResumedRoundTrip(t *testing.T) {
 		assert.True(t, created.AutoResumed, "created message should have AutoResumed=true")
 
 		// Round-trip through Get.
-		got, err := svc.Get(ctx, created.ID)
+		got, err := svc.Get(ctx, created.SessionID, created.ID)
 		require.NoError(t, err)
 		assert.True(t, got.AutoResumed, "Get should return AutoResumed=true")
 
@@ -366,7 +366,7 @@ func TestCreateMessage_AutoResumedRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, created.AutoResumed, "omitted AutoResumed should default to false")
 
-		got, err := svc.Get(ctx, created.ID)
+		got, err := svc.Get(ctx, created.SessionID, created.ID)
 		require.NoError(t, err)
 		assert.False(t, got.AutoResumed, "Get should return AutoResumed=false for default")
 	})
@@ -390,7 +390,7 @@ func TestCreateMessage_BackgroundJobNoticeRoundTrip(t *testing.T) {
 		assert.True(t, created.BackgroundJobNotice, "created message should have BackgroundJobNotice=true")
 
 		// Round-trip through Get.
-		got, err := svc.Get(ctx, created.ID)
+		got, err := svc.Get(ctx, created.SessionID, created.ID)
 		require.NoError(t, err)
 		assert.True(t, got.BackgroundJobNotice, "Get should return BackgroundJobNotice=true")
 
@@ -410,7 +410,7 @@ func TestCreateMessage_BackgroundJobNoticeRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, created.BackgroundJobNotice, "omitted BackgroundJobNotice should default to false")
 
-		got, err := svc.Get(ctx, created.ID)
+		got, err := svc.Get(ctx, created.SessionID, created.ID)
 		require.NoError(t, err)
 		assert.False(t, got.BackgroundJobNotice, "Get should return BackgroundJobNotice=false for default")
 	})
@@ -844,7 +844,7 @@ func TestNewServiceWithReader_NilConcreteQueriesFallsBackToWriter(t *testing.T) 
 	// Every one of these calls goes through s.qRead internally (see the
 	// service struct's doc comment) — if the typed-nil bug were present,
 	// each would nil-dereference instead of returning normally.
-	got, err := svc.Get(ctx, created.ID)
+	got, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err, "Get must fall back to the writer connection, not nil-dereference a typed-nil qRead")
 	require.Equal(t, created.ID, got.ID)
 

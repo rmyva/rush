@@ -85,7 +85,7 @@ func TestHandleRerunMessage_ExternalLockHolderFailsClosed(t *testing.T) {
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
@@ -97,11 +97,11 @@ func TestHandleRerunMessage_ExternalLockHolderFailsClosed(t *testing.T) {
 		"the error must name the external owner, not a generic failure")
 
 	// The decisive assertions: nothing was deleted.
-	stillTail, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	stillTail, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.NoError(t, getErr, "still-streaming tail must NOT be force-deleted under a real external owner")
 	require.Equal(t, "partial external reply", stillTail.FullText())
 
-	stillTarget, getErr := a.Messages.Get(ctx, userMsg.ID)
+	stillTarget, getErr := a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.NoError(t, getErr, "target user message must NOT be deleted when the rerun is refused")
 	require.Equal(t, "rerun me", stillTarget.Content().Text)
 
@@ -157,7 +157,7 @@ func TestHandleRerunMessage_OwnHeldLockNowRefuses(t *testing.T) {
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
@@ -165,7 +165,7 @@ func TestHandleRerunMessage_OwnHeldLockNowRefuses(t *testing.T) {
 	env := decodeReply(t, client)
 	require.Equal(t, EventError, env.Type,
 		"a genuinely held exclusive lock must refuse the rerun even when this process holds it")
-	_, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.NoError(t, getErr, "tail must survive while any real holder lives")
 }
 
@@ -197,10 +197,10 @@ func TestDeleteMessageRescuingOrphan_NilStoreRefusesRescue(t *testing.T) {
 
 	a.AgentCoordinator = &mockAgentCoordinator{busy: false}
 
-	delErr := deleteMessageRescuingOrphan(ctx, a, created.ID)
+	delErr := deleteMessageRescuingOrphan(ctx, a, created.SessionID, created.ID)
 	require.ErrorIs(t, delErr, message.ErrMessageStillStreaming,
 		"rescue must be refused when external ownership cannot be verified (nil store)")
-	still, getErr := a.Messages.Get(ctx, created.ID)
+	still, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "still-streaming row must NOT be force-deleted when ownership is unverifiable")
 	require.Equal(t, "partial, unverifiable ownership", still.FullText())
 }
@@ -320,10 +320,10 @@ func TestDeleteMessageRescuingOrphan_ExternalLockHolderRefusesRescue(t *testing.
 	require.NoError(t, err)
 	require.Len(t, extMsg, 1)
 
-	delErr := deleteMessageRescuingOrphan(ctx, a, extMsg[0].ID)
+	delErr := deleteMessageRescuingOrphan(ctx, a, extMsg[0].SessionID, extMsg[0].ID)
 	require.ErrorIs(t, delErr, message.ErrMessageStillStreaming,
 		"rescue must be refused while a real exclusive lock owns the session")
-	still, getErr := a.Messages.Get(ctx, extMsg[0].ID)
+	still, getErr := a.Messages.Get(ctx, extMsg[0].SessionID, extMsg[0].ID)
 	require.NoError(t, getErr, "still-streaming row must NOT be force-deleted under a real external owner")
 	require.Equal(t, "partial externally-owned", still.FullText())
 	release()
@@ -334,9 +334,9 @@ func TestDeleteMessageRescuingOrphan_ExternalLockHolderRefusesRescue(t *testing.
 	freeMsg, err := a.Messages.List(ctx, freeSession)
 	require.NoError(t, err)
 	require.Len(t, freeMsg, 1)
-	require.NoError(t, deleteMessageRescuingOrphan(ctx, a, freeMsg[0].ID),
+	require.NoError(t, deleteMessageRescuingOrphan(ctx, a, freeMsg[0].SessionID, freeMsg[0].ID),
 		"orphan rescue must still work when no exclusive holder owns the session")
-	_, getErr = a.Messages.Get(ctx, freeMsg[0].ID)
+	_, getErr = a.Messages.Get(ctx, freeMsg[0].SessionID, freeMsg[0].ID)
 	require.Error(t, getErr, "true orphan must still be force-deleted when nothing owns the session externally")
 }
 
@@ -376,10 +376,10 @@ func TestDeleteMessageRescuingOrphan_HeldWithoutSidecarStillRefuses(t *testing.T
 	require.NoError(t, os.Remove(sessionlock.SessionLockPath(dataDir, sess.ID)+".pid"))
 	defer release()
 
-	delErr := deleteMessageRescuingOrphan(ctx, a, created.ID)
+	delErr := deleteMessageRescuingOrphan(ctx, a, created.SessionID, created.ID)
 	require.ErrorIs(t, delErr, message.ErrMessageStillStreaming,
 		"a held lock with unreadable holder identity must still refuse the rescue")
-	still, getErr := a.Messages.Get(ctx, created.ID)
+	still, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "still-streaming row must NOT be force-deleted under an anonymous live lock")
 	require.Equal(t, "partial, anonymous holder", still.FullText())
 }

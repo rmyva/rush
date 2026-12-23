@@ -1,4 +1,5 @@
 import { ws } from "../../../backend/ws/client";
+import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
  * Pins or unpins a message.
@@ -7,5 +8,7 @@ import { ws } from "../../../backend/ws/client";
  * @param pinned - the new pin state
  */
 export function togglePinMessage(messageID: string, pinned: boolean): void {
-  ws.send("toggle_pin_message", { messageID, pinned });
+  const sessionID = messagesCarburetor.sessionIDOf(messageID);
+  if (!sessionID) return;
+  ws.send("toggle_pin_message", { sessionID, messageID, pinned });
 }

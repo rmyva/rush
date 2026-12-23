@@ -272,6 +272,64 @@ func TestAgentDriverIncarnationOwnsBuildScope(t *testing.T) {
 	require.True(t, env.stub.released.Load(), "driver turn-end close released the construction")
 }
 
+// The no-binding agent leaf must close its own build scope, or every
+// agentic_fetch keeps its private construction pinned.
+func TestBatchAgentLeafReleasesPrivateFetchBuild(t *testing.T) {
+	var turnReqs atomic.Int64
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(body, []byte(`"tools"`)) {
+			round2SSEText(w, "title")
+			return
+		}
+		turnReqs.Add(1)
+		round2SSEText(w, "leaf-scope-final")
+	}))
+	t.Cleanup(fastSrv.Close)
+	smartSrv := singleTurnSSEServer(nil)
+	t.Cleanup(smartSrv.Close)
+	env := newBatchInventoryEnv(t, "view", inventoryAgentDeps)
+	h := newRound2LiveHarness(t, smartSrv, fastSrv)
+	h.coord.sessions = coresession.NewService(db.New(env.conn), env.conn)
+	h.coord.messages = message.NewService(db.New(env.conn))
+	h.coord.filetracker = filetracker.NewService(db.New(env.conn))
+	h.coord.cfg.Config().Options.DataDirectory = t.TempDir()
+	ingress, err := NewBatchWorkIngress(env.install.Runtime, env.registries)
+	require.NoError(t, err)
+	BindRuntimeIngress(env.install.Runtime, ingress)
+	bind := &batchCoordinatorBinding{ingress: ingress, controls: workingModelControls{}, diskBindings: env.install.DiskBindings}
+	coordinatorBatchBindings.Store(h.coord, bind)
+	t.Cleanup(func() { fixtureCoordinatorBatchBindings.Delete(h.coord) })
+
+	fetch, err := h.coord.agenticFetchTool(context.Background(), nil)
+	require.NoError(t, err)
+	built := toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{fetch})
+	registryID := "leafscope-" + uuid.NewString()
+	require.NoError(t, env.registries.Register(registryID, built.Leaves))
+	pinTestConstruction(t, env.install.DiskBindings, registryID)
+	armed := newBatchIngressShell(fetch, built.Leaves, bind, BatchInvocation{
+		RegistryID: registryID, Origin: "coordinator",
+		Delivery: batchDeliveryChoice{Mode: batchDeliverySync}, BackgroundEscape: batchEscapeNever,
+		Policy: batchLeafPolicyContext{RegistryID: registryID, RestrictedToolset: installwire.ToolsetFingerprint(built.Tools)},
+	}, false)
+
+	ctx := context.WithValue(context.Background(), tools.SessionIDContextKey, env.sessionID)
+	ctx = context.WithValue(ctx, tools.MessageIDContextKey, "msg-leafscope")
+	owners, constructions := env.install.DiskBindings.ownerCounts()
+	for _, callID := range []string{"call-leafscope-1", "call-leafscope-2"} {
+		resp, err := armed.Run(ctx, fantasy.ToolCall{ID: callID, Name: tools.AgenticFetchToolName, Input: `{"prompt":"look it up"}`})
+		require.NoError(t, err)
+		require.False(t, resp.IsError, resp.Content)
+		require.Contains(t, resp.Content, "leaf-scope-final")
+	}
+	require.EqualValues(t, 2, turnReqs.Load(), "both private fetch builds ran")
+	// Owners drop after the reply: leaf scope close and root disposal.
+	require.Eventually(t, func() bool {
+		o, c := env.install.DiskBindings.ownerCounts()
+		return o == owners && c == constructions
+	}, 10*time.Second, 5*time.Millisecond, "leaf kept its private construction pinned")
+}
+
 func round2SSEChunk(w http.ResponseWriter, chunk string) {
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 	if fl, ok := w.(http.Flusher); ok {

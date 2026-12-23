@@ -1,4 +1,5 @@
 import { ws } from "../../../backend/ws/client";
+import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
  * Deletes one part of a message.
@@ -7,5 +8,7 @@ import { ws } from "../../../backend/ws/client";
  * @param partIndex - part index
  */
 export function deleteMessagePart(messageID: string, partIndex: number): void {
-  ws.send("delete_message_part", { messageID, partIndex });
+  const sessionID = messagesCarburetor.sessionIDOf(messageID);
+  if (!sessionID) return;
+  ws.send("delete_message_part", { sessionID, messageID, partIndex });
 }

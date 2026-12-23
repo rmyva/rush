@@ -20,7 +20,7 @@ import (
 func TestAgentRoleAdmissionRejectsInvalidValuesAcrossBatchAdapters(t *testing.T) {
 	t.Parallel()
 	inv := BatchInvocation{SessionID: "parent", CallID: "call", RegistryID: "registry", Policy: batchLeafPolicyContext{RegistryID: "registry", RestrictedToolset: modelkit.AgentToolName}}
-	for _, value := range []string{`null`, `""`, `"custom/name"`, `false`} {
+	for _, value := range []string{`"custom/name"`, `false`} {
 		t.Run(value, func(t *testing.T) {
 			t.Parallel()
 			input := json.RawMessage(`{"prompt":"p","role":` + value + `}`)

@@ -210,8 +210,9 @@ func (s *service) PeekInterruptInject(ctx context.Context, sessionID string) (*P
 // DeleteInterruptInject removes a specific pending inject row by ID.
 // Used by detached interrupt runs to delete the durable pending row AFTER
 // they have confirmed execution (acquired OS lock). P0-2 fix. It returns
-// sql.ErrNoRows when another consumer already removed the row.
-func (s *service) DeleteInterruptInject(ctx context.Context, injectID string) (retErr error) {
+// sql.ErrNoRows when another consumer already removed the row. The session id
+// selects the database (see routed).
+func (s *service) DeleteInterruptInject(ctx context.Context, _, injectID string) (retErr error) {
 	var scopedOwner string
 	var admission *BatchFinalizationAdmission
 	if FinalizationScoped(ctx) {
@@ -803,8 +804,9 @@ func (s *service) reserveTree(ctx context.Context, id, parentID string, explicit
 		slog.Warn("Tree registry is unavailable, creating the session in the shared store", "session_id", id, "error", cause)
 		return func() {}, nil
 	}
-	if s.indexTree(ctx, id, parentID) {
-		return func() {}, nil
+	if !s.indexTree(ctx, id, parentID) && explicit {
+		return nil, fmt.Errorf("refusing new session %q: its tree registry entry could not be written", id)
 	}
-	return index, nil
+	// A generated id that failed stays in the shared store; indexTree has warned.
+	return func() {}, nil
 }

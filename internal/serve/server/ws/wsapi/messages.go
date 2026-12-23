@@ -16,6 +16,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
+// errSessionIDRequired refuses a message request that does not name its session.
+const errSessionIDRequired = "sessionID is required"
+
 // updateMessageAndVerify wraps a.Messages.Update for the four message-part
 // editing handlers below (update content, update thinking, delete part,
 // update part).
@@ -59,7 +62,7 @@ func updateMessageAndVerify(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	// check independent of caller discipline and closes the same race the
 	// mid-stream gate below exists to close -- a concurrent terminal finish
 	// landing between the caller's Get and this call.
-	current, err := a.Messages.Get(ctx, m.ID)
+	current, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 	if err != nil {
 		c.Reply(msgID, wire.EventError, nil, err.Error())
 		return false
@@ -156,8 +159,8 @@ func handleLoadMessages(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 // doc) across the ForceDelete below, returning the original Delete error
 // instead of force-deleting a row an external owner may still terminate
 // cleanly. The probe is released immediately after the single delete.
-func deleteMessageRescuingOrphan(ctx context.Context, a *appPkg.App, id string) error {
-	err := a.Messages.Delete(ctx, id)
+func deleteMessageRescuingOrphan(ctx context.Context, a *appPkg.App, sessionID, id string) error {
+	err := a.Messages.Delete(ctx, sessionID, id)
 	if err == nil {
 		return nil
 	}
@@ -174,7 +177,7 @@ func deleteMessageRescuingOrphan(ctx context.Context, a *appPkg.App, id string) 
 	}
 
 	// Get the message to retrieve its SessionID for the idle check.
-	m, getErr := a.Messages.Get(ctx, id)
+	m, getErr := a.Messages.Get(ctx, sessionID, id)
 	if getErr != nil {
 		// Original Delete error is more relevant to the caller.
 		return err
@@ -204,7 +207,7 @@ func deleteMessageRescuingOrphan(ctx context.Context, a *appPkg.App, id string) 
 	// Force-delete it to avoid corrupting the transcript with partial text.
 	slog.Info("ws: delete_message: orphaned streaming message, force-deleting",
 		"id", id, "session_id", m.SessionID)
-	if forceErr := a.Messages.ForceDelete(ctx, id); forceErr != nil {
+	if forceErr := a.Messages.ForceDelete(ctx, sessionID, id); forceErr != nil {
 		slog.Warn("ws: delete_message: failed to force-delete orphaned streaming message",
 			"id", id, "err", forceErr)
 		// Return the original Delete error — the rescue failed.
@@ -220,8 +223,12 @@ func handleDeleteMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
 		return
 	}
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
 	// Delete publishes DeletedEvent internally; events.go broadcasts EventMessageDeleted.
-	if err := deleteMessageRescuingOrphan(ctx, a, p.MessageID); err != nil {
+	if err := deleteMessageRescuingOrphan(ctx, a, p.SessionID, p.MessageID); err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
 	}
@@ -232,6 +239,10 @@ func handleDeleteMessages(ctx context.Context, a *appPkg.App, c *hub.Client, msg
 	var p wire.DeleteMessagesPayload
 	if err := json.Unmarshal(msg.Payload, &p); err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
+		return
+	}
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
 		return
 	}
 	// task #595 (P1-1): this used to swallow every per-ID error into a slog
@@ -253,7 +264,7 @@ func handleDeleteMessages(ctx context.Context, a *appPkg.App, c *hub.Client, msg
 	// already-wired path with no frontend change required.
 	var failed []string
 	for _, id := range p.MessageIDs {
-		if err := deleteMessageRescuingOrphan(ctx, a, id); err != nil {
+		if err := deleteMessageRescuingOrphan(ctx, a, p.SessionID, id); err != nil {
 			slog.Warn("ws: failed to delete message", "id", id, "err", err)
 			failed = append(failed, id)
 		}
@@ -276,7 +287,11 @@ func handleUpdateMessageContent(ctx context.Context, a *appPkg.App, c *hub.Clien
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
 		return
 	}
-	m, err := a.Messages.Get(ctx, p.MessageID)
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
+	m, err := a.Messages.Get(ctx, p.SessionID, p.MessageID)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
@@ -318,6 +333,7 @@ func updatedReasoningContent(rc message.ReasoningContent, thinking string) messa
 
 func handleUpdateMessageThinking(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {
 	var p struct {
+		SessionID string `json:"sessionID"`
 		MessageID string `json:"messageID"`
 		Thinking  string `json:"thinking"`
 		PartIndex *int   `json:"partIndex,omitempty"`
@@ -326,7 +342,11 @@ func handleUpdateMessageThinking(ctx context.Context, a *appPkg.App, c *hub.Clie
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
 		return
 	}
-	m, err := a.Messages.Get(ctx, p.MessageID)
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
+	m, err := a.Messages.Get(ctx, p.SessionID, p.MessageID)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
@@ -371,7 +391,11 @@ func handleDeleteMessagePart(ctx context.Context, a *appPkg.App, c *hub.Client, 
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
 		return
 	}
-	m, err := a.Messages.Get(ctx, p.MessageID)
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
+	m, err := a.Messages.Get(ctx, p.SessionID, p.MessageID)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
@@ -403,7 +427,11 @@ func handleUpdateMessagePart(ctx context.Context, a *appPkg.App, c *hub.Client, 
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
 		return
 	}
-	m, err := a.Messages.Get(ctx, p.MessageID)
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
+	m, err := a.Messages.Get(ctx, p.SessionID, p.MessageID)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
@@ -451,7 +479,11 @@ func handleTogglePinMessage(ctx context.Context, a *appPkg.App, c *hub.Client, m
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload")
 		return
 	}
-	if err := a.Messages.SetPinned(ctx, p.MessageID, p.Pinned); err != nil {
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
+	if err := a.Messages.SetPinned(ctx, p.SessionID, p.MessageID, p.Pinned); err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
 	}

@@ -57,6 +57,7 @@ func TestRunFlagsModelEffortPopulateOverrides(t *testing.T) {
 	require.Equal(t, "openai/gpt-5", overrides.SmartModel)
 	require.Equal(t, "zai/flash", overrides.FastModel)
 	require.Equal(t, "high", overrides.ReasoningEffort)
+	require.Equal(t, "high", overrides.FastReasoningEffort)
 }
 
 func TestRunFlagsModelSuffixBuildsExactOverrides(t *testing.T) {

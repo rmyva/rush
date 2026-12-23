@@ -56,7 +56,7 @@ func (m *mockCheckpointMsgSvc) Notify(msg message.Message) {
 	m.Publish(pubsub.UpdatedEvent, msg.Clone())
 }
 
-func (m *mockCheckpointMsgSvc) Get(_ context.Context, _ string) (message.Message, error) {
+func (m *mockCheckpointMsgSvc) Get(_ context.Context, _, _ string) (message.Message, error) {
 	return message.Message{}, nil
 }
 
@@ -83,12 +83,12 @@ func (m *mockCheckpointMsgSvc) ListUserMessages(_ context.Context, _ string) ([]
 func (m *mockCheckpointMsgSvc) ListAllUserMessages(_ context.Context) ([]message.Message, error) {
 	return nil, nil
 }
-func (m *mockCheckpointMsgSvc) Delete(_ context.Context, _ string) error { return nil }
+func (m *mockCheckpointMsgSvc) Delete(_ context.Context, _, _ string) error { return nil }
 func (m *mockCheckpointMsgSvc) DeleteSessionMessages(_ context.Context, _ string) error {
 	return nil
 }
 
-func (m *mockCheckpointMsgSvc) SetPinned(_ context.Context, _ string, _ bool) error {
+func (m *mockCheckpointMsgSvc) SetPinned(_ context.Context, _, _ string, _ bool) error {
 	return nil
 }
 

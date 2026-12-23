@@ -66,7 +66,7 @@ func TestUpdate_StaleCheckpointGenerationCannotOverwriteNewer(t *testing.T) {
 	// Generation 2 -- the CURRENT writer -- lands first.
 	require.NoError(t, svc.Update(ctx, partialCheckpoint(created, "from generation 2", 2)))
 
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "from generation 2", textOf(t, stored))
 
@@ -74,7 +74,7 @@ func TestUpdate_StaleCheckpointGenerationCannotOverwriteNewer(t *testing.T) {
 	// filesystem -- tries to write afterwards. It must lose.
 	require.NoError(t, svc.Update(ctx, partialCheckpoint(created, "from generation 1", 1)))
 
-	stored, err = svc.Get(ctx, created.ID)
+	stored, err = svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "from generation 2", textOf(t, stored),
 		"a stale checkpoint writer overwrote a newer generation's parts -- a crash before the terminal write would leave recovery with outdated state and replay tool actions that already ran")
@@ -100,7 +100,7 @@ func TestUpdate_SameCheckpointGenerationMayRewriteItsOwnRow(t *testing.T) {
 	require.NoError(t, svc.Update(ctx, partialCheckpoint(created, "tick two", 3)))
 	require.NoError(t, svc.Update(ctx, partialCheckpoint(created, "tick three", 3)))
 
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "tick three", textOf(t, stored),
 		"a writer must be able to keep updating its own row for the whole step it owns")
@@ -130,7 +130,7 @@ func TestUpdate_TerminalWriteStillWinsOverAnyGeneration(t *testing.T) {
 	final.AddFinish(FinishReasonEndTurn, "", "")
 	require.NoError(t, svc.Update(ctx, final))
 
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "final answer", textOf(t, stored))
 
@@ -138,7 +138,7 @@ func TestUpdate_TerminalWriteStillWinsOverAnyGeneration(t *testing.T) {
 	// must not resurrect an in-progress state over a finished message.
 	require.NoError(t, svc.Update(ctx, partialCheckpoint(created, "late partial", 99)))
 
-	stored, err = svc.Get(ctx, created.ID)
+	stored, err = svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "final answer", textOf(t, stored),
 		"a partial checkpoint overwrote a terminal finish -- the generation fence must not have weakened the finished_at guard")
@@ -193,7 +193,7 @@ func TestUpdate_GetMutateUpdate_EditLandsOnGenuineCheckpointRow(t *testing.T) {
 	// Step 2: Get, exactly like handleUpdateMessageContent does. If Get does
 	// not hydrate CheckpointGeneration, loaded.CheckpointGeneration is 0
 	// here even though the row's checkpoint_generation column is 3.
-	loaded, err := svc.Get(ctx, created.ID)
+	loaded, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, loaded.IsPartial(), "row must still be mid-stream for this test to exercise the fenced branch")
 	require.Equal(t, int64(3), loaded.CheckpointGeneration,
@@ -213,7 +213,7 @@ func TestUpdate_GetMutateUpdate_EditLandsOnGenuineCheckpointRow(t *testing.T) {
 	require.NoError(t, svc.Update(ctx, loaded))
 
 	// Step 5: the edit must have actually landed.
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "OPERATOR EDIT", textOf(t, stored),
 		"operator edit to a mid-stream message was discarded -- Update matched zero rows because the edit was stamped with a stale (zeroed) checkpoint_generation instead of the row's real one")

@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
 )
 
 // DefaultMaxOpen bounds the tree databases held open at once.
@@ -25,10 +27,12 @@ const DefaultMaxOpen = 32
 var (
 	ErrInUse          = errors.New("tree store is in use")
 	ErrUnknownSession = errors.New("session is not registered in the tree store")
+	ErrClosed         = errors.New("tree store is closed")
 )
 
 // Store owns the registry connection and an LRU of tree database handles.
 // Opened handles are leased until Release; a leased handle is never evicted.
+// Releasing the shared database of the data directory closes everything.
 type Store struct {
 	dir      string
 	registry *sql.DB
@@ -37,17 +41,17 @@ type Store struct {
 	maxOpen int
 	entries map[string]*entry
 	clock   uint64
+	freed   chan struct{} // closed when a lease ends or the store closes
+	closed  bool
+
+	unhook func() // drops the release hook
+	onWait func() // test seam: Open is about to wait
 
 	// Set only under SwitchEnv.
 	reserve     bool
 	sharedRoots bool // the layout is not per_tree: new roots join no tree
 	unavailable error
-}
-
-type entry struct {
-	db   *sql.DB
-	refs int
-	used uint64
+	readOnly    bool // OpenReadOnly: nothing is created or migrated
 }
 
 // OpenForLayout returns the router for per_tree and nil for any other layout.
@@ -84,7 +88,9 @@ func New(ctx context.Context, dataDir string, maxOpen int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry)}, nil
+	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry)}
+	s.unhook = dbconn.OnClose(dataDir, s.forceClose)
+	return s, nil
 }
 
 // treeDir hashes the id: ids are caller-supplied, and Windows forbids some
@@ -101,6 +107,12 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 	}
 	if s.unavailable != nil {
 		return s.unavailable
+	}
+	if s.isClosed() {
+		return ErrClosed
+	}
+	if s.readOnly {
+		return errors.New("tree store is read-only")
 	}
 	if s.sharedRoots {
 		return s.forget(ctx, rootID)
@@ -167,94 +179,4 @@ func (s *Store) Resolve(ctx context.Context, sessionID string) (string, error) {
 		return "", fmt.Errorf("%w: %q", ErrUnknownSession, sessionID)
 	}
 	return treeID, err
-}
-
-// Open leases the database of a registered tree; pair it with Release. A
-// missing database is an error and is never recreated here.
-func (s *Store) Open(ctx context.Context, treeID string) (*sql.DB, error) {
-	if s.unavailable != nil {
-		return nil, s.unavailable
-	}
-	var registered string
-	if err := s.registry.QueryRowContext(ctx, `SELECT tree_id FROM trees WHERE tree_id = ?`, treeID).Scan(&registered); err != nil {
-		return nil, fmt.Errorf("unknown tree %q: %w", treeID, err)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.clock++
-	if e := s.entries[treeID]; e != nil {
-		e.refs++
-		e.used = s.clock
-		return e.db, nil
-	}
-	if len(s.entries) >= s.maxOpen {
-		if err := s.evictLocked(); err != nil {
-			return nil, err
-		}
-	}
-	dir := s.treeDir(treeID)
-	if _, err := os.Stat(filepath.Join(dir, treeDBName)); err != nil {
-		return nil, fmt.Errorf("registered tree %q has no database: %w", treeID, err)
-	}
-	conn, err := openTreeDB(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	s.entries[treeID] = &entry{db: conn, refs: 1, used: s.clock}
-	return conn, nil
-}
-
-// evictLocked closes the least recently used handle that nobody leases.
-func (s *Store) evictLocked() error {
-	var victim string
-	oldest := ^uint64(0)
-	for id, e := range s.entries {
-		if e.refs == 0 && e.used < oldest {
-			victim, oldest = id, e.used
-		}
-	}
-	if victim == "" {
-		return errors.New("tree store pool is full; all handles are in use")
-	}
-	if err := s.entries[victim].db.Close(); err != nil {
-		return err
-	}
-	delete(s.entries, victim)
-	return nil
-}
-
-// Release returns one Open lease.
-func (s *Store) Release(treeID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e := s.entries[treeID]
-	if e == nil || e.refs == 0 {
-		return errors.New("tree store is not leased")
-	}
-	e.refs--
-	return nil
-}
-
-// Close closes every handle and the registry. It refuses while a lease is
-// active. A nil Store has nothing to close.
-func (s *Store) Close() error {
-	if s == nil {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, e := range s.entries {
-		if e.refs != 0 {
-			return ErrInUse
-		}
-	}
-	var errs []error
-	for id, e := range s.entries {
-		errs = append(errs, e.db.Close())
-		delete(s.entries, id)
-	}
-	if s.registry != nil {
-		errs = append(errs, s.registry.Close())
-	}
-	return errors.Join(errs...)
 }

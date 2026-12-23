@@ -349,12 +349,12 @@ func (a *sessionAgent) UpdateSessionUsage(model agentcall.Model, sess *session.S
 	return a.updateSessionUsage(model, sess, u, overrideCost)
 }
 
-func (a *sessionAgent) recordMessageUsage(ctx context.Context, messageID string, model Model, usageValue fantasy.Usage, costDelta float64, estimated bool) {
-	usagepolicy.NewMessageUsageComponent(a).RecordMessageUsage(ctx, messageID, model, usageValue, costDelta, estimated)
+func (a *sessionAgent) recordMessageUsage(ctx context.Context, sessionID, messageID string, model Model, usageValue fantasy.Usage, costDelta float64, estimated bool) {
+	usagepolicy.NewMessageUsageComponent(a).RecordMessageUsage(ctx, sessionID, messageID, model, usageValue, costDelta, estimated)
 }
 
-func (a *sessionAgent) RecordMessageUsage(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool) {
-	a.recordMessageUsage(ctx, messageID, model, usage, costDelta, estimated)
+func (a *sessionAgent) RecordMessageUsage(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool) {
+	a.recordMessageUsage(ctx, sessionID, messageID, model, usage, costDelta, estimated)
 }
 
 func (a *sessionAgent) RecordMessageUsageStore() usagepolicy.MessageUsageStore { return a.messages }

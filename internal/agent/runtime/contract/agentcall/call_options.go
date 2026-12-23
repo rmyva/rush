@@ -1,6 +1,7 @@
 package agentcall
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"sync"
@@ -332,6 +333,57 @@ func WithModelOverrides(ctx context.Context, smart, fast *ModelOverride) context
 func modelOverridesFrom(ctx context.Context) (smart, fast *ModelOverride) {
 	overrides, _ := ctx.Value(modelOverridesContextKey{}).(modelOverridesContextValue)
 	return overrides.smart, overrides.fast
+}
+
+type runDelegationModelsContextKey struct{}
+
+// WithRunModelOverrides arms one run's model flags for its turns and for
+// delegations of the matching role. smart is the run's own model on a
+// non-smart role run, so it is not delegated there.
+func WithRunModelOverrides(ctx context.Context, runRole config.SelectedModelType, fastEffort string, smart, fast *ModelOverride) context.Context {
+	ctx = WithModelOverrides(ctx, smart, fast)
+	slots := map[config.SelectedModelType]ModelOverride{}
+	if smart != nil && (runRole == "" || runRole == config.SelectedModelTypeSmart) {
+		slots[config.SelectedModelTypeSmart] = *smart
+	}
+	if fast != nil {
+		delegated := *fast
+		delegated.ReasoningEffort = cmp.Or(fastEffort, delegated.ReasoningEffort)
+		slots[config.SelectedModelTypeFast] = delegated
+	}
+	return WithRunDelegationModels(ctx, slots)
+}
+
+// RunDelegationModels maps a built-in role to the run's one-off model for it.
+type RunDelegationModels = map[config.SelectedModelType]ModelOverride
+
+// WithRunDelegationModels carries the run's delegated models; empty is a no-op.
+func WithRunDelegationModels(ctx context.Context, slots RunDelegationModels) context.Context {
+	if len(slots) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, runDelegationModelsContextKey{}, slots)
+}
+
+// RunDelegationModelsFrom returns ctx's delegated models, nil when none.
+func RunDelegationModelsFrom(ctx context.Context) RunDelegationModels {
+	slots, _ := ctx.Value(runDelegationModelsContextKey{}).(RunDelegationModels)
+	return slots
+}
+
+// ApplyRunDelegationModel overlays the run's flag for role onto selected.
+func ApplyRunDelegationModel(ctx context.Context, role config.SelectedModelType, selected config.SelectedModel) (config.SelectedModel, bool) {
+	flag, ok := RunDelegationModelsFrom(ctx)[role]
+	if !ok {
+		return selected, false
+	}
+	if selected.Provider != flag.Provider || selected.Model != flag.Model {
+		selected.Think, selected.ReasoningEffort, selected.ServiceTier = false, "", ""
+	}
+	selected.Provider, selected.Model = flag.Provider, flag.Model
+	selected.ReasoningEffort = cmp.Or(flag.ReasoningEffort, selected.ReasoningEffort)
+	selected.ServiceTier = cmp.Or(flag.ServiceTier, selected.ServiceTier)
+	return selected, true
 }
 
 // callOptionsContextKey is the unexported context key carrying *CallOptions.

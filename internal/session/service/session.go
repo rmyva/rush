@@ -51,6 +51,14 @@ func HasIncompleteTodos(todos []Todo) bool {
 	return false
 }
 
+// ChildRunRefusal refuses a new chat-toolset turn in a child session.
+func ChildRunRefusal(sess Session) error {
+	if sess.ParentSessionID == "" {
+		return nil
+	}
+	return fmt.Errorf("cannot continue a child session: %s", sess.ID)
+}
+
 type Session struct {
 	ID              string
 	ParentSessionID string
@@ -341,7 +349,7 @@ type Service interface {
 	// Used by detached interrupt runs to delete the durable pending row AFTER
 	// they have confirmed execution (acquired OS lock). P0-2 fix. It returns
 	// sql.ErrNoRows when another consumer already removed the row.
-	DeleteInterruptInject(ctx context.Context, injectID string) error
+	DeleteInterruptInject(ctx context.Context, sessionID, injectID string) error
 
 	// Agent tool session management
 	CreateAgentToolSessionID(messageID, toolCallID string) string
@@ -565,6 +573,9 @@ var _ AgentModelRoleStore = (*service)(nil)
 // Service; ok is false for any other implementation (run-queue pump
 // deadline diagnostics).
 func WriterPoolStats(svc Service) (st sql.DBStats, ok bool) {
+	if w, wrapped := svc.(interface{ Unwrap() Service }); wrapped {
+		svc = w.Unwrap()
+	}
 	s, isSvc := svc.(*service)
 	if !isSvc || s.DB == nil {
 		return sql.DBStats{}, false

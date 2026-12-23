@@ -51,7 +51,7 @@ func TestDeleteTx_RollbackPublishesNothing(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 
 	for _, id := range []string{a.ID, b.ID} {
-		_, err := svc.Get(ctx, id)
+		_, err := svc.Get(ctx, "s1", id)
 		require.NoError(t, err, "a rolled-back DeleteTx must leave the row")
 	}
 	select {
@@ -84,7 +84,7 @@ func TestDeleteTx_CommitThenPublish(t *testing.T) {
 	evs := drainDeleted(t, sub, 2)
 	gens := []int64{evs[0].DeleteGeneration, evs[1].DeleteGeneration}
 	require.ElementsMatch(t, []int64{1, 2}, gens)
-	_, err = svc.Get(ctx, a.ID)
+	_, err = svc.Get(ctx, a.SessionID, a.ID)
 	require.Error(t, err)
 }
 
@@ -106,7 +106,7 @@ func TestDeleteTx_UnconditionalAndSessionScoped(t *testing.T) {
 
 	require.Len(t, deleted, 1)
 	require.Equal(t, streaming.ID, deleted[0].ID)
-	_, err = svc.Get(ctx, foreign.ID)
+	_, err = svc.Get(ctx, foreign.SessionID, foreign.ID)
 	require.NoError(t, err, "another session's row must not be touched")
 }
 

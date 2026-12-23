@@ -238,7 +238,12 @@ func (r UsageReport) Coverage() (ratio float64, ok bool) {
 	return float64(covered) / float64(total), true
 }
 
-func (s *service) SetUsage(ctx context.Context, id string, usage TokenUsage) error {
+func (s *service) SetUsage(ctx context.Context, sessionID, id string, usage TokenUsage) error {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// Refuse to write an all-zero row: it would be stored as a measured zero
 	// and become indistinguishable from a real reading, quietly inflating
 	// coverage while contributing nothing.
@@ -246,12 +251,16 @@ func (s *service) SetUsage(ctx context.Context, id string, usage TokenUsage) err
 		return nil
 	}
 
+	if _, err := ownedMessage(ctx, q, sessionID, id); err != nil {
+		return fmt.Errorf("record usage for message %s: %w", id, err)
+	}
+
 	estimated := int64(0)
 	if usage.Estimated {
 		estimated = 1
 	}
 
-	err := s.q.UpdateMessageUsage(ctx, db.UpdateMessageUsageParams{
+	err = q.UpdateMessageUsage(ctx, db.UpdateMessageUsageParams{
 		ID:                  id,
 		InputTokens:         nullInt64(usage.InputTokens),
 		OutputTokens:        nullInt64(usage.OutputTokens),
@@ -366,7 +375,12 @@ func (s *service) UsageByDayInRange(ctx context.Context, since, until int64) ([]
 }
 
 func (s *service) UsageBySession(ctx context.Context, sessionID string) (UsageReport, error) {
-	rows, err := s.qRead.SumMessageUsageBySession(ctx, sessionID)
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return UsageReport{}, err
+	}
+	defer release()
+	rows, err := r.qRead.SumMessageUsageBySession(ctx, sessionID)
 	if err != nil {
 		return UsageReport{}, fmt.Errorf("aggregate usage for session %s: %w", sessionID, err)
 	}
@@ -395,7 +409,7 @@ func (s *service) UsageBySession(ctx context.Context, sessionID string) (UsageRe
 		})
 	}
 
-	missing, err := s.qRead.CountMessagesMissingUsage(ctx, sessionID)
+	missing, err := r.qRead.CountMessagesMissingUsage(ctx, sessionID)
 	if err != nil {
 		return UsageReport{}, fmt.Errorf("count messages missing usage for session %s: %w", sessionID, err)
 	}

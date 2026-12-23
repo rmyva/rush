@@ -106,24 +106,24 @@ func TestHandleRerunMessage_SameSecondBeforeMessageIsPreserved(t *testing.T) {
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
 
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: target.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: target.SessionID, MessageID: target.ID})
 	require.NoError(t, err)
 
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
 
 	// "before" must survive: this is the #615 regression.
-	gotBefore, getErr := a.Messages.Get(ctx, before.ID)
+	gotBefore, getErr := a.Messages.Get(ctx, before.SessionID, before.ID)
 	require.NoError(t, getErr, "message created BEFORE the rerun target must NOT be deleted, even when it shares the target's created_at second")
 	require.Equal(t, "before target", gotBefore.FullText())
 
 	// "target" is deleted (step 3 of handleRerunMessage; Run() would
 	// recreate it, but the mock coordinator's Run just errors out).
-	_, getErr = a.Messages.Get(ctx, target.ID)
+	_, getErr = a.Messages.Get(ctx, target.SessionID, target.ID)
 	require.Error(t, getErr, "target message should have been deleted for rerun")
 
 	// "after" is deleted: it is genuinely tail content following the
 	// rerun point.
-	_, getErr = a.Messages.Get(ctx, after.ID)
+	_, getErr = a.Messages.Get(ctx, after.SessionID, after.ID)
 	require.Error(t, getErr, "message created AFTER the rerun target should have been deleted")
 }
 
@@ -169,7 +169,7 @@ func TestHandleRerunMessage_TargetMissingFromListFailsClosed(t *testing.T) {
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
 
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: "does-not-exist"})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: sess.ID, MessageID: "does-not-exist"})
 	require.NoError(t, err)
 
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
@@ -178,7 +178,7 @@ func TestHandleRerunMessage_TargetMissingFromListFailsClosed(t *testing.T) {
 	require.Equal(t, EventError, env.Type, "rerun of a nonexistent target must fail, not proceed")
 
 	// Nothing in the session was touched.
-	stillThere, getErr := a.Messages.Get(ctx, decoy.ID)
+	stillThere, getErr := a.Messages.Get(ctx, decoy.SessionID, decoy.ID)
 	require.NoError(t, getErr, "unrelated message must survive a failed rerun lookup")
 	require.Equal(t, "unrelated decoy", stillThere.FullText())
 }

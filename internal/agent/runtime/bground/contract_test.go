@@ -282,7 +282,7 @@ type ctxInjectPort struct {
 	hasDeadline bool
 }
 
-func (p *ctxInjectPort) GetMessage(ctx context.Context, _ string) (message.Message, error) {
+func (p *ctxInjectPort) GetMessage(ctx context.Context, _, _ string) (message.Message, error) {
 	p.getCtx = ctx.Err()
 	_, p.hasDeadline = ctx.Deadline()
 	return p.msg, p.getErr

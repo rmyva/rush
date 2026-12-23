@@ -521,14 +521,14 @@ func (r RequestedModelRole) Builtin() bool {
 	}
 }
 
-// UnmarshalJSON distinguishes an omitted legacy role from explicit empty/null.
+// UnmarshalJSON treats "" and null as omitted: strict tool schemas force the field.
 func (r *RequestedModelRole) UnmarshalJSON(raw []byte) error {
 	var name string
 	if err := json.Unmarshal(raw, &name); err != nil {
 		return fmt.Errorf("%w: expected a built-in or valid custom role name", ErrAgentRoleInvalid)
 	}
 	role := RequestedModelRole(name)
-	if !role.Valid() {
+	if role != "" && !role.Valid() {
 		return fmt.Errorf("%w: expected a built-in or valid custom role name", ErrAgentRoleInvalid)
 	}
 	*r = role

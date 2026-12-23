@@ -285,17 +285,17 @@ func childResumeToolMessages(t *testing.T, conn *sql.DB, ctx context.Context, ch
 	require.NoError(t, rows.Err())
 	out := make([]message.Message, 0, len(ids))
 	for _, id := range ids {
-		msg, err := fxGetMessage(t, conn, ctx, id)
+		msg, err := fxGetMessage(t, conn, ctx, child, id)
 		require.NoError(t, err)
 		out = append(out, msg)
 	}
 	return out
 }
 
-func fxGetMessage(t *testing.T, conn *sql.DB, ctx context.Context, id string) (message.Message, error) {
+func fxGetMessage(t *testing.T, conn *sql.DB, ctx context.Context, sessionID, id string) (message.Message, error) {
 	t.Helper()
 	svc := message.NewService(db.New(conn))
-	return svc.Get(ctx, id)
+	return svc.Get(ctx, sessionID, id)
 }
 
 // TestBatchPublishQuestionExactAtomicRollback: the exact-frame publish

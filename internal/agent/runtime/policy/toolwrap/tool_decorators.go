@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/tidwall/sjson"
 )
 
@@ -389,4 +390,28 @@ func mergeHookMetadata(existing string, result hooks.AggregateResult) string {
 		return existing
 	}
 	return merged
+}
+
+// RefuseTreeTools makes every tool of a tree session answer with a refusal
+// before anything runs: tools and delegation write batch tables, which are not
+// routed yet. ok is false, and list unused, for any other session.
+func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list []fantasy.AgentTool) (out []fantasy.AgentTool, ok bool) {
+	err := routed.RequireShared(ctx, sessions, sessionID)
+	if err == nil {
+		return nil, false
+	}
+	out = make([]fantasy.AgentTool, len(list))
+	for i, inner := range list {
+		out[i] = refusedTool{AgentTool: inner, cause: err}
+	}
+	return out, true
+}
+
+type refusedTool struct {
+	fantasy.AgentTool
+	cause error
+}
+
+func (t refusedTool) Run(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return fantasy.NewTextErrorResponse(fmt.Sprintf("tool %q refused, tools and delegation are unavailable: %v", t.Info().Name, t.cause)), nil
 }

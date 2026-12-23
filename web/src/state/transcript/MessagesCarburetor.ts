@@ -212,6 +212,20 @@ export class MessagesCarburetor extends Carburetor<IMessagesState> {
   }
 
   /**
+   * Session that owns a message of the active or a sub-agent transcript.
+   *
+   * @param id - message id
+   */
+  public sessionIDOf(id: string): string | undefined {
+    const { messages, subAgentMessages } = this.getData();
+    for (const list of [messages, ...Object.values(subAgentMessages)]) {
+      const found = list.find((m) => m.ID === id);
+      if (found) return found.SessionID;
+    }
+    return undefined;
+  }
+
+  /**
    * Registers a sub-agent session under its parent.
    *
    * @param subSessionID - the sub-agent session

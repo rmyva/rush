@@ -106,7 +106,7 @@ test("confirming delete from a collapsed card sends delete_message_part without 
 
   // Verify delete_message_part command sent
   const cmd = await waitForWSSend(page, "delete_message_part");
-  expect(cmd.payload).toEqual({ messageID: "tca-2", partIndex: 0 });
+  expect(cmd.payload).toEqual({ sessionID: "tca-sess", messageID: "tca-2", partIndex: 0 });
 });
 
 test("cancelled delete on a collapsed card leaves no ambush on later expand", async ({ page }) => {
@@ -162,7 +162,8 @@ test("edit click on a collapsed card auto-expands and shows the edit form", asyn
   // Verify update_message_thinking command sent
   const cmd = await waitForWSSend(page, "update_message_thinking");
   // partIndex addresses the exact reasoning part (the only part of this message -> 0).
-  expect(cmd.payload).toEqual({ messageID: "tca-4", thinking: "Edited reasoning", partIndex: 0 });
+  const sent = { sessionID: "tca-sess", messageID: "tca-4", thinking: "Edited reasoning", partIndex: 0 };
+  expect(cmd.payload).toEqual(sent);
 });
 
 test("control: delete and edit still work from an already-expanded card", async ({ page }) => {

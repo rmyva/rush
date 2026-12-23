@@ -168,7 +168,7 @@ func (f *toolStampFixture) beginStep(t *testing.T, sessionID string, parts ...me
 
 func (f *toolStampFixture) savedMessage(t *testing.T, id string) message.Message {
 	t.Helper()
-	msg, err := f.svc.Get(context.Background(), id)
+	msg, err := f.svc.Get(context.Background(), f.ts.call.SessionID, id)
 	require.NoError(t, err)
 	return msg
 }

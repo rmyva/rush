@@ -21,8 +21,8 @@ func TestDeleteInterruptInject_ReportsAlreadyConsumed(t *testing.T) {
 
 	first := PendingInject{ID: "delete-once-row", SessionID: sess.ID, MessageID: "msg", Content: "payload", Interrupt: true, CreatedAt: 1234}
 	require.NoError(t, svc.CreatePendingInject(ctx, first))
-	require.NoError(t, svc.DeleteInterruptInject(ctx, first.ID))
-	require.ErrorIs(t, svc.DeleteInterruptInject(ctx, first.ID), sql.ErrNoRows)
+	require.NoError(t, svc.DeleteInterruptInject(ctx, sess.ID, first.ID))
+	require.ErrorIs(t, svc.DeleteInterruptInject(ctx, sess.ID, first.ID), sql.ErrNoRows)
 
 	concurrent := PendingInject{ID: "delete-concurrent-row", SessionID: sess.ID, MessageID: "msg-2", Content: "payload-2", Interrupt: true, CreatedAt: 1235}
 	require.NoError(t, svc.CreatePendingInject(ctx, concurrent))
@@ -32,7 +32,7 @@ func TestDeleteInterruptInject_ReportsAlreadyConsumed(t *testing.T) {
 	for range 2 {
 		go func() {
 			<-start
-			results <- svc.DeleteInterruptInject(ctx, concurrent.ID)
+			results <- svc.DeleteInterruptInject(ctx, sess.ID, concurrent.ID)
 		}()
 	}
 	close(start)
@@ -132,7 +132,7 @@ func TestConsumeInterruptInjectAndEnqueue_MatchesPeekedRow(t *testing.T) {
 
 		// Simulate a concurrent path consuming/deleting the peeked row between
 		// Peek and Consume (e.g. another tick, a foreign process).
-		require.NoError(t, svc.DeleteInterruptInject(ctx, peeked.ID))
+		require.NoError(t, svc.DeleteInterruptInject(ctx, sess.ID, peeked.ID))
 
 		// Consume, matching the now-vanished peeked ID. Before the fix, this
 		// would re-select "oldest" and silently consume "int-new" instead.

@@ -81,7 +81,7 @@ func TestHandleRerunMessage_ReleasedLeftoverLockAllowsRerun(t *testing.T) {
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
@@ -90,7 +90,7 @@ func TestHandleRerunMessage_ReleasedLeftoverLockAllowsRerun(t *testing.T) {
 	require.Equal(t, EventResponse, env.Type,
 		"a released leftover lock (our own just-finished turn) must not refuse the rerun")
 
-	_, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, getErr,
 		"the still-streaming tail must be deleted once the released leftover is recognized as unowned")
 }
@@ -145,7 +145,7 @@ func TestHandleRerunMessage_ProbeReleasedBeforeHandoff(t *testing.T) {
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
@@ -184,8 +184,8 @@ func TestDeleteMessageRescuingOrphan_ReleasedLeftoverAllowsRescue(t *testing.T) 
 	a.AgentCoordinator = &mailboxLikeCoordinator{}
 	writeReleasedLeftoverLock(t, dataDir, sess.ID)
 
-	require.NoError(t, deleteMessageRescuingOrphan(ctx, a, created.ID),
+	require.NoError(t, deleteMessageRescuingOrphan(ctx, a, created.SessionID, created.ID),
 		"orphan rescue must proceed when the only lock is our own released leftover")
-	_, getErr := a.Messages.Get(ctx, created.ID)
+	_, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "the still-streaming row must be force-deleted once the rescue proceeds")
 }

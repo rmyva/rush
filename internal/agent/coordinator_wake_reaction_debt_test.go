@@ -207,7 +207,29 @@ func newWakeDebtFixtureOpts(t *testing.T, title string, onRequestBody func([]byt
 	sa := NewSessionAgent(opts)
 	f.sa = sa.(*sessionAgent)
 	f.coord.subAgentDrivers.Register(f.sessID, toolwrap.Driver{Agent: f.sa, Call: SessionAgentCall{SessionID: f.sessID}})
+	t.Cleanup(func() { f.joinCallbacks(t) })
 	return f
+}
+
+// joinCallbacks waits for the detached release and recheck goroutines: one
+// still inside a query keeps the database file open past db.Release, and
+// Windows then fails t.TempDir's removal.
+func (f *wakeDebtFixture) joinCallbacks(t *testing.T) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.sa.runWg.Wait()
+		f.coord.waitRecheckWakes()
+		f.coord.releaseWG.Wait()
+		f.coord.waitRecheckWakes()
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		f.env.cleanupSafe.Store(false)
+		t.Error("fixture callbacks did not stop")
+	}
 }
 
 // claimAndFinish seeds toolCallID's terminal wake-armed debt for f.sessID in

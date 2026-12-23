@@ -71,7 +71,7 @@ func TestExternalInterruptPreflightOnlyForPendingRow(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, row)
 			if !pending {
-				require.NoError(t, env.sessions.DeleteInterruptInject(t.Context(), row.ID))
+				require.NoError(t, env.sessions.DeleteInterruptInject(t.Context(), sid, row.ID))
 			}
 			stopped := errors.New("operator stopped the run")
 			calls := 0

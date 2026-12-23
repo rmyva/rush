@@ -101,6 +101,7 @@ test("retrying the last user message sends rerun_message immediately, no confirm
 
   const cmd = await waitForWSSend(page, "rerun_message");
   expect((cmd.payload as { messageID: string }).messageID).toBe("r-last1");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBe("retry-sess");
   await expect(page.getByText("Retry message")).not.toBeVisible({ timeout: 500 });
 });
 
@@ -214,4 +215,5 @@ test("confirming retry sends rerun_message with the target messageID", async ({ 
 
   const cmd = await waitForWSSend(page, "rerun_message");
   expect((cmd.payload as { messageID: string }).messageID).toBe("r-confirm1");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBe("retry-sess");
 });

@@ -44,7 +44,7 @@ func TestSubAgentUsage_StaysInChildSession(t *testing.T) {
 			Parts: []message.ContentPart{message.TextContent{Text: "x"}},
 		})
 		require.NoError(t, err)
-		require.NoError(t, env.messages.SetUsage(ctx, m.ID, message.TokenUsage{
+		require.NoError(t, env.messages.SetUsage(ctx, m.SessionID, m.ID, message.TokenUsage{
 			InputTokens: in, CacheReadTokens: cacheRead, TotalTokens: in + cacheRead,
 			CostUSD: cost, Provider: "zai", Model: "glm-5.3",
 			CacheSupport: message.CacheSupportNative,
@@ -86,7 +86,7 @@ func TestSubAgentUsage_CostTransferDoesNotDuplicateMessageRows(t *testing.T) {
 		Parts: []message.ContentPart{message.TextContent{Text: "work"}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, env.messages.SetUsage(ctx, m.ID, message.TokenUsage{
+	require.NoError(t, env.messages.SetUsage(ctx, m.SessionID, m.ID, message.TokenUsage{
 		InputTokens: 1000, OutputTokens: 50, TotalTokens: 1050, CostUSD: 1.25,
 		Provider: "zai", Model: "glm-5.3", CacheSupport: message.CacheSupportNative,
 	}))

@@ -223,7 +223,7 @@ func newCodexOverflowRun(t *testing.T, title string, tools []fantasy.AgentTool, 
 		}
 	}
 	require.NotEmpty(t, pinnedAuthority.ID, "authority fixture row must be found")
-	require.NoError(t, f.env.messages.SetPinned(t.Context(), pinnedAuthority.ID, true))
+	require.NoError(t, f.env.messages.SetPinned(t.Context(), pinnedAuthority.SessionID, pinnedAuthority.ID, true))
 	return f, pinned, diagnostics
 }
 

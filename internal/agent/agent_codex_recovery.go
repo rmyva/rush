@@ -252,7 +252,7 @@ func (a *sessionAgent) accountRecoverySummary(ctx context.Context, sessionID, me
 		}
 	}
 	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
-	a.recordMessageUsage(ctx, messageID, model, usage, cost, false)
+	a.recordMessageUsage(ctx, sessionID, messageID, model, usage, cost, false)
 	return errors.Join(errs...)
 }
 

@@ -85,7 +85,7 @@ func TestDelete_PopulatesGenerationOnDeletedEventPayload(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, svc.Delete(ctx, created.ID))
+	require.NoError(t, svc.Delete(ctx, created.SessionID, created.ID))
 
 	select {
 	case ev := <-sub:
@@ -116,7 +116,7 @@ func TestForceDelete_PopulatesGenerationOnDeletedEventPayload(t *testing.T) {
 		t.Fatal("did not receive CreatedEvent")
 	}
 
-	require.NoError(t, svc.ForceDelete(ctx, created.ID))
+	require.NoError(t, svc.ForceDelete(ctx, created.SessionID, created.ID))
 
 	select {
 	case ev := <-sub:
@@ -150,7 +150,7 @@ func TestListWithWatermark_GenerationIncreasesMonotonicallyPerDelete(t *testing.
 	m1 := mustCreateAssistant(t, svc, sessionID, "first")
 	m1.AddFinish(FinishReasonEndTurn, "", "")
 	require.NoError(t, svc.Update(ctx, m1))
-	require.NoError(t, svc.Delete(ctx, m1.ID))
+	require.NoError(t, svc.Delete(ctx, m1.SessionID, m1.ID))
 
 	_, wm1, err := svc.ListWithWatermark(ctx, sessionID)
 	require.NoError(t, err)
@@ -159,7 +159,7 @@ func TestListWithWatermark_GenerationIncreasesMonotonicallyPerDelete(t *testing.
 	m2 := mustCreateAssistant(t, svc, sessionID, "second")
 	m2.AddFinish(FinishReasonEndTurn, "", "")
 	require.NoError(t, svc.Update(ctx, m2))
-	require.NoError(t, svc.Delete(ctx, m2.ID))
+	require.NoError(t, svc.Delete(ctx, m2.SessionID, m2.ID))
 
 	_, wm2, err := svc.ListWithWatermark(ctx, sessionID)
 	require.NoError(t, err)
@@ -226,7 +226,7 @@ func TestListWithWatermark_NonTailDeleteAdvancesWatermark(t *testing.T) {
 	require.NoError(t, err)
 
 	// Delete the OLDER, non-tail message.
-	require.NoError(t, svc.Delete(ctx, mOld.ID))
+	require.NoError(t, svc.Delete(ctx, mOld.SessionID, mOld.ID))
 
 	_, watermarkAfterDelete, err := svc.ListWithWatermark(ctx, sessionID)
 	require.NoError(t, err)
@@ -280,7 +280,7 @@ func TestListWithWatermark_ReadsGenerationBeforeListQuery(t *testing.T) {
 	m := mustCreateAssistant(t, svc, sessionID, "only")
 	m.AddFinish(FinishReasonEndTurn, "", "")
 	require.NoError(t, svc.Update(ctx, m))
-	require.NoError(t, svc.Delete(ctx, m.ID))
+	require.NoError(t, svc.Delete(ctx, m.SessionID, m.ID))
 
 	msgs, watermark, err := svc.ListWithWatermark(ctx, sessionID)
 	require.NoError(t, err)

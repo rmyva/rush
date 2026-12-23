@@ -253,7 +253,7 @@ func (h *credentialRecoveryHarness) seedHistory(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, authorityID)
-	require.NoError(t, h.f.env.messages.SetPinned(ctx, authorityID, true))
+	require.NoError(t, h.f.env.messages.SetPinned(ctx, h.f.sessID, authorityID, true))
 	for i := 0; i < 42; i++ {
 		_, err = h.f.env.messages.Create(ctx, h.f.sessID, message.CreateMessageParams{Role: message.User, Parts: []message.ContentPart{
 			message.TextContent{Text: "eligible older history " + strings.Repeat("u", 700)},

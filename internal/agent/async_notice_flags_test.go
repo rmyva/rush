@@ -35,7 +35,7 @@ func TestAsyncNoticeFlagsSurviveDurableRebuild(t *testing.T) {
 	a := &sessionAgent{messages: env.messages}
 	created, err := a.createUserMessage(context.Background(), rebuilt)
 	require.NoError(t, err)
-	persisted, err := env.messages.Get(t.Context(), created.ID)
+	persisted, err := env.messages.Get(t.Context(), created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, persisted.AutoResumed)
 	require.True(t, persisted.BackgroundJobNotice)

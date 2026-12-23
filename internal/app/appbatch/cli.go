@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -107,6 +108,10 @@ func BatchCLISession(p BatchCLIParams, ctx context.Context, id string) (coresess
 	}
 	sess, err := p.Sessions().Get(ctx, id)
 	if err != nil {
+		return coresession.Session{}, err
+	}
+	// Before any write of the batch: batch tables are not routed yet.
+	if err := routed.RequireShared(ctx, p.Sessions(), id); err != nil {
 		return coresession.Session{}, err
 	}
 	sess, err = ValidateResolvedSession(sess, id, p.WorkspaceRoot, p.ProcessHome())

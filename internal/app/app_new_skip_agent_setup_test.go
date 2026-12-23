@@ -99,7 +99,7 @@ func TestAppNew_SkipAgentSetup_DoesNotInitAgentOrRecover(t *testing.T) {
 	assert.Equal(t, int64(0), atomic.LoadInt64(&seamCalls),
 		"SkipAgentSetup must not call recoverInterruptedTurns at all")
 
-	got, err := messages.Get(context.Background(), orphan.ID)
+	got, err := messages.Get(context.Background(), orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.False(t, got.IsFinished(),
 		"SkipAgentSetup must not touch pre-existing orphaned messages — recovery must not have run")
@@ -184,7 +184,7 @@ func TestAppNew_DefaultPath_StillRunsRecoveryAndInitCoderAgent(t *testing.T) {
 	assert.NotNil(t, application.AgentCoordinator,
 		"default New() path must still build AgentCoordinator")
 
-	got, err := messages.Get(context.Background(), orphan.ID)
+	got, err := messages.Get(context.Background(), orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.True(t, got.IsFinished(),
 		"default New() path must still run recoverInterruptedTurns and recover the orphan")

@@ -134,7 +134,7 @@ func TestNativeCachePresenceThroughFantasyStepNormalizationAndDiagnostic(t *test
 			ts.mu.Lock()
 			assistantID := ts.currentAssistant.ID
 			ts.mu.Unlock()
-			stored, err := f.env.messages.Get(t.Context(), assistantID)
+			stored, err := f.env.messages.Get(t.Context(), ts.call.SessionID, assistantID)
 			require.NoError(t, err)
 			require.NotNil(t, stored.Usage)
 			if !stored.Usage.Estimated && stored.Usage.CacheSupport == message.CacheSupportNative && stored.Usage.CacheReadTokens == 0 {

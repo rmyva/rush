@@ -25,9 +25,11 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // ReactionHintsPort is the arbiter/hints half of the reaction component's
@@ -80,6 +82,31 @@ type ReactionSessionPort interface {
 type ReactionMarkerStore interface {
 	ClaimSessionDriver(ctx context.Context, sessionID string) error
 	ReleaseSessionDriver(ctx context.Context, sessionID string) error
+}
+
+// MarkersFor skips the durable driver marker of a tree session:
+// session_drivers is not routed yet. A nil store stays nil.
+func MarkersFor(sessions any, store ReactionMarkerStore) ReactionMarkerStore {
+	if store == nil {
+		return nil
+	}
+	return treeMarkers{ReactionMarkerStore: store, sessions: sessions}
+}
+
+type treeMarkers struct {
+	ReactionMarkerStore
+	sessions any
+}
+
+func (m treeMarkers) ClaimSessionDriver(ctx context.Context, sessionID string) error {
+	err := routed.RequireShared(ctx, m.sessions, sessionID)
+	switch {
+	case errors.Is(err, treestore.ErrNotRouted):
+		return fmt.Errorf("%w: %w", sessionhosts.ErrDriverMarkerUnavailable, err)
+	case err != nil:
+		return err
+	}
+	return m.ReactionMarkerStore.ClaimSessionDriver(ctx, sessionID)
 }
 
 // ReactionNoticeStore is the one write the reaction component makes into the

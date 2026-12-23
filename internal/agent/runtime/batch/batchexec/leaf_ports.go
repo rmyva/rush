@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -119,4 +120,15 @@ type PolicyContext struct {
 	// carried separately from a leaf's selected role snapshot and is never
 	// populated from public request fields.
 	RoleContract *session.RoleContract `json:"role_contract,omitempty"`
+	// RunModels are the run's one-off model flags, by delegated role. The
+	// executor's context does not descend from the run's, so they ride here.
+	RunModels agentcall.RunDelegationModels `json:"run_models,omitempty"`
+}
+
+// DelegatedModels returns RunModels, nil for a nil policy.
+func (p *PolicyContext) DelegatedModels() agentcall.RunDelegationModels {
+	if p == nil {
+		return nil
+	}
+	return p.RunModels
 }

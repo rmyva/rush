@@ -242,6 +242,7 @@ func invokeBatchWithCallContext(ctx context.Context, ingress BatchWorkIngress, t
 	inv.Policy.MessageID = inv.MessageID
 	inv.Policy.SupportsImages = tools.GetSupportsImagesFromContext(ctx)
 	inv.Policy.ModelName = tools.GetModelNameFromContext(ctx)
+	inv.Policy.RunModels = agentcall.RunDelegationModelsFrom(ctx)
 	if opts := callOptionsFrom(ctx); opts != nil {
 		ctx = withDiskProviderRegistry(ctx, registryForIngress(ingress))
 		if inv.Policy.DiskBindingID == "" && tools.IsCustomDiskProvider(opts.DiskProvider) {
@@ -456,6 +457,9 @@ func startBatchAgentTurn(ctx context.Context, req batchAgentRunRequest, host chi
 		co.BuildScope = newBuildResourceScope()
 		childScope = co.BuildScope
 		runCtx = WithCallOptions(runCtx, co)
+	} else {
+		// Private tool builds pinned during the leaf die with it.
+		runCtx, childScope = ownDeferredCallScope(runCtx)
 	}
 	call := fantasy.ToolCall{ID: req.ToolCallID, Name: req.Tool, Input: string(req.Input)}
 	// RA2b round 2 (task #378): a resumed attempt continues the EXISTING

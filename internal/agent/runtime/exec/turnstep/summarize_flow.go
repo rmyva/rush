@@ -61,7 +61,7 @@ type SummarizeUsagePort interface {
 	GetSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error)
 	OpenrouterCost(metadata fantasy.ProviderMetadata) *float64
 	UpdateSessionUsage(model agentcall.Model, sess *session.Session, usage fantasy.Usage, overrideCost *float64) float64
-	RecordMessageUsage(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
+	RecordMessageUsage(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
 	CompactionSessions() session.Service
 	CompactionMessages() message.Service
 }
@@ -82,7 +82,7 @@ type RecoveryHost interface {
 	CheckRecoverySummaryCost(ctx context.Context, sessionID string, maxCost, delta float64) error
 	OpenrouterCost(metadata fantasy.ProviderMetadata) *float64
 	UpdateSessionUsage(model agentcall.Model, sess *session.Session, usage fantasy.Usage, overrideCost *float64) float64
-	RecordMessageUsage(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
+	RecordMessageUsage(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
 }
 
 type TurnBudget struct {
@@ -417,7 +417,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	}
 	if recovery {
 		if err := ctx.Err(); err != nil {
-			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, err)
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, err)
 		}
 	}
 	var retryCount *int
@@ -496,7 +496,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	if err != nil {
 		if retainUserID != "" {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
-			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, summaryMessage.ID)
+			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, sessionID, summaryMessage.ID)
 			cleanupCancel()
 			return errors.Join(fmt.Errorf("automatic context recovery summary stream: %w", err), deleteErr)
 		}
@@ -507,7 +507,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			// fail and leave an orphaned summary message in the DB.
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
 			defer cleanupCancel()
-			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, summaryMessage.ID)
+			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, sessionID, summaryMessage.ID)
 			if deleteErr != nil {
 				slog.Warn("Silent summarize: failed to delete orphaned summary message after cancel", "session_id", sessionID, "err", deleteErr)
 			}
@@ -566,14 +566,14 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		costErr := c.host.CheckRecoverySummaryCost(ctx, sessionID, state.MaxCost, recoveryCostDelta)
 		if costErr != nil {
 			accountErr := accountRecovery()
-			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, errors.Join(costErr, accountErr))
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, errors.Join(costErr, accountErr))
 		}
 		if err := ctx.Err(); err != nil {
 			capacityErr = errors.Join(capacityErr, err)
 		}
 		if capacityErr != nil || tokenErr != nil || costErr != nil {
 			accountErr := accountRecovery()
-			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, errors.Join(capacityErr, tokenErr, costErr, accountErr))
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, errors.Join(capacityErr, tokenErr, costErr, accountErr))
 		}
 		state.Spent.Add(recoverySpent)
 		recoverySpentAdded = true
@@ -639,20 +639,20 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	}
 	if recovery {
 		if ctx.Err() != nil {
-			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, ctx.Err())
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, ctx.Err())
 		}
 		if err := c.host.CompactionSessions().SetUsage(commitCtx, freshSession.ID, recoverySession.PromptTokens, recoverySession.CompletionTokens); err != nil {
 			_ = accountRecovery()
-			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, err)
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, err)
 		}
 		if recoveryCostDelta != 0 {
 			if _, err := c.host.CompactionSessions().IncrementCost(commitCtx, freshSession.ID, recoveryCostDelta); err != nil {
 				_ = accountRecovery()
-				return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, err)
+				return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, err)
 			}
 		}
 		callbeat.AddHeartbeatUsage(ctx, smartModel.Model.Provider(), smartModel.Model.Model(), recoveryUsage, recoveryCostDelta)
-		c.host.RecordMessageUsage(commitCtx, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, false)
+		c.host.RecordMessageUsage(commitCtx, sessionID, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, false)
 		recoveryAccounted = true
 	} else {
 		callbeat.AddHeartbeatUsage(ctx, smartModel.Model.Provider(), smartModel.Model.Model(), totalUsage, costDelta)
@@ -661,7 +661,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 				return err
 			}
 		}
-		c.host.RecordMessageUsage(commitCtx, summaryMessage.ID, smartModel, totalUsage, costDelta, false)
+		c.host.RecordMessageUsage(commitCtx, sessionID, summaryMessage.ID, smartModel, totalUsage, costDelta, false)
 	}
 
 	if boundary < len(msgs) {
@@ -674,7 +674,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			SetSummaryCreatedAt(context.Context, string, string, int64) (bool, error)
 		})
 		if !ok {
-			cleanupErr := c.host.CompactionMessages().Delete(commitCtx, summaryMessage.ID)
+			cleanupErr := c.host.CompactionMessages().Delete(commitCtx, sessionID, summaryMessage.ID)
 			stampErr := errors.Join(errors.New("message service does not support summary timestamps"), cleanupErr)
 			if recovery {
 				return errors.Join(stampErr, accountRecovery())
@@ -682,7 +682,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			return stampErr
 		}
 		if applied, stampErr := timestampService.SetSummaryCreatedAt(commitCtx, sessionID, summaryMessage.ID, keptAt-1); stampErr != nil || !applied {
-			cleanupErr := c.host.CompactionMessages().Delete(commitCtx, summaryMessage.ID)
+			cleanupErr := c.host.CompactionMessages().Delete(commitCtx, sessionID, summaryMessage.ID)
 			if recovery {
 				if stampErr == nil && !applied {
 					stampErr = errors.New("set sliding summary timestamp: no matching summary row updated")
@@ -714,7 +714,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		}
 	}
 	if recovery && ctx.Err() != nil {
-		return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, ctx.Err())
+		return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, sessionID, summaryMessage.ID, ctx.Err())
 	}
 	if err := c.host.CompactionSessions().SetSummaryAndUsage(commitCtx, freshSession.ID, summaryMessage.ID, 0, provauth.SummaryCompletionTokens(resp.Response.Usage, summaryMessage)); err != nil {
 		if recovery {
@@ -729,7 +729,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	// replaces. A failure here is survivable — the summary already stands in
 	// for these rows, so the worst case is redundant history, not a hole.
 	for _, m := range toSummarise {
-		if delErr := c.host.CompactionMessages().Delete(commitCtx, m.ID); delErr != nil {
+		if delErr := c.host.CompactionMessages().Delete(commitCtx, sessionID, m.ID); delErr != nil {
 			slog.Warn("silent summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}

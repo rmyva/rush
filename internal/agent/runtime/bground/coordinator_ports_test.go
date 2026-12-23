@@ -324,7 +324,7 @@ type fakePendingInjectPort struct {
 	reconcileErr error
 }
 
-func (f *fakePendingInjectPort) GetMessage(ctx context.Context, id string) (message.Message, error) {
+func (f *fakePendingInjectPort) GetMessage(ctx context.Context, _, id string) (message.Message, error) {
 	return f.msg, f.getErr
 }
 

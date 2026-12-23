@@ -139,6 +139,7 @@ test("clicking Delete in confirm dialog sends delete_message", async ({ page }) 
 
   const cmd = await waitForWSSend(page, "delete_message");
   expect((cmd.payload as { messageID: string }).messageID).toBe("d-del1");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBe("del-sess");
 });
 
 // ── message_deleted event ───────────────────────────────────────────────
@@ -315,6 +316,7 @@ test("clicking Delete on orphan sends delete_message", async ({ page }) => {
 
   const cmd = await waitForWSSend(page, "delete_message");
   expect((cmd.payload as { messageID: string }).messageID).toBe("d-orphan-del");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBe("del-sess");
 });
 
 test("selection checkbox reveals on hover for an orphaned " +

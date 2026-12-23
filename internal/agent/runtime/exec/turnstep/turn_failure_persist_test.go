@@ -91,7 +91,7 @@ func TestPersistFailureFinishAwaitingUsesBatchReactionStore(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, gotNotice.Reacted, "qualifying delivered notice must be marked reacted")
 	// Persisted message includes the failure finish.
-	got, err := msgs.Get(ctx, snap.ID)
+	got, err := msgs.Get(ctx, snap.SessionID, snap.ID)
 	require.NoError(t, err)
 	finish := got.FinishPart()
 	require.NotNil(t, finish)
@@ -122,7 +122,7 @@ func TestPersistFailureFinishNoReactionUsesPlainUpdate(t *testing.T) {
 
 	require.NoError(t, handler.persistFailureFinish(ctx, snap, true))
 	require.Equal(t, int32(1), msgs.updates.Load(), "control branch must use exactly one plain Messages.Update")
-	got, err := msgs.Get(ctx, snap.ID)
+	got, err := msgs.Get(ctx, snap.SessionID, snap.ID)
 	require.NoError(t, err)
 	finish := got.FinishPart()
 	require.NotNil(t, finish)
@@ -144,7 +144,7 @@ func TestPersistFailureFinishNilStoreFallsBackToPlainUpdate(t *testing.T) {
 
 	require.NoError(t, handler.persistFailureFinish(ctx, snap, true))
 	require.Equal(t, int32(1), msgs.updates.Load(), "nil store must fall back to one plain Messages.Update")
-	got, err := msgs.Get(ctx, snap.ID)
+	got, err := msgs.Get(ctx, snap.SessionID, snap.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got.FinishPart())
 }
@@ -278,7 +278,7 @@ func TestPersistFailureFinishNotAwaitingWithReactionContentUsesPlainUpdate(t *te
 	gotNotice, err := q.GetSessionNotice(ctx, notice.ID)
 	require.NoError(t, err)
 	require.Zero(t, gotNotice.Reacted, "the delivered notice must stay unreacted when the turn did not ask a question")
-	got, err := msgs.Get(ctx, snap.ID)
+	got, err := msgs.Get(ctx, snap.SessionID, snap.ID)
 	require.NoError(t, err)
 	finish := got.FinishPart()
 	require.NotNil(t, finish)

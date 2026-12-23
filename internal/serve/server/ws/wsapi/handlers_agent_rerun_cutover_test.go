@@ -11,10 +11,14 @@ package wsapi
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,4 +58,86 @@ func TestRerun_StopsExactBatchIncarnations(t *testing.T) {
 	require.Equal(t, snap.Root.RootID, voided[0].NodeID)
 	require.Equal(t, rerunCallID, voided[0].ToolCallID)
 	require.Equal(t, "running", voided[0].State)
+}
+
+// startRecordingCoordinator records the session of every turn a handler starts.
+type startRecordingCoordinator struct {
+	fakeIsSessionBusyCoordinator
+	started []string
+}
+
+func (c *startRecordingCoordinator) Run(_ context.Context, sessionID, _ string, _ ...message.Attachment) (*fantasy.AgentResult, error) {
+	c.started = append(c.started, sessionID)
+	return nil, nil
+}
+
+func (c *startRecordingCoordinator) InterruptAndSend(_ context.Context, sessionID, _ string, _, _ *agent.ModelOverride, _ ...message.Attachment) error {
+	c.started = append(c.started, sessionID)
+	return nil
+}
+
+func (c *startRecordingCoordinator) RunWithReservedOwnership(_ context.Context, sessionID, _ string, _ uint64, _ context.CancelFunc, onHandoff func(), _, _ *agent.ModelOverride, _ ...message.Attachment) (*fantasy.AgentResult, error) {
+	onHandoff()
+	c.started = append(c.started, sessionID)
+	return nil, nil
+}
+
+func TestTurnStartingCommandsRefuseChildSession(t *testing.T) {
+	// No t.Parallel: newAttachmentsTestApp calls t.Setenv.
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	ctx := t.Context()
+	parent, err := a.Sessions.Create(ctx, "parent")
+	require.NoError(t, err)
+	child, err := a.Sessions.CreateTaskSession(ctx, "child-run-refusal", parent.ID, "delegation child")
+	require.NoError(t, err)
+	target, err := a.Messages.Create(ctx, child.ID, message.CreateMessageParams{
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: "delegated prompt"}},
+	})
+	require.NoError(t, err)
+
+	send := SendMessagePayload{SessionID: child.ID, Content: "prompt"}
+	for _, tc := range []struct {
+		name    string
+		handle  func(*Client, WSMessage)
+		payload any
+	}{
+		{"send", func(c *Client, m WSMessage) { handleSendMessage(ctx, a, c, m) }, send},
+		{"interrupt", func(c *Client, m WSMessage) { handleInterruptAndSend(ctx, a, c, m) }, send},
+		{
+			"rerun", func(c *Client, m WSMessage) { handleRerunMessage(ctx, a, c, m) },
+			RerunMessagePayload{SessionID: child.ID, MessageID: target.ID},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord := &startRecordingCoordinator{}
+			a.AgentCoordinator = coord
+			raw, err := json.Marshal(tc.payload)
+			require.NoError(t, err)
+			client := newTestClient()
+			tc.handle(client, WSMessage{ID: tc.name, Payload: raw})
+
+			require.Empty(t, coord.started)
+			select {
+			case sent := <-client.SendChan():
+				var reply WSMessage
+				require.NoError(t, json.Unmarshal(sent, &reply))
+				require.Equal(t, EventError, reply.Type)
+				require.Equal(t, "cannot continue a child session: "+child.ID, reply.Error)
+			default:
+				t.Fatal("no refusal reply")
+			}
+			_, err = a.Messages.Get(ctx, child.ID, target.ID)
+			require.NoError(t, err, "the child transcript must stay intact")
+		})
+	}
+
+	t.Run("top-level still runs", func(t *testing.T) {
+		coord := &startRecordingCoordinator{}
+		a.AgentCoordinator = coord
+		raw, err := json.Marshal(SendMessagePayload{SessionID: parent.ID, Content: "prompt"})
+		require.NoError(t, err)
+		handleSendMessage(ctx, a, newTestClient(), WSMessage{ID: "top", Payload: raw})
+		require.Equal(t, []string{parent.ID}, coord.started)
+	})
 }

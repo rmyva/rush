@@ -304,8 +304,16 @@ queue. These rules follow from that.
   proves that the code compiles. Tests run in GitHub CI only. This replaces
   every older instruction here to run a test locally.
 - **CI starts as soon as the diff is read and lint is clean.** Read test code
-  as carefully as production code: CI is its first run. Collect every failure
-  of a run before pushing the next head, because a push cancels the run.
+  as carefully as production code: CI is its first run. Read the log of a
+  failed job as soon as that job ends, not when the run ends: a watcher that
+  waits for the whole run hides it. A new head goes to a new
+  `validation/<slug>-r<n>` branch, because only a dispatch on the same branch
+  cancels the old run. On 2026-12-23 a green fix waited 45 minutes for an old
+  run to finish under the shared name.
+- **A fix explains every line of the failure.** Match each distinct assertion
+  and each logged error of all failed jobs to a cause before calling it
+  fixed. On 2026-12-23 a fix silenced one symptom, while the refused tool
+  schema named in the same log still stopped every CLI sub-agent.
 - **Lanes that touch the same shared file merge as one train.** Collect up
   to four accepted lanes in one integration branch, resolve the shared
   files and regenerate the command-tree golden once, and validate once.
@@ -317,10 +325,23 @@ queue. These rules follow from that.
 - **A train closes when its first full run starts.** After that only fixes
   for that run go in; new lanes wait for the next train. Train 6 kept
   growing to 53 commits and 201 files while its runs failed.
-- **A full run goes with a probe run.** CI uses `-failfast`, so a failed run
-  names one failure per package, and a full run takes over an hour. Push a
-  probe branch that runs the touched packages without `-failfast` in the same
-  `git push`, and never merge it.
+- **The probe runs first, the full run after a green probe.** CI uses
+  `-failfast`, so a failed run names one failure per package. Push a probe
+  branch that runs the touched packages without `-failfast`, never merge it,
+  and dispatch the full run when it is green. Measured on 2026-12-23: 7 of the
+  last 10 full runs failed after 59 to 114 minutes each, and in all 5 pairs
+  the probe gave the same verdict in 20 to 38 minutes.
+- **Every lane is probed alone, right after its commit.** Do not wait for the
+  train, and do not start a lane on top of one whose probe is not green yet.
+  A defect found only by reading the code also needs its fix removed in the
+  probe: the new test must fail there, or the defect is not proved.
+- **The `.githooks/check_*.sh` guards run before a probe.** Lint and tests do
+  not check file sizes, directories or layers: on 2026-12-23 a lane with clean
+  lint and a green probe was two lines over the 900-line guard.
+- **One merge base before the full run.** If `git merge-base --all origin/main
+  HEAD` names more than one commit, merge `origin/main` into the train first.
+  On 2026-12-23 GitHub refused PR 831 as conflicting although git merged it
+  cleanly, and the validated head could not land.
 - **No nested pull requests.** Never keep two open pull requests where one
   contains the other. On 2026-12-22 three nested ones ran together: their
   jobs waited 754 job-minutes and ran 572, and the middle one could not be
@@ -339,10 +360,12 @@ queue. These rules follow from that.
 - **Lanes are written by `sm` sub-agents** (the operator's latest decision
   of 2026-12-22; it replaces `rush run` lanes), one worktree each. They write code and tests, name for each
   test the one-line change that must break it, and commit nothing; the
-  orchestrator reads the diff, runs lint and commits.
+  orchestrator reads the diff, runs lint and commits. Open decisions in a
+  lane's report go into the plan or a task before the lane is accepted.
 - **The task list shows real execution.** `in_progress` means somebody works
   on it now. A finished lane waiting for its merge is `completed`; the train
-  task carries the merge. Completed tasks are deleted once merged.
+  task lists the lane and carries the merge, so a completed lane task may be
+  deleted at any time. A lane whose probe fails goes back to `in_progress`.
 
 ## Subagents Working on This Repo
 

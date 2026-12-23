@@ -106,8 +106,8 @@ func TestCodexCacheAccountingWireToStoredUsage(t *testing.T) {
 					Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "fixture reply"}},
 				})
 				require.NoError(t, err)
-				a.recordMessageUsage(t.Context(), msg.ID, model, normalized, cost, false)
-				stored, err := env.messages.Get(t.Context(), msg.ID)
+				a.recordMessageUsage(t.Context(), msg.SessionID, msg.ID, model, normalized, cost, false)
+				stored, err := env.messages.Get(t.Context(), msg.SessionID, msg.ID)
 				require.NoError(t, err)
 				require.NotNil(t, stored.Usage)
 				require.EqualValues(t, 100-cached, stored.Usage.InputTokens)

@@ -128,6 +128,12 @@ func finalizationDurableQuestionRead(turn FinalizationWaitTurn, base func(contex
 	}
 }
 
+// FinalizationCandidateRecorder is the OPTIONAL capability to record a
+// provisional answer whose step-time write lost to a durable revision move.
+type FinalizationCandidateRecorder interface {
+	RecordDroppedCandidate(context.Context) error
+}
+
 func (d FinalizationWaitLoopDeps) status(phase FinalizationWaitPhase, f gate.Facts) FinalizationWaitStatus {
 	return FinalizationWaitStatus{
 		Phase:         phase,
@@ -240,6 +246,14 @@ func RunFinalizationWait(ctx context.Context, turn FinalizationWaitTurn, deps Fi
 			}
 		case gate.WaitWork:
 			deps.emit(FinalizationPhaseWaiting, facts)
+			// The hold may be long: the answer must be durable meanwhile.
+			if recorder, ok := turn.(FinalizationCandidateRecorder); ok {
+				// A repeated revision race is retried next round.
+				if err := recorder.RecordDroppedCandidate(ctx); err != nil && !errors.Is(err, gate.ErrFinalizationScopeChanged) {
+					deps.emit(FinalizationPhaseFailed, facts)
+					return err
+				}
+			}
 			if err := SettleFinalizationDebts(ctx, deps.Settler, execution.SessionID); err != nil {
 				return err
 			}

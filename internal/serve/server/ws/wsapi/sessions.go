@@ -74,6 +74,23 @@ func foreignSessionRefusal(sess coresession.Session) error {
 	return fmt.Errorf("%s: %w", msg, runq.ErrForeignWorkspace)
 }
 
+// refuseChildRun replies with the refusal; an unreadable row is left to the run path.
+func refuseChildRun(ctx context.Context, a *appPkg.App, c *hub.Client, msgID, sessionID string) bool {
+	if a.Sessions == nil {
+		return false
+	}
+	sess, err := a.Sessions.Get(ctx, sessionID)
+	if err != nil {
+		return false
+	}
+	refusal := coresession.ChildRunRefusal(sess)
+	if refusal == nil {
+		return false
+	}
+	c.Reply(msgID, wire.EventError, nil, refusal.Error())
+	return true
+}
+
 func HandleCreateSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {
 	handleCreateSession(ctx, a, c, msg)
 }

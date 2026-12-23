@@ -59,7 +59,7 @@ Registry layout notes (verified this pass):
 `internal/kit/tasktree/protocol` | 6 | Task-tree tool protocol types and limits | `API`, `New`, `Backend`, `Invocation`, `ToolResult`, `MaxPayloadBytes`, `MaxPayloadDepth` | kit
 `internal/store` | 0 | Persistence layer family | aggregates sub-packages below | store
 `internal/store/db` | 27 | SQLite store: sqlc-generated queries and schema | `Queries` (+ `*.sql.go` row/params types), `db` facade | store
-`internal/store/db/dbconn` | 4 | DB connection pooling, compaction, integrity | `Connect`, `ConnectRead`, `Release`, `Compact`, `Stats`, `IntegrityCheck`, `CheckpointTruncate` | store
+`internal/store/db/dbconn` | 5 | DB connection pooling, compaction, integrity | `Connect`, `ConnectRead`, `Release`, `OnClose`, `Compact`, `Stats`, `IntegrityCheck`, `CheckpointTruncate` | store
 `internal/store/db/dbtest` | 3 | Test helpers for opening store DBs | `Open`, `OpenFK`, `OpenSingle`, `DSN`, `ApplyFinalizationFencingSchema` | store
 `internal/store/db/migrater` | 7 | Schema migrations and legacy store import | `OpenDB`, `OpenReadDB`, `ImportLegacyStore`, `LegacyFS`, `ErrLegacyImportFutureVersion` | store
 `internal/store/db/sql` | 0 | sqlc source `.sql` queries (embedded, no Go files) | consumed by `db` via sqlc codegen | store

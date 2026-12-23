@@ -372,7 +372,7 @@ func runCodexOverflowRecoveryCase(t *testing.T, acceptedTool, workerOverride boo
 		err = f.env.sessions.UpdateWorkerReviewerModels(ctx, f.sessID, &session.ModelSlotUpdate{Provider: workerCfg.ID, Model: "session-worker"}, nil)
 		require.NoError(t, err)
 	}
-	require.NoError(t, f.env.messages.SetPinned(ctx, pinID, true))
+	require.NoError(t, f.env.messages.SetPinned(ctx, f.sessID, pinID, true))
 	prompt := "Summarize the useful details and continue the current task."
 	_, err = f.coord.runInternal(ctx, f.sessID, prompt, pinned)
 	require.NoError(t, err, "Codex requests=%d worker requests=%d", codexCalls.Load(), workerCalls.Load())

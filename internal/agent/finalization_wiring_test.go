@@ -462,7 +462,7 @@ func TestFinalizationWiringIntegrationWaitSealAccepted(t *testing.T) {
 	record, err := coresession.NewAgentFinalizationStore(env.conn).Snapshot(execCtx, identity)
 	require.NoError(t, err)
 	require.Equal(t, "accepted", record.Phase)
-	stored, err := env.messages.Get(execCtx, created.ID)
+	stored, err := env.messages.Get(execCtx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, stored.IsFinished(), "the published final message must not stay partial")
 	require.Equal(t, "logical", stored.FinishPart().FinalizationKey)

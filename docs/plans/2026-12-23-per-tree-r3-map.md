@@ -185,3 +185,108 @@ R3-4 и R3-5 — самые крупные; перед запуском прой
 | 5. Квота MCP | (а): предел на дерево |
 | 6. Номера версий файлов | (а): внутри дерева; R3-2 сначала ищет всех потребителей сквозных номеров, и при найденном вопрос открывается снова |
 | 7. Общий batch-исполнитель | (а): запись по деревьям с безопасным повтором |
+
+Осталось после R3-1. Сделать в R3-2 до переноса первой строки данных:
+
+| Случай | Сейчас (R3-1) | Решение для R3-2 |
+|---|---|---|
+| Файла реестра нет, а папки деревьев есть | `per_tree` заводит новый пустой реестр, отказа нет | считать реестр недоступным: иначе сессии из деревьев «исчезнут» |
+| Реестр открыт, но запись резерва не удалась | сессия создаётся с предупреждением | явный id получает отказ, сгенерированный создаётся в общем |
+| Вставка строки не удалась после резерва | запись индекса и папка остаются | оставить: повтор того же id их заменит, пустое дерево безвредно |
+| Служебная сессия REST (id выведен из токена) при недоступном реестре | отказ, как для явного id | оставить отказ: такая сессия может уже жить в дереве |
+| `message.Update`, `UpdateTx`, `UpdateTxQ`, `StoreFinalizationCandidateTx` (после R3-2a) | SQL ищет только по id; сессия есть внутри `Message` | маршрутизатор берёт её из `Message.SessionID`; `AND session_id` в запросы не добавлять без причины |
+| `GetFinalizationCandidateTx` | берёт только id | получить `sessionID` в R3-2 |
+| `db.GetMessage` по id в `session/batch/resume` и `sessionbatch` | не менялось в R3-2a | R3-4 вместе с остальным batch |
+
+Пул деревьев (первая часть R3-2): `treestore.Open` ждёт свободный дескриптор, а не отказывает. Поэтому одна операция держит не больше одной аренды дерева; операция, которой нужны два дерева, обязана идти с дедлайном. Аренда двух деревьев одним шагом — вопрос R3-6 (`fork`).
+
+## 8. Нарезка R3-2 (задача #615)
+
+Пул деревьев уже сделан (`store/treestore/pool.go`). Всё ниже прочитано в коде, ничего не запускалось. Пути от `internal/`.
+
+### 8.1 Что меняет картину §4
+
+| Факт | Где | Следствие |
+|---|---|---|
+| Почти все таблицы сессии имеют FK на `sessions` прямо или через родителя; FK включены | `tree_migrations`, `store/db/migrater/migrate_policy.go:33` | вставка в общее для сессии из дерева падает явно, а `UPDATE`/`DELETE`/`SELECT` молча дают 0 строк |
+| Каждый рабочий инструмент (bash, файлы, `view`, `todos`) идёт через batch и пишет `batch_nodes` владельца | `agent/batch_install_bridge.go:152`, `agent/batch_cli.go:354` | до R3-4 сессия в дереве может только отвечать текстом; вызов инструмента надо отклонять |
+| `files`, `read_files` пишут только инструменты | `agent/tools/fs/*` | e2e до R3-4 невозможен |
+| `session_drivers` захватывают только долг реакции и делегирование | `agent/runtime/exec/drainctl/reaction_component.go:298`, `app/appbatch/local_driver.go:406` | то же |
+| Финализация привязывается только при делегировании | `agent/agent_tool.go:659` | то же |
+| `GetFinalizationCandidateTx` читает переданную транзакцию | `store/message/finalization.go:137` | `sessionID` для маршрута не нужен |
+| Номера версий файлов между сессиями не нужны никому: чтения фильтруют по `session_id`, `File.Version` только копируется, `proto.File` никто не заполняет, web его не читает, `UNIQUE (path, session_id, version)` | `store/db/sql/files.sql`, `store/history/file.go:213` | §7 вопрос 6 не открывается |
+
+Поэтому `files`, `read_files`, `session_drivers` и финализация переходят в R3-4 (драйверы долга реакции — в R3-3).
+
+### 8.2 Читатели и писатели R3-2
+
+| Данные | Где | Часть |
+|---|---|---|
+| строка `sessions`, чтение | `session/service/finalization_ingress.go:541-636` (`Get`, `ListSubSessions`, `GetCallTreeActivity*`), `session.go:807-830`, `session_update.go:376,427,686,740`; `cmdkit.ResolveSessionID` (`serve/cmd/cli/cmdkit/appopen.go:316`) | B |
+| `messages`, чтение | `store/message/message_crud.go:404-622`, `usage.go:402` | B |
+| `sessions` и `messages` в своём соединении (план пропустил) | `serve/cmd/admin/reports/result_reconstruct.go:289-344` | B |
+| строка `sessions`, запись | `session_update.go:31-445,779`, `session.go:854`, `finalization_compat.go:721-875` (title-сессия — ребёнок корня) | C |
+| `messages`, запись | `message_crud.go:132,206,253,333,354,701`, `usage.go:258`; `UpdateTx`/`CreateTx` получают транзакцию; `Update` берёт `Message.SessionID` | C |
+| роли, depth, требования запуска (строки `session_run_queue`) | `session/service/components/{rolecontract,requirements}` через `session.go:451-588`, `session_update.go:419-432,783` | C |
+| прямое чтение мимо сервиса | `app/app_run_async_fsm.go:516` (после 0 строк пишет через сервис, безвредно), `app/app_run_async_wait.go:731` (notices, R3-3) | не менять |
+| `pending_injects` | `session/service/session_inject.go:39-520`; вызывающие: `serve/cmd/sessions/live/sessions_inject.go:410`, `agent/runtime/interrupt/tick.go`, `agent/agent_turn_step.go:115` | D |
+| `ListSessions`, `ListAllSessions`, `GetLastSession` | `finalization_ingress.go:549,637,657`; `store/db/run_cost_queries.go:41` | E |
+| read-only наблюдатель (`list`, `status`, `watch`, поиск по хранилищам) | `serve/cmd/sessions/sessobs`, `app/app.go: NewStoreObserver` | B (чтение по id), E (списки) |
+| живые запуски перед удалением worktree (план пропустил) | `serve/cmd/run/wtree/worktree_read.go:279` | E |
+| `files`, `read_files` | `store/history/file.go:73-185` (`Get`, `Delete`, `DeleteSessionFiles` без производственных вызовов), `store/filetracker/service.go:39-83` | R3-4 |
+| `session_drivers` | `session/state/sessionhosts/{session_driver,host_store}.go`, `finholds/finalization_facts_holds_host.go:58`, `app/app_accessors.go:630,714` | R3-3/R3-4/R3-7 |
+| остальные чтения `messages` | `resume/{adopt,effect,store}.go`, `sessionbatch/{batch_control,batch_reaction,batch_history}.go` — R3-4; `apprecovery/recovery.go:114` — R3-3; `sessions_purge.go`, `audit`, `sesskit/delegation_evidence_query.go` — R3-6/R3-8 | позже |
+
+### 8.3 Шов
+
+- Порт, 5 членов `*treestore.Store`: `Route(ctx, sessionID, shared Conns) (Conns, release, error)`, `TreeResident(ctx, sessionID)`, `TreeRoots(ctx)`, `ReserveTreeRoot(ctx, id)`, `OpenReadOnly(dataDir)` (без создания папок и миграций).
+- `Route`: выключен переключатель, нет `Store`, id вне индекса или `residency=shared` → общее. `tree` → аренда дерева. Реестр недоступен → общее только если строка там есть, иначе отказ.
+- Сессии: новый пакет `session/service/routed` оборачивает `session.Service`. Для вызова берётся копия `*service` с соединениями дерева (одна функция в `session/service`, правкой существующего файла; брокер общий). Тест перечисляет все методы интерфейса и относит каждый к «маршрут / общее / отказ»: новый метод без записи роняет тест. Обёртка обязана сохранить необязательные интерфейсы и `WriterPoolStats`.
+- Сообщения: такой же выбор копии внутри `store/message/message_crud.go`.
+- Одна операция — одна аренда; соединение после `release` не хранить; обход `TreeRoots` — по одному дереву.
+
+### 8.4 Части по порядку
+
+При выключенном переключателе каждая часть не меняет ничего. До части F сессию с `residency=tree` создаёт только тестовая заготовка: обычный `rush run`, затем перенос строк в `tree.db` и смена `residency` (после переноса сообщений поправить `message_count`: триггер считает их повторно).
+
+| Часть | Что меняется | Файлы | e2e через `rush` (сначала красный) | Отклоняется, пока не сделано дальше |
+|---|---|---|---|---|
+| **A. Остатки R3-1 и порт** | папки деревьев без файла реестра → реестр недоступен; неудачный резерв явного id → отказ; `Route`, `TreeResident`, `OpenReadOnly` | `store/treestore/residency.go`, новые `route.go`, `readonly.go`; `session/service/session_inject.go` (`reserveTree`) | удалён `tree_registry.db`, папки целы → `run --session <новый>` отказывает и не пишет в общее | явный id при недоступном реестре |
+| **B. Чтение расшифровки** | чтения строки и сообщений по id | новый `session/service/routed`, `message_crud.go`, `usage.go`, `app/app.go` (правка строк 435-436 на месте), `sessobs.go`, `result_reconstruct.go` | заготовка → `sessions show <id> --with-messages` и `sessions last <id>` (сегодня «not found») | всё ещё не переведённые записи дают typed-ошибку |
+| **C. Ход без инструментов** | записи строки, сообщений, ролей, требований; title-сессия | `routed/`, `message_crud.go`, отказ инструмента в `agent/batch_cli.go` (`submit`) | заготовка → `run --session <id> "…"` отвечает; сообщения и счётчики в дереве, в общем ни строки; вызов инструмента даёт явный отказ без `batch_nodes` | любой инструмент и делегирование; постановка в очередь и outbox; wake; `delete`, `fork`, `reset` (`sesskit/reset.go:50-66`), web rerun (`ws/wsapi/rerun.go:312`), `PurgeQueuedWorkForSession` |
+| **D. `pending_injects`** | методы inject по `sessionID`; `DeleteInterruptInject` получает `sessionID` | `routed/`, `agent/runtime/interrupt` | `sessions inject` в сессию из дерева, затем `run` видит текст | `inject --interrupt` (ставит в очередь, R3-3) |
+| **E. `list` и `--continue`** | `List`, `ListAll`, `GetLast` = общее + корни деревьев; защита worktree видит корни из деревьев | `store/treestore/roots.go`, `routed/`, `sessobs.go`, `sessions_list.go`, `wtree/worktree_read.go` | две сессии (общая и из дерева): обе в `sessions list`, `run --continue` берёт свежую | дети деревьев в `ListAll` (R3-7) |
+| **F. Новый корень в дереве** | под переключателем новый корень получает `residency=tree`; fork без родителя остаётся в общем; перед резервом проверить id в общем | `store/treestore/store.go`, `routed/` | настоящий путь без заготовки: `run`, `sessions show`, `sessions list`, `run --continue`; в общем нет строк `sessions` и `messages` этой сессии | всё из части C |
+
+Что остаётся вне R3-2 у сессии из дерева (только чтение, не пишет не туда): статусы `why`/`status`/web не видят batch, notices и драйверы; восстановление прерванного хода — R3-3; `purge`/`gc`/`reap`/`expire`/`stats` её не видят.
+
+### 8.5 Пределы файлов и каталогов
+
+| Место | Сейчас | Правило для частей |
+|---|---|---|
+| `app/app.go` | 878 из 880; в `app` и `app/appbatch` по 10 исходников | только правка строк на месте, без новых файлов |
+| `session/service` | `finalization_compat.go` 875, `session.go` 862, `session_update.go` 860; 27 файлов = запись в ratchet | файлов не добавлять, методы не растить; маршрут в `routed/` (второй дочерний каталог), файлы до 880, тесты там же |
+| `store/message` | 26 файлов = запись в ratchet; `message_crud.go` 736 | только правки, запас около 140 строк |
+| `store/treestore` | 4 исходника, 7 файлов | `route.go`, `readonly.go`, `roots.go` с тестами помещаются |
+| `agent/batch_cli.go` | 862 | отказ не длиннее 15 строк |
+| `serve/cmd/cli/clie2etest` | 21 файл из 21 | новые тесты в новом `serve/cmd/cli/treee2etest` (у `cli` 4 дочерних каталога из 10); общие помощники запуска вынести в `cmdtest` |
+
+### 8.6 Самое рискованное
+
+Часть C. Встроенный интерфейс в обёртке пропускает забытый метод в общее, а `UPDATE` там молча меняет 0 строк: пропадают usage, стоимость, `ended_reason`, отмена. Защита: тест-перечень методов и сравнение общей базы до и после в e2e.
+
+Отложенный в R3-4 риск: права финализации сравнивают указатель `*sql.DB` (`finalization_compat.go:205-212,383`), а пул закрывает и открывает дерево заново. Держать аренду весь ход нельзя (больше 32 сессий встанут). Нужна идентичность по id дерева.
+
+### 8.7 Принятые решения (2026-12-23)
+
+Приняты оркестратором по указанию оператора решать вопросы самому; оператор может изменить любое до R3-9.
+
+| Вопрос | Решение |
+|---|---|
+| Инструменты в сессии из дерева до R3-4 | отклоняются: все они пишут в таблицы batch |
+| `files`, `read_files`, `session_drivers`, финализация | переходят в R3-3/R3-4: в R3-2 их нечем проверить через `rush` |
+| Сводные строки для `list`/`last` | в R3-2 читается каждое дерево; копия-сводка — в R3-7 ради скорости |
+| `single` и папки деревьев без файла реестра | до части F как сегодня (данных в деревьях ещё нет); в части F реестр считается недоступным и при `single`: где лежат данные, решает каталог, а не настройка процесса |
+| Что показывает чтение при повреждённом реестре | читается общее хранилище (незнакомая сессия «не найдена»); запись в сессию, которой нет в общем, отклоняется |
+| Правка, удаление и закрепление сообщения из веба в сессии из дерева | разрешены: это одиночная запись в правильную базу |
+| Инструменты через MCP-мост CLI-провайдеров (claude, gemini и другие) | обходят отказ части C; тот же отказ в `clipmcp` добавляется вместе с частью D |

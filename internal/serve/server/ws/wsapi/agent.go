@@ -191,6 +191,10 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 
 	slog.Info("ws: HandleSendMessage", "sessionID", p.SessionID, "content", p.Content, "attachments", len(p.Attachments))
 
+	if refuseChildRun(ctx, a, c, msg.ID, p.SessionID) {
+		return
+	}
+
 	// Save attachments to disk and append file paths to the prompt text.
 	// This ensures CLI-based agents can access files via their read tools.
 	var attachments []message.Attachment
@@ -303,6 +307,10 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	}
 
 	slog.Info("ws: HandleInterruptAndSend", "sessionID", p.SessionID, "content", p.Content, "attachments", len(p.Attachments))
+
+	if refuseChildRun(ctx, a, c, msg.ID, p.SessionID) {
+		return
+	}
 
 	if a.AgentCoordinator == nil {
 		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")

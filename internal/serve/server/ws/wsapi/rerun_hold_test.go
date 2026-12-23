@@ -250,7 +250,7 @@ func TestRerun_RefusesTodoSnapshotRow(t *testing.T) {
 
 	client := newClient(newHub(), nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: snap.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: snap.SessionID, MessageID: snap.ID})
 	require.NoError(t, err)
 	done := make(chan struct{})
 	go func() {
@@ -263,8 +263,8 @@ func TestRerun_RefusesTodoSnapshotRow(t *testing.T) {
 	require.Equal(t, EventError, reply.Type, "rerunning a todo_snapshot row must be refused")
 
 	// The session is untouched: the real target and tail rows still exist.
-	_, err = f.a.Messages.Get(ctx, f.target.ID)
+	_, err = f.a.Messages.Get(ctx, f.target.SessionID, f.target.ID)
 	require.NoError(t, err, "refusal must not delete the real tail")
-	_, err = f.a.Messages.Get(ctx, f.tail.ID)
+	_, err = f.a.Messages.Get(ctx, f.tail.SessionID, f.tail.ID)
 	require.NoError(t, err)
 }

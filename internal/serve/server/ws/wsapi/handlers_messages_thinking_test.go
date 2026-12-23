@@ -36,17 +36,18 @@ func TestHandleUpdateMessageThinkingTargetsPartIndex(t *testing.T) {
 	hub.Register(client)
 
 	payload, err := json.Marshal(struct {
+		SessionID string `json:"sessionID"`
 		MessageID string `json:"messageID"`
 		Thinking  string `json:"thinking"`
 		PartIndex int    `json:"partIndex"`
-	}{MessageID: m.ID, Thinking: "edited second", PartIndex: 2})
+	}{SessionID: m.SessionID, MessageID: m.ID, Thinking: "edited second", PartIndex: 2})
 	require.NoError(t, err)
 	handleUpdateMessageThinking(ctx, a, client, WSMessage{ID: "update-thinking", Payload: payload})
 
 	var reply WSMessage
 	require.NoError(t, json.Unmarshal(<-client.SendChan(), &reply))
 	require.Equal(t, EventResponse, reply.Type)
-	updated, err := a.Messages.Get(ctx, m.ID)
+	updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 	require.NoError(t, err)
 	first, ok := updated.Parts[0].(message.ReasoningContent)
 	require.True(t, ok)

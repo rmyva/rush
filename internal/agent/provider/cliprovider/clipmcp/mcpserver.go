@@ -28,6 +28,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -117,6 +118,10 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		Version: "1.0",
 	}, nil)
 
+	if sessionID != "" {
+		srv.AddReceivingMiddleware(refuseTreeTools(sessions, sessionID))
+	}
+
 	toolCh := make(chan MCPToolEvent, 32)
 	if bridge != nil {
 		emitters := cliptool.BridgeEmitters{
@@ -176,6 +181,21 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		httpSrv: httpSrv,
 		toolCh:  toolCh,
 	}, nil
+}
+
+// refuseTreeTools answers every tool call of a tree session with a refusal,
+// before any handler runs (as toolwrap.RefuseTreeTools does in-process).
+func refuseTreeTools(sessions session.Service, sessionID string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" {
+				if err := routed.RequireShared(ctx, sessions, sessionID); err != nil {
+					return toolError(fmt.Sprintf("tool refused, tools and delegation are unavailable: %v", err)), nil
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 func mcpToolsCanBeScoped(proxy ExternalMCPProxy) bool {

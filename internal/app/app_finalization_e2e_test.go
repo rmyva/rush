@@ -10,10 +10,13 @@ package app
 // byte-for-byte behavior that must not change.
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +25,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,6 +95,19 @@ WHERE n.owner_session_id = ? AND n.notice_selected = 1 AND r.announced = 1
 // provider budget; and a missing or unaccepted record breaks the seal
 // assertions.
 func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
+	runFinalizationE2EHold(t, false)
+}
+
+// TestFinalizationE2ECandidateRecordedAfterRevisionMovedMidStep moves the
+// durable revision while the yield step is in flight (as a child transition
+// does): the step-time candidate write is refused, and the held run must
+// still record the candidate.
+func TestFinalizationE2ECandidateRecordedAfterRevisionMovedMidStep(t *testing.T) {
+	runFinalizationE2EHold(t, true)
+}
+
+func runFinalizationE2EHold(t *testing.T, moveRevision bool) {
+	t.Helper()
 	command, release := recoveryJobCommand(t)
 	var releaseOnce sync.Once
 	var releaseErr atomic.Pointer[error]
@@ -106,7 +123,10 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
-	application, sessionID := newFinalizationE2EApp(t, func(w http.ResponseWriter, r *http.Request) {
+	var application *App
+	var sessionID string
+	var moved atomic.Int64
+	application, sessionID = newFinalizationE2EApp(t, func(w http.ResponseWriter, r *http.Request) {
 		totalRequests.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		_, lastUser, lastTool := lastTurnParts(body)
@@ -128,6 +148,15 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 			// (counted, answered) but never releases the job.
 			if startedYields.Load() == 0 {
 				startedYields.Add(1)
+				if moveRevision {
+					res, err := application.DB().ExecContext(context.Background(),
+						`UPDATE session_agent_finalizations SET revision = revision + 1
+						 WHERE session_id = ?`, sessionID)
+					if err == nil {
+						n, _ := res.RowsAffected()
+						moved.Store(n)
+					}
+				}
 				admissionWriteSSE(w, []string{
 					admissionSSEText("yield", "FN1 job started"),
 					admissionSSEStop("yield", "stop"),
@@ -186,7 +215,7 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 	// Query errors map to false and retry: the single-connection DB
 	// interleaves with the running app, and failing inside the condition
 	// would race the run.
-	require.Eventually(t, func() bool {
+	recorded := assert.Eventually(t, func() bool {
 		var candidateRows int
 		if err := application.DB().QueryRowContext(context.Background(),
 			`SELECT count(*) FROM session_agent_finalizations
@@ -197,10 +226,22 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 		return candidateRows == 1
 	}, 30*time.Second, 20*time.Millisecond,
 		"the provisional candidate was never durably recorded while the child job was held")
+	// Dump before any cleanup releases the job or shuts the app down.
+	dump := func() {
+		t.Log(describeFinalizationHold(application, sessionID, done, &runErr))
+	}
+	if !recorded {
+		dump()
+		t.FailNow()
+	}
+	if moveRevision {
+		require.EqualValues(t, 1, moved.Load(), "the revision was not moved mid-step")
+	}
 	// Sequencing step 2 — the crisp hold signature: with the candidate
 	// durable, the run must still be waiting on the child job.
 	select {
 	case <-done:
+		dump()
 		t.Fatal("run completed while the child job was still running (flag on)")
 	default:
 	}
@@ -210,8 +251,12 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		dump()
 		t.Fatal("the run did not finish within the budget after the child " +
 			"job was released")
+	}
+	if runErr != nil {
+		dump()
 	}
 	require.NoError(t, runErr)
 	require.NotNil(t, result)
@@ -256,6 +301,64 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 		 AND delivery IN ('pending', 'done')`, sessionID).Scan(&preserved))
 	require.GreaterOrEqual(t, preserved, 1,
 		"the child completion must stay preserved (selected, settled, still deliverable) for the next pull")
+}
+
+// describeFinalizationHold renders the live state of a held run: rush
+// goroutines first, then the run outcome, finalization rows and batch tree.
+func describeFinalizationHold(application *App, sessionID string, done <-chan struct{}, runErr *error) string {
+	var stacks bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+	var b strings.Builder
+	select {
+	case <-done:
+		fmt.Fprintf(&b, "run returned: err=%v\n", *runErr)
+	default:
+		b.WriteString("run still in flight\n")
+	}
+	describeFinalizationRows(&b, application, sessionID)
+	b.WriteString(describeAdmissionApp(application, application.config, sessionID, newAdmissionTrace()))
+	var keep []string
+	for _, g := range strings.Split(stacks.String(), "\n\n") {
+		if strings.Contains(g, "github.com/PHPCraftdream/rush/") {
+			keep = append(keep, g)
+		}
+	}
+	dump := strings.Join(keep, "\n\n")
+	if len(dump) > 60000 {
+		dump = dump[:60000] + "\n...(truncated)"
+	}
+	fmt.Fprintf(&b, "--- rush goroutines: %d ---\n%s\n", len(keep), dump)
+	return b.String()
+}
+
+// describeFinalizationRows closes its rows before returning: the writer has one
+// connection and the rest of the report reads through it.
+func describeFinalizationRows(b *strings.Builder, application *App, sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := application.DB().QueryContext(ctx,
+		`SELECT logical_call_id, generation, revision, phase, candidate_message_id, candidate_serial,
+		 (SELECT count(*) FROM session_agent_finalization_tickets t
+		  WHERE t.session_id = f.session_id AND t.released = 0)
+		 FROM session_agent_finalizations f WHERE session_id = ?`, sessionID)
+	if err != nil {
+		fmt.Fprintf(b, "finalization rows read failed: %v\n", err)
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var call, phase, candidate string
+		var generation, revision, serial, tickets int64
+		if err := rows.Scan(&call, &generation, &revision, &phase, &candidate, &serial, &tickets); err != nil {
+			fmt.Fprintf(b, "finalization row scan failed: %v\n", err)
+			return
+		}
+		fmt.Fprintf(b, "finalization call=%s generation=%d revision=%d phase=%s candidate=%q serial=%d open_tickets=%d\n",
+			call, generation, revision, phase, candidate, serial, tickets)
+	}
+	if err := rows.Err(); err != nil {
+		fmt.Fprintf(b, "finalization rows read failed: %v\n", err)
+	}
 }
 
 // TestFinalizationE2EFlagOnFastPathNoDescendantsSealsClean pins the fast

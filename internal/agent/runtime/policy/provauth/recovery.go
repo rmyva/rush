@@ -20,10 +20,10 @@ import (
 // failed, joining the cause into the returned error. It runs on the same
 // detached, bounded context as the COMMIT phase itself so cancellation
 // cannot strand an uncommitted summary.
-func CleanupUncommittedSummary(messages message.Service, ctx context.Context, id string, cause error) error {
+func CleanupUncommittedSummary(messages message.Service, ctx context.Context, sessionID, id string, cause error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), SummaryCommitMaxDuration)
 	defer cancel()
-	return errors.Join(cause, messages.Delete(cleanupCtx, id))
+	return errors.Join(cause, messages.Delete(cleanupCtx, sessionID, id))
 }
 
 // RecoveryInputCapacity uses serialized UTF-8 bytes as a conservative upper

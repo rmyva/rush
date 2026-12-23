@@ -540,6 +540,13 @@ func (s *exactCapableCountingSink) AnswerExact(context.Context, string, batchlif
 // (the shared HappyPath shape), returning the fixture pieces.
 func heldQuestionChild(t *testing.T) (env *questionInstall, childID, node string, token int64) {
 	t.Helper()
+	// Registered before the install, so it runs after Runner.Close: a fault
+	// raised while closing keeps its cause.
+	t.Cleanup(func() {
+		if t.Failed() && env != nil {
+			t.Log(describeRunnerFault(env))
+		}
+	})
 	env = newQuestionInstall(t)
 	env.submitAgentRoot()
 	ctx := context.Background()

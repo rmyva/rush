@@ -110,8 +110,8 @@ jobs:
     needs: plan-shards
     strategy:
       fail-fast: false
-      # Full plan: 2 shards at a time; a selection runs every part at once.
-      max-parallel: ${{ inputs.mode == 'selection' && 4 || 2 }}
+      # Every part runs at once: two at a time kept a full run waiting about 30 minutes.
+      max-parallel: 4
       matrix:
         shard: ${{ fromJSON(needs.plan-shards.outputs.parts) }}
     runs-on: windows-latest

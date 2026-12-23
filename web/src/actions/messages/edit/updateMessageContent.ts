@@ -1,4 +1,5 @@
 import { ws } from "../../../backend/ws/client";
+import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
  * Replaces a message text.
@@ -7,5 +8,7 @@ import { ws } from "../../../backend/ws/client";
  * @param content - the new text
  */
 export function updateMessageContent(messageID: string, content: string): void {
-  ws.send("update_message_content", { messageID, content });
+  const sessionID = messagesCarburetor.sessionIDOf(messageID);
+  if (!sessionID) return;
+  ws.send("update_message_content", { sessionID, messageID, content });
 }

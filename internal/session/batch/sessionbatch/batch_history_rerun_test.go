@@ -353,7 +353,7 @@ func TestBatchRerunTargetGoneChangesNothing(t *testing.T) {
 	old := f.reserve("call-1")
 	f.start(old)
 	announce := f.ack(old)
-	require.NoError(t, f.messages.Delete(f.ctx, target.ID))
+	require.NoError(t, f.messages.Delete(f.ctx, target.SessionID, target.ID))
 
 	_, err := f.reconcile(target.ID, asst.ID, announce.ID)
 	require.ErrorIs(t, err, ErrRerunTargetGone)

@@ -63,7 +63,7 @@ func (o *fakeDrainOps) BuildInterruptCall(ctx context.Context, sessionID, prompt
 	return agentcall.SessionAgentCall{}, nil
 }
 
-func (o *fakeDrainOps) DeleteInterruptInject(ctx context.Context, injectID string) error {
+func (o *fakeDrainOps) DeleteInterruptInject(ctx context.Context, sessionID, injectID string) error {
 	o.deletes++
 	return nil
 }

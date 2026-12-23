@@ -20,6 +20,7 @@ import (
 
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
@@ -513,6 +514,39 @@ func TestSessionIsReservedBeforeItsRow(t *testing.T) {
 		require.NoError(t, err, id)
 		require.Equal(t, want, got, id)
 	}
+}
+
+// A trigger stands for a registry that opens and refuses the reservation.
+func TestFailedReservationRefusesOnlyANamedID(t *testing.T) {
+	f := newWsFx(t)
+	dataDir := t.TempDir()
+	tree := f.switchedTree(dataDir)
+	svc := f.treeService(tree)
+	_, err := svc.CreateWithID(f.ctx, "root", "root")
+	require.NoError(t, err)
+	registry, err := migrater.OpenWriter(f.ctx, filepath.Join(dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, registry.Close()) }()
+	_, err = registry.ExecContext(f.ctx, `CREATE TRIGGER refuse_index BEFORE INSERT ON session_index BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	require.NoError(t, err)
+
+	// Fails if reserveTree stops refusing a named id.
+	_, err = svc.CreateWithID(f.ctx, "named", "named")
+	require.ErrorContains(t, err, "could not be written")
+	_, _, err = svc.ForkSessionTx(f.ctx, "root", session.ForkOptions{NewID: "fork"})
+	require.ErrorContains(t, err, "could not be written")
+	for _, id := range []string{"named", "fork"} {
+		_, err = svc.Get(f.ctx, id)
+		require.Error(t, err, id)
+	}
+
+	// Fails if reserveTree refuses a generated id too.
+	generated, err := svc.Create(f.ctx, "generated")
+	require.NoError(t, err)
+	_, err = svc.Get(f.ctx, generated.ID)
+	require.NoError(t, err)
+	_, err = tree.Resolve(f.ctx, generated.ID)
+	require.ErrorIs(t, err, treestore.ErrUnknownSession)
 }
 
 func TestRetryLeavesTheIndexCorrect(t *testing.T) {

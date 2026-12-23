@@ -121,7 +121,7 @@ func (m *compactingErrorCoordinator) RunWithReservedOwnership(ctx context.Contex
 	for _, row := range allMsgs {
 		if (row.Role == message.User && row.Content().Text == "q1") ||
 			(row.Role == message.Assistant && row.Content().Text == "a1") {
-			if delErr := m.a.Messages.Delete(ctx, row.ID); delErr != nil {
+			if delErr := m.a.Messages.Delete(ctx, row.SessionID, row.ID); delErr != nil {
 				return nil, delErr
 			}
 		}
@@ -205,7 +205,7 @@ func TestHandleRerunMessage_ErrorPathAfterCompactionDoesNotDuplicatePrompt(t *te
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -240,9 +240,9 @@ func TestHandleRerunMessage_ErrorPathAfterCompactionDoesNotDuplicatePrompt(t *te
 			"this is fourteenth-review P2-1", count)
 
 	// The compaction shape actually happened: q1/a1 gone, summary present.
-	_, getErr := a.Messages.Get(ctx, user0.ID)
+	_, getErr := a.Messages.Get(ctx, user0.SessionID, user0.ID)
 	require.Error(t, getErr, "compaction must have deleted q1")
-	_, getErr = a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr = a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, getErr, "tail should be deleted by the handler's step 2")
 	hasSummary := false
 	for _, m := range msgs {
@@ -309,7 +309,7 @@ func TestHandleRerunMessage_PanicBetweenHandoffAndCreateUserMessagePreservesProm
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -510,7 +510,7 @@ func TestHandleRerunMessage_TransientBaselineListFailureDoesNotDuplicatePrompt(t
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -553,7 +553,7 @@ func TestHandleRerunMessage_TransientBaselineListFailureDoesNotDuplicatePrompt(t
 			"got %d matching user messages, expected 1 — this is fifteenth-review P3-1 (a spurious duplicate was appended)", count)
 
 	// The tail message must have been deleted by the handler's step 2.
-	_, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, getErr, "tail should be deleted by the handler's step 2")
 
 	// An assistant row with text "first turn reply" must exist.
@@ -651,7 +651,7 @@ func TestHandleRerunMessage_SeedContentPinsEarlierIdenticalPromptOnFailedListPat
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -681,11 +681,11 @@ func TestHandleRerunMessage_SeedContentPinsEarlierIdenticalPromptOnFailedListPat
 
 	// The handler's deletes did their job: tail and target gone, the
 	// earlier identical prompt (above the target) survives.
-	_, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, getErr, "tail should be deleted by the handler's step 2")
-	_, getErr = a.Messages.Get(ctx, userMsg.ID)
+	_, getErr = a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.Error(t, getErr, "target should be deleted by the handler's step 3")
-	_, getErr = a.Messages.Get(ctx, earlier.ID)
+	_, getErr = a.Messages.Get(ctx, earlier.SessionID, earlier.ID)
 	require.NoError(t, getErr, "the earlier identical prompt sits above the target and must survive")
 
 	// The decisive assertion: the recreate must FIRE — count=2 (the
@@ -805,7 +805,7 @@ func TestHandleRerunMessage_UnionLoopPinsForeignRowInsideWindowOnSuccessPath(t *
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -835,11 +835,11 @@ func TestHandleRerunMessage_UnionLoopPinsForeignRowInsideWindowOnSuccessPath(t *
 	require.NotEqual(t, userMsg.ID, foreign.ID, "precondition: the foreign row is distinct from the rerun target")
 
 	// The handler's deletes did their job; the foreign row survived them.
-	_, getErr := a.Messages.Get(ctx, tailMsg.ID)
+	_, getErr := a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, getErr, "tail should be deleted by the handler's step 2")
-	_, getErr = a.Messages.Get(ctx, userMsg.ID)
+	_, getErr = a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.Error(t, getErr, "target should be deleted by the handler's step 3")
-	_, getErr = a.Messages.Get(ctx, foreign.ID)
+	_, getErr = a.Messages.Get(ctx, foreign.SessionID, foreign.ID)
 	require.NoError(t, getErr, "the foreign same-text row lands after the pre-delete listing, outside the tail slice; it must survive")
 
 	// The decisive assertion: the recreate must FIRE — count=2 (the

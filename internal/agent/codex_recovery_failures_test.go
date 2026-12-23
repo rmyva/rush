@@ -349,7 +349,7 @@ func newRecoveryFailureHarness(t *testing.T, workerMode, codexMode string) *reco
 		require.NoError(t, createErr)
 	}
 	require.NotEmpty(t, pinnedID)
-	require.NoError(t, f.env.messages.SetPinned(ctx, pinnedID, true))
+	require.NoError(t, f.env.messages.SetPinned(ctx, f.sessID, pinnedID, true))
 	rows, err := f.env.messages.List(ctx, f.sessID)
 	require.NoError(t, err)
 	for _, row := range rows {

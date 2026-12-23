@@ -88,7 +88,7 @@ test("deleting a thinking row removes it from the DOM and does not resurrect it"
 
   // The delete_message_part command must have payload with messageID and partIndex: 0
   const cmd = await waitForWSSend(page, "delete_message_part");
-  expect(cmd.payload).toEqual({ messageID: MESSAGE_ID, partIndex: 0 });
+  expect(cmd.payload).toEqual({ sessionID: "mg-sess", messageID: MESSAGE_ID, partIndex: 0 });
 
   // Inject the message_updated broadcast WITHOUT the thinking part (server applied the delete)
   await sendMockWSMessage(page, {
@@ -155,7 +155,7 @@ test("a second click after a successful delete cannot silently corrupt an unrela
   await page.locator(".modal-panel button", { hasText: "Delete" }).click();
 
   const cmd = await waitForWSSend(page, "delete_message_part");
-  expect(cmd.payload).toEqual({ messageID: MESSAGE_ID, partIndex: 0 });
+  expect(cmd.payload).toEqual({ sessionID: "mg-sess", messageID: MESSAGE_ID, partIndex: 0 });
 
   // Inject the message_updated broadcast WITHOUT the thinking part
   await sendMockWSMessage(page, {
@@ -218,7 +218,7 @@ test("editing thinking to something SHORTER updates the DOM", async ({ page }) =
 
   // The update_message_part command must have the correct payload
   const cmd = await waitForWSSend(page, "update_message_part");
-  expect(cmd.payload).toEqual({ messageID: MESSAGE_ID, partIndex: 0, content: SHORT_THINKING });
+  expect(cmd.payload).toEqual({ sessionID: "mg-sess", messageID: MESSAGE_ID, partIndex: 0, content: SHORT_THINKING });
 
   // Inject the message_updated broadcast with the shortened thinking
   await sendMockWSMessage(page, {
@@ -278,7 +278,7 @@ test("editing thinking to something LONGER still works", async ({ page }) => {
 
   // The update_message_part command must have the correct payload
   const cmd = await waitForWSSend(page, "update_message_part");
-  expect(cmd.payload).toEqual({ messageID: MESSAGE_ID, partIndex: 0, content: LONG_THINKING });
+  expect(cmd.payload).toEqual({ sessionID: "mg-sess", messageID: MESSAGE_ID, partIndex: 0, content: LONG_THINKING });
 
   // Inject the message_updated broadcast with the longer thinking
   await sendMockWSMessage(page, {

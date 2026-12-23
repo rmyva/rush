@@ -212,7 +212,7 @@ func recoverSessionInterruptedTurn(ctx context.Context, p RecoverParams, cand me
 	if p.ListSeam != nil {
 		p.ListSeam()
 	}
-	lastAssistant, err := p.Messages.Get(ctx, cand.MessageID)
+	lastAssistant, err := p.Messages.Get(ctx, cand.SessionID, cand.MessageID)
 	if err != nil {
 		slog.Debug("startup recovery: skipping candidate, get failed",
 			"session_id", cand.SessionID, "message_id", cand.MessageID, "err", err)

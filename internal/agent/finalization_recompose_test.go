@@ -24,7 +24,7 @@ func TestFinalizationRecomposeDefaultRebuildsAndSeals(t *testing.T) {
 	recordAccepted(t, f)
 	require.Greater(t, f.ts.finalizationStamp.Serial(), previous.Serial(), "recomposition takes a fresh stamp")
 	require.NotEmpty(t, f.ts.finalizationCandidate.Candidate.MessageID)
-	stored, err := f.env.messages.Get(t.Context(), f.ts.finalizationCandidate.Candidate.MessageID)
+	stored, err := f.env.messages.Get(t.Context(), f.ts.call.SessionID, f.ts.finalizationCandidate.Candidate.MessageID)
 	require.NoError(t, err)
 	require.True(t, stored.IsFinished())
 	require.Equal(t, f.ts.finalizationCandidate.Candidate.MessageID, f.ts.currentAssistant.ID)

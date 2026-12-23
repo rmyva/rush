@@ -36,11 +36,11 @@ func (s *silentNoopSummaryTimestampService) Create(ctx context.Context, sessionI
 	return created, err
 }
 
-func (s *silentNoopSummaryTimestampService) Delete(ctx context.Context, id string) error {
+func (s *silentNoopSummaryTimestampService) Delete(ctx context.Context, sessionID, id string) error {
 	s.mu.Lock()
 	s.deletedIDs = append(s.deletedIDs, id)
 	s.mu.Unlock()
-	return s.Service.Delete(ctx, id)
+	return s.Service.Delete(ctx, sessionID, id)
 }
 
 func (s *silentNoopSummaryTimestampService) cleanupTrace() (created, deleted []string) {

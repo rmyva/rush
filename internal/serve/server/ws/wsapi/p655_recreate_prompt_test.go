@@ -176,8 +176,8 @@ func TestRecreateRerunPromptIfLost_PreDeleteOnlyBaselineStillScans(t *testing.T)
 
 	// The handler's step 2 (tail delete) and step 3 (target delete) both
 	// succeeded — only the baseline-capture List failed.
-	require.NoError(t, a.Messages.Delete(ctx, tail.ID))
-	require.NoError(t, a.Messages.Delete(ctx, target.ID))
+	require.NoError(t, a.Messages.Delete(ctx, tail.SessionID, tail.ID))
+	require.NoError(t, a.Messages.Delete(ctx, target.SessionID, target.ID))
 
 	// The replacement turn's own createUserMessage row, written after
 	// every listing.

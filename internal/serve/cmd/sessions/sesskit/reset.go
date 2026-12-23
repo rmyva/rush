@@ -8,6 +8,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 )
 
 // batchResetRefusedError turns a *session.BatchResetRefusal into the same
@@ -47,6 +48,11 @@ func ResetLiveLoopRefusal(ctx context.Context, a *app.App, sessionID string) err
 // ledger. The plain-wipe fallback
 // exists only for a configless App (nil DB).
 func BatchResetSessionHistory(ctx context.Context, a *app.App, sessionID string) (session.BatchResetOutcome, error) {
+	// A tree session has no rows here: the wipe would change nothing and the
+	// counters would still be reset.
+	if err := routed.RequireShared(ctx, a.Sessions, sessionID); err != nil {
+		return session.BatchResetOutcome{}, err
+	}
 	if a.DB() == nil {
 		// No database can hold batch rows: the plain wipe is all there is.
 		if err := a.Messages.DeleteSessionMessages(ctx, sessionID); err != nil {

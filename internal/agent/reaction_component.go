@@ -121,7 +121,7 @@ func (p coordinatorReactionCtlPort) Notices() drainctl.ReactionNoticeStore {
 }
 
 func (p coordinatorReactionCtlPort) DriverMarkers() drainctl.ReactionMarkerStore {
-	return p.host().driverMarkerStore()
+	return drainctl.MarkersFor(p.coordinator.sessions, p.host().driverMarkerStore())
 }
 
 func (p coordinatorReactionCtlPort) PersistentMode() bool { return p.host().persistentMode() }

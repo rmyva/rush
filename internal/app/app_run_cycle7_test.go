@@ -255,7 +255,7 @@ func TestExecuteRunCycle7CancelBeforeTerminalKeepsPromptCancellation(t *testing.
 			}
 			for i := len(messages) - 1; i >= 0; i-- {
 				if messages[i].Role == message.Assistant {
-					return underlying.ForceDelete(context.Background(), messages[i].ID)
+					return underlying.ForceDelete(context.Background(), messages[i].SessionID, messages[i].ID)
 				}
 			}
 			return errors.New("assistant row not found")

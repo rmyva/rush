@@ -104,20 +104,20 @@ func (m *mockMessageService) List(ctx context.Context, sessionID string) ([]mess
 	return m.inner.List(ctx, sessionID)
 }
 
-func (m *mockMessageService) Get(ctx context.Context, id string) (message.Message, error) {
-	return m.inner.Get(ctx, id)
+func (m *mockMessageService) Get(ctx context.Context, sessionID, id string) (message.Message, error) {
+	return m.inner.Get(ctx, sessionID, id)
 }
 
 func (m *mockMessageService) ListWithWatermark(ctx context.Context, sessionID string) ([]message.Message, int64, error) {
 	return m.inner.ListWithWatermark(ctx, sessionID)
 }
 
-func (m *mockMessageService) Delete(ctx context.Context, messageID string) error {
-	return m.inner.Delete(ctx, messageID)
+func (m *mockMessageService) Delete(ctx context.Context, sessionID, messageID string) error {
+	return m.inner.Delete(ctx, sessionID, messageID)
 }
 
-func (m *mockMessageService) ForceDelete(ctx context.Context, messageID string) error {
-	return m.inner.ForceDelete(ctx, messageID)
+func (m *mockMessageService) ForceDelete(ctx context.Context, sessionID, messageID string) error {
+	return m.inner.ForceDelete(ctx, sessionID, messageID)
 }
 
 func (m *mockMessageService) DeleteTx(ctx context.Context, tx *sql.Tx, sessionID string, ids []string) ([]message.Message, func(), error) {
@@ -156,12 +156,12 @@ func (m *mockMessageService) DeleteSessionMessages(ctx context.Context, sessionI
 	return m.inner.DeleteSessionMessages(ctx, sessionID)
 }
 
-func (m *mockMessageService) SetPinned(ctx context.Context, id string, pinned bool) error {
-	return m.inner.SetPinned(ctx, id, pinned)
+func (m *mockMessageService) SetPinned(ctx context.Context, sessionID, id string, pinned bool) error {
+	return m.inner.SetPinned(ctx, sessionID, id, pinned)
 }
 
-func (m *mockMessageService) SetUsage(ctx context.Context, id string, usage message.TokenUsage) error {
-	return m.inner.SetUsage(ctx, id, usage)
+func (m *mockMessageService) SetUsage(ctx context.Context, sessionID, id string, usage message.TokenUsage) error {
+	return m.inner.SetUsage(ctx, sessionID, id, usage)
 }
 
 func (m *mockMessageService) UsageBySession(ctx context.Context, sessionID string) (message.UsageReport, error) {

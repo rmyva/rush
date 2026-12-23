@@ -84,7 +84,7 @@ func TestSessionsKillFreeTurnLockPreservesLiveBatchQueue(t *testing.T) {
 				}
 				messages := message.NewService(db.New(conn))
 				for _, id := range []string{mergeID, interruptID} {
-					_, err := messages.Get(ctx, id)
+					_, err := messages.Get(ctx, sess.ID, id)
 					require.NoError(t, err, "kill is not delete-history")
 				}
 			})

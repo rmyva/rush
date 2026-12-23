@@ -577,6 +577,7 @@ func ReleaseAll(dataDir string) error {
 // principle any future caller that intentionally shares one *sql.DB between
 // both roles) by only closing the reader when it is a distinct handle.
 func closeEntry(entry *connEntry) error {
+	hookErr := runCloseHooks(entry.absPath)
 	// Drop the batch prepared-statement cache before the pool handles die;
 	// its close errors are merged without masking the DB close errors. The
 	// db facade registers the drop (pdaDropBatchStmts) via WithCloseAssist;
@@ -597,7 +598,10 @@ func closeEntry(entry *connEntry) error {
 	if dropErr != nil {
 		return dropErr
 	}
-	return readErr
+	if readErr != nil {
+		return readErr
+	}
+	return hookErr
 }
 
 // ResetPool establishes a pool-wide lifecycle barrier, closes all pooled

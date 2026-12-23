@@ -27,7 +27,7 @@ func TestCreateMessageOriginRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, OriginSDK, msg.Origin)
 
-	got, err := svc.Get(ctx, msg.ID)
+	got, err := svc.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	assert.Equal(t, OriginSDK, got.Origin)
 
@@ -52,7 +52,7 @@ func TestCreateMessageAPIOriginRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, OriginAPI, msg.Origin)
 
-	got, err := svc.Get(ctx, msg.ID)
+	got, err := svc.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	assert.Equal(t, Origin("api"), got.Origin)
 }
@@ -72,7 +72,7 @@ func TestCreateMessageOriginDefaultsUnspecified(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, OriginUnspecified, msg.Origin)
 
-	got, err := svc.Get(ctx, msg.ID)
+	got, err := svc.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	assert.Equal(t, OriginUnspecified, got.Origin)
 }

@@ -106,7 +106,7 @@ func TestR9RetentionWholeRootsDebtLiveDelegation(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			got, err := messages.Get(ctx, history.ID)
+			got, err := messages.Get(ctx, history.SessionID, history.ID)
 			require.NoError(t, err)
 			require.Equal(t, history.ID, got.ID)
 		})

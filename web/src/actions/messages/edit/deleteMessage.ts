@@ -1,4 +1,5 @@
 import { ws } from "../../../backend/ws/client";
+import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
  * Deletes one message.
@@ -6,5 +7,7 @@ import { ws } from "../../../backend/ws/client";
  * @param messageID - message id
  */
 export function deleteMessage(messageID: string): void {
-  ws.send("delete_message", { messageID });
+  const sessionID = messagesCarburetor.sessionIDOf(messageID);
+  if (!sessionID) return;
+  ws.send("delete_message", { sessionID, messageID });
 }

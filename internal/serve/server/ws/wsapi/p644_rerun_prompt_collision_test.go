@@ -64,7 +64,7 @@ func TestHandleRerunMessage_PromptRecreatedDespiteEarlierIdenticalPrompt(t *test
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: targetID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: msgs[2].SessionID, MessageID: targetID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})

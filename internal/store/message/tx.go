@@ -24,6 +24,9 @@ func (s *service) DeleteTx(ctx context.Context, tx *sql.Tx, sessionID string, id
 	if len(ids) == 0 {
 		return nil, noop, nil
 	}
+	if err := s.refuseTx(ctx, sessionID); err != nil {
+		return nil, noop, err
+	}
 	q := db.New(tx)
 	var deleted []Message
 	for start := 0; start < len(ids); start += deleteTxChunk {
@@ -93,6 +96,9 @@ func (s *service) ListCandidateInterruptedAssistantSessions(ctx context.Context)
 // conditioned on the row still being both unfinished and the session's last
 // message as of this single statement.
 func (s *service) StampInterruptedAssistantIfStillLast(ctx context.Context, sessionID string, msg Message) (bool, error) {
+	if err := s.refuse(ctx, sessionID); err != nil {
+		return false, err
+	}
 	parts, err := marshalParts(msg.Parts)
 	if err != nil {
 		return false, err
@@ -140,6 +146,9 @@ func (s *service) StampInterruptedAssistantIfStillLast(ctx context.Context, sess
 // *sql.Tx. Publishing stays with the caller via PublishCreated, exactly as
 // CreateTx.
 func (s *service) CreateTxQ(ctx context.Context, q db.Querier, sessionID string, params CreateMessageParams) (Message, error) {
+	if err := s.refuseTx(ctx, sessionID); err != nil {
+		return Message{}, err
+	}
 	return s.createWith(ctx, q, sessionID, params)
 }
 
@@ -147,6 +156,9 @@ func (s *service) CreateTxQ(ctx context.Context, q db.Querier, sessionID string,
 // Querier. Same contract as UpdateTx: call the returned func ONLY after the
 // caller's transaction commits; it is nil on error.
 func (s *service) UpdateTxQ(ctx context.Context, q db.Querier, msg Message) (func(), error) {
+	if err := s.refuseTx(ctx, msg.SessionID); err != nil {
+		return nil, err
+	}
 	rowsAffected, partialCheckpoint, err := s.updateWith(ctx, q, msg)
 	if err != nil {
 		return nil, err

@@ -9,6 +9,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -109,4 +110,14 @@ func TestBatchModelInvocationPreservesCallScopedPolicy(t *testing.T) {
 	require.Equal(t, tools.GetMessageFromContext(ctx), got.MessageID)
 	require.Equal(t, folderScopeSpecFrom(ctx), got.Policy.FolderScope)
 	require.Equal(t, runAllowlistSpecFrom(ctx), got.Policy.RunAllowlist)
+}
+
+// REVERT CHECK: dropping the RunModels stamp in modelInvocationAtCall loses the
+// run's model flags for agents launched through batch_run.
+func TestBatchModelInvocationCarriesRunModelFlags(t *testing.T) {
+	flag := &ModelOverride{Provider: "p", Model: "fast-b"}
+	ctx := WithRunModelOverrides(batchCallCtx("flags"), "", "", nil, flag)
+	got, err := modelInvocationAtCall(ctx, BatchInvocation{}, fantasy.ToolCall{ID: "flags-call", Name: "batch_run"})
+	require.NoError(t, err)
+	require.Equal(t, "fast-b", got.Policy.RunModels[config.SelectedModelTypeFast].Model)
 }

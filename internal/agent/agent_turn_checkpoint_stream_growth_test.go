@@ -110,7 +110,7 @@ func TestTurnCheckpointWriterPersistsStreamingContentGrowth(t *testing.T) {
 			current.Parts = append(current.Parts, initial)
 			lock.Unlock()
 			require.Eventually(t, func() bool {
-				persisted, err := env.messages.Get(ctx, msg.ID)
+				persisted, err := env.messages.Get(ctx, msg.SessionID, msg.ID)
 				return err == nil && len(persisted.Parts) > 0 && persisted.Parts[0] == initial
 			}, time.Second, 5*time.Millisecond, "initial checkpoint was not persisted")
 
@@ -119,11 +119,11 @@ func TestTurnCheckpointWriterPersistsStreamingContentGrowth(t *testing.T) {
 			grown := current.Parts[0]
 			lock.Unlock()
 			require.Eventually(t, func() bool {
-				persisted, err := env.messages.Get(ctx, msg.ID)
+				persisted, err := env.messages.Get(ctx, msg.SessionID, msg.ID)
 				return err == nil && len(persisted.Parts) > 0 && persisted.Parts[0] == grown
 			}, time.Second, 5*time.Millisecond, "grown content was not checkpointed")
 
-			persisted, err := env.messages.Get(ctx, msg.ID)
+			persisted, err := env.messages.Get(ctx, msg.SessionID, msg.ID)
 			require.NoError(t, err)
 			require.NotEmpty(t, persisted.Parts)
 			if text, ok := persisted.Parts[0].(message.TextContent); ok {

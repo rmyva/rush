@@ -45,7 +45,7 @@ func (p *sealWriteProbe) UpdateTx(ctx context.Context, tx *sql.Tx, m message.Mes
 	}
 	p.updates.Add(1)
 	return func() {
-		stored, readErr := p.Get(ctx, m.ID)
+		stored, readErr := p.Get(ctx, m.SessionID, m.ID)
 		p.sawCommitted.Store(readErr == nil && stored.IsFinished())
 		p.publications.Add(1)
 		publish()
@@ -148,7 +148,7 @@ func TestTrySealSealsRecordedCandidateAtomically(t *testing.T) {
 	require.Equal(t, hash, record.CandidateHash)
 	require.EqualValues(t, 1, record.CandidateSerial)
 	require.Zero(t, record.Revision)
-	persisted, err := e.messages.Get(t.Context(), stored.ID)
+	persisted, err := e.messages.Get(t.Context(), stored.SessionID, stored.ID)
 	require.NoError(t, err)
 	require.True(t, persisted.IsFinished())
 }
@@ -433,7 +433,7 @@ func TestTrySealSealAndStoreRaceKeepsFencing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "accepted", record.Phase)
 	require.Zero(t, record.OpenTickets)
-	persisted, err := e.messages.Get(ctx, stored.ID)
+	persisted, err := e.messages.Get(ctx, stored.SessionID, stored.ID)
 	require.NoError(t, err)
 	finish := persisted.FinishPart()
 	require.NotNil(t, finish)

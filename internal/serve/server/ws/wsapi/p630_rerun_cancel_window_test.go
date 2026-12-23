@@ -161,7 +161,7 @@ func (f *rerunHandlerFx) run(t *testing.T) WSMessage {
 	t.Helper()
 	client := newClient(newHub(), nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: f.target.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: f.target.SessionID, MessageID: f.target.ID})
 	require.NoError(t, err)
 	done := make(chan struct{})
 	go func() {
@@ -181,7 +181,7 @@ func (f *rerunHandlerFx) run(t *testing.T) WSMessage {
 
 func (f *rerunHandlerFx) exists(t *testing.T, id string) bool {
 	t.Helper()
-	_, err := f.a.Messages.Get(t.Context(), id)
+	_, err := f.a.Messages.Get(t.Context(), f.sessionID, id)
 	return err == nil
 }
 
@@ -329,7 +329,7 @@ func TestHandleRerunMessage_TargetGoneAtTruncation_RefusesAndChangesNothing(t *t
 	mockCoord := &cancellableHoldCoordinator{}
 	f.a.AgentCoordinator = mockCoord
 	rerunHoldingReservationSeam = func() {
-		require.NoError(t, f.a.Messages.Delete(t.Context(), f.target.ID))
+		require.NoError(t, f.a.Messages.Delete(t.Context(), f.target.SessionID, f.target.ID))
 	}
 	t.Cleanup(func() { rerunHoldingReservationSeam = nil })
 

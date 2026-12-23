@@ -134,6 +134,10 @@ func APIRunCreateHandlerWithSnapshot(store APIWriteStore, backend APIRunBackend,
 			ApiNotFound(w, r, "session")
 			return
 		}
+		if err := session.ChildRunRefusal(item); err != nil {
+			WriteAPIProblem(w, r, http.StatusConflict, "Conflict", err.Error(), "", nil)
+			return
+		}
 		if backend.Busy(item.ID) {
 			WriteAPIProblem(w, r, http.StatusConflict, "Conflict", "session is busy", "", nil)
 			return

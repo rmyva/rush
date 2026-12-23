@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
@@ -66,6 +67,7 @@ func modelInvocationAtCall(ctx context.Context, inv BatchInvocation, call fantas
 	}
 	inv.Policy.FolderScope = folderScopeSpecFrom(ctx)
 	inv.Policy.RunAllowlist = runAllowlistSpecFrom(ctx)
+	inv.Policy.RunModels = agentcall.RunDelegationModelsFrom(ctx)
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		inv.Policy.WriteScope = opts.WriteScope.Spec()
 	}

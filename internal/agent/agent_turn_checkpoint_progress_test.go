@@ -42,7 +42,7 @@ func TestTurnCheckpointWriterMarksChangedSuccessfulWriteAsProgress(t *testing.T)
 	require.Eventually(t, func() bool { return stallLastProgressForTest(stall) != baseline }, time.Second, 5*time.Millisecond,
 		"a changed checkpoint should mark progress only after its successful update")
 
-	updated, err := env.messages.Get(ctx, msg.ID)
+	updated, err := env.messages.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	require.Equal(t, "persisted progress", updated.FullText(), "successful progress marking must correspond to persisted content")
 }

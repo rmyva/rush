@@ -33,7 +33,7 @@ func mkAssistant(t *testing.T, ctx context.Context, m message.Service, sessionID
 		Parts: []message.ContentPart{message.TextContent{Text: text}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, m.SetUsage(ctx, msg.ID, usage))
+	require.NoError(t, m.SetUsage(ctx, msg.SessionID, msg.ID, usage))
 	return msg
 }
 
@@ -98,7 +98,7 @@ func TestDirectMessageReadAndAggregateLabelNativeZeroAmbiguous(t *testing.T) {
 		InputTokens: 50, CacheReadTokens: 50, OutputTokens: 2, TotalTokens: 102,
 		Provider: "codex", Model: "model-a", CacheSupport: message.CacheSupportNative,
 	})
-	stored, err := m.Get(ctx, zero.ID)
+	stored, err := m.Get(ctx, zero.SessionID, zero.ID)
 	require.NoError(t, err)
 	require.True(t, stored.Usage.CacheReadAmbiguous)
 	report, err := m.UsageBySession(ctx, sess.ID)
@@ -144,7 +144,7 @@ func TestDetectCacheInvalidations_AmbiguousNativeZeroDoesNotFlag(t *testing.T) {
 
 	got := detectCacheInvalidations(msgs)
 	require.Empty(t, got, "native zero-read is ambiguous, not a measured cold transition")
-	stored, err := m.Get(ctx, ambiguous.ID)
+	stored, err := m.Get(ctx, ambiguous.SessionID, ambiguous.ID)
 	require.NoError(t, err)
 	require.True(t, stored.Usage.CacheReadAmbiguous)
 }
@@ -170,7 +170,7 @@ func TestDetectCacheInvalidations_AmbiguousNativeZeroCannotProveCold(t *testing.
 		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
 	})
 
-	stored, err := m.Get(ctx, ambiguous.ID)
+	stored, err := m.Get(ctx, ambiguous.SessionID, ambiguous.ID)
 	require.NoError(t, err)
 	require.True(t, stored.Usage.CacheReadAmbiguous)
 	msgs, err := m.List(ctx, sessionID)

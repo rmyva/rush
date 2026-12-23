@@ -444,6 +444,22 @@ func (s *service) bindWorkspace(p db.CreateSessionParams) db.CreateSessionParams
 	return p
 }
 
+// Handles returns the store handles of the store-backed Service.
+func Handles(svc Service) (write, read *sql.DB, ok bool) {
+	s, ok := svc.(*service)
+	if !ok {
+		return nil, nil, false
+	}
+	return s.DB, s.readDB, true
+}
+
+// OnHandles copies a Service that Handles accepts onto other handles.
+func OnHandles(svc Service, write, read *sql.DB) Service {
+	c := *svc.(*service)
+	c.DB, c.q, c.readDB, c.qRead = write, db.New(write), read, db.New(read)
+	return &c
+}
+
 // ServiceOption adjusts a service built by NewServiceWithWorkspace.
 type ServiceOption func(*service)
 

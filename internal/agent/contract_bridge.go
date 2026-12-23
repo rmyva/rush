@@ -166,6 +166,11 @@ func WithRoleReasoningEffort(ctx context.Context, effort string) context.Context
 	return agentcall.WithRoleReasoningEffort(ctx, effort)
 }
 
+// WithRunModelOverrides also sends the run's model flags to delegations.
+func WithRunModelOverrides(ctx context.Context, runRole config.SelectedModelType, fastEffort string, smart, fast *ModelOverride) context.Context {
+	return agentcall.WithRunModelOverrides(ctx, runRole, fastEffort, smart, fast)
+}
+
 // thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
 func WithModelOverrides(ctx context.Context, smart, fast *ModelOverride) context.Context {
 	return agentcall.WithModelOverrides(ctx, smart, fast)

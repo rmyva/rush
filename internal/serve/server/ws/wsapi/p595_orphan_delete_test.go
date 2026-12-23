@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -52,7 +54,7 @@ func TestHandleDeleteMessage_OrphanRescue_BusySession_RefusesDelete(t *testing.T
 	}
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagePayload{MessageID: created.ID})
+	payload, err := json.Marshal(DeleteMessagePayload{SessionID: created.SessionID, MessageID: created.ID})
 	require.NoError(t, err)
 
 	handleDeleteMessage(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessage, Payload: payload})
@@ -62,7 +64,7 @@ func TestHandleDeleteMessage_OrphanRescue_BusySession_RefusesDelete(t *testing.T
 		"delete must be refused when session is busy, even though the message is unfinished")
 	require.Contains(t, env.Error, "streaming")
 
-	stored, getErr := a.Messages.Get(ctx, created.ID)
+	stored, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "row must still exist: the handler must refuse the delete")
 	require.Equal(t, "still streaming", stored.FullText())
 }
@@ -106,7 +108,7 @@ func TestHandleDeleteMessage_OrphanRescue_IdleSession_DeletesOrphan(t *testing.T
 	}
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagePayload{MessageID: created.ID})
+	payload, err := json.Marshal(DeleteMessagePayload{SessionID: created.SessionID, MessageID: created.ID})
 	require.NoError(t, err)
 
 	handleDeleteMessage(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessage, Payload: payload})
@@ -115,7 +117,7 @@ func TestHandleDeleteMessage_OrphanRescue_IdleSession_DeletesOrphan(t *testing.T
 	require.Equal(t, EventResponse, env.Type,
 		"delete must succeed for an orphan in an idle session (rescue branch)")
 
-	_, getErr := a.Messages.Get(ctx, created.ID)
+	_, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "row must actually be gone after rescue")
 }
 
@@ -163,7 +165,7 @@ func TestHandleDeleteMessages_OrphanRescue_IdleSession_DeletesBoth(t *testing.T)
 	}
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagesPayload{MessageIDs: []string{finished.ID, orphan.ID}})
+	payload, err := json.Marshal(DeleteMessagesPayload{SessionID: finished.SessionID, MessageIDs: []string{finished.ID, orphan.ID}})
 	require.NoError(t, err)
 
 	handleDeleteMessages(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessages, Payload: payload})
@@ -173,10 +175,10 @@ func TestHandleDeleteMessages_OrphanRescue_IdleSession_DeletesBoth(t *testing.T)
 		"bulk delete must succeed: finished message deleted, orphan rescued")
 
 	// Both rows must be gone.
-	_, getErr := a.Messages.Get(ctx, finished.ID)
+	_, getErr := a.Messages.Get(ctx, finished.SessionID, finished.ID)
 	require.Error(t, getErr, "finished message should have been deleted")
 
-	_, getErr = a.Messages.Get(ctx, orphan.ID)
+	_, getErr = a.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.Error(t, getErr, "orphan should have been force-deleted")
 }
 
@@ -202,7 +204,7 @@ func TestHandleDeleteMessage_OrphanRescue_NilCoordinator_FailsClosed(t *testing.
 	a.AgentCoordinator = nil
 
 	c := newDetachedTestClient(4)
-	payload, err := json.Marshal(DeleteMessagePayload{MessageID: created.ID})
+	payload, err := json.Marshal(DeleteMessagePayload{SessionID: created.SessionID, MessageID: created.ID})
 	require.NoError(t, err)
 
 	handleDeleteMessage(ctx, a, c, WSMessage{ID: "req-1", Type: CmdDeleteMessage, Payload: payload})
@@ -212,7 +214,70 @@ func TestHandleDeleteMessage_OrphanRescue_NilCoordinator_FailsClosed(t *testing.
 		"delete must be refused when coordinator is nil (fail-closed)")
 	require.Contains(t, env.Error, "streaming")
 
-	stored, getErr := a.Messages.Get(ctx, created.ID)
+	stored, getErr := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "row must still exist: the handler must refuse the delete")
 	require.Equal(t, "unfinished", stored.FullText())
+}
+
+// A request naming another session must not reach the message. Breaks if
+// ownedMessage (store/message) stops comparing SessionID.
+func TestHandleMessageRequests_RefuseAnotherSessionsMessage(t *testing.T) {
+	a, sessionID := newMessageEditTestApp(t)
+	ctx := context.Background()
+	const other = "another-session"
+	created, err := a.Messages.Create(ctx, sessionID, message.CreateMessageParams{
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: "mine"}},
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		handle  func(context.Context, *appPkg.App, *Client, WSMessage)
+		payload any
+	}{
+		{handleDeleteMessage, DeleteMessagePayload{SessionID: other, MessageID: created.ID}},
+		{handleDeleteMessages, DeleteMessagesPayload{SessionID: other, MessageIDs: []string{created.ID}}},
+		{handleUpdateMessagePart, UpdateMessagePartPayload{SessionID: other, MessageID: created.ID, Content: "x"}},
+		{handleTogglePinMessage, wire.TogglePinMessagePayload{SessionID: other, MessageID: created.ID, Pinned: true}},
+	} {
+		c := newDetachedTestClient(4)
+		payload, err := json.Marshal(tc.payload)
+		require.NoError(t, err)
+		tc.handle(ctx, a, c, WSMessage{ID: "req-1", Payload: payload})
+		require.Equal(t, EventError, decodeReply(t, c).Type, "%T", tc.payload)
+	}
+
+	stored, err := a.Messages.Get(ctx, sessionID, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, "mine", stored.FullText())
+	require.False(t, stored.Pinned)
+}
+
+// Each message request without sessionID gets a clear error. Breaks if a
+// handler drops its errSessionIDRequired guard.
+func TestHandleMessageRequests_RequireSessionID(t *testing.T) {
+	a, sessionID := newMessageEditTestApp(t)
+	ctx := context.Background()
+	created, err := a.Messages.Create(ctx, sessionID, message.CreateMessageParams{
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: "mine"}},
+	})
+	require.NoError(t, err)
+	payload, err := json.Marshal(map[string]any{"messageID": created.ID, "messageIDs": []string{created.ID}})
+	require.NoError(t, err)
+
+	for name, handle := range map[string]func(context.Context, *appPkg.App, *Client, WSMessage){
+		"delete":          handleDeleteMessage,
+		"delete_many":     handleDeleteMessages,
+		"update_content":  handleUpdateMessageContent,
+		"update_thinking": handleUpdateMessageThinking,
+		"delete_part":     handleDeleteMessagePart,
+		"update_part":     handleUpdateMessagePart,
+		"toggle_pin":      handleTogglePinMessage,
+		"rerun":           handleRerunMessage,
+	} {
+		c := newDetachedTestClient(4)
+		handle(ctx, a, c, WSMessage{ID: "req-1", Payload: payload})
+		require.Equal(t, errSessionIDRequired, decodeReply(t, c).Error, name)
+	}
 }

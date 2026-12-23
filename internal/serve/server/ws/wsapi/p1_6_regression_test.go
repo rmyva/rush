@@ -195,7 +195,7 @@ func TestP1_6_Rerun_FailsClosedWhenStillStopping(t *testing.T) {
 	client.ResizeSendChan(10)
 
 	// Build the WSMessage payload.
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: targetMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: targetMsg.SessionID, MessageID: targetMsg.ID})
 	require.NoError(t, err)
 
 	msg := WSMessage{
@@ -230,7 +230,7 @@ func TestP1_6_Rerun_FailsClosedWhenStillStopping(t *testing.T) {
 	}
 
 	// With the fix, the message MUST still exist in the DB (not deleted).
-	gotMsg, err := a.Messages.Get(ctx, targetMsg.ID)
+	gotMsg, err := a.Messages.Get(ctx, targetMsg.SessionID, targetMsg.ID)
 	require.NoError(t, err, "message should not be deleted when session still busy after timeout")
 	require.Equal(t, targetMsg.ID, gotMsg.ID, "retrieved message should be the original target message")
 

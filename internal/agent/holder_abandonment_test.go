@@ -22,7 +22,7 @@ import (
 // detached consumer already won ownership" (sql.ErrNoRows).
 type consumedInjectSessions struct{ core.Service }
 
-func (s *consumedInjectSessions) DeleteInterruptInject(context.Context, string) error {
+func (s *consumedInjectSessions) DeleteInterruptInject(context.Context, string, string) error {
 	return sql.ErrNoRows
 }
 

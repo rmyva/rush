@@ -190,6 +190,7 @@ test("confirming batch delete sends delete_messages with all IDs", async ({ page
   await page.getByTestId("confirm-dialog").getByRole("button", { name: "Delete", exact: true }).click();
 
   const cmd = await waitForWSSend(page, "delete_messages");
+  expect((cmd.payload as { sessionID: string }).sessionID).toBeTruthy();
   const ids = (cmd.payload as { messageIDs: string[] }).messageIDs;
   expect(ids).toContain("b-m1");
   expect(ids).toContain("b-m2");

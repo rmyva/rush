@@ -112,7 +112,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 		if _, inHistory := ts.historyIDs[inj.MessageID]; inHistory {
 			continue
 		}
-		injMsg, getErr := ts.a.messages.Get(callContext, inj.MessageID)
+		injMsg, getErr := ts.a.messages.Get(callContext, ts.call.SessionID, inj.MessageID)
 		if getErr != nil {
 			// The referenced message vanished (e.g. cascade delete):
 			// skip it rather than aborting the whole step.
@@ -664,7 +664,7 @@ func (ts *turnStream) applyStepUsage(stepResult fantasy.StepResult) (session.Ses
 	ts.mu.Lock()
 	assistantID := ts.currentAssistant.ID
 	ts.mu.Unlock()
-	ts.a.recordMessageUsage(ts.ctx, assistantID, ts.smartModel, usage, costDelta, estimated)
+	ts.a.recordMessageUsage(ts.ctx, ts.call.SessionID, assistantID, ts.smartModel, usage, costDelta, estimated)
 	if usage.CacheCreationTokens > 0 {
 		ts.a.ScheduleCacheKeepAliveFromCtx(ts.a, heartbeat.FromContext(ts.genCtx), ts.call.SessionID, ts.smartModel, ts.stepMessages, ts.stepTools, ts.call.ProviderOptions, ts.call.MaxCost)
 	}

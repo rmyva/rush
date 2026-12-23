@@ -317,6 +317,11 @@ func TestSessionsCompactConversation_LiveSessionPreservesHistory(t *testing.T) {
 	server.Close()
 }
 
+// compactHangGuard bounds setup, the command and the request wait, each from
+// its own start. It is not a latency check: app setup alone took about 8 s on a
+// loaded Windows runner.
+const compactHangGuard = time.Minute
+
 func seedSessionsCompactConversation(t *testing.T, diag *compactFailureDiagnostics, worker bool) (*cobra.Command, *app.App, *httptest.Server, *compactRequestCapture, coresession.Session) {
 	t.Helper()
 	diag.setStage("isolating global configuration and data roots")
@@ -367,7 +372,7 @@ func seedSessionsCompactConversation(t *testing.T, diag *compactFailureDiagnosti
 	originalCwd, err := os.Getwd()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Chdir(originalCwd) })
-	setupCtx, cancelSetup := context.WithTimeout(t.Context(), 8*time.Second)
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), compactHangGuard)
 	diag.setContext(setupCtx)
 	t.Cleanup(cancelSetup)
 	cmd := newSessionsCompactConversationTestCommand(t, projectDir)
@@ -448,7 +453,8 @@ func newSessionsCompactConversationTestCommand(t *testing.T, projectDir string) 
 
 func invokeSessionsCompactConversation(t *testing.T, diag *compactFailureDiagnostics, cmd *cobra.Command, args ...string) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(cmd.Context(), 8*time.Second)
+	// Not cmd.Context(): it carries what is left of the setup budget.
+	ctx, cancel := context.WithTimeout(t.Context(), compactHangGuard)
 	defer cancel()
 	diag.setContext(ctx)
 	diag.setStage("parsing and dispatching command arguments")
@@ -474,7 +480,7 @@ func awaitSessionsCompactRequest(t *testing.T, requests *compactRequestCapture) 
 			return compactObservedRequest{}
 		}
 		return records[0]
-	case <-time.After(8 * time.Second):
+	case <-time.After(compactHangGuard):
 		t.Fatal("timed out waiting for standalone summary request")
 		return compactObservedRequest{}
 	}

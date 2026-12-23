@@ -103,15 +103,15 @@ func (m *compactingSuccessCoordinator) RunWithReservedOwnership(ctx context.Cont
 	// Find and delete the old messages by their text content.
 	for _, msg := range allMsgs {
 		if msg.Role == message.User && msg.Content().Text == "earlier question" {
-			_ = m.a.Messages.Delete(ctx, msg.ID) // best-effort; test setup only
+			_ = m.a.Messages.Delete(ctx, msg.SessionID, msg.ID) // best-effort; test setup only
 		}
 		if msg.Role == message.Assistant && msg.Content().Text == "earlier answer" {
-			_ = m.a.Messages.Delete(ctx, msg.ID) // best-effort; test setup only
+			_ = m.a.Messages.Delete(ctx, msg.SessionID, msg.ID) // best-effort; test setup only
 		}
 	}
 
 	// Delete the summary to bring the final count to exactly 2.
-	_ = m.a.Messages.Delete(ctx, summary.ID) // best-effort; test setup only
+	_ = m.a.Messages.Delete(ctx, summary.SessionID, summary.ID) // best-effort; test setup only
 
 	// Release ownership and return success.
 	m.ReleaseExclusive(sessionID, epoch, cancel)
@@ -207,7 +207,7 @@ func TestHandleRerunMessage_SuccessWithCompactionDoesNotDuplicatePrompt(t *testi
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -243,7 +243,7 @@ func TestHandleRerunMessage_SuccessWithCompactionDoesNotDuplicatePrompt(t *testi
 			"this is finding P2-1 of task #651", count)
 
 	// Verify the tail was deleted.
-	_, err = a.Messages.Get(ctx, tailMsg.ID)
+	_, err = a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, err, "tail should be deleted by the handler's step 2")
 }
 
@@ -348,7 +348,7 @@ func TestHandleRerunMessage_ConcurrentUnrelatedWriterDoesNotSuppressRecreate(t *
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -386,7 +386,7 @@ func TestHandleRerunMessage_ConcurrentUnrelatedWriterDoesNotSuppressRecreate(t *
 			"this is finding P3-1 of task #651", count)
 
 	// Verify the tail was deleted.
-	_, err = a.Messages.Get(ctx, tailMsg.ID)
+	_, err = a.Messages.Get(ctx, tailMsg.SessionID, tailMsg.ID)
 	require.Error(t, err, "tail should be deleted by the handler's step 2")
 
 	// Verify the concurrent writer's message exists.

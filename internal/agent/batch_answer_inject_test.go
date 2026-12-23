@@ -8,9 +8,12 @@ package agent
 // batchAgentExecution.Inject -> scope.deliver at the held depth).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +34,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -337,14 +341,137 @@ func TestServedExactSinkKeepsTheLiveHoldAnswer(t *testing.T) {
 	SetCoordinatorBatchHeldAnswerSink(coord, sink)
 	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
 
+	watch := watchHeldRun(t, env, node)
 	out, err := coord.InjectAgent(t.Context(), env.sessionID, childID, "8080", false)
 	require.NoError(t, err)
 	require.Contains(t, out, "SAME batch execution")
-	require.Eventually(t, func() bool {
-		var state string
-		return env.conn.QueryRowContext(context.Background(),
-			`SELECT state FROM batch_nodes WHERE node_id = ?1`, node).Scan(&state) == nil && state == "completed"
-	}, 5*time.Second, 5*time.Millisecond, "the live hold was released")
+	watch.note("answer delivered")
+	if !assert.Eventually(t, watch.completed, 5*time.Second, 5*time.Millisecond, "the answered node did not complete") {
+		t.Log(watch.report())
+		t.FailNow()
+	}
+}
+
+// heldRunWatch records what a held-question test saw while it waited. It only
+// reads, and nothing is printed unless the test fails.
+type heldRunWatch struct {
+	env   *questionInstall
+	node  string
+	start time.Time
+
+	mu       sync.Mutex
+	events   []string
+	attempts int
+	state    string
+	lastErr  error
+}
+
+func watchHeldRun(t *testing.T, env *questionInstall, node string) *heldRunWatch {
+	t.Helper()
+	w := &heldRunWatch{env: env, node: node, start: time.Now()}
+	done := make(chan struct{})
+	var joined sync.WaitGroup
+	joined.Add(1)
+	go func() {
+		defer joined.Done()
+		select {
+		case <-env.install.Runner.Faulted():
+			w.note("runner faulted")
+		case <-done:
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		joined.Wait()
+	})
+	return w
+}
+
+func (w *heldRunWatch) note(event string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.events = append(w.events, fmt.Sprintf("+%s %s", time.Since(w.start).Round(time.Millisecond), event))
+}
+
+// completed reads the node once and notes every change of what it read.
+func (w *heldRunWatch) completed() bool {
+	var state string
+	err := w.env.conn.QueryRowContext(context.Background(),
+		`SELECT state FROM batch_nodes WHERE node_id = ?1`, w.node).Scan(&state)
+	w.mu.Lock()
+	changed := w.attempts == 0 || state != w.state
+	w.attempts, w.state, w.lastErr = w.attempts+1, state, err
+	w.mu.Unlock()
+	if changed {
+		w.note("node state " + state)
+	}
+	return err == nil && state == "completed"
+}
+
+func (w *heldRunWatch) report() string {
+	var stacks bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+	var b strings.Builder
+	w.mu.Lock()
+	fmt.Fprintf(&b, "--- held run at +%s: node=%s attempts=%d last_state=%q last_query_err=%v ---\n%s\n",
+		time.Since(w.start).Round(time.Millisecond), w.node, w.attempts, w.state, w.lastErr, strings.Join(w.events, "\n"))
+	w.mu.Unlock()
+	b.WriteString(describeRunnerFault(w.env))
+	describeBatchNodes(&b, w.env)
+	var keep []string
+	for _, g := range strings.Split(stacks.String(), "\n\n") {
+		if strings.Contains(g, "batchAgentExecution") || strings.Contains(g, "batchexec") || strings.Contains(g, "session/jobbatch") {
+			keep = append(keep, g)
+		}
+	}
+	dump := strings.Join(keep, "\n\n")
+	if len(dump) > 40000 {
+		dump = dump[:40000] + "\n...(truncated)"
+	}
+	fmt.Fprintf(&b, "--- batch goroutines: %d ---\n%s\n", len(keep), dump)
+	return b.String()
+}
+
+// describeRunnerFault names the commit fault and its causes, or says there is none.
+func describeRunnerFault(env *questionInstall) string {
+	if env.install.Runner == nil {
+		return "runner fault: no runner\n"
+	}
+	faulted := env.install.Runner.FaultErr()
+	var fault *jobbatch.CommitFault
+	if !errors.As(faulted, &fault) {
+		return fmt.Sprintf("runner fault: %v\n", faulted)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "commit fault: %+v\n", fault.Details())
+	for _, cause := range fault.Unwrap() {
+		fmt.Fprintf(&b, "commit fault cause: %T: %v\n", cause, cause)
+	}
+	return b.String()
+}
+
+// describeBatchNodes reads with a deadline: a stuck commit may hold the writer.
+func describeBatchNodes(b *strings.Builder, env *questionInstall) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := env.conn.QueryContext(ctx,
+		`SELECT node_id, kind, state, cause, control_state, outcome_state, outcome_code FROM batch_nodes ORDER BY node_id`)
+	if err != nil {
+		fmt.Fprintf(b, "batch nodes read failed: %v\n", err)
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var node, kind, state, cause, control, outcome, code string
+		if err := rows.Scan(&node, &kind, &state, &cause, &control, &outcome, &code); err != nil {
+			fmt.Fprintf(b, "batch node scan failed: %v\n", err)
+			return
+		}
+		fmt.Fprintf(b, "node %s kind=%s state=%s cause=%q control=%s outcome=%s/%s\n", node, kind, state, cause, control, outcome, code)
+	}
+	if err := rows.Err(); err != nil {
+		fmt.Fprintf(b, "batch nodes read failed: %v\n", err)
+	}
 }
 
 // Without the exact capability an exact-addressed answer reaches the child's

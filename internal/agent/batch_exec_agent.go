@@ -190,6 +190,7 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 			return DefaultAgentDepth
 		}(), AgentDepthSet: true,
 	})
+	runCtx = agentcall.WithRunDelegationModels(runCtx, p.Policy.DelegatedModels())
 	depthCap := DefaultAgentDepth
 	if p.AgentDepth != nil {
 		depthCap = *p.AgentDepth

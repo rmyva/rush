@@ -24,6 +24,7 @@ package message
 //     UpdatedEvent when the row no longer exists.
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
@@ -57,11 +58,11 @@ func TestDelete_RefusesStillStreamingAssistantMessage_NoFinishPart(t *testing.T)
 	created := mustCreateAssistant(t, svc, "test-session-delete-nofinish", "streaming, no finish yet")
 	require.False(t, created.IsFinished(), "precondition: freshly created assistant message has no Finish part")
 
-	err := svc.Delete(ctx, created.ID)
+	err := svc.Delete(ctx, created.SessionID, created.ID)
 	require.ErrorIs(t, err, ErrMessageStillStreaming,
 		"Delete must refuse a still-streaming assistant message instead of deleting it")
 
-	stored, getErr := svc.Get(ctx, created.ID)
+	stored, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "the row must still exist after a refused delete")
 	require.Equal(t, "streaming, no finish yet", stored.FullText())
 }
@@ -83,16 +84,16 @@ func TestDelete_RefusesStillStreamingAssistantMessage_PartialCheckpoint(t *testi
 	checkpoint := partialCheckpoint(created, "streamed so far", 1)
 	require.NoError(t, svc.Update(ctx, checkpoint))
 
-	loaded, err := svc.Get(ctx, created.ID)
+	loaded, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, loaded.IsPartial(), "precondition: row carries a Partial Finish from the checkpoint ticker")
 	require.False(t, loaded.IsFinished(), "precondition: a Partial Finish is not a terminal Finish")
 
-	err = svc.Delete(ctx, created.ID)
+	err = svc.Delete(ctx, created.SessionID, created.ID)
 	require.ErrorIs(t, err, ErrMessageStillStreaming,
 		"Delete must refuse a checkpointed-but-not-terminal assistant message")
 
-	stored, getErr := svc.Get(ctx, created.ID)
+	stored, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, getErr, "the row must still exist after a refused delete")
 	require.Equal(t, "streamed so far", textOf(t, stored))
 }
@@ -110,10 +111,10 @@ func TestDelete_AllowsTerminallyFinishedAssistantMessage(t *testing.T) {
 	created.AddFinish(FinishReasonEndTurn, "", "")
 	require.NoError(t, svc.Update(ctx, created))
 
-	err := svc.Delete(ctx, created.ID)
+	err := svc.Delete(ctx, created.SessionID, created.ID)
 	require.NoError(t, err, "deleting a terminally finished assistant message must succeed")
 
-	_, getErr := svc.Get(ctx, created.ID)
+	_, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "the row must actually be gone")
 }
 
@@ -139,10 +140,10 @@ func TestDelete_AllowsUserMessageEvenWithoutTerminalFinish(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, User, created.Role, "precondition: this is a user message")
 
-	err = svc.Delete(ctx, created.ID)
+	err = svc.Delete(ctx, created.SessionID, created.ID)
 	require.NoError(t, err, "deleting a user message must succeed regardless of finished_at")
 
-	_, getErr := svc.Get(ctx, created.ID)
+	_, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "the row must actually be gone")
 }
 
@@ -186,10 +187,10 @@ func TestDelete_AllowsUnfinishedSummaryMessage_SelfCleanupAfterCancel(t *testing
 	require.NoError(t, err)
 	require.False(t, created.IsFinished(), "precondition: the stream was cancelled before ever finishing")
 
-	err = svc.Delete(ctx, created.ID)
+	err = svc.Delete(ctx, created.SessionID, created.ID)
 	require.NoError(t, err, "an unfinished summary message must remain deletable by its own creator's cancel-cleanup path")
 
-	_, getErr := svc.Get(ctx, created.ID)
+	_, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "the row must actually be gone")
 }
 
@@ -203,7 +204,7 @@ func TestDelete_NonexistentRow_ReturnsNotFoundNotStillStreaming(t *testing.T) {
 	svc := NewService(q).(*service)
 	ctx := t.Context()
 
-	err := svc.Delete(ctx, "does-not-exist")
+	err := svc.Delete(ctx, "sess", "does-not-exist")
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrMessageStillStreaming,
 		"a row that never existed must not be reported as still-streaming")
@@ -274,7 +275,7 @@ func TestUpdate_TerminalWriteAgainstDeletedRow_DoesNotPublishUpdatedEvent(t *tes
 		// Correct: no event, no resurrection.
 	}
 
-	_, getErr := svc.Get(ctx, created.ID)
+	_, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "the row must remain deleted -- the terminal write must not have recreated or resurrected it")
 }
 
@@ -314,7 +315,7 @@ func TestUpdate_TerminalWriteAgainstExistingRow_PublishesUpdatedEvent(t *testing
 		t.Fatal("expected UpdatedEvent for a terminal write against an existing row")
 	}
 
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "terminal state", textOf(t, stored))
 }
@@ -348,17 +349,17 @@ func TestForceDelete_RemovesUnfinishedAssistantMessage(t *testing.T) {
 	}
 
 	// Verify the message exists and is unfinished.
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.False(t, stored.IsFinished(), "precondition: message is not finished")
 	require.Equal(t, "orphaned streaming text", textOf(t, stored))
 
 	// ForceDelete must succeed despite the message being unfinished.
-	err = svc.ForceDelete(ctx, created.ID)
+	err = svc.ForceDelete(ctx, created.SessionID, created.ID)
 	require.NoError(t, err, "ForceDelete must remove an unfinished assistant message")
 
 	// Verify the row is actually gone.
-	_, getErr := svc.Get(ctx, created.ID)
+	_, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr, "the row must actually be gone after ForceDelete")
 
 	// Verify DeletedEvent was published.
@@ -400,17 +401,17 @@ func TestForceDelete_PartialCheckpointMessage(t *testing.T) {
 	}
 
 	// Verify the message is partial, not terminal.
-	stored, err := svc.Get(ctx, created.ID)
+	stored, err := svc.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.True(t, stored.IsPartial(), "precondition: row carries a Partial Finish")
 	require.False(t, stored.IsFinished(), "precondition: a Partial Finish is not a terminal Finish")
 
 	// ForceDelete must succeed.
-	err = svc.ForceDelete(ctx, created.ID)
+	err = svc.ForceDelete(ctx, created.SessionID, created.ID)
 	require.NoError(t, err, "ForceDelete must remove a partial-checkpoint message")
 
 	// Verify the row is gone.
-	_, getErr := svc.Get(ctx, created.ID)
+	_, getErr := svc.Get(ctx, created.SessionID, created.ID)
 	require.Error(t, getErr)
 
 	// Verify DeletedEvent was published.
@@ -431,8 +432,37 @@ func TestForceDelete_NonexistentRow_ReturnsNotFound(t *testing.T) {
 	svc := NewService(q).(*service)
 	ctx := t.Context()
 
-	err := svc.ForceDelete(ctx, "does-not-exist")
+	err := svc.ForceDelete(ctx, "sess", "does-not-exist")
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrMessageStillStreaming,
 		"a row that never existed must not be reported as still-streaming")
+}
+
+// Every by-id operation must treat another session's row as absent. Breaks if
+// ownedMessage stops comparing SessionID, or if SetPinned/SetUsage drop it.
+func TestByIDOperations_RefuseAnotherSessionsMessage(t *testing.T) {
+	t.Parallel()
+
+	_, q := newTestMessageDB(t)
+	svc := NewService(q)
+	ctx := t.Context()
+	created, err := svc.Create(ctx, "owner", CreateMessageParams{
+		Role:  User,
+		Parts: []ContentPart{TextContent{Text: "mine"}},
+	})
+	require.NoError(t, err)
+
+	for _, other := range []string{"other", ""} {
+		_, err = svc.Get(ctx, other, created.ID)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+		require.ErrorIs(t, svc.SetPinned(ctx, other, created.ID, true), sql.ErrNoRows)
+		require.ErrorIs(t, svc.SetUsage(ctx, other, created.ID, TokenUsage{InputTokens: 7, TotalTokens: 7}), sql.ErrNoRows)
+		require.ErrorIs(t, svc.Delete(ctx, other, created.ID), sql.ErrNoRows)
+		require.ErrorIs(t, svc.ForceDelete(ctx, other, created.ID), sql.ErrNoRows)
+	}
+
+	stored, err := svc.Get(ctx, "owner", created.ID)
+	require.NoError(t, err)
+	require.False(t, stored.Pinned)
+	require.Nil(t, stored.Usage)
 }

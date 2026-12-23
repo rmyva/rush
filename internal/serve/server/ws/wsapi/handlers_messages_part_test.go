@@ -70,6 +70,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 	t.Run("delete_tool_call_fails", func(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		payload, err := json.Marshal(DeleteMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 0, // ToolCall
 		})
@@ -92,7 +93,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 		require.Equal(t, "part type not deletable", reply.Error)
 
 		// Verify message unchanged.
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 5)
 		require.IsType(t, message.ToolCall{}, updated.Parts[0])
@@ -102,6 +103,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 	t.Run("delete_finish_fails", func(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		payload, err := json.Marshal(DeleteMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 4, // Finish
 		})
@@ -122,7 +124,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 		require.Equal(t, EventError, reply.Type)
 		require.Equal(t, "part type not deletable", reply.Error)
 
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 5)
 		require.IsType(t, message.Finish{}, updated.Parts[4])
@@ -132,6 +134,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 	t.Run("delete_text_succeeds", func(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		payload, err := json.Marshal(DeleteMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 1, // TextContent
 		})
@@ -152,7 +155,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 		require.Equal(t, EventResponse, reply.Type)
 
 		// Verify message has 4 parts and TextContent is gone.
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 4)
 		require.IsType(t, message.ToolCall{}, updated.Parts[0])
@@ -171,6 +174,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 	t.Run("delete_reasoning_succeeds", func(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		payload, err := json.Marshal(DeleteMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 2, // ReasoningContent
 		})
@@ -191,7 +195,7 @@ func TestHandleDeleteMessagePartTypeGuard(t *testing.T) {
 		require.Equal(t, EventResponse, reply.Type)
 
 		// Verify message has 4 parts and ReasoningContent is gone.
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 4)
 		require.IsType(t, message.ToolCall{}, updated.Parts[0])
@@ -233,6 +237,7 @@ func TestHandleUpdateMessagePartPreservesFields(t *testing.T) {
 	t.Run("update_tool_call_preserves_provider_executed", func(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		payload, err := json.Marshal(UpdateMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 0, // ToolCall
 			Content:   `{"command":"ls -la"}`,
@@ -254,7 +259,7 @@ func TestHandleUpdateMessagePartPreservesFields(t *testing.T) {
 		require.Equal(t, EventResponse, reply.Type)
 
 		// Verify ToolCall was updated and ProviderExecuted preserved.
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 5)
 
@@ -271,6 +276,7 @@ func TestHandleUpdateMessagePartPreservesFields(t *testing.T) {
 	t.Run("update_tool_result_preserves_fields", func(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		payload, err := json.Marshal(UpdateMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 3, // ToolResult
 			Content:   "updated output",
@@ -292,7 +298,7 @@ func TestHandleUpdateMessagePartPreservesFields(t *testing.T) {
 		require.Equal(t, EventResponse, reply.Type)
 
 		// Verify ToolResult was updated and other fields preserved.
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 5)
 
@@ -312,6 +318,7 @@ func TestHandleUpdateMessagePartPreservesFields(t *testing.T) {
 		m := createTestMessageWithAllParts(t, ctx, a, sess.ID)
 		garbageContent := "garbage with \n newlines and \"quotes\""
 		payload, err := json.Marshal(UpdateMessagePartPayload{
+			SessionID: m.SessionID,
 			MessageID: m.ID,
 			PartIndex: 1, // TextContent
 			Content:   garbageContent,
@@ -333,7 +340,7 @@ func TestHandleUpdateMessagePartPreservesFields(t *testing.T) {
 		require.Equal(t, EventResponse, reply.Type)
 
 		// Verify TextContent was updated.
-		updated, err := a.Messages.Get(ctx, m.ID)
+		updated, err := a.Messages.Get(ctx, m.SessionID, m.ID)
 		require.NoError(t, err)
 		require.Len(t, updated.Parts, 5)
 

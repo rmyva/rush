@@ -443,6 +443,7 @@ var runCmd = &cobra.Command{
 		overrides := app.RunOverrides{
 			SmartModel:                  smartModel,
 			FastModel:                   fastModel,
+			FastReasoningEffort:         modelOverrides.FastReasoningEffort,
 			SystemPrompt:                systemPrompt,
 			ReasoningEffort:             effort,
 			RoleSmart:                   roleSmart,

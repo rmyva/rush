@@ -84,7 +84,7 @@ func TestSilentCompactionKeepsRecentTailVerbatim(t *testing.T) {
 		require.Equal(t, fmt.Sprintf("history-%d", i+8), got.Content().Text)
 	}
 	for i, m := range seeded {
-		_, err = a.messages.Get(t.Context(), m.ID)
+		_, err = a.messages.Get(t.Context(), m.SessionID, m.ID)
 		if i >= 8 {
 			require.NoError(t, err)
 		} else {
@@ -140,7 +140,7 @@ func TestSilentCompactionToolBoundaryAndPinnedOlderMessage(t *testing.T) {
 		}
 		seeded = append(seeded, m)
 	}
-	require.NoError(t, a.messages.SetPinned(t.Context(), seeded[1].ID, true))
+	require.NoError(t, a.messages.SetPinned(t.Context(), seeded[1].SessionID, seeded[1].ID, true))
 	// Set the pinned row well before the new summary and future kept messages,
 	// avoiding same-second rowid ordering from making it appear after summary.
 	ids := make([]any, 0, 6)
@@ -157,7 +157,7 @@ func TestSilentCompactionToolBoundaryAndPinnedOlderMessage(t *testing.T) {
 	require.Equal(t, []string{seeded[1].ID, sess.SummaryMessageID, seeded[7].ID, seeded[8].ID, seeded[9].ID, seeded[10].ID, seeded[11].ID}, messageIDs(got))
 	require.Equal(t, message.User, got[1].Role)
 	for _, id := range []string{seeded[5].ID, seeded[6].ID} {
-		_, getErr := a.messages.Get(t.Context(), id)
+		_, getErr := a.messages.Get(t.Context(), sid, id)
 		require.Error(t, getErr)
 	}
 	requestMu.Lock()
@@ -189,7 +189,7 @@ func TestSilentCompactionPinnedOlderMessageAtKeptTimestamp(t *testing.T) {
 	}
 	_, err := conn.ExecContext(t.Context(), `UPDATE messages SET created_at = 100 WHERE session_id = ?`, sid)
 	require.NoError(t, err)
-	require.NoError(t, a.messages.SetPinned(t.Context(), seeded[1].ID, true))
+	require.NoError(t, a.messages.SetPinned(t.Context(), seeded[1].SessionID, seeded[1].ID, true))
 	require.NoError(t, a.runSummarizeSilent(t.Context(), sid, fantasy.ProviderOptions{}, model, ""))
 	sess, err := a.sessions.Get(t.Context(), sid)
 	require.NoError(t, err)
@@ -225,7 +225,7 @@ func TestCompactionRetriesDiscardAbandonedSummaryText(t *testing.T) {
 			require.GreaterOrEqual(t, calls.Load(), int64(2))
 			sess, err := a.sessions.Get(t.Context(), sid)
 			require.NoError(t, err)
-			summary, err := a.messages.Get(t.Context(), sess.SummaryMessageID)
+			summary, err := a.messages.Get(t.Context(), sess.ID, sess.SummaryMessageID)
 			require.NoError(t, err)
 			require.Equal(t, "final summary", summary.Content().Text)
 			require.NotContains(t, summary.Content().Text, "abandoned")

@@ -154,6 +154,9 @@ type FinalizationWriter interface {
 // terminal row, a deleted row) is a changed candidate, never a silent success.
 // publish must run only after the caller's transaction commits.
 func (s *service) StoreFinalizationCandidateTx(ctx context.Context, tx *sql.Tx, m Message, id FinalizationIdentity) (Message, string, func(), error) {
+	if err := s.refuseTx(ctx, m.SessionID); err != nil {
+		return Message{}, "", nil, err
+	}
 	if !id.valid() || m.Role != Assistant {
 		return Message{}, "", nil, ErrFinalizationCandidateChanged
 	}

@@ -66,7 +66,7 @@ func TestUpdateMessageAndVerify_RejectsEditAfterConcurrentFinish(t *testing.T) {
 		t.Fatal("expected an error reply for stale edit")
 	}
 
-	stored, err := a.Messages.Get(t.Context(), created.ID)
+	stored, err := a.Messages.Get(t.Context(), created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, finished.Parts, stored.Parts, "rejected edit must preserve every fresh finished part")
 	require.Equal(t, "before\n\nfresh terminal text", stored.FullText())
@@ -143,7 +143,7 @@ func TestUpdateMessageAndVerify_RefusesEditToPartialMessage(t *testing.T) {
 	}
 
 	// The row must be untouched: the refusal happens before any write.
-	stored, err := a.Messages.Get(ctx, created.ID)
+	stored, err := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "streamed so far", stored.FullText(),
 		"row must be unchanged: the handler must refuse to write, not write-then-detect")
@@ -172,7 +172,7 @@ func TestUpdateMessageAndVerify_NormalEditLands(t *testing.T) {
 	ok := updateMessageAndVerify(ctx, a, c, "req-1", edited)
 	require.True(t, ok, "editing a terminally finished assistant message must succeed")
 
-	stored, err := a.Messages.Get(ctx, created.ID)
+	stored, err := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "edited", stored.FullText())
 }
@@ -208,7 +208,7 @@ func TestUpdateMessageAndVerify_UserMessageEditLands(t *testing.T) {
 	ok := updateMessageAndVerify(ctx, a, c, "req-1", edited)
 	require.True(t, ok, "editing a user message must succeed even though IsFinished() is always false for it")
 
-	stored, err := a.Messages.Get(ctx, created.ID)
+	stored, err := a.Messages.Get(ctx, created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "hello, edited", stored.FullText())
 }

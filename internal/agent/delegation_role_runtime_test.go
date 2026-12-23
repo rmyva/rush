@@ -2,7 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -12,8 +17,12 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/openai"
 	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	agenttools "github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
@@ -39,6 +48,72 @@ func requestedRoleCoordinator(t *testing.T) (*coordinator, string) {
 	parent, err := env.sessions.Create(t.Context(), "requested-role parent")
 	require.NoError(t, err)
 	return coord, parent.ID
+}
+
+func TestAgentToolEmptyRoleUsesConfiguredWorker(t *testing.T) {
+	env := testEnv(t)
+	isolateAllGlobalConfigPaths(t)
+	fake := &tailFakeRecordingProvider{}
+	srv := httptest.NewServer(fake.handler())
+	t.Cleanup(srv.Close)
+	// On disk: a config reload mid-test drops in-memory providers.
+	smart := config.SelectedModel{Provider: "role-fake", Model: "test-model"}
+	raw, err := json.Marshal(map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]config.ProviderConfig{"role-fake": {
+			ID: "role-fake", Type: openai.Name, APIKey: "test-key", BaseURL: srv.URL,
+			Models: []catwalk.Model{
+				{ID: "test-model", ContextWindow: 200000, DefaultMaxTokens: 4096},
+				{ID: "worker-model", ContextWindow: 200000, DefaultMaxTokens: 4096},
+			},
+		}},
+		"models": map[config.SelectedModelType]config.SelectedModel{
+			config.SelectedModelTypeSmart:  smart,
+			config.SelectedModelTypeFast:   smart,
+			config.SelectedModelTypeWorker: {Provider: "role-fake", Model: "worker-model"},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "rush.json"), raw, 0o600))
+	cfg, err := config.Init(env.workingDir, "", false)
+	require.NoError(t, err)
+	cfg.SetupAgents()
+	coderPrompt, err := prompt.CoderPrompt(prompt.WithWorkingDir(env.workingDir))
+	require.NoError(t, err)
+	coord := &coordinator{
+		cfg: cfg, sessions: env.sessions, messages: env.messages,
+		permissions: env.permissions, history: env.history,
+		filetracker: *env.filetracker, prompt: coderPrompt,
+		modelCache: csync.NewMap[string, cachedModelPair](),
+	}
+	parent, err := env.sessions.Create(t.Context(), "empty-role parent")
+	require.NoError(t, err)
+	tool, err := coord.agentTool(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, coord.readyWg.Wait())
+	ctx := context.WithValue(t.Context(), agenttools.SessionIDContextKey, parent.ID)
+	ctx = context.WithValue(ctx, agenttools.MessageIDContextKey, "empty-role-msg")
+	workerRequests := func() (n int) {
+		for _, body := range fake.recorded() {
+			if strings.Contains(body, `"model":"worker-model"`) {
+				n++
+			}
+		}
+		return n
+	}
+
+	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "empty-role-launch", Input: `{"prompt":"p","role":""}`})
+	require.NoError(t, err)
+	require.False(t, resp.IsError, resp.Content)
+	launched := workerRequests()
+	require.Positive(t, launched, "an empty role must keep the configured worker")
+
+	childID := env.sessions.CreateAgentToolSessionID("empty-role-msg", "empty-role-launch")
+	input := fmt.Sprintf(`{"prompt":"again","role":null,"resume_session_id":%q}`, childID)
+	resp, err = tool.Run(ctx, fantasy.ToolCall{ID: "empty-role-resume", Input: input})
+	require.NoError(t, err)
+	require.False(t, resp.IsError, resp.Content)
+	require.Greater(t, workerRequests(), launched, "a null role on resume must keep the worker")
 }
 
 func TestRequestedRoleDispatchChangesModelNotCallPolicy(t *testing.T) {

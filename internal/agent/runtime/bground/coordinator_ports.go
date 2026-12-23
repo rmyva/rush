@@ -62,7 +62,7 @@ type ExternalInterruptSource interface {
 // PendingInjectPort injects the two durable writes the pending-inject
 // recovery helpers need (message read, pending_injects writes).
 type PendingInjectPort interface {
-	GetMessage(ctx context.Context, id string) (message.Message, error)
+	GetMessage(ctx context.Context, sessionID, id string) (message.Message, error)
 	CreatePendingInject(ctx context.Context, inject coresession.PendingInject) error
 	ReconcileInterruptInjectEnqueue(ctx context.Context, pi coresession.PendingInject, idempotencyKey string) error
 }
@@ -89,7 +89,7 @@ func RecreatePendingInjectRow(originalCtx context.Context, p PendingInjectPort, 
 	slog.Debug("coordinator: attempting to recreate pending_injects row",
 		"inject_id", retry.InjectID, "session_id", retry.SessionID, "message_id", retry.ExistingMessageID)
 	// Get the message content to recreate the row.
-	msg, getErr := p.GetMessage(recoveryCtx, retry.ExistingMessageID)
+	msg, getErr := p.GetMessage(recoveryCtx, retry.SessionID, retry.ExistingMessageID)
 	if getErr != nil {
 		slog.Error("coordinator: failed to recreate pending_injects row (could not get message)",
 			"inject_id", retry.InjectID, "message_id", retry.ExistingMessageID, "err", getErr)

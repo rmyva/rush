@@ -411,7 +411,7 @@ func standaloneSeedHistory(t *testing.T, ctx context.Context, messages message.S
 		}
 		seeded = append(seeded, msg)
 	}
-	require.NoError(t, messages.SetPinned(ctx, seeded[0].ID, true))
+	require.NoError(t, messages.SetPinned(ctx, seeded[0].SessionID, seeded[0].ID, true))
 	seeded[0].Pinned = true
 	return seeded
 }

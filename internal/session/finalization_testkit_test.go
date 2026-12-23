@@ -387,7 +387,7 @@ func batchOutboxAck(t *testing.T, s *BatchStore, ctx context.Context, m message.
 	persisted, err := s.Read(ctx, "owner", root)
 	require.NoError(t, err)
 	require.Equal(t, msg.ID, persisted.Root.AnnounceMessageID.String, "ack names actual persisted history")
-	history, err := m.Get(ctx, msg.ID)
+	history, err := m.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	require.Equal(t, "started", history.FullText())
 }

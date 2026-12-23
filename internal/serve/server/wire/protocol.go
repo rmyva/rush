@@ -294,6 +294,7 @@ type RenameSessionPayload struct {
 }
 
 type RerunMessagePayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 }
 
@@ -549,19 +550,23 @@ type RemoveProviderKeyPayload struct {
 }
 
 type DeleteMessagePayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 }
 
 type DeleteMessagesPayload struct {
+	SessionID  string   `json:"sessionID"`
 	MessageIDs []string `json:"messageIDs"`
 }
 
 type UpdateMessageContentPayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 	Content   string `json:"content"`
 }
 
 type UpdateMessageThinkingPayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 	Thinking  string `json:"thinking"`
 }
@@ -661,17 +666,20 @@ type LogClientErrorPayload struct {
 }
 
 type DeleteMessagePartPayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 	PartIndex int    `json:"partIndex"`
 }
 
 type UpdateMessagePartPayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 	PartIndex int    `json:"partIndex"`
 	Content   string `json:"content"`
 }
 
 type TogglePinMessagePayload struct {
+	SessionID string `json:"sessionID"`
 	MessageID string `json:"messageID"`
 	Pinned    bool   `json:"pinned"`
 }

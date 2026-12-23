@@ -70,7 +70,7 @@ func batchOutboxAck(t *testing.T, s *BatchStore, ctx context.Context, m message.
 	persisted, err := s.Read(ctx, "owner", root)
 	require.NoError(t, err)
 	require.Equal(t, msg.ID, persisted.Root.AnnounceMessageID.String, "ack names actual persisted history")
-	history, err := m.Get(ctx, msg.ID)
+	history, err := m.Get(ctx, msg.SessionID, msg.ID)
 	require.NoError(t, err)
 	require.Equal(t, "started", history.FullText())
 }
@@ -157,7 +157,7 @@ func TestBatchOutboxConcurrentPullExactlyOnceAndOrder(t *testing.T) {
 	require.NoError(t, rows.Close())
 	require.Len(t, ids, 4)
 	for i, id := range ids[1:] {
-		m, e := ma.Get(ctx, id)
+		m, e := ma.Get(ctx, "owner", id)
 		require.NoError(t, e)
 		require.Equal(t, expected[i], m.FullText())
 	}
@@ -328,7 +328,7 @@ func TestBatchOutboxInlineEligibilityAndRollback(t *testing.T) {
 				require.EqualValues(t, 1, persisted.Root.Reacted)
 				require.Equal(t, ann.Msg.ID, persisted.Root.AnnounceMessageID.String)
 				require.Equal(t, ann.Msg.ID, persisted.Root.NoticeMessageID.String)
-				history, e := m.Get(ctx, ann.Msg.ID)
+				history, e := m.Get(ctx, ann.Msg.SessionID, ann.Msg.ID)
 				require.NoError(t, e)
 				require.Equal(t, "result", history.FullText())
 				out, e := s.BatchPullNotices(ctx, m, "owner", batchOutboxParams)
@@ -402,7 +402,7 @@ func TestBatchOutboxConcurrentReverseCandidatesPreserveOrder(t *testing.T) {
 	require.NoError(t, rows.Close())
 	require.Len(t, ids, 4)
 	for i, id := range ids[1:] {
-		msg, e := ma.Get(ctx, id)
+		msg, e := ma.Get(ctx, "owner", id)
 		require.NoError(t, e)
 		require.Equal(t, expected[i], msg.FullText())
 	}

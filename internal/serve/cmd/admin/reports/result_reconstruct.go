@@ -40,6 +40,7 @@ import (
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -290,8 +291,20 @@ func resultOpenSessionRow(ctx context.Context, dataDir, mainRoot, sessionID stri
 		if err != nil {
 			continue
 		}
-		release := func() { _ = db.Release(dir) }
-		q := db.New(conn)
+		// Nil unless tree data is switched on; a nil router keeps conn.
+		tree := treestore.OpenReadOnly(ctx, dir)
+		conns, done, err := tree.RouteRead(ctx, sessionID, treestore.Conns{Write: conn, Read: conn})
+		if err != nil {
+			_ = tree.Close()
+			_ = db.Release(dir)
+			continue
+		}
+		release := func() {
+			done()
+			_ = tree.Close()
+			_ = db.Release(dir)
+		}
+		q := db.New(conns.Read)
 		sess, err := q.GetSessionByID(ctx, sessionID)
 		if err != nil {
 			release()

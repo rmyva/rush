@@ -161,6 +161,7 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 		err      error
 	}
 	result := make(chan invokeResult, 1)
+	pinnedBefore := round2ConstructionRegistryIDs(inv.install.DiskBindings)
 	go func() {
 		resp, callErr := inv.install.Runtime.Invoke(inv.ctx, invocation, leaf, fantasy.ToolCall{ID: "task597-delegate", Name: "agent", Input: `{}`})
 		result <- invokeResult{response: resp, err: callErr}
@@ -184,6 +185,15 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\nSUB-AGENT QUESTION: Can I proceed?"+
 		"\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation.", node, token, batchQuestionMarkerChild(notice)), notice,
 		"the batch question marker and question text must be exact")
+	var childRegistries []string
+	for id := range round2ConstructionRegistryIDs(inv.install.DiskBindings) {
+		if _, ok := pinnedBefore[id]; !ok {
+			childRegistries = append(childRegistries, id)
+		}
+	}
+	require.Len(t, childRegistries, 1, "the running CLI child owns one pinned registry")
+	_, err = inv.registries.Resolve(childRegistries[0])
+	require.NoError(t, err)
 	select {
 	case got := <-result:
 		require.NoError(t, got.err, "Runtime.Invoke failed before the CLI ask hold")
@@ -196,6 +206,9 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 		require.NoError(t, got.err, "Runtime.Invoke failed")
 		require.False(t, got.response.IsError)
 		require.Contains(t, got.response.Content, "before-ask after-answer", "parent receives the complete real CLI stream answer")
+		require.Equal(t, pinnedBefore, round2ConstructionRegistryIDs(inv.install.DiskBindings), "the child's construction ends with its run")
+		_, err = inv.registries.Resolve(childRegistries[0])
+		require.Error(t, err, "the child's registry ends with its run")
 	case <-time.After(30 * time.Second):
 		t.Fatal("same CLI process did not continue after the batch answer")
 	}

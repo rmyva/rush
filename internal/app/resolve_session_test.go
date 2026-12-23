@@ -272,7 +272,7 @@ func (m *mockSessionService) ReconcileInterruptInjectEnqueue(context.Context, se
 	return nil
 }
 
-func (m *mockSessionService) DeleteInterruptInject(context.Context, string) error {
+func (m *mockSessionService) DeleteInterruptInject(context.Context, string, string) error {
 	return nil
 }
 

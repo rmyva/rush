@@ -43,12 +43,22 @@ func (s *service) currentDeleteGeneration(sessionID string) int64 {
 }
 
 func (s *service) SetSummaryCreatedAt(ctx context.Context, sessionID, messageID string, createdAt int64) (bool, error) {
-	n, err := s.q.SetSummaryMessageCreatedAt(ctx, db.SetSummaryMessageCreatedAtParams{CreatedAt: createdAt, ID: messageID, SessionID: sessionID})
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	n, err := q.SetSummaryMessageCreatedAt(ctx, db.SetSummaryMessageCreatedAtParams{CreatedAt: createdAt, ID: messageID, SessionID: sessionID})
 	return n == 1, err
 }
 
-func (s *service) Delete(ctx context.Context, id string) error {
-	message, err := s.Get(ctx, id)
+func (s *service) Delete(ctx context.Context, sessionID, id string) error {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	message, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
 	}
@@ -83,7 +93,7 @@ func (s *service) Delete(ctx context.Context, id string) error {
 	// abandoned draft. Gating that case too caused a real regression
 	// (internal/agent's TestP1_4_CleanupUsesCancelImmuneContext) that this
 	// exemption fixes.
-	rowsAffected, err := s.q.DeleteMessageIfTerminal(ctx, message.ID)
+	rowsAffected, err := q.DeleteMessageIfTerminal(ctx, message.ID)
 	if err != nil {
 		return err
 	}
@@ -124,12 +134,17 @@ func (s *service) Delete(ctx context.Context, id string) error {
 //
 // Implementation: Get the message (for the event payload; propagate error),
 // then call the unconditional DeleteMessage query, then publish DeletedEvent.
-func (s *service) ForceDelete(ctx context.Context, id string) error {
-	message, err := s.Get(ctx, id)
+func (s *service) ForceDelete(ctx context.Context, sessionID, id string) error {
+	q, release, err := s.writer(ctx, sessionID)
 	if err != nil {
 		return err
 	}
-	if err := s.q.DeleteMessage(ctx, message.ID); err != nil {
+	defer release()
+	message, err := s.Get(ctx, sessionID, id)
+	if err != nil {
+		return err
+	}
+	if err := q.DeleteMessage(ctx, message.ID); err != nil {
 		return err
 	}
 	// See the identical bump in Delete above -- same mechanism, same
@@ -140,7 +155,12 @@ func (s *service) ForceDelete(ctx context.Context, id string) error {
 }
 
 func (s *service) Create(ctx context.Context, sessionID string, params CreateMessageParams) (Message, error) {
-	message, err := s.createWith(ctx, s.q, sessionID, params)
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
+		return Message{}, err
+	}
+	defer release()
+	message, err := s.createWith(ctx, q, sessionID, params)
 	if err != nil {
 		return Message{}, err
 	}
@@ -163,6 +183,9 @@ func (s *service) Create(ctx context.Context, sessionID string, params CreateMes
 // Create, differing only in which db.Querier the INSERT runs against and in
 // NOT publishing (the caller commits tx first, then calls PublishCreated).
 func (s *service) CreateTx(ctx context.Context, tx *sql.Tx, sessionID string, params CreateMessageParams) (Message, error) {
+	if err := s.refuseTx(ctx, sessionID); err != nil {
+		return Message{}, err
+	}
 	return s.createWith(ctx, db.New(tx), sessionID, params)
 }
 
@@ -239,6 +262,9 @@ func (s *service) createWith(ctx context.Context, q db.Querier, sessionID string
 // existed at the start of the call so subscribers can clean up their in-memory
 // state.
 func (s *service) DeleteSessionMessages(ctx context.Context, sessionID string) error {
+	if err := s.refuse(ctx, sessionID); err != nil {
+		return err
+	}
 	// List messages first: needed for events and to distinguish "nothing to do"
 	// (an empty List is a no-op, not an error).
 	messages, err := s.List(ctx, sessionID)
@@ -271,7 +297,12 @@ func (s *service) Notify(message Message) {
 }
 
 func (s *service) Update(ctx context.Context, message Message) error {
-	rowsAffected, partialCheckpoint, err := s.updateWith(ctx, s.q, message)
+	q, release, err := s.writer(ctx, message.SessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	rowsAffected, partialCheckpoint, err := s.updateWith(ctx, q, message)
 	if err != nil {
 		return err
 	}
@@ -285,6 +316,9 @@ func (s *service) Update(ctx context.Context, message Message) error {
 // in which db.Querier it runs against, and defers publishing to the
 // returned func so the caller can invoke it strictly after tx commits.
 func (s *service) UpdateTx(ctx context.Context, tx *sql.Tx, message Message) (func(), error) {
+	if err := s.refuseTx(ctx, message.SessionID); err != nil {
+		return nil, err
+	}
 	rowsAffected, partialCheckpoint, err := s.updateWith(ctx, db.New(tx), message)
 	if err != nil {
 		return nil, err
@@ -391,16 +425,38 @@ func (s *service) publishUpdate(ctx context.Context, message Message, rowsAffect
 	}
 }
 
-func (s *service) Get(ctx context.Context, id string) (Message, error) {
-	dbMessage, err := s.qRead.GetMessage(ctx, id)
+func (s *service) Get(ctx context.Context, sessionID, id string) (Message, error) {
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return Message{}, err
+	}
+	defer release()
+	dbMessage, err := ownedMessage(ctx, r.qRead, sessionID, id)
 	if err != nil {
 		return Message{}, err
 	}
 	return s.fromDBItem(dbMessage)
 }
 
+// ownedMessage reads row id of sessionID; another session's row is sql.ErrNoRows.
+func ownedMessage(ctx context.Context, q db.Querier, sessionID, id string) (db.Message, error) {
+	row, err := q.GetMessage(ctx, id)
+	if err != nil {
+		return db.Message{}, err
+	}
+	if row.SessionID != sessionID {
+		return db.Message{}, sql.ErrNoRows
+	}
+	return row, nil
+}
+
 func (s *service) List(ctx context.Context, sessionID string) ([]Message, error) {
-	dbMessages, err := s.qRead.ListMessagesBySession(ctx, sessionID)
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	dbMessages, err := r.qRead.ListMessagesBySession(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +520,12 @@ func (s *service) ListWithWatermark(ctx context.Context, sessionID string) ([]Me
 }
 
 func (s *service) ListPaginated(ctx context.Context, sessionID string, limit, offset int) ([]Message, error) {
-	dbMessages, err := s.qRead.ListMessagesBySessionPaginated(ctx, db.ListMessagesBySessionPaginatedParams{
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	dbMessages, err := r.qRead.ListMessagesBySessionPaginated(ctx, db.ListMessagesBySessionPaginatedParams{
 		SessionID: sessionID,
 		Limit:     int64(limit),
 		Offset:    int64(offset),
@@ -483,7 +544,12 @@ func (s *service) ListPaginated(ctx context.Context, sessionID string, limit, of
 }
 
 func (s *service) Count(ctx context.Context, sessionID string) (int64, error) {
-	return s.qRead.CountMessagesBySession(ctx, sessionID)
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return r.qRead.CountMessagesBySession(ctx, sessionID)
 }
 
 // ListPaginatedSnapshot implements the race-free (window, total) pairing
@@ -509,6 +575,11 @@ func (s *service) Count(ctx context.Context, sessionID string) (int64, error) {
 // second only (which is bounded to however many messages share one second,
 // not the whole table).
 func (s *service) ListPaginatedSnapshot(ctx context.Context, sessionID string, limit, offset int) ([]Message, int64, error) {
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
 	if limit <= 0 {
 		// Defensive: the only caller (read_delegation_transcript.go's
 		// clampTranscriptWindow) always clamps to a positive default before
@@ -518,14 +589,14 @@ func (s *service) ListPaginatedSnapshot(ctx context.Context, sessionID string, l
 		// tied-second loop appends before checking len(dbMessages) >=
 		// limit) instead of the zero rows a caller asking for "0 messages"
 		// should get.
-		total, err := s.qRead.CountMessagesBySession(ctx, sessionID)
+		total, err := r.qRead.CountMessagesBySession(ctx, sessionID)
 		if err != nil {
 			return nil, 0, err
 		}
 		return []Message{}, total, nil
 	}
 
-	cursor, err := s.qRead.GetTranscriptWindowCursor(ctx, db.GetTranscriptWindowCursorParams{
+	cursor, err := r.qRead.GetTranscriptWindowCursor(ctx, db.GetTranscriptWindowCursorParams{
 		SessionID: sessionID,
 		Offset:    int64(offset),
 	})
@@ -534,7 +605,7 @@ func (s *service) ListPaginatedSnapshot(ctx context.Context, sessionID string, l
 		// row exists, so the window is empty. Total still needs a value -
 		// fall back to a plain count (no window race to guard against when
 		// the window itself is empty).
-		total, cerr := s.qRead.CountMessagesBySession(ctx, sessionID)
+		total, cerr := r.qRead.CountMessagesBySession(ctx, sessionID)
 		if cerr != nil {
 			return nil, 0, cerr
 		}
@@ -548,7 +619,7 @@ func (s *service) ListPaginatedSnapshot(ctx context.Context, sessionID string, l
 	// created_at second, newest-rowid-first, keeping only rowid <= the
 	// boundary's own rowid (the boundary row itself must be INCLUDED - it is
 	// the first row of the window, not an exclusive fence post).
-	tied, err := s.qRead.ListMessagesBySessionAtCreatedAt(ctx, db.ListMessagesBySessionAtCreatedAtParams{
+	tied, err := r.qRead.ListMessagesBySessionAtCreatedAt(ctx, db.ListMessagesBySessionAtCreatedAtParams{
 		SessionID: sessionID,
 		CreatedAt: cursor.CreatedAt,
 	})
@@ -570,7 +641,7 @@ func (s *service) ListPaginatedSnapshot(ctx context.Context, sessionID string, l
 	// Older-seconds half: only queried if the tied-second rows didn't
 	// already fill the window, and LIMITed to exactly what's left.
 	if len(dbMessages) < limit {
-		older, err := s.qRead.ListMessagesBySessionOlderThanCreatedAt(ctx, db.ListMessagesBySessionOlderThanCreatedAtParams{
+		older, err := r.qRead.ListMessagesBySessionOlderThanCreatedAt(ctx, db.ListMessagesBySessionOlderThanCreatedAtParams{
 			SessionID: sessionID,
 			CreatedAt: cursor.CreatedAt,
 			Limit:     int64(limit - len(dbMessages)),
@@ -592,7 +663,12 @@ func (s *service) ListPaginatedSnapshot(ctx context.Context, sessionID string, l
 }
 
 func (s *service) ListUserMessages(ctx context.Context, sessionID string) ([]Message, error) {
-	dbMessages, err := s.qRead.ListUserMessagesBySession(ctx, sessionID)
+	r, release, err := s.on(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	dbMessages, err := r.qRead.ListUserMessagesBySession(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -678,19 +754,27 @@ func usageFromDBItem(item db.Message) *TokenUsage {
 	}
 }
 
-func (s *service) SetPinned(ctx context.Context, id string, pinned bool) error {
+func (s *service) SetPinned(ctx context.Context, sessionID, id string, pinned bool) error {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if _, err := ownedMessage(ctx, q, sessionID, id); err != nil {
+		return err
+	}
 	pinnedVal := int64(0)
 	if pinned {
 		pinnedVal = 1
 	}
-	err := s.q.UpdateMessagePinned(ctx, db.UpdateMessagePinnedParams{
+	err = q.UpdateMessagePinned(ctx, db.UpdateMessagePinnedParams{
 		ID:     id,
 		Pinned: pinnedVal,
 	})
 	if err != nil {
 		return err
 	}
-	msg, err := s.Get(ctx, id)
+	msg, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
 	}

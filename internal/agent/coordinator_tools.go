@@ -863,3 +863,15 @@ var (
 	awaitTasksWorkerBatchMinWaitOverride      int
 	awaitTasksWorkerBatchMaxWaitOverride      int
 )
+
+// RecordDroppedCandidate persists the provisional answer with no provider turn.
+func (t finalizationWaitTurn) RecordDroppedCandidate(ctx context.Context) error {
+	ts := t.ts
+	ts.mu.Lock()
+	skip := ts.finalizationCandidate.Candidate.MessageID != "" || ts.currentAssistant == nil || !isFinalizationCandidate(*ts.currentAssistant)
+	ts.mu.Unlock()
+	if skip {
+		return nil
+	}
+	return composeFinalizationCandidate(ctx, ts, ts.finalization, FinalizationWaitDeps{}) // nil Compose: plain re-mark
+}

@@ -45,7 +45,7 @@ func (s *recordingSessions) ConsumeInterruptInjectAndEnqueue(context.Context, st
 	return s.consumeRet, s.consumeErr
 }
 
-func (s *recordingSessions) DeleteInterruptInject(context.Context, string) error {
+func (s *recordingSessions) DeleteInterruptInject(context.Context, string, string) error {
 	s.deletes++
 	return nil
 }
@@ -66,7 +66,9 @@ type recordingMessages struct {
 	notified []string
 }
 
-func (m *recordingMessages) Get(context.Context, string) (message.Message, error) { return m.msg, nil }
+func (m *recordingMessages) Get(context.Context, string, string) (message.Message, error) {
+	return m.msg, nil
+}
 
 func (m *recordingMessages) Notify(msg message.Message) { m.notified = append(m.notified, msg.ID) }
 

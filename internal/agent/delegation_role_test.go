@@ -38,9 +38,23 @@ func TestAgentRequestedRoleOmittedPreservesLegacy(t *testing.T) {
 	require.NoError(t, validateAgentRoleInput(encoded))
 }
 
+func TestAgentRequestedRoleEmptyAndNullAreOmitted(t *testing.T) {
+	t.Parallel()
+	for _, value := range []string{`null`, `""`} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			raw := []byte(`{"prompt":"p","role":` + value + `}`)
+			var params AgentParams
+			require.NoError(t, json.Unmarshal(raw, &params))
+			require.Empty(t, params.Role)
+			require.NoError(t, validateAgentRoleInput(raw))
+		})
+	}
+}
+
 func TestAgentRequestedRoleRejectsInvalidExplicitValues(t *testing.T) {
 	t.Parallel()
-	for _, value := range []string{`null`, `""`, `"SMART"`, `"smart/child"`, `"smart\\child"`, `" analyst"`, `7`, `true`, `{}`, `[]`} {
+	for _, value := range []string{`"SMART"`, `"smart/child"`, `"smart\\child"`, `" analyst"`, `7`, `true`, `{}`, `[]`} {
 		t.Run(value, func(t *testing.T) {
 			t.Parallel()
 			raw := []byte(`{"prompt":"p","role":` + value + `}`)

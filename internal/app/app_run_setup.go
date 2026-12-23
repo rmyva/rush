@@ -551,7 +551,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	if modelOverrideRequested {
 		// Model choices belong to this ExecuteRun invocation only. Neither the
 		// explicit override nor its effort selection is written to session prefs.
-		ctx = agent.WithModelOverrides(ctx, smartOverride, fastOverride)
+		ctx = agent.WithRunModelOverrides(ctx, overrides.ModelRole, overrides.FastReasoningEffort, smartOverride, fastOverride)
 	}
 
 	// Fork patch (orchestrator UX): --agents single. The agent /

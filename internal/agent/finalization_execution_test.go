@@ -162,7 +162,7 @@ func TestFinalizationCandidateFencesAnOlderCheckpoint(t *testing.T) {
 	require.NoError(t, ts.recordStepFinish(message.FinishReasonEndTurn))
 	require.NoError(t, ts.persistStepFinish())
 	require.NoError(t, env.messages.Update(t.Context(), old), "stale checkpoints are rejected as a no-op")
-	stored, err := env.messages.Get(t.Context(), created.ID)
+	stored, err := env.messages.Get(t.Context(), created.SessionID, created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "candidate", stored.FullText())
 	require.False(t, stored.IsFinished())

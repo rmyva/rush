@@ -861,7 +861,7 @@ func TestBatchParkResumeAttachedRealRevision(t *testing.T) {
 	proceed := make(chan struct{})
 	parkAskTurn(factory, nil, agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-rev"}, 1, "park with the real revision", proceed)
 	deps := batchAgentDeps{Park: childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }), ParkRetryWait: func(context.Context, int) {}, ParkRegistry: reg, ParkResumeAttached: true, ParkRouteRevision: 7}
-	e, factory, reader, _ := batchAgentTestRun(t, deps, factory)
+	e, factory, reader, reports := batchAgentTestRun(t, deps, factory)
 	require.NoError(t, e.bindChildSession(context.Background(), "rev-child"))
 	reader.set(false, true)
 	close(proceed)
@@ -873,7 +873,7 @@ func TestBatchParkResumeAttachedRealRevision(t *testing.T) {
 	snap, verdict := reg.Probe(notice.Owner, notice.Ask.RootID, notice.Ask.NodeID, notice.Ask.Token, int64(notice.Sequence), "rev-child", 7, 1)
 	require.Equal(t, childagent.ProbeReady, verdict)
 	require.Equal(t, int64(7), snap.RouteRevision, "the registry entry carries the REAL revision")
-	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+	disposeParked(t, e, reports)
 }
 
 func TestBatchParkResumeOffProfileLegacyHold(t *testing.T) {

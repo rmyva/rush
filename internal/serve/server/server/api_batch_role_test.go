@@ -126,7 +126,7 @@ func TestAPITaskInvalidRolesRefuseBeforeCreatingSessions(t *testing.T) {
 	token := f.token(t, "role", []string{"read", "run"}, "ask", config.APITokenBinding{})
 	before, err := f.app.Sessions.ListAll(t.Context())
 	require.NoError(t, err)
-	for _, value := range []string{`null`, `""`, `"auto"`, `"unknown"`, `"Research Analyst"`, `"Deleted Analyst"`, `"Missing Provider Analyst"`, `7`} {
+	for _, value := range []string{`"auto"`, `"unknown"`, `"Research Analyst"`, `"Deleted Analyst"`, `"Missing Provider Analyst"`, `7`} {
 		response := f.do(t, token, http.MethodPost, "/tasks", `{"prompt":"p","role":`+value+`}`)
 		require.Equal(t, http.StatusBadRequest, response.Status, string(response.Body))
 	}

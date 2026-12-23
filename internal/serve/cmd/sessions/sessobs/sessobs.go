@@ -21,7 +21,10 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -77,6 +80,8 @@ type Observer struct {
 	App     *app.App
 	DB      *sql.DB
 	DataDir string
+
+	tree *treestore.Store // nil unless tree data is switched on
 }
 
 // Close releases the read-only pool. It performs no store cleanup: a
@@ -85,7 +90,7 @@ func (o *Observer) Close() error {
 	if o == nil || o.DB == nil {
 		return nil
 	}
-	return o.DB.Close()
+	return errors.Join(o.tree.Close(), o.DB.Close())
 }
 
 // ResolveDataDirFrom resolves exactly the data directory the writer
@@ -124,11 +129,11 @@ func Open(ctx context.Context, dataDir string) (*Observer, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &Observer{
-		App:     app.NewStoreObserver(conn, dataDir),
-		DB:      conn,
-		DataDir: dataDir,
-	}, nil
+	observed := app.NewStoreObserver(conn, dataDir)
+	tree := treestore.OpenReadOnly(ctx, dataDir)
+	observed.Sessions = routed.Wrap(observed.Sessions, tree)
+	observed.Messages = message.Routed(observed.Messages, tree, conn, conn)
+	return &Observer{App: observed, DB: conn, DataDir: dataDir, tree: tree}, nil
 }
 
 // checkSchema verifies the store is a Rush schema of the shape the

@@ -150,7 +150,7 @@ func TestRecoverInterruptedTurns_StaleCandidateNotStamped(t *testing.T) {
 
 	// The stale orphan must NOT have been stamped: still unfinished, no
 	// FinishReasonError, Parts untouched.
-	gotOrphan, err := msgs.Get(ctx, orphan.ID)
+	gotOrphan, err := msgs.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.False(t, gotOrphan.IsFinished(),
 		"stale candidate must be left unfinished, not retroactively stamped 'Process restarted'")
@@ -159,7 +159,7 @@ func TestRecoverInterruptedTurns_StaleCandidateNotStamped(t *testing.T) {
 
 	// The newer message (the session's actual last message) must be
 	// untouched by recovery.
-	gotNewer, err := msgs.Get(ctx, newer.ID)
+	gotNewer, err := msgs.Get(ctx, newer.SessionID, newer.ID)
 	require.NoError(t, err)
 	assert.True(t, gotNewer.IsFinished())
 	assert.Equal(t, message.FinishReasonEndTurn, gotNewer.FinishReason(),

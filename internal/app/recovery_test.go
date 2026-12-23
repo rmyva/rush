@@ -67,7 +67,7 @@ func TestRecoverInterruptedTurns_SessionWithFinishedAssistant_LeavesItAlone(t *t
 	app.recoverInterruptedTurns(ctx)
 
 	// Re-read — must be unchanged.
-	got, err := app.Messages.Get(ctx, asst.ID)
+	got, err := app.Messages.Get(ctx, asst.SessionID, asst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, message.FinishReasonEndTurn, got.FinishReason(),
 		"recovery must not touch already-finished assistant messages")
@@ -100,7 +100,7 @@ func TestRecoverInterruptedTurns_OrphanAssistant_GetsErrorFinish(t *testing.T) {
 
 	app.recoverInterruptedTurns(ctx)
 
-	got, err := app.Messages.Get(ctx, orphan.ID)
+	got, err := app.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.True(t, got.IsFinished(), "recovery must add a finish part")
 	assert.Equal(t, message.FinishReasonError, got.FinishReason(),
@@ -167,7 +167,7 @@ func TestRecoverInterruptedTurns_RespectsAgeFilter(t *testing.T) {
 
 	app.recoverInterruptedTurns(ctx)
 
-	got, err := app.Messages.Get(ctx, orphan.ID)
+	got, err := app.Messages.Get(ctx, orphan.SessionID, orphan.ID)
 	require.NoError(t, err)
 	assert.False(t, got.IsFinished(),
 		"recovery must skip recently-created assistants — could be a fresh message from a parallel rush process")
@@ -214,12 +214,12 @@ func TestRecoverInterruptedTurns_MultipleSessions_OnlyOrphansTouched(t *testing.
 	app.recoverInterruptedTurns(ctx)
 
 	// Healthy assistant unchanged.
-	gotHealthy, err := app.Messages.Get(ctx, healthyAsst.ID)
+	gotHealthy, err := app.Messages.Get(ctx, healthyAsst.SessionID, healthyAsst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, message.FinishReasonEndTurn, gotHealthy.FinishReason())
 
 	// Orphan now has error finish.
-	gotOrphan, err := app.Messages.Get(ctx, orphanAsst.ID)
+	gotOrphan, err := app.Messages.Get(ctx, orphanAsst.SessionID, orphanAsst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, message.FinishReasonError, gotOrphan.FinishReason())
 
@@ -386,7 +386,7 @@ func TestRecoverInterruptedTurns_ChildSessionOrphan_GetsErrorFinish(t *testing.T
 	app.recoverInterruptedTurns(ctx)
 
 	// Re-read the child's orphan message and verify it now has a finish part.
-	gotChild, err := app.Messages.Get(ctx, childOrphan.ID)
+	gotChild, err := app.Messages.Get(ctx, childOrphan.SessionID, childOrphan.ID)
 	require.NoError(t, err)
 	assert.True(t, gotChild.IsFinished(), "recovery must add a finish part to the child's orphan assistant")
 	assert.Equal(t, message.FinishReasonError, gotChild.FinishReason(),
@@ -397,7 +397,7 @@ func TestRecoverInterruptedTurns_ChildSessionOrphan_GetsErrorFinish(t *testing.T
 		"the brief, user-visible title")
 
 	// The parent's already-finished assistant must not be touched.
-	gotParent, err := app.Messages.Get(ctx, parentAsst.ID)
+	gotParent, err := app.Messages.Get(ctx, parentAsst.SessionID, parentAsst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, message.FinishReasonToolUse, gotParent.FinishReason(),
 		"recovery must not touch the parent's already-finished assistant message")
@@ -436,7 +436,7 @@ func TestRecoverInterruptedTurns_ChildSessionAlreadyFinished_LeavesItAlone(t *te
 	app.recoverInterruptedTurns(ctx)
 
 	// Re-read the child's assistant and verify its finish reason is unchanged.
-	got, err := app.Messages.Get(ctx, childAsst.ID)
+	got, err := app.Messages.Get(ctx, childAsst.SessionID, childAsst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, message.FinishReasonEndTurn, got.FinishReason(),
 		"recovery must not modify a child session's already-finished assistant")

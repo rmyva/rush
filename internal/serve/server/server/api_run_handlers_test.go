@@ -464,3 +464,19 @@ func TestAPIRunInjectRequiresActiveRun(t *testing.T) {
 		t.Fatalf("no active run status=%d", got.status)
 	}
 }
+
+func TestAPIRunCreateRefusesChildSession(t *testing.T) {
+	apiRunHandlerEnv(t)
+	store := &apiRunHandlerStore{item: session.Session{ID: "child", ParentSessionID: "parent"}}
+	backend := newAPIRunHandlerBackend()
+	got := apiRunRequest(t, apiRunHandler(store, backend), http.MethodPost, "/api/v1/sessions/child/runs",
+		`{"prompt":"x"}`, Principal{TokenID: "t", Scopes: []string{"run"}}, nil)
+	if got.status != http.StatusConflict || !strings.Contains(string(got.body), "cannot continue a child session: child") {
+		t.Fatalf("status=%d body=%s", got.status, got.body)
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if backend.starts != 0 {
+		t.Fatalf("starts=%d", backend.starts)
+	}
+}

@@ -357,9 +357,9 @@ func (m *modelCallSpyAgent) SmartModel() Model {
 //  1. In runSummarizeSilent (agent.go:~3404-3415), replace:
 //     cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), summaryCommitMaxDuration)
 //     defer cleanupCancel()
-//     deleteErr := a.messages.Delete(cleanupCtx, summaryMessage.ID)
+//     deleteErr := a.messages.Delete(cleanupCtx, summaryMessage.SessionID, summaryMessage.ID)
 //     with:
-//     deleteErr := a.messages.Delete(ctx, summaryMessage.ID)  // BUG: Use canceled context
+//     deleteErr := a.messages.Delete(ctx, summaryMessage.SessionID, summaryMessage.ID)  // BUG: Use canceled context
 //  2. Run: go test ./internal/agent -run TestP1_4_CleanupUsesCancelImmuneContext -v
 //  3. The test will FAIL because the orphaned summary message will NOT be deleted
 //     (the List will find an IsSummaryMessage=true message that shouldn't exist)

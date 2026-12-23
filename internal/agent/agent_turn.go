@@ -98,11 +98,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		agentTools = toolwrap.FilterRoleContractTools(ctx, agentTools)
 		call.Tools = agentTools
 	}
-	// Test-only seam: fires right after the snapshot above, before PrepareStep
-	// re-reads a.tools for the actual request (see stepTools' doc). Lets a
-	// test deterministically simulate a SetTools/MCP update landing in that
-	// exact window, on the same goroutine, without needing real concurrency.
-	// nil (a no-op) in every production path.
+	// Test-only seam: fires after the snapshot above, before PrepareStep re-reads
+	// a.tools (see stepTools' doc), so a test can land a SetTools/MCP update in
+	// that window without real concurrency. nil in production.
 	if runTurnToolsSnapshotSeam != nil {
 		runTurnToolsSnapshotSeam()
 	}
@@ -116,11 +114,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		agentTools = batchmeta.StripAskQuestionTools(agentTools)
 		call.Tools = agentTools
 	}
-	// One immutable snapshot for the whole turn (task #265). Resolving these
-	// individually here used to mean a concurrent session's
-	// applyModelOverrides could land BETWEEN the reads, so a single turn ran
-	// with a mismatched model/prompt pair — and the next turn silently
-	// inherited another session's model.
+	// One immutable snapshot for the whole turn (task #265): reading these one by
+	// one let a concurrent session's applyModelOverrides land BETWEEN the reads,
+	// mismatching model and prompt.
 	if call.RecoveryContinuation && call.Recovery != nil {
 		pinnedModel := call.Recovery.TargetModel
 		call.SmartModel = &pinnedModel
@@ -153,6 +149,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// set of pointers shared by every concurrent turn on this agent, and two
 	// turns marking "their" last tool wrote the same field (a real -race
 	// finding). See toolwrap.WithProviderOptionsOnLast.
+	if refused, ok := toolwrap.RefuseTreeTools(ctx, a.sessions, call.SessionID, agentTools); ok {
+		agentTools, call.Tools = refused, refused
+	}
 	recoveryTools := append([]fantasy.AgentTool{}, agentTools...)
 	agentTools = toolwrap.WithStopGate(agentTools, stopChecker, a.effectiveStopToolGrace())
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())

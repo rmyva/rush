@@ -289,7 +289,7 @@ type SummarizeBodyDeps struct {
 	NormalizeUsage     func(provider string, usage fantasy.Usage) fantasy.Usage
 	OpenrouterCost     func(metadata fantasy.ProviderMetadata) *float64
 	UpdateSessionUsage func(model agentcall.Model, sess *coresession.Session, usage fantasy.Usage, overrideCost *float64) float64
-	RecordMessageUsage func(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
+	RecordMessageUsage func(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
 }
 
 // RunSummarizeBody performs the actual summarisation: load messages, snapshot
@@ -427,7 +427,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 			// fail and leave an orphaned summary message in the DB.
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
 			defer cleanupCancel()
-			deleteErr := deps.Messages().Delete(cleanupCtx, summaryMessage.ID)
+			deleteErr := deps.Messages().Delete(cleanupCtx, sessionID, summaryMessage.ID)
 			if deleteErr != nil {
 				slog.Error("Failed to delete orphaned summary message after cancel", "session_id", sessionID, "err", deleteErr)
 			}
@@ -499,7 +499,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	// against totalUsage — the same figure updateSessionUsage just billed —
 	// so the summarization's own token cost is visible in analytics instead
 	// of appearing as an unattributed jump in the session total.
-	deps.RecordMessageUsage(commitCtx, summaryMessage.ID, smartModel, totalUsage, costDelta, false)
+	deps.RecordMessageUsage(commitCtx, sessionID, summaryMessage.ID, smartModel, totalUsage, costDelta, false)
 
 	usage := resp.Response.Usage
 	if err := deps.Sessions().SetSummaryAndUsage(commitCtx, freshSession.ID, summaryMessage.ID, 0, deps.CompletionTokens(usage, summaryMessage)); err != nil {
@@ -512,7 +512,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	// drop the historical non-pinned messages. The summary message itself was
 	// created AFTER the snapshot above so it is not in toDelete.
 	for _, m := range toDelete {
-		if delErr := deps.Messages().Delete(commitCtx, m.ID); delErr != nil {
+		if delErr := deps.Messages().Delete(commitCtx, sessionID, m.ID); delErr != nil {
 			slog.Warn("summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}

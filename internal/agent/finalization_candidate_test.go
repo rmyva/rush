@@ -37,7 +37,7 @@ func TestPersistFinalizationCandidateCommitsMessageAndIdentityTogether(t *testin
 	require.Equal(t, persisted.Candidate.Hash, record.CandidateHash)
 	require.EqualValues(t, 1, record.CandidateSerial)
 	require.Equal(t, "executing", record.Phase, "a candidate is provisional, not accepted")
-	stored, err := env.messages.Get(t.Context(), m.ID)
+	stored, err := env.messages.Get(t.Context(), m.SessionID, m.ID)
 	require.NoError(t, err)
 	require.False(t, stored.IsFinished())
 	require.NoError(t, stored.VerifyFinalizationCandidate(id, persisted.Candidate.Hash))
@@ -60,7 +60,7 @@ func TestPersistFinalizationCandidateStaleWritesNothing(t *testing.T) {
 	record, err := scope.Store.Snapshot(t.Context(), scope.Identity)
 	require.NoError(t, err)
 	require.Empty(t, record.CandidateMessageID)
-	stored, err := env.messages.Get(t.Context(), m.ID)
+	stored, err := env.messages.Get(t.Context(), m.SessionID, m.ID)
 	require.NoError(t, err)
 	require.Nil(t, stored.FinishPart(), "the stale candidate must not reach the row")
 
@@ -87,7 +87,7 @@ func TestPublicationRefusesCandidateIdentityOrHashMismatch(t *testing.T) {
 			mutate(&presented, &candidate)
 			_, err = finalize.PublishFinalizationCandidate(t.Context(), env.sessions, env.messages, scope, presented, candidate)
 			require.Error(t, err)
-			stored, err := env.messages.Get(t.Context(), m.ID)
+			stored, err := env.messages.Get(t.Context(), m.SessionID, m.ID)
 			require.NoError(t, err)
 			require.False(t, stored.IsFinished(), "a mismatched presentation must not publish")
 			record, err := scope.Store.Snapshot(t.Context(), scope.Identity)
@@ -177,7 +177,7 @@ func TestPersistStepFinishFailsClosedWithoutDurableScope(t *testing.T) {
 	m := newFinalizationCandidateMessage(t, env, id)
 	ts := finalizationCandidateStream(env, finalize.FinalizationPublicationScope{}, &m)
 	require.ErrorIs(t, ts.persistStepFinish(), gate.ErrFinalizationFactsUnavailable)
-	stored, err := env.messages.Get(t.Context(), m.ID)
+	stored, err := env.messages.Get(t.Context(), m.SessionID, m.ID)
 	require.NoError(t, err)
 	require.Nil(t, stored.FinishPart())
 }
@@ -191,7 +191,7 @@ func TestPersistStepFinishWithoutFinalizationKeepsPlainWrite(t *testing.T) {
 	ts.finalization = nil
 
 	require.NoError(t, ts.persistStepFinish())
-	stored, err := env.messages.Get(t.Context(), m.ID)
+	stored, err := env.messages.Get(t.Context(), m.SessionID, m.ID)
 	require.NoError(t, err)
 	require.NotNil(t, stored.FinishPart(), "with the feature off the step is written exactly as before")
 	record, err := scope.Store.Snapshot(t.Context(), scope.Identity)

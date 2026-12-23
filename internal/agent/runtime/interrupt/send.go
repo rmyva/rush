@@ -171,7 +171,7 @@ func StartDetachedRun(durable Durable, ops SendOps, ctx context.Context, call ag
 	if call.InjectID != "" {
 		slog.Debug("coordinator: detached run deleting pending_injects row at start",
 			"inject_id", call.InjectID)
-		if delErr := ops.Sessions().DeleteInterruptInject(ctx, call.InjectID); delErr != nil {
+		if delErr := ops.Sessions().DeleteInterruptInject(ctx, call.SessionID, call.InjectID); delErr != nil {
 			if errors.Is(delErr, sql.ErrNoRows) {
 				// Another detached consumer won ownership of this inject. Its
 				// durable handoff is authoritative; do not enqueue a duplicate.

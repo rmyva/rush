@@ -28,11 +28,13 @@ func runModelOverrides(cmd *cobra.Command) (app.RunOverrides, error) {
 	if err != nil {
 		return app.RunOverrides{}, err
 	}
+	_, fastSuffix := modelatoms.SplitModelEffort(fastModel)
+	fastEffort, _ := modelatoms.SplitEffortTier(fastSuffix)
 	model, fastModel, effort, err = parseRunModelEffort(model, fastModel, effort)
 	if err != nil {
 		return app.RunOverrides{}, err
 	}
-	return app.RunOverrides{SmartModel: model, FastModel: fastModel, ReasoningEffort: effort}, nil
+	return app.RunOverrides{SmartModel: model, FastModel: fastModel, ReasoningEffort: effort, FastReasoningEffort: fastEffort}, nil
 }
 
 func parseRunModelEffort(model, fastModel, effort string) (string, string, string, error) {

@@ -46,6 +46,9 @@ type RunOverrides struct {
 	// ReasoningEffort applies to whichever slot is active for this run.
 	ReasoningEffort string
 	RoleSmart       bool
+	// FastReasoningEffort is the effort named on the fast model itself; it
+	// follows that model into role=fast delegations.
+	FastReasoningEffort string
 	// ModelRole is the built-in policy-driving slot for this invocation.
 	// Custom profile selection uses RequestedRole and never enters this field.
 	ModelRole config.SelectedModelType

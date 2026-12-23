@@ -66,7 +66,7 @@ func TestCheckpointFencing_P0_4Regression(t *testing.T) {
 	require.NoError(t, err, "Checkpoint write should succeed")
 
 	// Verify checkpoint was written (finished_at should be NULL)
-	readAfterCheckpoint, err := messages.Get(ctx, assistantMsg.ID)
+	readAfterCheckpoint, err := messages.Get(ctx, assistantMsg.SessionID, assistantMsg.ID)
 	require.NoError(t, err)
 	finishPart := readAfterCheckpoint.FinishPart()
 	require.NotNil(t, finishPart, "Should have a finish part")
@@ -82,7 +82,7 @@ func TestCheckpointFencing_P0_4Regression(t *testing.T) {
 	require.NoError(t, err, "Terminal write should succeed")
 
 	// Verify terminal was written
-	readAfterTerminal, err := messages.Get(ctx, assistantMsg.ID)
+	readAfterTerminal, err := messages.Get(ctx, assistantMsg.SessionID, assistantMsg.ID)
 	require.NoError(t, err)
 	terminalFinish := readAfterTerminal.FinishPart()
 	require.NotNil(t, terminalFinish, "Should have a finish part")
@@ -98,7 +98,7 @@ func TestCheckpointFencing_P0_4Regression(t *testing.T) {
 	require.NoError(t, err, "Hung checkpoint write should not error (it's just skipped)")
 
 	// Verify the terminal state was NOT overwritten
-	finalRead, err := messages.Get(ctx, assistantMsg.ID)
+	finalRead, err := messages.Get(ctx, assistantMsg.SessionID, assistantMsg.ID)
 	require.NoError(t, err)
 
 	// The key invariant: the finish should still be non-partial

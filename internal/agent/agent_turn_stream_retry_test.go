@@ -89,7 +89,7 @@ func TestStreamPersistsMultipleReasoningBlocksInArrivalOrder(t *testing.T) {
 		anthropic.Name: &anthropic.ReasoningOptionMetadata{Signature: "second-signature"},
 	}}))
 
-	persisted, err := f.svc.Get(context.Background(), stepMsg.ID)
+	persisted, err := f.svc.Get(context.Background(), stepMsg.SessionID, stepMsg.ID)
 	require.NoError(t, err)
 	var sequence []string
 	for _, part := range persisted.Parts {
@@ -128,7 +128,7 @@ func TestStreamRetryDiscardsCutAttemptContent(t *testing.T) {
 	require.NoError(t, f.ts.onReasoningStart("r2", fantasy.ReasoningContent{Text: "retry thinking"}))
 	// The truncation was persisted by that same callback's Update: the row
 	// no longer carries any cut-attempt text.
-	persisted, err := f.svc.Get(context.Background(), stepMsg.ID)
+	persisted, err := f.svc.Get(context.Background(), stepMsg.SessionID, stepMsg.ID)
 	require.NoError(t, err)
 	require.Empty(t, persisted.Content().Text)
 	require.Equal(t, "retry thinking", persisted.ReasoningContent().Thinking)
@@ -138,7 +138,7 @@ func TestStreamRetryDiscardsCutAttemptContent(t *testing.T) {
 	// step-boundary write lands them; mimic it and require BOTH stores to
 	// end with exactly the retry's content.
 	require.NoError(t, f.svc.Update(context.Background(), f.ts.currentAssistant.Clone()))
-	persisted, err = f.svc.Get(context.Background(), stepMsg.ID)
+	persisted, err = f.svc.Get(context.Background(), stepMsg.SessionID, stepMsg.ID)
 	require.NoError(t, err)
 	require.Equal(t, "the full answer", persisted.Content().Text)
 	require.Equal(t, "the full answer", f.ts.currentAssistant.FullText())
@@ -160,7 +160,7 @@ func TestStreamRetryWithoutFollowupDeltaKeepsPartialForContinuation(t *testing.T
 	require.NoError(t, f.svc.Update(context.Background(), f.ts.currentAssistant.Clone()))
 	f.ts.onRetry(codexCutError(), 2*time.Second)
 	require.Equal(t, "Section 1: Introduction", f.ts.currentAssistant.FullText())
-	persisted, err := f.svc.Get(context.Background(), stepMsg.ID)
+	persisted, err := f.svc.Get(context.Background(), stepMsg.SessionID, stepMsg.ID)
 	require.NoError(t, err)
 	require.Equal(t, "Section 1: Introduction", persisted.Content().Text)
 }
@@ -199,7 +199,7 @@ func TestStreamRetryFlagClearedAtStepStart(t *testing.T) {
 	require.NoError(t, f.ts.onTextDelta("t2", "step 2 answer"))
 	require.Equal(t, "step 2 thinking", f.ts.currentAssistant.ReasoningContent().Thinking)
 	require.Equal(t, "step 2 answer", f.ts.currentAssistant.FullText())
-	saved1, err := f.svc.Get(context.Background(), step1.ID)
+	saved1, err := f.svc.Get(context.Background(), step1.SessionID, step1.ID)
 	require.NoError(t, err)
 	require.Equal(t, "step 1 answer", saved1.Content().Text)
 }
@@ -221,12 +221,12 @@ func TestStreamRetrySecondStepKeepsEarlierStepContent(t *testing.T) {
 	f.ts.onRetry(codexCutError(), 2*time.Second)
 	require.NoError(t, f.ts.onTextDelta("t3", "second step final"))
 
-	saved1, err := f.svc.Get(context.Background(), step1.ID)
+	saved1, err := f.svc.Get(context.Background(), step1.SessionID, step1.ID)
 	require.NoError(t, err)
 	require.Equal(t, "first step answer", saved1.FullText())
 
 	require.Equal(t, "second step final", f.ts.currentAssistant.FullText())
-	saved2, err := f.svc.Get(context.Background(), step2.ID)
+	saved2, err := f.svc.Get(context.Background(), step2.SessionID, step2.ID)
 	require.NoError(t, err)
 	require.Empty(t, saved2.Content().Text)
 }

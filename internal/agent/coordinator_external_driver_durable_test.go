@@ -49,6 +49,8 @@ func newForeignDriverFx(t *testing.T, title string) *foreignDriverFx {
 	// A claim takes the host lock file; release it before TempDir removal.
 	t.Cleanup(func() { _ = coordStore.Close(context.Background()) })
 	f.coord.batchDriverClaimer = coordStore
+	// Registered last: the callbacks finish before the host stores close.
+	t.Cleanup(func() { f.joinCallbacks(t) })
 	return &foreignDriverFx{wakeDebtFixture: f, cli: cli, coordStore: coordStore}
 }
 

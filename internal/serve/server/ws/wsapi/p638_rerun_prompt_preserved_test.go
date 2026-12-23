@@ -94,7 +94,7 @@ func TestHandleRerunMessage_PromptPreservedWhenReplacementTurnFailsEarly(t *test
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})
@@ -115,7 +115,7 @@ func TestHandleRerunMessage_PromptPreservedWhenReplacementTurnFailsEarly(t *test
 	require.Contains(t, env.Error, "model resolution failed")
 
 	// The original row was deleted at step 3; the recreated one has a new ID.
-	_, getErr := a.Messages.Get(ctx, userMsg.ID)
+	_, getErr := a.Messages.Get(ctx, userMsg.SessionID, userMsg.ID)
 	require.Error(t, getErr, "step 3 must still delete the original target row exactly once")
 
 	msgs, err := a.Messages.List(ctx, sessionID)
@@ -175,7 +175,7 @@ func TestHandleRerunMessage_NoDuplicateWhenPromptAlreadyRecreated(t *testing.T) 
 	hub := newHub()
 	client := newClient(hub, nil)
 	client.ResizeSendChan(10)
-	payload, err := json.Marshal(RerunMessagePayload{MessageID: userMsg.ID})
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: userMsg.SessionID, MessageID: userMsg.ID})
 	require.NoError(t, err)
 
 	done := make(chan struct{})

@@ -54,10 +54,10 @@ type blockingInterruptDeleteSessions struct {
 	releaseOnce sync.Once
 }
 
-func (s *blockingInterruptDeleteSessions) DeleteInterruptInject(ctx context.Context, injectID string) error {
+func (s *blockingInterruptDeleteSessions) DeleteInterruptInject(ctx context.Context, sessionID, injectID string) error {
 	s.enterOnce.Do(func() { close(s.entered) })
 	<-s.release
-	return s.Service.DeleteInterruptInject(ctx, injectID)
+	return s.Service.DeleteInterruptInject(ctx, sessionID, injectID)
 }
 
 func (s *blockingInterruptDeleteSessions) allowDelete() {
@@ -205,7 +205,7 @@ func TestHandleInterruptTick_StaleNonDurableSnapshotRestoresAndRetriesForNewGene
 	require.NoError(t, err)
 	require.NotNil(t, remaining)
 	require.Equal(t, laterInjectID, remaining.ID)
-	require.NoError(t, env.sessions.DeleteInterruptInject(t.Context(), laterInjectID))
+	require.NoError(t, env.sessions.DeleteInterruptInject(t.Context(), sess.ID, laterInjectID))
 }
 
 func TestStartDetachedRun_SkipsAlreadyConsumedInject(t *testing.T) {
