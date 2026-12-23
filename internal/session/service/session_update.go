@@ -452,14 +452,14 @@ func WithTreeStore(t *treestore.Store) ServiceOption {
 	return func(s *service) { s.treeStore = t }
 }
 
-// indexTree records a committed session row in the per-tree registry; parentID
-// is empty for a root. The shared store holds all the data, so a registry
-// failure is only logged and never undoes or fails the creation.
-func (s *service) indexTree(ctx context.Context, id, parentID string) {
+// indexTree records a session in the per-tree registry; parentID is empty for a
+// root. The shared store holds all the data, so a registry failure is only
+// logged and never undoes or fails the creation. It reports success.
+func (s *service) indexTree(ctx context.Context, id, parentID string) bool {
 	if s.treeStore == nil {
-		return
+		return false
 	}
-	// The row exists already: a cancelled caller must not skip its entry.
+	// The row may exist already: a cancelled caller must not skip its entry.
 	ctx = context.WithoutCancel(ctx)
 	var err error
 	if parentID == "" {
@@ -470,9 +470,15 @@ func (s *service) indexTree(ctx context.Context, id, parentID string) {
 	if err != nil {
 		slog.Warn("Failed to index session in the per-tree registry", "session_id", id, "error", err)
 	}
+	return err == nil
 }
 
-func (s *service) createWithOrigin(ctx context.Context, id string, title string, origin message.Origin) (Session, error) {
+// createWithOrigin takes explicit for an id the caller chose.
+func (s *service) createWithOrigin(ctx context.Context, id string, title string, origin message.Origin, explicit bool) (Session, error) {
+	index, err := s.reserveTree(ctx, id, "", explicit)
+	if err != nil {
+		return Session{}, err
+	}
 	dbSession, err := s.q.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{
 		ID:     id,
 		Title:  title,
@@ -481,18 +487,18 @@ func (s *service) createWithOrigin(ctx context.Context, id string, title string,
 	if err != nil {
 		return Session{}, err
 	}
-	s.indexTree(ctx, id, "")
+	index()
 	session := s.fromDBItem(dbSession)
 	s.Publish(pubsub.CreatedEvent, session)
 	return session, nil
 }
 
 func (s *service) Create(ctx context.Context, title string) (Session, error) {
-	return s.createWithOrigin(ctx, uuid.New().String(), title, message.OriginUnspecified)
+	return s.createWithOrigin(ctx, uuid.New().String(), title, message.OriginUnspecified, false)
 }
 
 func (s *service) CreateWithID(ctx context.Context, id, title string) (Session, error) {
-	return s.createWithOrigin(ctx, id, title, message.OriginUnspecified)
+	return s.createWithOrigin(ctx, id, title, message.OriginUnspecified, true)
 }
 
 func (s *service) Delete(ctx context.Context, id string) error {
@@ -639,13 +645,13 @@ func (s *service) IsAgentToolSession(sessionID string) bool {
 // CreateWithOrigin is Create plus an explicit entry-channel origin
 // (message.OriginCLI/Web/SDK) persisted on the session row.
 func (s *service) CreateWithOrigin(ctx context.Context, title string, origin message.Origin) (Session, error) {
-	return s.createWithOrigin(ctx, uuid.New().String(), title, origin)
+	return s.createWithOrigin(ctx, uuid.New().String(), title, origin, false)
 }
 
 // CreateWithIDAndOrigin is CreateWithID plus an explicit entry-channel
 // origin persisted on the session row.
 func (s *service) CreateWithIDAndOrigin(ctx context.Context, id, title string, origin message.Origin) (Session, error) {
-	return s.createWithOrigin(ctx, id, title, origin)
+	return s.createWithOrigin(ctx, id, title, origin, true)
 }
 
 // OriginCreator is the consuming-package seam for the origin-aware

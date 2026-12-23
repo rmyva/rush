@@ -750,6 +750,10 @@ func (s *service) CreateTitleSession(ctx context.Context, parentSessionID string
 }
 
 func (s *service) createTitleSession(ctx context.Context, parentSessionID string) (Session, error) {
+	index, err := s.reserveTree(ctx, "title-"+parentSessionID, parentSessionID, false)
+	if err != nil {
+		return Session{}, err
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Session{}, fmt.Errorf("begin title session creation: %w", err)
@@ -770,13 +774,17 @@ func (s *service) createTitleSession(ctx context.Context, parentSessionID string
 	if err := tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("commit title session creation: %w", err)
 	}
-	s.indexTree(ctx, dbSession.ID, parentSessionID)
+	index()
 	result := s.fromDBItem(dbSession)
 	s.Publish(pubsub.CreatedEvent, result)
 	return result, nil
 }
 
 func (s *service) createTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
+	index, err := s.reserveTree(ctx, toolCallID, parentSessionID, false)
+	if err != nil {
+		return Session{}, err
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Session{}, fmt.Errorf("begin task session creation: %w", err)
@@ -806,7 +814,7 @@ func (s *service) createTaskSession(ctx context.Context, toolCallID, parentSessi
 		if err := tx.Commit(); err != nil {
 			return Session{}, fmt.Errorf("commit task session creation: %w", err)
 		}
-		s.indexTree(ctx, toolCallID, parentSessionID)
+		index()
 		result := s.fromDBItem(created)
 		s.Publish(pubsub.CreatedEvent, result)
 		return result, nil
@@ -814,12 +822,19 @@ func (s *service) createTaskSession(ctx context.Context, toolCallID, parentSessi
 	if err := tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("commit task session retry: %w", err)
 	}
+	if s.treeStore.Reserving() {
+		index() // repair a lost entry
+	}
 	return s.fromDBItem(created), nil
 }
 
 func (s *service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, parentID, title string, remaining int) (Session, error) {
 	if remaining < 0 || remaining > maxAgentDepth {
 		return Session{}, fmt.Errorf("agent depth must be between 0 and %d", maxAgentDepth)
+	}
+	index, err := s.reserveTree(ctx, callID, parentID, false)
+	if err != nil {
+		return Session{}, err
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -853,7 +868,7 @@ func (s *service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, p
 	if err = tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("commit agent child creation: %w", err)
 	}
-	s.indexTree(ctx, callID, parentID)
+	index()
 	result := s.fromDBItem(created)
 	s.Publish(pubsub.CreatedEvent, result)
 	return result, nil

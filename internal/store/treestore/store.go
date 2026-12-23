@@ -37,6 +37,11 @@ type Store struct {
 	maxOpen int
 	entries map[string]*entry
 	clock   uint64
+
+	// Set only under SwitchEnv.
+	reserve     bool
+	sharedRoots bool // the layout is not per_tree: new roots join no tree
+	unavailable error
 }
 
 type entry struct {
@@ -47,8 +52,11 @@ type entry struct {
 
 // OpenForLayout returns the router for per_tree and nil for any other layout.
 // An unusable registry also yields nil: it must not stop the process while the
-// shared store holds all the data.
+// shared store holds all the data. SwitchEnv replaces these rules.
 func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
+	if os.Getenv(SwitchEnv) == "1" {
+		return openByState(ctx, dataDir, layout)
+	}
 	if layout != "per_tree" {
 		return nil
 	}
@@ -91,6 +99,12 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 	if rootID == "" {
 		return errors.New("empty root session id")
 	}
+	if s.unavailable != nil {
+		return s.unavailable
+	}
+	if s.sharedRoots {
+		return s.forget(ctx, rootID)
+	}
 	// The database comes first, so a registered tree always has one.
 	dir := s.treeDir(rootID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -123,6 +137,9 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 // AddChild indexes a new child session into the tree of its parent. A child of
 // an unindexed parent stays unindexed.
 func (s *Store) AddChild(ctx context.Context, sessionID, parentID string) error {
+	if s.unavailable != nil {
+		return s.unavailable
+	}
 	tx, err := s.registry.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -141,6 +158,9 @@ func (s *Store) AddChild(ctx context.Context, sessionID, parentID string) error 
 
 // Resolve returns the tree of a session.
 func (s *Store) Resolve(ctx context.Context, sessionID string) (string, error) {
+	if s.unavailable != nil {
+		return "", s.unavailable
+	}
 	var treeID string
 	err := s.registry.QueryRowContext(ctx, `SELECT tree_id FROM session_index WHERE session_id = ?`, sessionID).Scan(&treeID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -152,6 +172,9 @@ func (s *Store) Resolve(ctx context.Context, sessionID string) (string, error) {
 // Open leases the database of a registered tree; pair it with Release. A
 // missing database is an error and is never recreated here.
 func (s *Store) Open(ctx context.Context, treeID string) (*sql.DB, error) {
+	if s.unavailable != nil {
+		return nil, s.unavailable
+	}
 	var registered string
 	if err := s.registry.QueryRowContext(ctx, `SELECT tree_id FROM trees WHERE tree_id = ?`, treeID).Scan(&registered); err != nil {
 		return nil, fmt.Errorf("unknown tree %q: %w", treeID, err)
@@ -230,5 +253,8 @@ func (s *Store) Close() error {
 		errs = append(errs, e.db.Close())
 		delete(s.entries, id)
 	}
-	return errors.Join(append(errs, s.registry.Close())...)
+	if s.registry != nil {
+		errs = append(errs, s.registry.Close())
+	}
+	return errors.Join(errs...)
 }

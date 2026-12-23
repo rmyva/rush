@@ -262,8 +262,10 @@ Remotes:
 - `rmyva` = `rmyva/rush`: the CI validation fork. **For now CI runs only
   there** (operator's rule, 2026-12-22), on a `validation/<slug>` branch
   (`workflow_dispatch`). Its `main` is kept level by fast-forward only,
-  never forced. The guard can refuse a push for two hours after a CI run
-  there; do not work around a refusal: wait or ask the operator.
+  never forced. A local pre-push guard refuses a push to the fork while the
+  account it watches has CI runs by someone else in the last two hours; our
+  own runs do not count. Do not work around a refusal: wait until the time
+  it names or ask the operator.
 - `origin` starts a run by itself for a pull request and for a push to
   `main`: cancel your own runs there. A dispatch on the fork defaults to
   the affected tier (`full=false`, run name `ci [quick]`); a full run
@@ -315,10 +317,10 @@ queue. These rules follow from that.
 - **A train closes when its first full run starts.** After that only fixes
   for that run go in; new lanes wait for the next train. Train 6 kept
   growing to 53 commits and 201 files while its runs failed.
-- **A full run goes with a probe run.** CI uses `-failfast`, and the fork
-  accepts a new push only about every two hours, so learning one failure per run
-  costs a two-hour window each. Push a probe branch that runs the touched packages without
-  `-failfast` in the same `git push`, and never merge it.
+- **A full run goes with a probe run.** CI uses `-failfast`, so a failed run
+  names one failure per package, and a full run takes over an hour. Push a
+  probe branch that runs the touched packages without `-failfast` in the same
+  `git push`, and never merge it.
 - **No nested pull requests.** Never keep two open pull requests where one
   contains the other. On 2026-12-22 three nested ones ran together: their
   jobs waited 754 job-minutes and ran 572, and the middle one could not be

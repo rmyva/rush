@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -471,4 +472,106 @@ func TestBrokenRegistryNeverFailsCreation(t *testing.T) {
 		_, err = svc.Get(f.ctx, id)
 		require.NoError(t, err, id)
 	}
+}
+
+// switchedTree opens the registry of dataDir under the tree data switch.
+func (f *wsFx) switchedTree(dataDir string) *treestore.Store {
+	f.t.Helper()
+	f.t.Setenv(treestore.SwitchEnv, "1")
+	tree := treestore.OpenForLayout(f.ctx, dataDir, "per_tree")
+	require.NotNil(f.t, tree)
+	f.t.Cleanup(func() { require.NoError(f.t, tree.Close()) })
+	return tree
+}
+
+// A refused insert stands for a crash between the reservation and the row.
+// Fails if reserveTree stops indexing before the insert.
+func TestSessionIsReservedBeforeItsRow(t *testing.T) {
+	f := newWsFx(t)
+	tree := f.switchedTree(t.TempDir())
+	svc := f.treeService(tree)
+	_, err := svc.CreateWithID(f.ctx, "root", "root")
+	require.NoError(t, err)
+	_, err = f.conn.ExecContext(f.ctx, `CREATE TRIGGER refuse_sessions BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	require.NoError(t, err)
+
+	_, err = svc.CreateWithID(f.ctx, "other", "other")
+	require.Error(t, err)
+	_, err = svc.CreateTaskSession(f.ctx, "task", "root", "task")
+	require.Error(t, err)
+	_, err = svc.(session.AgentDepthStore).CreateTaskSessionWithAgentDepth(f.ctx, "agent-child", "root", "child", 1)
+	require.Error(t, err)
+	_, err = svc.CreateTitleSession(f.ctx, "root")
+	require.Error(t, err)
+	_, _, err = svc.ForkSessionTx(f.ctx, "root", session.ForkOptions{NewID: "fork"})
+	require.Error(t, err)
+
+	for id, want := range map[string]string{
+		"other": "other", "task": "root", "agent-child": "root", "title-root": "root", "fork": "fork",
+	} {
+		got, err := tree.Resolve(f.ctx, id)
+		require.NoError(t, err, id)
+		require.Equal(t, want, got, id)
+	}
+}
+
+func TestRetryLeavesTheIndexCorrect(t *testing.T) {
+	f := newWsFx(t)
+	tree := f.switchedTree(t.TempDir())
+	svc, unindexed := f.treeService(tree), f.treeService(nil)
+	_, err := svc.CreateWithID(f.ctx, "root", "root")
+	require.NoError(t, err)
+	_, err = unindexed.CreateTaskSession(f.ctx, "task", "root", "task")
+	require.NoError(t, err)
+
+	// Fails if createTaskSession's retry stops indexing the row it found.
+	_, err = svc.CreateTaskSession(f.ctx, "task", "root", "task")
+	require.NoError(t, err)
+	got, err := tree.Resolve(f.ctx, "task")
+	require.NoError(t, err)
+	require.Equal(t, "root", got)
+
+	// Fails if reserveTree reserves over an existing row.
+	_, err = svc.CreateWithID(f.ctx, "task", "task")
+	require.Error(t, err)
+	got, err = tree.Resolve(f.ctx, "task")
+	require.NoError(t, err)
+	require.Equal(t, "root", got)
+}
+
+func TestUnavailableRegistryRefusesOnlyUnknownNamedIDs(t *testing.T) {
+	f := newWsFx(t)
+	_, err := f.treeService(nil).CreateWithID(f.ctx, "old", "old")
+	require.NoError(t, err)
+	dataDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "trees"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "trees", "tree_registry.db"),
+		[]byte(strings.Repeat("not a database\n", 512)), 0o600))
+	svc := f.treeService(f.switchedTree(dataDir))
+
+	// Fails if reserveTree stops refusing explicit ids.
+	_, err = svc.CreateWithID(f.ctx, "named", "named")
+	require.ErrorContains(t, err, "tree_registry.db")
+	_, _, err = svc.ForkSessionTx(f.ctx, "old", session.ForkOptions{NewID: "named-fork"})
+	require.ErrorContains(t, err, "tree_registry.db")
+	for _, id := range []string{"named", "named-fork"} {
+		_, err = svc.Get(f.ctx, id)
+		require.Error(t, err, id)
+	}
+
+	// Fails if a generated id is refused too.
+	_, err = svc.Create(f.ctx, "generated")
+	require.NoError(t, err)
+	_, err = svc.CreateTaskSession(f.ctx, "task", "old", "task")
+	require.NoError(t, err)
+	_, err = svc.CreateTitleSession(f.ctx, "old")
+	require.NoError(t, err)
+	_, _, err = svc.ForkSessionTx(f.ctx, "old", session.ForkOptions{})
+	require.NoError(t, err)
+
+	// Fails if the refusal comes before the look-up of the existing row: the
+	// caller of a create race needs the insert's own error.
+	_, err = svc.CreateWithID(f.ctx, "old", "old")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "tree_registry.db")
 }

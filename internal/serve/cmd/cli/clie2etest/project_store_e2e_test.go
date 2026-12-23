@@ -399,3 +399,54 @@ func TestStoreLayoutRejectsUnknownValue(t *testing.T) {
 	// The CLI error renderer capitalises the first word.
 	require.Contains(t, stderr, "store.layout must be single or per_tree")
 }
+
+// With a registry that cannot be opened, an id the shared store does not know
+// may live in a tree: a run that names it is refused and writes nothing. Fails
+// if openByState returns nil for an unopenable registry.
+func TestStoreTreeDataDamagedRegistryRefusesUnknownSession(t *testing.T) {
+	for _, layout := range []string{"per_tree", "single"} {
+		t.Run(layout, func(t *testing.T) {
+			f := newLayoutFixture(t)
+			f.env[treestore.SwitchEnv] = "1"
+			f.layout(t, layout)
+			f.run(t, "old", "hello")
+
+			dataDir := filepath.Join(f.cwd, ".rush")
+			registry := filepath.Join(dataDir, "trees", "tree_registry.db")
+			require.NoError(t, os.MkdirAll(filepath.Dir(registry), 0o700))
+			for _, side := range []string{"-wal", "-shm"} {
+				if err := os.Remove(registry + side); !os.IsNotExist(err) {
+					require.NoError(t, err)
+				}
+			}
+			require.NoError(t, os.WriteFile(registry, []byte(strings.Repeat("not a database\n", 512)), 0o600))
+
+			conn, err := db.Connect(context.Background(), dataDir)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+			count := func(query string) (n int) {
+				t.Helper()
+				require.NoError(t, conn.QueryRowContext(context.Background(), query).Scan(&n))
+				return n
+			}
+			const rows = `SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`
+			before := count(rows)
+
+			stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
+				[]string{"run", "--role", "smart", "--session", "fresh", "--timeout", "45s", "hello"}, f.env)
+			require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+			// The error renderer wraps long lines, even inside a path.
+			joined := strings.Join(strings.Fields(stderr), "")
+			require.Contains(t, joined, "tree_registry.db")
+			require.Contains(t, joined, "mayalreadyexist")
+			require.Equal(t, before, count(rows))
+
+			// A known session and a generated id still run.
+			f.run(t, "old", "hello again")
+			stdout, stderr, err = runCLIProcess(t, f.cwd, cliE2EDispatch,
+				[]string{"run", "--role", "smart", "--json", "--timeout", "45s", "hello"}, f.env)
+			require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+			require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id IS NULL AND id != 'old'`))
+		})
+	}
+}

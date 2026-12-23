@@ -1,8 +1,10 @@
 package diag
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -47,6 +49,33 @@ func runLogsPrune(t *testing.T, args ...string) (string, error) {
 // cmdtest.SeedAuditDir points RUSH_GLOBAL_DATA and RUSH_GLOBAL_CONFIG at
 // throwaway directories so no test touches the real global config.
 
+// reportLeftovers names what survived t.TempDir's removal, and who was
+// running then: something still writes there after the test (seen in CI on
+// TestLogsPruneAuditDirUnreadable). Call it before the first t.TempDir, so
+// its cleanup runs after the removal. Silent when the directory is gone.
+func reportLeftovers(t *testing.T) {
+	t.Helper()
+	var root string
+	t.Cleanup(func() {
+		found := false
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || path == root {
+				return nil //nolint:nilerr // diagnostics only
+			}
+			found = true
+			if info, infoErr := d.Info(); infoErr == nil {
+				t.Logf("left after removal: %s size=%d modified=%s", path, info.Size(), info.ModTime().Format(time.RFC3339Nano))
+			}
+			return nil
+		})
+		if found {
+			buf := make([]byte, 1<<18)
+			t.Logf("goroutines:\n%s", buf[:runtime.Stack(buf, true)])
+		}
+	})
+	root = filepath.Dir(t.TempDir())
+}
+
 func writeAuditFile(t *testing.T, dir, name string) string {
 	t.Helper()
 
@@ -56,6 +85,7 @@ func writeAuditFile(t *testing.T, dir, name string) string {
 }
 
 func TestLogsPruneAuditDefaultRetention(t *testing.T) {
+	reportLeftovers(t)
 	dataDir := cmdtest.SeedAuditDir(t)
 	oldFile := writeAuditFile(t, dataDir, "audit-2020-01-01.jsonl")
 	todayFile := writeAuditFile(t, dataDir, "audit-"+time.Now().Format("2006-01-02")+".jsonl")
@@ -82,6 +112,7 @@ func TestLogsPruneAuditDefaultRetention(t *testing.T) {
 }
 
 func TestLogsPruneAuditDaysZeroDeletesAll(t *testing.T) {
+	reportLeftovers(t)
 	dataDir := cmdtest.SeedAuditDir(t)
 	a := writeAuditFile(t, dataDir, "audit-2020-01-01.jsonl")
 	b := writeAuditFile(t, dataDir, "audit-2021-01-01.jsonl")
@@ -97,6 +128,7 @@ func TestLogsPruneAuditDaysZeroDeletesAll(t *testing.T) {
 }
 
 func TestLogsPruneAuditDirAbsentTruncatesLog(t *testing.T) {
+	reportLeftovers(t)
 	missing := filepath.Join(t.TempDir(), "no-central-dir")
 	t.Setenv("RUSH_GLOBAL_DATA", missing)
 	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
@@ -115,6 +147,7 @@ func TestLogsPruneAuditDirAbsentTruncatesLog(t *testing.T) {
 }
 
 func TestLogsPruneAuditDirUnreadable(t *testing.T) {
+	reportLeftovers(t)
 	blocked := filepath.Join(t.TempDir(), "blocked")
 	require.NoError(t, os.WriteFile(blocked, []byte("file"), 0o644))
 	t.Setenv("RUSH_GLOBAL_DATA", blocked)
@@ -134,6 +167,7 @@ func TestLogsPruneAuditDirUnreadable(t *testing.T) {
 }
 
 func TestLogsPruneAuditDaysNegative(t *testing.T) {
+	reportLeftovers(t)
 	dataDir := cmdtest.SeedAuditDir(t)
 	p := writeAuditFile(t, dataDir, "audit-2020-01-01.jsonl")
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
@@ -539,6 +540,14 @@ func (s *service) ForkSession(ctx context.Context, srcID, title string) (Session
 // See the Service interface doc on ForkSessionTx for ForkOptions defaults
 // and the pubsub-publish contract (this method does NOT publish; callers do).
 func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions) (Session, int, error) {
+	forkID := o.NewID
+	if forkID == "" {
+		forkID = uuid.New().String()
+	}
+	index, err := s.reserveTree(ctx, forkID, o.ParentID, o.NewID != "")
+	if err != nil {
+		return Session{}, 0, err
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Session{}, 0, fmt.Errorf("begin fork transaction: %w", err)
@@ -573,11 +582,6 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 	resolvedTitle := o.Title
 	if resolvedTitle == "" {
 		resolvedTitle = src.Title + " fork"
-	}
-
-	forkID := o.NewID
-	if forkID == "" {
-		forkID = uuid.New().String()
 	}
 
 	// The fork belongs to THIS process's workspace, not to the source's: a
@@ -768,7 +772,7 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 	if err := tx.Commit(); err != nil {
 		return Session{}, 0, fmt.Errorf("commit fork transaction: %w", err)
 	}
-	s.indexTree(ctx, forkID, o.ParentID)
+	index()
 
 	// Re-read the committed fork to return its final, fully-populated state.
 	fork, err := s.q.GetSessionByID(ctx, forkID)
@@ -776,4 +780,31 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 		return Session{}, 0, fmt.Errorf("reload forked session: %w", err)
 	}
 	return s.fromDBItem(fork), len(srcMsgs), nil
+}
+
+// reserveTree indexes a session before its row is inserted. The returned call,
+// made after the commit, indexes what was not reserved here.
+func (s *service) reserveTree(ctx context.Context, id, parentID string, explicit bool) (func(), error) {
+	index := func() { s.indexTree(ctx, id, parentID) }
+	if !s.treeStore.Reserving() {
+		return index, nil
+	}
+	var one int
+	switch err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&one); {
+	case err == nil:
+		return index, nil // never replace the entry of an existing row
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, fmt.Errorf("look up session %q: %w", id, err)
+	}
+	if cause := s.treeStore.Unavailable(); cause != nil {
+		if explicit {
+			return nil, fmt.Errorf("refusing new session %q, which may already exist in a tree: %w", id, cause)
+		}
+		slog.Warn("Tree registry is unavailable, creating the session in the shared store", "session_id", id, "error", cause)
+		return func() {}, nil
+	}
+	if s.indexTree(ctx, id, parentID) {
+		return func() {}, nil
+	}
+	return index, nil
 }
