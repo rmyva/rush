@@ -823,3 +823,36 @@ func (c *coordinator) CallbackAfterWaitHook() func() { return c.callbackAfterWai
 
 // CallbackJoinTimeout adapts c.callbackJoinTimeout onto interrupt.Shutdown.
 func (c *coordinator) CallbackJoinTimeout() func() <-chan time.Time { return c.callbackJoinTimeout }
+
+// coordinatorHeldAnswerSinks maps a coordinator onto its installed sink
+// (one App install per coordinator; the App closes and clears the entry on
+// shutdown, mirroring the batchTimeoutWake dispatcher lifecycle). Keyed per
+// coordinator — never a process global — so separate App instances stay
+// isolated like the rest of the batch binding surface.
+var coordinatorHeldAnswerSinks sync.Map
+
+// SetCoordinatorBatchHeldAnswerSink installs (sink != nil) or clears (sink
+// == nil) the coordinator's held-answer sink. Called by the App at agent
+// setup and again on shutdown.
+func SetCoordinatorBatchHeldAnswerSink(c Coordinator, sink BatchHeldAnswerSink) {
+	if c == nil {
+		return
+	}
+	if sink == nil {
+		coordinatorHeldAnswerSinks.Delete(c)
+		return
+	}
+	coordinatorHeldAnswerSinks.Store(c, sink)
+}
+
+func coordinatorHeldAnswerSinkFor(c *coordinator) BatchHeldAnswerSink {
+	if c == nil {
+		return nil
+	}
+	if v, ok := coordinatorHeldAnswerSinks.Load(c); ok {
+		if sink, ok := v.(BatchHeldAnswerSink); ok {
+			return sink
+		}
+	}
+	return nil
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
@@ -344,4 +345,56 @@ func TestServedExactSinkKeepsTheLiveHoldAnswer(t *testing.T) {
 		return env.conn.QueryRowContext(context.Background(),
 			`SELECT state FROM batch_nodes WHERE node_id = ?1`, node).Scan(&state) == nil && state == "completed"
 	}, 5*time.Second, 5*time.Millisecond, "the live hold was released")
+}
+
+// Without the exact capability an exact-addressed answer reaches the child's
+// current held question, and only that one. Fails if InjectAgentExact hands the
+// call to the exact sink regardless, or if the sink ignores the expected address.
+func TestExactAddressWithoutCapabilityNeedsTheCurrentQuestion(t *testing.T) {
+	t.Parallel()
+	env, childID, node, token := heldQuestionChild(t)
+	coord := &coordinator{sessions: env.sessions, messages: env.messages}
+	coord.subAgentDrivers = toolwrap.NewRegistry()
+	bindBatchNodeFacts(t, coord, env.conn, t.TempDir())
+	sink, err := NewBatchHeldAnswerSink(env.conn, env.install.Runner)
+	require.NoError(t, err)
+	SetCoordinatorBatchHeldAnswerSink(coord, sink)
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+
+	var notice string
+	require.NoError(t, env.conn.QueryRowContext(t.Context(),
+		`SELECT text FROM session_notices WHERE owner = ?1 AND kind = ?2`,
+		env.sessionID, session.NoticeKindChildQuestion).Scan(&notice))
+	current := tools.AgentExactAddress{
+		RootID: "made-up-root", NodeID: node, Token: token,
+		Sequence: batchlife.QuestionMarkerSequence(notice), RouteRevision: 1,
+	}
+	otherNode, otherToken, otherSequence := current, current, current
+	otherNode.NodeID += "x"
+	otherToken.Token++
+	otherSequence.Sequence++
+	for _, address := range []tools.AgentExactAddress{otherNode, otherToken, otherSequence} {
+		_, err := coord.InjectAgentExact(t.Context(), env.sessionID, childID, address, "wrong")
+		require.ErrorContains(t, err, "child_session_id and message only", "address %+v", address)
+	}
+	var wake int
+	require.NoError(t, env.conn.QueryRowContext(t.Context(),
+		`SELECT wake FROM session_notices WHERE owner = ?1 AND kind = ?2`,
+		env.sessionID, session.NoticeKindChildQuestion).Scan(&wake))
+	require.Equal(t, 1, wake, "a mismatch leaves the question unanswered")
+
+	out, err := coord.InjectAgentExact(t.Context(), env.sessionID, childID, current, "8080")
+	require.NoError(t, err)
+	require.Contains(t, out, "SAME batch execution")
+	require.Eventually(t, func() bool {
+		var state string
+		return env.conn.QueryRowContext(context.Background(),
+			`SELECT state FROM batch_nodes WHERE node_id = ?1`, node).Scan(&state) == nil && state == "completed"
+	}, 30*time.Second, 5*time.Millisecond, "the live hold was released")
+	_, _, _, _, _, answer := env.leaf.snapshot()
+	require.Equal(t, "8080", string(answer))
+
+	// No question left: refused, never queued as a mailbox message.
+	_, err = coord.InjectAgentExact(t.Context(), env.sessionID, childID, current, "again")
+	require.ErrorIs(t, err, ErrBatchHeldAnswerNone)
 }

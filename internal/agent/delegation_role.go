@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
@@ -32,6 +33,7 @@ import (
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/google/uuid"
 )
 
 // Historical package-agent surface retained while implementations live in the
@@ -819,4 +821,48 @@ func (p *externalMCPProxy) CallTool(ctx context.Context, serverName, toolName, i
 		return "", err
 	}
 	return result.Content, nil
+}
+
+// BatchChildTools shapes a batch child's question toolset. A CLI child also
+// gets its own pinned registry, which the CLI bridge resolves through the
+// trusted invocation; the registry id is empty for other children.
+// providerID is that of the model this call runs on, which may override the
+// agent's own.
+func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context, providerID string) ([]fantasy.AgentTool, string, error) {
+	sa, ok := agent.(*sessionAgent)
+	if !ok {
+		return nil, "", nil
+	}
+	tools, err := buildBatchQuestionTools(sa.tools.Copy(), ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if providerID != cliprovider.ProviderID {
+		return tools, "", nil
+	}
+	if _, ok := state.BridgeInvocationFrom(ctx); !ok {
+		return nil, "", errors.New("batch child CLI bridge invocation unavailable")
+	}
+	binding := coordinatorBatchBindingFor(h.coordinator)
+	if binding == nil || binding.ingress == nil || binding.diskBindings == nil {
+		return nil, "", errors.New("batch child CLI bridge ingress unavailable")
+	}
+	registryID, err := binding.ingress.PinLeafRegistry(toolwrap.NewPolicyToolBuildForContext(ctx, tools).Leaves)
+	if err != nil {
+		return nil, "", err
+	}
+	instance := uuid.NewString()
+	if err := binding.diskBindings.acquireConstruction("", registryID, instance); err != nil {
+		return nil, "", err
+	}
+	release := func() {
+		binding.diskBindings.release(diskOwnerKey{kind: diskOwnerConstruction, instance: instance, registryID: registryID})
+	}
+	opts := agentcall.CallOptionsFrom(ctx)
+	if opts == nil || agentcall.EnsureCallBuildScope(opts) == nil {
+		release()
+		return nil, "", errors.New("batch child CLI build scope unavailable")
+	}
+	opts.BuildScope.Register(release)
+	return tools, registryID, nil
 }

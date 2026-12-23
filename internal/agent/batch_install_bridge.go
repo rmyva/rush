@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	batchsession "github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -54,13 +55,18 @@ func coordinatorBridgeFallback(ctx context.Context) cliprovider.ToolBridge {
 			}
 			return registry, func(roleContract *session.RoleContract) childagent.PinnedInvoke {
 				wall, idle := bind.coord.resolveBackgroundJobTimeouts(ctx)
-				return batchPinnedInvoke(ingress, BatchInvocation{
-					RegistryID: inv.RegistryID,
-					AgentDepth: inv.AgentDepth, AgentDepthSet: inv.AgentDepthSet,
-					Origin:                      "cli_bridge",
-					BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true,
-					Policy: batchLeafPolicyContext{RegistryID: inv.RegistryID, RestrictedToolset: registry.ToolsetFingerprint(), RoleContract: roleContract},
-				})
+				return func(ctx context.Context, leaf fantasy.AgentTool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					if call.Name == tools.AskQuestionToolName {
+						return leaf.Run(ctx, call)
+					}
+					return batchPinnedInvoke(ingress, BatchInvocation{
+						RegistryID: inv.RegistryID,
+						AgentDepth: inv.AgentDepth, AgentDepthSet: inv.AgentDepthSet,
+						Origin:                      "cli_bridge",
+						BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true,
+						Policy: batchLeafPolicyContext{RegistryID: inv.RegistryID, RestrictedToolset: registry.ToolsetFingerprint(), RoleContract: roleContract},
+					})(ctx, leaf, call)
+				}
 			}, nil
 		},
 	)

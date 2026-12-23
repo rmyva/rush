@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"sync"
 	"time"
 
 	"charm.land/fantasy"
@@ -64,6 +63,10 @@ func (c *coordinator) childActionableHeldRoutes(ctx context.Context, owner, chil
 // (ErrBatchExactStaleAddress), a live-held question without a parked entry
 // refuses (ErrBatchExactUnsupportedKind); never a legacy mailbox fallback.
 func (c *coordinator) InjectAgentExact(ctx context.Context, callerSessionID, childSessionID string, addr tools.AgentExactAddress, text string) (string, error) {
+	if coordinatorExactAnswerSinkFor(c) == nil { // no exact capability: node, token, sequence pin the current live question
+		fact, err := c.AnswerBatchHeldQuestion(batchlife.ExpectHeldQuestion(ctx, addr.NodeID, addr.Token, addr.Sequence), callerSessionID, childSessionID, text)
+		return batchlife.AddressedAnswerResult(fact, err)
+	}
 	routes, err := c.childActionableHeldRoutes(ctx, callerSessionID, childSessionID)
 	if err != nil {
 		return "", err
@@ -76,7 +79,7 @@ func (c *coordinator) InjectAgentExact(ctx context.Context, callerSessionID, chi
 		}
 	}
 	if hit == nil || hit.RootID != addr.RootID {
-		return "", fmt.Errorf("%w: no live held question of child %q matches the exact address (root %q node %q token %d sequence %d)", batchlife.ErrBatchExactStaleAddress, childSessionID, addr.RootID, addr.NodeID, addr.Token, addr.Sequence)
+		return "", fmt.Errorf("%w: no live held question of child %q matches the exact address (root %q node %q token %d sequence %d)%s", batchlife.ErrBatchExactStaleAddress, childSessionID, addr.RootID, addr.NodeID, addr.Token, addr.Sequence, batchlife.ExactRefusalNext(batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c))))
 	}
 	res, aerr := c.AnswerBatchQuestionExact(ctx, callerSessionID, ExactQuestionAddress{
 		Kind:           ExactQuestionParked,
@@ -89,7 +92,7 @@ func (c *coordinator) InjectAgentExact(ctx context.Context, callerSessionID, chi
 			// registry entry: this question cannot be answered by the exact
 			// route — typed refusal, never a silent legacy fallback.
 			// A stored question may simply not be parked yet: its row comes first.
-			return "", fmt.Errorf("%w: held question %s/%s (sequence %d) is live-held without a parked entry and cannot be answered by this route; if its step is still ending its turn, call inject_agent again", batchlife.ErrBatchExactUnsupportedKind, addr.RootID, addr.NodeID, addr.Sequence)
+			return "", fmt.Errorf("%w: held question %s/%s (sequence %d) is live-held without a parked entry and cannot be answered by this route; if its step is still ending its turn, call inject_agent again%s", batchlife.ErrBatchExactUnsupportedKind, addr.RootID, addr.NodeID, addr.Sequence, batchlife.ExactRefusalNext(batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c))))
 		}
 		return "", aerr
 	}
@@ -375,7 +378,7 @@ func (c *coordinator) InjectAgent(ctx context.Context, callerSessionID, childSes
 		return "", err
 	}
 	if err := batchlife.RefuseDurableQuestionAction(ctx, coordinatorBatchCutoverFacts(c), childSessionID, batchlife.DurableQuestionScopeChild); err != nil {
-		return "", fmt.Errorf("%w: inspect_agent's held_question gives the exact_* address", err)
+		return "", fmt.Errorf("%w: %s", err, batchlife.StoredQuestionNext(coordinatorExactAnswerSinkFor(c) != nil))
 	}
 	exactInstalled := batchlife.ExactOnly(coordinatorExactAnswerSinkFor(c))
 	if !interrupt && exactInstalled {
@@ -671,39 +674,6 @@ func (c *coordinator) AnswerBatchQuestionExact(ctx context.Context, owner string
 		return ExactAnswerResult{}, ErrBatchExactAnswerUnavailable
 	}
 	return exact.AnswerExact(ctx, owner, addr, text)
-}
-
-// coordinatorHeldAnswerSinks maps a coordinator onto its installed sink
-// (one App install per coordinator; the App closes and clears the entry on
-// shutdown, mirroring the batchTimeoutWake dispatcher lifecycle). Keyed per
-// coordinator — never a process global — so separate App instances stay
-// isolated like the rest of the batch binding surface.
-var coordinatorHeldAnswerSinks sync.Map
-
-// SetCoordinatorBatchHeldAnswerSink installs (sink != nil) or clears (sink
-// == nil) the coordinator's held-answer sink. Called by the App at agent
-// setup and again on shutdown.
-func SetCoordinatorBatchHeldAnswerSink(c Coordinator, sink BatchHeldAnswerSink) {
-	if c == nil {
-		return
-	}
-	if sink == nil {
-		coordinatorHeldAnswerSinks.Delete(c)
-		return
-	}
-	coordinatorHeldAnswerSinks.Store(c, sink)
-}
-
-func coordinatorHeldAnswerSinkFor(c *coordinator) BatchHeldAnswerSink {
-	if c == nil {
-		return nil
-	}
-	if v, ok := coordinatorHeldAnswerSinks.Load(c); ok {
-		if sink, ok := v.(BatchHeldAnswerSink); ok {
-			return sink
-		}
-	}
-	return nil
 }
 
 // BatchHeldAnswerer is implemented by coordinators that can answer a held

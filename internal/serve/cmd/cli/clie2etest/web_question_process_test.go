@@ -94,9 +94,19 @@ type webQuestionFixture struct {
 
 func newWebQuestionFixture(t *testing.T) *webQuestionFixture {
 	t.Helper()
+	model := &webModel{}
+	f := newQuestionFixture(t, model)
+	f.model = model
+	return f
+}
+
+// newQuestionFixture is an isolated workspace whose only provider is handler:
+// model "chat" delegates, model "probe" is the sub-agent.
+func newQuestionFixture(t *testing.T, handler http.Handler) *webQuestionFixture {
+	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	f := &webQuestionFixture{workspace: filepath.Join(root, "workspace"), model: &webModel{}}
+	f := &webQuestionFixture{workspace: filepath.Join(root, "workspace")}
 	require.NoError(t, os.MkdirAll(f.workspace, 0o700))
 	for key, value := range map[string]string{
 		"RUSH_GLOBAL_DATA": filepath.Join(root, "data"), "RUSH_GLOBAL_CONFIG": filepath.Join(root, "config"),
@@ -106,7 +116,7 @@ func newWebQuestionFixture(t *testing.T) *webQuestionFixture {
 	} {
 		f.env = append(f.env, key+"="+value)
 	}
-	provider := httptest.NewServer(f.model)
+	provider := httptest.NewServer(handler)
 	t.Cleanup(provider.Close)
 	model := func(id string) string {
 		return fmt.Sprintf(`{"id":%q,"name":%q,"context_window":200000,"default_max_tokens":1000}`, id, id)

@@ -749,17 +749,6 @@ func (h coordinatorSubAgentHost) ChildMessages(ctx context.Context, sessionID st
 	return h.coordinator.messages.List(ctx, sessionID)
 }
 
-// BatchChildTools performs the *sessionAgent type assertion the moved
-// runSubAgent body used to do inline and shapes the batch child's question
-// toolset.
-func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context) []fantasy.AgentTool {
-	if sa, ok := agent.(*sessionAgent); ok {
-		tools, _ := buildBatchQuestionTools(sa.tools.Copy(), ctx)
-		return tools
-	}
-	return nil
-}
-
 func (h coordinatorSubAgentHost) ResolveRequestedDelegationModel(ctx context.Context, cfg *config.Config, parentID string, role RequestedModelRole) (delegation.DelegationRoleModel, error) {
 	return h.coordinator.resolveRequestedDelegationModel(ctx, cfg, parentID, role)
 }

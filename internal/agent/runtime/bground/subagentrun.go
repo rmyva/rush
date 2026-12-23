@@ -86,7 +86,7 @@ type SubPolicyPort interface {
 	ErrAgentDepthExceeded() error
 	ErrAgentRoleUnconfigured() error
 	ErrAgentRoleMismatch() error
-	BatchChildTools(agent agentcall.SessionAgent, ctx context.Context) []fantasy.AgentTool
+	BatchChildTools(agent agentcall.SessionAgent, ctx context.Context, providerID string) ([]fantasy.AgentTool, string, error)
 	// ChildMessages lists the stored history of a child session through the
 	// ACTUAL message service — used by RunSubAgent's batch tool-tail
 	// continuation admission gate to validate the stored tail before the
@@ -644,9 +644,14 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 	// stripped for a no-route one). Nil for non-batch delegations —
 	// their turns keep the agent's own base toolset, byte-identical.
 	var batchChildTools []fantasy.AgentTool
+	var batchChildRegistryID string
 	var batchQuestionState *agentcall.BatchChildQuestionState
 	if lifecycleBound {
-		batchChildTools = c.Policy.BatchChildTools(params.Agent, ctx)
+		var toolErr error
+		batchChildTools, batchChildRegistryID, toolErr = c.Policy.BatchChildTools(params.Agent, ctx, model.ModelCfg.Provider)
+		if toolErr != nil {
+			return fantasy.ToolResponse{}, toolErr
+		}
 		// Freeze the same capability for the wake path: the driver template
 		// (callTemplate) is what a later Drain turn re-runs, and that turn's
 		// context — a background callback context — carries neither the
@@ -776,6 +781,14 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 		if lifecycleBound {
 			call.Tools = batchChildTools
 			call.BatchQuestion = batchQuestionState
+			if batchChildRegistryID != "" {
+				invocation, ok := state.BridgeInvocationFrom(runCtx)
+				if !ok {
+					return nil, errors.New("batch child CLI bridge invocation unavailable")
+				}
+				invocation.RegistryID = batchChildRegistryID
+				runCtx = state.WithBridgeInvocation(runCtx, invocation)
+			}
 		}
 		result, runErr, _ := c.Dispatch.RunAwaitingAdmission(runCtx, params.Agent, call)
 		return result, runErr

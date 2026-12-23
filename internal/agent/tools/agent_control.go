@@ -273,11 +273,11 @@ func NewInjectAgentTool(control AgentControl) fantasy.AgentTool {
 				params.ExactSequence != 0 || params.ExactRouteRevision != 0 {
 				if params.ExactRootID == "" || params.ExactNodeID == "" || params.ExactToken <= 0 ||
 					params.ExactSequence <= 0 || params.ExactRouteRevision <= 0 {
-					return fantasy.NewTextErrorResponse("exact_root_id, exact_node_id, exact_token, exact_sequence and exact_route_revision are all required together to address one held question exactly"), nil
+					return fantasy.NewTextErrorResponse("exact_root_id, exact_node_id, exact_token, exact_sequence and exact_route_revision are all required together to address one held question exactly; if inspect_agent's held_question has no root_id and route_revision, send child_session_id and message only (no exact_* fields)"), nil
 				}
 				exact, ok := control.(AgentBatchExactAnswerer)
 				if !ok {
-					return fantasy.NewTextErrorResponse("the exact question address is not available on this binding; answer through the held-question surface reported by inspect_agent"), nil
+					return fantasy.NewTextErrorResponse("the exact question address is not available on this binding; send child_session_id and message only (no exact_* fields)"), nil
 				}
 				text, err := exact.InjectAgentExact(ctx, sessionID, childSessionID, AgentExactAddress{
 					RootID: params.ExactRootID, NodeID: params.ExactNodeID,

@@ -19,6 +19,7 @@ func TestCLIToolBridgeTranslations(t *testing.T) {
 		{"Glob", `{"pattern":"*.go","path":"x"}`, `{"pattern":"*.go","path":"x"}`},
 		{"Bash", `{"command":"echo x","description":"d","working_dir":"x"}`, `{"command":"echo x","description":"d","working_dir":"x"}`},
 		{"todos", `{"todos":[]}`, `{"todos":[]}`},
+		{"ask_question", `{"question":"q"}`, `{"question":"q"}`},
 	} {
 		t.Run(test.wire+test.input, func(t *testing.T) {
 			got, _, err := TranslateCLIInput(test.wire, test.input)

@@ -8,8 +8,10 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 )
 
 type PinnedInvoke func(context.Context, fantasy.AgentTool, fantasy.ToolCall) (fantasy.ToolResponse, error)
@@ -21,6 +23,20 @@ type CLIBridge struct {
 	builtin    map[string]string
 }
 
+type cliLiveAskContextKey struct{}
+
+// WithCLILiveAsk marks a bridge invocation whose MCP request must remain live
+// while a delegated child waits for an answer.
+func WithCLILiveAsk(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cliLiveAskContextKey{}, true)
+}
+
+// CLILiveAskFrom reports whether this invocation is an active CLI bridge ask.
+func CLILiveAskFrom(ctx context.Context) bool {
+	live, _ := ctx.Value(cliLiveAskContextKey{}).(bool)
+	return live
+}
+
 func NewCLIBridge(ctx context.Context, registry *toolwrap.PolicyLeafRegistry, invoke PinnedInvoke, external []cliprovider.BridgeTool) (*CLIBridge, error) {
 	if registry == nil || invoke == nil {
 		return nil, fmt.Errorf("CLI bridge requires pinned registry and ingress")
@@ -30,7 +46,23 @@ func NewCLIBridge(ctx context.Context, registry *toolwrap.PolicyLeafRegistry, in
 		return nil, err
 	}
 	bridge := &CLIBridge{registry: registry, invoke: invoke, builtin: make(map[string]string)}
-	seenWire, seenCanonical := map[string]bool{}, map[string]bool{}
+	askLeaf, askErr := registry.ResolveForContext(ctx, tools.AskQuestionToolName)
+	route, routed := batchmeta.BatchQuestionRouteFrom(ctx)
+	askAdvertised := askErr == nil && routed && route && toolwrap.RoleToolAllowed(ctx, tools.AskQuestionToolName)
+	if askAdvertised {
+		// Parameters holds only the properties; MCP needs the whole object schema.
+		info := askLeaf.Info()
+		inputSchema, err := json.Marshal(map[string]any{"type": "object", "properties": info.Parameters, "required": append([]string{}, info.Required...)})
+		if err != nil {
+			return nil, err
+		}
+		bridge.advertised = append(bridge.advertised, cliprovider.BridgeTool{
+			WireName: tools.AskQuestionToolName, CanonicalName: tools.AskQuestionToolName,
+			Description: info.Description, InputSchema: inputSchema,
+		})
+		bridge.builtin[tools.AskQuestionToolName] = ""
+	}
+	seenWire, seenCanonical := map[string]bool{tools.AskQuestionToolName: askAdvertised}, map[string]bool{tools.AskQuestionToolName: askAdvertised}
 	for _, definition := range definitions {
 		seenWire[definition.WireName], seenCanonical[definition.CanonicalName] = true, true
 		if !toolwrap.RoleToolAllowed(ctx, definition.CanonicalName) {
@@ -87,7 +119,14 @@ func (b *CLIBridge) Call(ctx context.Context, call fantasy.ToolCall) (fantasy.To
 		return fantasy.ToolResponse{}, err
 	}
 	wire := b.builtin[call.Name]
-	input, path, err := clibridge.TranslateCLIInput(wire, call.Input)
+	var input string
+	var path string
+	if call.Name == tools.AskQuestionToolName {
+		input = call.Input
+		ctx = WithCLILiveAsk(ctx)
+	} else {
+		input, path, err = clibridge.TranslateCLIInput(wire, call.Input)
+	}
 	if err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}

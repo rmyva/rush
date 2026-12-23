@@ -300,10 +300,10 @@ func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, q
 	if !e.questionRoute {
 		return nil, batchinst.ErrBatchQuestionNoRoute
 	}
-	parks := e.deps.Park != nil && depth == 1
+	parks := e.deps.Park != nil && depth == 1 && !childagent.CLILiveAskFrom(ctx)
 	if e.deps.ParkOwner != nil { // only named owners park; the rest keep the live hold.
 		parks = parks && e.deps.ParkOwner(ctx, e.snapshotExecutionRequest().SessionID)
-	} else if e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
+	} else if !childagent.CLILiveAskFrom(ctx) && e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
 		return nil, fmt.Errorf("%w (depth %d)", childagent.ErrParkAskNotPortable, depth)
 	}
 	if parks { // CHILD RA2a: durable park ask.

@@ -502,6 +502,9 @@ func (s *batchHeldAnswerStoreSink) DeliverHeldAnswer(ctx context.Context, owner,
 		}
 		return BatchHeldQuestionFact{}, ErrBatchHeldAnswerNone
 	}
+	if !expectedHeldQuestion(ctx, hit.NodeID, hit.Token, hitSeq) {
+		return BatchHeldQuestionFact{}, errBatchHeldAddressMismatch
+	}
 	// Re-check after the (possibly slow) fence reads: a concurrent drain
 	// must not receive an answer routed across the closed boundary.
 	if s.closed.Load() {

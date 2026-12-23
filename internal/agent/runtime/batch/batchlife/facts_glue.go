@@ -3,6 +3,8 @@ package batchlife
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -119,4 +121,56 @@ func NewBatchHeldAnswerSinkExact(writer *sql.DB, runner BatchInjectRunner, exact
 		return nil, err
 	}
 	return &exactCapableSink{BatchHeldAnswerSink: legacy, exact: exactSink}, nil
+}
+
+type expectedHeldKey struct{}
+
+type expectedHeld struct {
+	node            string
+	token, sequence int64
+}
+
+var errBatchHeldAddressMismatch = errors.New("batch inject bridge: address is not the current held question")
+
+// ExpectHeldQuestion restricts DeliverHeldAnswer to this one question. The
+// sink checks it on the question it is about to answer, so nothing can change
+// between the check and the delivery.
+func ExpectHeldQuestion(ctx context.Context, node string, token, sequence int64) context.Context {
+	return context.WithValue(ctx, expectedHeldKey{}, expectedHeld{node: node, token: token, sequence: sequence})
+}
+
+func expectedHeldQuestion(ctx context.Context, node string, token int64, sequence uint64) bool {
+	want, ok := ctx.Value(expectedHeldKey{}).(expectedHeld)
+	return !ok || want == expectedHeld{node: node, token: token, sequence: int64(sequence)}
+}
+
+// AddressedAnswerResult words the outcome of an exact-addressed answer to a
+// live question on a binding without the exact capability.
+func AddressedAnswerResult(fact BatchHeldQuestionFact, err error) (string, error) {
+	if errors.Is(err, ErrBatchHeldAnswerNone) || errors.Is(err, errBatchHeldAddressMismatch) {
+		return "", fmt.Errorf("%w: nothing was delivered. Call inject_agent again with child_session_id and message only (no exact_* fields) to answer the child's current question; inspect_agent's held_question shows it", err)
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(
+		"Answer delivered to the held question of the existing batch node %s (token %d, depth %d); the sub-agent continues in the SAME batch execution - no new generation.",
+		fact.NodeID, fact.Token, fact.Depth,
+	), nil
+}
+
+// ExactRefusalNext says what to send after a refused exact address.
+func ExactRefusalNext(exactOnly bool) string {
+	if exactOnly {
+		return "; take the exact_* fields from inspect_agent's held_question again"
+	}
+	return "; read inspect_agent's held_question again: if it has no route_revision, send child_session_id and message only (no exact_* fields)"
+}
+
+// StoredQuestionNext says who can answer a stored (durable) question.
+func StoredQuestionNext(exactInstalled bool) string {
+	if exactInstalled {
+		return "inspect_agent's held_question gives the exact_* address"
+	}
+	return "this process cannot answer a stored question; tell the person what is asked and end your turn"
 }
