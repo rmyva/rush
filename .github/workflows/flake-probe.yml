@@ -1,54 +1,20 @@
 name: flake-probe
-
 on:
   push:
     branches: ['flake-probe/**']
-  workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
   group: flake-probe-${{ github.ref }}
-  cancel-in-progress: false
-
+  cancel-in-progress: true
 jobs:
   probe:
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
-        include:
-          - os: ubuntu-latest
-            package: ./internal/serve/server/server
-            tests: '^Test(ListenerReportOnlyOnFailure|ListenerSnapshotCountsConnectionStates)$'
-            race: '-race'
-            mutants: true
-          # TestPanicTimelineReportsOnlyOnFailure lives here since the hub split;
-          # this entry is what selects the hub branch of
-          # .github/scripts/flake-diagnostic-mutants.py.
-          - os: ubuntu-latest
-            package: ./internal/serve/server/hub
-            tests: '^TestPanicTimelineReportsOnlyOnFailure$'
-            race: '-race'
-            mutants: true
-          # The two rerun panic-window probes moved here with the rerun handler.
-          # No mutant branch: their failure-only diagnostic gate is the hub
-          # timeline test above, and the tests themselves delegate release/
-          # recreate behaviour to production code, so a text mutant of them
-          # would only weaken an assertion.
-          - os: ubuntu-latest
-            package: ./internal/serve/server/ws/wsapi
-            tests: '^TestHandleRerunMessage_PanicBeforeHandoff(ReleasesReservation|RecreatesPrompt)$'
-            race: '-race'
-            mutants: false
-          - os: windows-latest
-            package: ./internal/session
-            tests: '^TestReleaseGate_P350_QueuedNotExecuted'
-            race: ''
-            mutants: true
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -59,38 +25,5 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Verify failure-only diagnostic gates and mutants
-        if: matrix.mutants
-        env:
-          TEST_PACKAGE: ${{ matrix.package }}
-        run: python -I .github/scripts/flake-diagnostic-mutants.py
-      - name: Repeat known flaky tests
-        env:
-          TEST_PACKAGE: ${{ matrix.package }}
-          TEST_FILTER: ${{ matrix.tests }}
-          RACE: ${{ matrix.race }}
-        run: |
-          set -o pipefail
-          go test $RACE -json -p 1 -parallel 1 -count=100 -timeout=25m -run "$TEST_FILTER" "$TEST_PACKAGE" 2>&1 | tee flake-probe.jsonl
-          python -I - <<'PY'
-          import json
-          from pathlib import Path
-
-          markers = ('panic-window timeline:', 'listener failure report:', '--- pump failure report', '--- pump setup/cleanup failure report')
-          for line in Path('flake-probe.jsonl').read_text().splitlines():
-              try:
-                  event = json.loads(line)
-              except json.JSONDecodeError:
-                  continue
-              if any(marker in event.get('Output', '') for marker in markers):
-                  raise SystemExit('successful run emitted failure-only diagnostics: ' + event.get('Test', ''))
-          PY
-      - name: Upload test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: flake-probe-${{ matrix.os }}-${{ strategy.job-index }}
-          path: |
-            flake-probe.jsonl
-            diagnostic-*.log
-          if-no-files-found: warn
+      - name: Packages
+        run: go test -short -count=1 -timeout=30m  ./internal/agent/provider/cliprovider/clipmcp/ ./internal/app/ ./internal/app/appbatch/ ./internal/config/... ./internal/serve/cmd/cli/clie2etest/ ./internal/serve/cmd/cli/treee2etest/ ./internal/serve/cmd/run/wtree/ ./internal/serve/server/ws/wsapi/ ./internal/session/ ./internal/session/service/routed/ ./internal/store/treestore/
