@@ -20,6 +20,7 @@ import (
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // appWorkspaceRoot is this process's canonical checkout root (WS-1, #1142 step
@@ -234,7 +235,7 @@ func handleDeleteOtherSessions(ctx context.Context, a *appPkg.App, c *hub.Client
 		c.Reply(msg.ID, wire.EventResponse, wire.DeleteOtherSessionsResult{DeletedIDs: []string{}, FailedIDs: []string{}}, "")
 		return
 	}
-	sessions, err := a.Sessions.List(ctx)
+	sessions, err := listReadable(ctx, a)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
@@ -360,8 +361,19 @@ func AnnotateSessionExternalOwnership(a *appPkg.App, s *coresession.Session) {
 // both live in annotateSessionActivity now; the two functions and the
 // parallel liveness models behind them are gone.
 
-func handleListSessions(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {
+// listReadable is Sessions.List without the trees that cannot be read: they must
+// not hide the other sessions.
+func listReadable(ctx context.Context, a *appPkg.App) ([]coresession.Session, error) {
 	sessions, err := a.Sessions.List(ctx)
+	if treestore.IsUnreadable(err) {
+		slog.Warn("The session list is incomplete", "error", err)
+		return sessions, nil
+	}
+	return sessions, err
+}
+
+func handleListSessions(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {
+	sessions, err := listReadable(ctx, a)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return

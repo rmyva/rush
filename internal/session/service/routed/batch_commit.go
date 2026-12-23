@@ -51,10 +51,16 @@ func (s *BatchStore) commit(ctx context.Context, id coresession.BatchCommitIdent
 		return err
 	}
 	defer release()
-	// No finalization binding: it names the shared writer, and a tree session
-	// cannot bind one.
-	bare := coresession.BatchCommitIdentity{Host: id.Host, Runner: id.Runner, Owner: id.Owner, OwnerFor: id.OwnerFor}
-	return sessionbatch.BatchCommitTransition(ctx, s.at(conns), bare, closing, t)
+	// The installed finalization binding names the shared writer.
+	bound, err := coresession.BatchIdentityOn(id, conns.Write, conns.Read)
+	if err != nil {
+		return err
+	}
+	active, err := coresession.BatchFinalizationIdentityFromContext(ctx, bound)
+	if err != nil {
+		return err
+	}
+	return sessionbatch.BatchCommitTransition(ctx, s.at(conns), active, closing, t)
 }
 
 // byTree cuts a transition by the tree of each root; "" is the shared store,

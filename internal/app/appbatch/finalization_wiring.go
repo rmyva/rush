@@ -169,7 +169,14 @@ func newFinalizationTerminalGate(h FinalizationHost) coresession.FinalizationTer
 	if conn == nil {
 		return nil
 	}
-	return coresession.NewPollingFinalizationTerminalGate(coresession.NewAgentFinalizationStore(conn), 0)
+	// The notice store is resolved per read: it is wired after the batch install.
+	tree := func(ctx context.Context, owner string) (*sql.DB, func(), error) {
+		if notices := h.FinalizationNoticeStore(); notices != nil {
+			return notices.TreeWriter(ctx, owner)
+		}
+		return nil, func() {}, nil
+	}
+	return coresession.NewRoutedFinalizationTerminalGate(coresession.NewAgentFinalizationStore(conn), tree, 0)
 }
 
 func RunMarkedFinalizationQueue(ctx context.Context, coordinator agent.Coordinator, data coresession.SessionAgentCallData) (bool, *any, error) {

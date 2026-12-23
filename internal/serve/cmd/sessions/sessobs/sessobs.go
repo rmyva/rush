@@ -142,6 +142,7 @@ func Open(ctx context.Context, dataDir string) (*Observer, error) {
 	tree := treestore.OpenReadOnly(ctx, dataDir)
 	observed.Sessions = routed.Wrap(observed.Sessions, tree)
 	observed.Messages = message.Routed(observed.Messages, tree, conn, conn)
+	observed.WakeScheduleStore().Routed(tree)
 	return &Observer{App: observed, DB: conn, DataDir: dataDir, tree: tree}, nil
 }
 

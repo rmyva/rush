@@ -82,11 +82,6 @@ func TestTreeSessionQueuedWorkStaysInTheTree(t *testing.T) {
 	require.Empty(t, pending)
 	require.Empty(t, pointed(treestore.WorkQueue))
 
-	// Fails if RestoreAgentFinalizationQueue stops refusing a bound row.
-	_, err = f.sessions.(coresession.AgentFinalizationQueueService).RestoreAgentFinalizationQueue(ctx, "row",
-		coresession.SessionAgentCallData{SessionID: "resident", FinalizationRequirement: &coresession.AgentFinalizationRequirement{}})
-	require.ErrorIs(t, err, treestore.ErrNotRouted)
-
 	var rows int
 	require.NoError(t, f.shared.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM session_run_queue) + (SELECT COUNT(*) FROM orphan_call_outbox)`).Scan(&rows))

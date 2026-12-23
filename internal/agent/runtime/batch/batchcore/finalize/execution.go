@@ -98,7 +98,12 @@ func NewFinalizationRecoverScopeHook(messages message.Service) func(context.Cont
 		if execution == nil || execution.Gate == nil || execution.Scope.Store == nil {
 			return session.AgentFinalizationNoCandidate, gate.ErrFinalizationFactsUnavailable
 		}
-		record, err := execution.Scope.Store.Snapshot(ctx, execution.Scope.Identity)
+		scope, messages, release, err := execution.Scope.on(ctx, messages)
+		if err != nil {
+			return session.AgentFinalizationNoCandidate, err
+		}
+		defer release()
+		record, err := scope.Store.Snapshot(ctx, scope.Identity)
 		if err != nil {
 			return session.AgentFinalizationNoCandidate, err
 		}
@@ -106,7 +111,7 @@ func NewFinalizationRecoverScopeHook(messages message.Service) func(context.Cont
 			execution.Gate.ResumeCandidateSerial(uint64(record.CandidateSerial))
 			return session.AgentFinalizationNoCandidate, nil
 		}
-		return recoverFinalizationCandidate(ctx, messages, execution.Scope, execution.Gate)
+		return recoverFinalizationCandidate(ctx, messages, scope, execution.Gate)
 	}
 }
 
@@ -154,6 +159,9 @@ type FinalizationComponentDeps struct {
 	// for direct assembly, required by the agent-root bind.
 	Authorities *FinalizationAuthorityRegistry
 	ResultGate  session.FinalizationTerminalGate
+	// Database leases the tree database of a session, a nil writer meaning
+	// Conn; nil keeps everything on Conn.
+	Database FinalizationDatabase
 	// BindScope is the agent-root hook that resolves the live session agent
 	// at driver-start time; nil keeps every hook unset (inert component).
 	BindScope func(context.Context, agentcall.SessionAgentCall) error
@@ -171,6 +179,7 @@ type FinalizationComponentDeps struct {
 // reference to any agent-root type; the root keeps only thin adapters.
 type FinalizationComponent struct {
 	conn        *sql.DB
+	database    FinalizationDatabase
 	store       *session.AgentFinalizationStore
 	messages    message.Service
 	noticeStore *sessionfacade.SessionNoticeStore
@@ -270,6 +279,7 @@ func NewFinalizationComponent(deps FinalizationComponentDeps) (*FinalizationComp
 	}
 	c := &FinalizationComponent{
 		conn:        deps.Conn,
+		database:    deps.Database,
 		store:       session.NewAgentFinalizationStore(deps.Conn),
 		messages:    deps.Messages,
 		noticeStore: deps.NoticeStore,
@@ -422,6 +432,9 @@ func (c *FinalizationComponent) Settler() sessionfacade.AgentFinalizationDebtSet
 	if c == nil {
 		return nil
 	}
+	if c.database != nil {
+		return routedDebtSettler{c}
+	}
 	return c.settler
 }
 
@@ -472,7 +485,12 @@ func (c *FinalizationComponent) RetireStaleActive(ctx context.Context, sessionID
 	if c == nil || c.record == nil {
 		return 0, gate.ErrFinalizationFactsUnavailable
 	}
-	return c.record.RetireStaleActive(ctx, sessionID, keepLogicalCallID)
+	records, release, err := c.records(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return records.RetireStaleActive(ctx, sessionID, keepLogicalCallID)
 }
 
 // RetireCancelledLogical retires exactly one logical call's active record as
@@ -481,7 +499,12 @@ func (c *FinalizationComponent) RetireCancelledLogical(ctx context.Context, sess
 	if c == nil || c.record == nil {
 		return 0, gate.ErrFinalizationFactsUnavailable
 	}
-	return c.record.RetireCancelledLogical(ctx, sessionID, logicalCallID)
+	records, release, err := c.records(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return records.RetireCancelledLogical(ctx, sessionID, logicalCallID)
 }
 
 // ReadFacts is the production adapter from durable facts to the in-process
@@ -498,15 +521,20 @@ func (c *FinalizationComponent) ReadFacts(ctx context.Context, identity session.
 	if identity.SessionID == "" || identity.LogicalCallID == "" || identity.Generation <= 0 {
 		return gate.Facts{}, gate.ErrFinalizationFactsUnavailable
 	}
-	questions, err := c.record.PendingChildQuestions(ctx, identity.SessionID)
+	records, release, err := c.records(ctx, identity.SessionID)
+	if err != nil {
+		return gate.Facts{}, fmt.Errorf("finalization facts: database: %w", err)
+	}
+	defer release()
+	questions, err := records.PendingChildQuestions(ctx, identity.SessionID)
 	if err != nil {
 		return gate.Facts{}, fmt.Errorf("finalization facts: pending child questions: %w", err)
 	}
-	record, err := c.record.Snapshot(ctx, identity)
+	record, err := records.Snapshot(ctx, identity)
 	if err != nil {
 		return gate.Facts{}, fmt.Errorf("finalization facts: durable snapshot: %w", err)
 	}
-	tx, err := c.record.BeginTx(ctx)
+	tx, err := records.BeginTx(ctx)
 	if err != nil {
 		return gate.Facts{}, fmt.Errorf("finalization facts: begin scope transaction: %w", err)
 	}
@@ -563,7 +591,7 @@ func (c *FinalizationComponent) NewExecution(call agentcall.SessionAgentCall) (*
 		SessionID:  identity.SessionID,
 		LogicalID:  identity.LogicalCallID,
 		Gate:       gate.New(uint64(identity.Generation)),
-		Scope:      FinalizationPublicationScope{Store: c.store, Identity: identity},
+		Scope:      FinalizationPublicationScope{Store: c.store, Identity: identity, Database: c.database},
 		ScopeFacts: c.scopeFacts.ScopeFacts(identity.SessionID),
 	}
 	execution.Read = func(ctx context.Context) (gate.Facts, error) {

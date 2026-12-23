@@ -43,6 +43,7 @@ type Store struct {
 	clock   uint64
 	freed   chan struct{} // closed when a lease ends or the store closes
 	closed  bool
+	turn    string // last tree ReadTreesInTurn reached
 
 	unhook func() // drops the release hook
 	onWait func() // test seam: Open is about to wait

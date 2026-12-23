@@ -48,14 +48,44 @@ func (s *Store) HasUnfinishedDeletes(ctx context.Context) (left bool, err error)
 
 // AddDelete records that sessions of treeID are to be deleted.
 func (s *Store) AddDelete(ctx context.Context, treeID string, sessionIDs []string) error {
+	return s.addDelete(ctx, treeID, sessionIDs, false)
+}
+
+// AddGuardedDelete records a deletion a guard allowed: it must not be replayed.
+func (s *Store) AddGuardedDelete(ctx context.Context, treeID string, sessionIDs []string) error {
+	return s.addDelete(ctx, treeID, sessionIDs, true)
+}
+
+// An unguarded intent already recorded stays unguarded.
+func (s *Store) addDelete(ctx context.Context, treeID string, sessionIDs []string, guarded bool) error {
 	return s.inRegistry(ctx, func(tx *sql.Tx) error {
 		for _, id := range sessionIDs {
-			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO pending_deletes(session_id, tree_id) VALUES(?, ?)`, id, treeID); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO pending_deletes(session_id, tree_id, guarded) VALUES(?, ?, ?)
+				ON CONFLICT(session_id) DO UPDATE SET tree_id = excluded.tree_id, guarded = MIN(guarded, excluded.guarded)`,
+				id, treeID, guarded); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// GuardedDeletes returns the sessions whose intent is guarded.
+func (s *Store) GuardedDeletes(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.registry.QueryContext(ctx, `SELECT session_id FROM pending_deletes WHERE guarded != 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 // CancelDelete drops intents of a deletion that changed nothing.

@@ -18,6 +18,8 @@ import (
 type FinalizationPublicationScope struct {
 	Store    *session.AgentFinalizationStore
 	Identity session.AgentFinalizationIdentity
+	// Database, when set, routes each operation to the owner's database.
+	Database FinalizationDatabase
 }
 
 // Matches reports whether a step identity belongs to this scope's logical
@@ -43,6 +45,11 @@ func PersistFinalizationCandidate(ctx context.Context, sessions session.Service,
 	if !scope.matches(identity) {
 		return PersistedFinalizationCandidate{}, gate.ErrFinalizationScopeChanged
 	}
+	scope, messages, release, err := scope.on(ctx, messages)
+	if err != nil {
+		return PersistedFinalizationCandidate{}, err
+	}
+	defer release()
 	writer, supported := sessions.(session.FinalizationTransaction)
 	if !supported {
 		return PersistedFinalizationCandidate{}, fmt.Errorf("%w: finalization transaction unavailable", gate.ErrFinalizationFactsUnavailable)
@@ -53,7 +60,7 @@ func PersistFinalizationCandidate(ctx context.Context, sessions session.Service,
 	}
 	var stored message.Message
 	var postCommit func()
-	err := writer.WithFinalizationTx(ctx, scope.Identity.SessionID, func(tx *sql.Tx) (err error) {
+	err = writer.WithFinalizationTx(ctx, scope.Identity.SessionID, func(tx *sql.Tx) (err error) {
 		stored, postCommit, err = scope.Store.StoreCandidateTx(ctx, tx, scope.Identity, storer, candidate, identity)
 		return err
 	})
@@ -101,6 +108,11 @@ func PublishFinalizationCandidate(ctx context.Context, sessions session.Service,
 	if !ok {
 		return message.Message{}, gate.ErrFinalizationScopeChanged
 	}
+	scope, messages, release, err := scope.on(ctx, messages)
+	if err != nil {
+		return message.Message{}, err
+	}
+	defer release()
 	writer, supported := sessions.(session.FinalizationTransaction)
 	if !supported {
 		return message.Message{}, fmt.Errorf("%w: finalization transaction unavailable", gate.ErrFinalizationFactsUnavailable)
@@ -111,7 +123,7 @@ func PublishFinalizationCandidate(ctx context.Context, sessions session.Service,
 	}
 	var accepted message.Message
 	var postCommit func()
-	err := writer.WithFinalizationTx(ctx, owner, func(tx *sql.Tx) error {
+	err = writer.WithFinalizationTx(ctx, owner, func(tx *sql.Tx) error {
 		current, err := reader.GetFinalizationCandidateTx(ctx, tx, candidate.MessageID)
 		if err != nil {
 			return err

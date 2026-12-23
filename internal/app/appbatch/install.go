@@ -551,6 +551,7 @@ type BatchRuntimeFactory struct {
 	live   *session.BatchLiveReader
 	Writer *sql.DB
 	wake   func(context.Context, string)
+	trees  session.BatchTreeWalk
 }
 
 // newBatchRuntimeFactory resolves the App-owned resources. It fails closed
@@ -631,7 +632,7 @@ func NewBatchRuntimeFactory(p InstallParams, deps agent.BatchInstallDeps) (*Batc
 	live := session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(writer), p.CLI.DataDir()), p.CLI.Sessions())
 	// TxStarter: every live read runs in ONE read-only tx on the writer.
 	live.TxStarter = writer
-	f := &BatchRuntimeFactory{Deps: deps, live: live, Writer: writer}
+	f := &BatchRuntimeFactory{Deps: deps, live: live, Writer: writer, trees: treeWalk(p.CLI.Sessions())}
 	return f, nil
 }
 
@@ -649,6 +650,7 @@ func (f *BatchRuntimeFactory) Build(ctx context.Context) (rt *BatchRuntime, inst
 		return nil, nil, fmt.Errorf("batch runtime factory: %w", err)
 	}
 	checkin := session.NewBatchTimeoutCheckin(f.Writer)
+	checkin.SetTreeWalk(f.trees)
 	if f.wake != nil {
 		checkin.SetWakeFunc(f.wake)
 	}

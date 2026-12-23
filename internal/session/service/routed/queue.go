@@ -242,16 +242,13 @@ func (s *Service) GetRunQueueEntry(ctx context.Context, id string) (out *coreses
 	return out, err
 }
 
-// RestoreAgentFinalizationQueue serves an unbound row of a tree session; a
-// bound one cannot exist there yet.
+// RestoreAgentFinalizationQueue returns authorities leasing the row's database.
 func (s *Service) RestoreAgentFinalizationQueue(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (out coresession.AgentFinalizationContext, err error) {
-	if data.FinalizationRequirement != nil {
-		if err := s.refuse(ctx, data.SessionID); err != nil {
-			return out, err
-		}
-	}
 	err = s.write(ctx, data.SessionID, func(t store) error {
 		out, err = t.RestoreAgentFinalizationQueue(ctx, rowID, data)
+		if err == nil && t != s.store {
+			out = out.InTree(s.lease(data.SessionID))
+		}
 		return err
 	})
 	return out, err

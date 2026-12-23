@@ -413,14 +413,14 @@ var treeTools = map[string]bool{
 
 // treeControls control those batches and wake schedules; no batch runs them.
 var treeControls = map[string]bool{
-	"batch_status": true, "batch_output": true, "batch_stop": true,
+	"batch_status": true, "batch_output": true, "batch_stop": true, tools.AwaitTasksToolName: true,
 	tools.WakeinToolName: true, tools.WakeonToolName: true, tools.WakeLoopToolName: true,
 	tools.WakeListToolName: true, tools.WakeCancelToolName: true,
 }
 
 // RefuseTreeTools makes every tool of a tree session outside treeTools and the
 // controls answer with a refusal before anything runs: the others are not
-// routed yet. batch_run, batch_add and await_tasks refuse
+// routed yet. batch_run and batch_add refuse
 // only the unrouted part of a call. ok is false, and list unused, for any other
 // session.
 func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list []fantasy.AgentTool) (out []fantasy.AgentTool, ok bool) {
@@ -435,8 +435,6 @@ func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list [
 			out[i] = inner
 		case name == "batch_run", name == "batch_add":
 			out[i] = treeGatedTool{AgentTool: inner, check: checkTreeBatch}
-		case name == tools.AwaitTasksToolName:
-			out[i] = treeGatedTool{AgentTool: inner, check: checkTreeAwait}
 		default:
 			out[i] = refusedTool{AgentTool: inner, cause: err}
 		}
@@ -503,17 +501,6 @@ func checkTreeItems(items []treeItem) error {
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-// checkTreeAwait refuses a deadline: its wake schedule is not routed.
-func checkTreeAwait(input string) error {
-	var call struct {
-		MaxWaitSeconds int `json:"max_wait_seconds"`
-	}
-	if err := json.Unmarshal([]byte(input), &call); err == nil && call.MaxWaitSeconds != 0 {
-		return errors.New("max_wait_seconds is unavailable in a session stored in its tree; omit it")
 	}
 	return nil
 }

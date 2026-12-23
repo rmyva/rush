@@ -15,6 +15,12 @@ func (s *Store) AddRoot(ctx context.Context, rootID, treeID string) error {
 	return err
 }
 
+// DropRoot forgets the tree of a root whose rows were deleted.
+func (s *Store) DropRoot(ctx context.Context, rootID string) error {
+	_, err := s.registry.ExecContext(ctx, `DELETE FROM root_index WHERE root_id = ?`, rootID)
+	return err
+}
+
 // RootTree returns the tree of a batch root, or "" for the shared store.
 func (s *Store) RootTree(ctx context.Context, rootID string) (string, error) {
 	if !s.Reserving() || s.unavailable != nil {

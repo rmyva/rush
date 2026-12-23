@@ -687,15 +687,6 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%tools and delegation are unavailable%'`))
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 'moved' AND id LIKE '%$$call-delegate'`))
 	})
-
-	// Fails if BatchResetSessionHistory drops RequireShared.
-	for _, args := range [][]string{{"sessions", "reset", "moved"}} {
-		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
-		require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
-		// The error renderer wraps long lines.
-		require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treedatabase", args)
-	}
-	require.Empty(t, sharedRows(t, dataDir, "moved"))
 }
 
 // An inject into a tree session is queued in its tree database and the next run

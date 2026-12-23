@@ -10,10 +10,12 @@ package appbatch
 // this App (CLI, server, SDK): it runs at composition, not behind the
 // web-only recheck ticker. Recovery semantics are the store's: only a
 // (Dead, nil probe error) verdict writes, each root commits separately,
-// and recovery never wakes a paid turn (wake=0). The same pass then closes
+// and recovery never wakes a paid turn (wake=0). The same recovery then runs
+// on the tree databases. The pass also closes
 // questions left open on settled nodes, fails parked steps whose question
 // passed its deadline, and expires handoffs nobody took
-// (portable.ExpireHandoffs).
+// (portable.ExpireHandoffs). Question upkeep and handoff expiry walk the tree
+// databases too.
 
 import (
 	"context"
@@ -83,9 +85,12 @@ type batchMaintenanceLoop struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 	cursor  session.BatchRecoveryCursor
-	expiry  string // portable.ExpireHandoffs cursor
-	stop    chan struct{}
-	done    chan struct{}
+	expiry  string // portable.ExpireHandoffs cursor of the shared store
+	// recoveryTree and expiryTree are the last trees visited by each walk.
+	recoveryTree string
+	expiryTree   string
+	stop         chan struct{}
+	done         chan struct{}
 }
 
 // batchMaintenanceLoops memoizes each App's maintenance loop (one
@@ -124,8 +129,8 @@ func StartBatchMaintenance(p BatchCLIParams) {
 	}()
 }
 
-// BatchMaintenancePass is ONE bounded recovery pass, then question upkeep and
-// handoff expiry.
+// BatchMaintenancePass is ONE bounded recovery pass of the shared store and of
+// the trees, then question upkeep and handoff expiry.
 // Recovery takes a fresh timeout on the loop's cancelable base context, at
 // most the provider's MaxRoots root attempts, probing each distinct host at most once, with the keyset
 // cursor carried across passes. A failed or expired pass leaves the
@@ -144,7 +149,7 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	defer cancel()
 	cursor := loop.cursor
 	store := session.NewBatchStore(CutoverWriter(p))
-	probe := session.BatchSharedHostProbe(p.DataDir())
+	probe := probeOnce(session.BatchSharedHostProbe(p.DataDir()))
 	limits := maintenanceBounds(p)
 	out, cursor, done, err := store.BatchRecoverPass(ctx, probe,
 		session.BatchRecoveryLimits{MaxRoots: limits.MaxRoots, PageSize: limits.PageSize},
@@ -156,6 +161,17 @@ func BatchMaintenancePass(p BatchCLIParams) {
 		slog.Debug("app: batch maintenance pass finished with errors", "err", err)
 	}
 	// Each later step has its own budget so an earlier one cannot starve it.
+	// Trees are recovered before question upkeep, which closes what that settled.
+	recoveryCtx, cancelRecovery := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelRecovery()
+	loop.recoveryTree, err = routed.EachTreeWriterAfter(recoveryCtx, cutoverSessions(p), loop.recoveryTree,
+		func(conn *sql.DB) error {
+			return recoverAllRoots(recoveryCtx, conn, probe,
+				session.BatchRecoveryLimits{MaxRoots: limits.MaxRoots, PageSize: limits.PageSize})
+		})
+	if err != nil {
+		slog.Debug("app: batch tree recovery finished with errors", "err", err)
+	}
 	questionCtx, cancelQuestions := context.WithTimeout(loop.baseCtx, passBudget)
 	defer cancelQuestions()
 	if err := maintainQuestions(questionCtx, p, time.Now().Unix(), limits.MaxRoots); err != nil {
@@ -167,6 +183,66 @@ func BatchMaintenancePass(p BatchCLIParams) {
 		session.AsyncDataRetentionAge, loop.expiry, limits.MaxRoots)
 	if err != nil {
 		slog.Debug("app: batch handoff expiry finished with errors", "err", err)
+	}
+	// The trees have their own budget: a slow shared store must not starve them.
+	treeCtx, cancelTrees := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelTrees()
+	loop.expiryTree, err = routed.EachTreeWriterAfter(treeCtx, cutoverSessions(p), loop.expiryTree,
+		func(conn *sql.DB) error { return expireAllHandoffs(treeCtx, conn, time.Now().Unix(), limits.MaxRoots) })
+	if err != nil {
+		slog.Debug("app: batch tree handoff expiry finished with errors", "err", err)
+	}
+}
+
+// probeOnce asks probe once per host, however many databases name that host.
+// Only the store's (Dead, nil) verdict ever writes.
+func probeOnce(probe session.BatchHostProbe) session.BatchHostProbe {
+	type verdict struct {
+		status sessionhosts.HostLockStatus
+		err    error
+	}
+	seen := map[string]verdict{}
+	return func(host string) (sessionhosts.HostLockStatus, error) {
+		v, ok := seen[host]
+		if !ok {
+			v.status, v.err = probe(host)
+			seen[host] = v
+		}
+		return v.status, v.err
+	}
+}
+
+// recoverAllRoots recovers every dead-host root of one tree.
+func recoverAllRoots(ctx context.Context, conn *sql.DB, probe session.BatchHostProbe, limits session.BatchRecoveryLimits) error {
+	store := session.NewBatchStore(conn)
+	var errs []error
+	for cursor := session.BatchRecoveryCursorStart; ; {
+		_, next, done, err := store.BatchRecoverPass(ctx, probe, limits, cursor)
+		errs = append(errs, err)
+		if done || ctx.Err() != nil || next == cursor {
+			return errors.Join(errs...)
+		}
+		cursor = next
+	}
+}
+
+// treeWalk walks the tree databases of sessions, a Service.
+func treeWalk(sessions any) session.BatchTreeWalk {
+	return func(ctx context.Context, after string, scan func(*sql.DB) error) (string, error) {
+		return routed.EachTreeWriterAfter(ctx, sessions, after, scan)
+	}
+}
+
+// expireAllHandoffs walks every page of one tree's handed-off roots.
+func expireAllHandoffs(ctx context.Context, conn *sql.DB, now int64, limit int) error {
+	var errs []error
+	for after := ""; ; {
+		next, err := portable.ExpireHandoffs(ctx, conn, now, session.AsyncDataRetentionAge, after, limit)
+		errs = append(errs, err)
+		if next == "" || next == after {
+			return errors.Join(errs...)
+		}
+		after = next
 	}
 }
 

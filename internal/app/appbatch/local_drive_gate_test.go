@@ -169,7 +169,8 @@ func TestLocalDriveRefusalLeavesStoreByteIdentical(t *testing.T) {
 			_, _ = batch.Wait(ctx)
 		})
 		driveWaitRunnerQuiet(t, c)
-		require.Equal(t, 1, c.exec.startCount())
+		// The dispatch commits before the executor's Start runs.
+		require.Eventually(t, func() bool { return c.exec.startCount() == 1 }, 10*time.Second, 5*time.Millisecond)
 		starts := c.exec.startsCopy()
 		require.Equal(t, jobbatch.ID("r2.1"), starts[0].Node)
 		return c

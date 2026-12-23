@@ -74,7 +74,7 @@ func trustedFinalizationDeclaration(ctx context.Context, writerService *service,
 	}
 	snapshot := CaptureAgentFinalizationContext(ctx)
 	for _, authority := range snapshot.authorities {
-		if authority == nil || authority.Service == nil || authority.Service.DB != writerService.DB {
+		if !authority.holds(writerService.DB) {
 			return "", ErrAgentFinalizationChanged
 		}
 		if authority.Identity.SessionID == data.SessionID && authority.Identity.LogicalCallID != data.LogicalCallID {
@@ -170,7 +170,8 @@ func componentIdentity(id BatchCommitIdentity) sessguard.BatchCommitIdentity {
 			if a == nil || a.Service == nil || !a.Identity.Valid() {
 				return nil
 			}
-			return a.Service.sessguardAuthority(a)
+			writer, _ := id.inner.FinalizationBinding()
+			return a.bound(writer)
 		}
 	}
 	return inner
@@ -202,29 +203,34 @@ func AdmitFinalizationMutation(ctx context.Context, writer *sql.DB, owners ...st
 		return nil, nil, nil
 	}
 	first := authorities[0]
-	if first == nil || first.Service == nil || first.Service.DB != writer {
+	if first == nil || first.Service == nil {
 		return nil, nil, ErrAgentFinalizationChanged
 	}
 	service := first.Service
 	inner := make([]*sessguard.AgentFinalizationAuthority, 0, len(authorities))
 	for _, authority := range authorities {
-		if authority == nil || authority.Service != service || authority.Service.DB != writer {
+		if authority == nil || authority.Service == nil || authority.Service.finalizationIdentity != service.finalizationIdentity {
 			return nil, nil, ErrAgentFinalizationChanged
 		}
-		converted := service.sessguardAuthority(authority)
+		converted := authority.on(writer)
 		if converted == nil {
 			return nil, nil, ErrAgentFinalizationChanged
 		}
 		inner = append(inner, converted)
 	}
 	id := sessguard.BindFinalizationService(sessguard.BatchCommitIdentity{}, service.finalizationIdentity)
-	id, err := sessguard.NewGuard(writer, service.readDB).WithAgentFinalizationAuthorities(id, inner...)
+	// A tree authority's service names no handle of this operation.
+	guardReader := service.readDB
+	if first.tree != nil {
+		guardReader = writer
+	}
+	id, err := sessguard.NewGuard(writer, guardReader).WithAgentFinalizationAuthorities(id, inner...)
 	if err != nil {
 		return nil, nil, err
 	}
 	reader := first.Reader()
 	if reader == nil {
-		reader = service.readDB
+		reader = guardReader
 	}
 	return sessguard.AdmitBatchCommitOwners(writer, reader, ctx, id, jobbatch.Transition{}, owners)
 }
@@ -350,10 +356,13 @@ type AgentFinalizationAuthority struct {
 	DB       *sql.DB
 	Identity AgentFinalizationIdentity
 	inner    *sessguard.AgentFinalizationAuthority
+	// tree, when set, leases the database per operation: DB and inner are nil
+	// and Service is used only for its identity.
+	tree TreeLease
 }
 
 func (a *AgentFinalizationAuthority) Reader() *sql.DB {
-	if a == nil {
+	if a == nil || a.tree != nil {
 		return nil
 	}
 	if a.inner != nil && a.Service != nil && a.inner.DB == a.Service.DB && a.inner.Identity == a.Identity && a.inner.ServiceIdentity() == a.Service.finalizationIdentity {
@@ -366,6 +375,14 @@ func (a *AgentFinalizationAuthority) Reader() *sql.DB {
 }
 
 func (a *AgentFinalizationAuthority) Revalidate(ctx context.Context) error {
+	if a != nil && a.tree != nil {
+		writer, release, err := a.tree(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		return sessguard.NewAgentFinalizationAuthority(writer, writer, a.Identity).Revalidate(ctx)
+	}
 	if a == nil || a.inner == nil {
 		return ErrAgentFinalizationChanged
 	}
@@ -376,7 +393,16 @@ func (a *AgentFinalizationAuthority) Revalidate(ctx context.Context) error {
 // capability. The service instance, rather than the writer handle, is the
 // public authority identity; legacy wrapper literals may omit DB.
 func (s *service) sessguardAuthority(a *AgentFinalizationAuthority) *sessguard.AgentFinalizationAuthority {
-	if s == nil || a == nil || a.Service != s || !a.Identity.Valid() {
+	if s == nil || a == nil || a.Service == nil || !a.Identity.Valid() {
+		return nil
+	}
+	if a.tree != nil {
+		if a.Service.finalizationIdentity != s.finalizationIdentity {
+			return nil
+		}
+		return a.bound(s.DB)
+	}
+	if a.Service != s {
 		return nil
 	}
 	if a.inner != nil {
@@ -461,7 +487,7 @@ type AgentFinalizationQueuePreparer interface {
 // AgentFinalizationQueuePreparation exposes only verified identity declarations
 // until the existing driver owns the mailbox era and consumes the real lease.
 type AgentFinalizationQueuePreparation struct {
-	store    *service
+	store    AgentFinalizationQueueService
 	inner    *finqueue.Preparation[SessionAgentCallData, AgentFinalizationContext]
 	snapshot AgentFinalizationContext
 }
@@ -497,6 +523,11 @@ func (p *AgentFinalizationQueuePreparation) Requirement() *AgentFinalizationRequ
 
 func (p *AgentFinalizationQueuePreparation) RequiresManagedDriver() bool {
 	return p != nil && p.snapshot.RequiresManagedDriver()
+}
+
+// Through makes Consume restore through store, which routes per operation.
+func (p *AgentFinalizationQueuePreparation) Through(store AgentFinalizationQueueService) {
+	p.store = store
 }
 
 // Consume revalidates the full lease and provenance in the same CAS transaction.
@@ -619,92 +650,26 @@ func finalizationPayloadRequirement(data SessionAgentCallData) (string, error) {
 
 var _ AgentFinalizationQueueService = (*service)(nil)
 
-// FinalizationTerminalGate decides whether a terminal notification may be
-// delivered (CLI final output, SDK RunResult, HTTP/WS session-ended, batch
-// result). Inertness by construction: no active finalization record means
-// allowed, so with the flag off (no records are created) every gate behaves
-// like a no-op.
-type FinalizationTerminalGate interface {
-	// AllowTerminal reports false only while the owner holds a record in an
-	// active phase (executing, waiting_work, composing). No record, a terminal
-	// phase (accepted, failed, cancelled, interrupted), or an empty owner
-	// allows the delivery; an unreadable store refuses (fail-closed).
-	AllowTerminal(ctx context.Context, ownerSessionID string) bool
-
-	// AwaitSealed blocks until the owner's record leaves the active phases or
-	// there is nothing to wait for. It returns ctx.Err() or a store read error.
-	AwaitSealed(ctx context.Context, ownerSessionID string) error
-}
-
-// defaultFinalizationTerminalGate is the inert default: everything is allowed.
-type defaultFinalizationTerminalGate struct{}
-
-func (defaultFinalizationTerminalGate) AllowTerminal(context.Context, string) bool { return true }
-
-func (defaultFinalizationTerminalGate) AwaitSealed(context.Context, string) error { return nil }
+// FinalizationTerminalGate delays terminal deliveries while the owner's record
+// is active; see sessguard.TerminalGate.
+type FinalizationTerminalGate = sessguard.TerminalGate
 
 // DefaultFinalizationTerminalGate returns the inert default gate that allows
 // every terminal delivery immediately.
 func DefaultFinalizationTerminalGate() FinalizationTerminalGate {
-	return defaultFinalizationTerminalGate{}
-}
-
-// finalizationGatePollInterval backs the polling gate when it is built with a
-// non-positive interval.
-const finalizationGatePollInterval = 500 * time.Millisecond
-
-// pollingFinalizationTerminalGate is the durable cross-process gate: it reads
-// the owner's record on every poll because in-process signals cannot see other
-// processes' finalizations.
-type pollingFinalizationTerminalGate struct {
-	store *AgentFinalizationStore
-	poll  time.Duration
+	return sessguard.DefaultTerminalGate()
 }
 
 // NewPollingFinalizationTerminalGate builds the durable polling gate over
-// store; poll is the delay between owner-phase reads, and a non-positive poll
-// selects finalizationGatePollInterval.
+// store; a non-positive poll selects the default interval.
 func NewPollingFinalizationTerminalGate(store *AgentFinalizationStore, poll time.Duration) FinalizationTerminalGate {
-	if poll <= 0 {
-		poll = finalizationGatePollInterval
-	}
-	return pollingFinalizationTerminalGate{store: store, poll: poll}
+	return sessguard.NewRoutedTerminalGate(store, nil, poll)
 }
 
-// hasActiveFinalization reads whether the owner holds an active-phase record
-// with one query and never holds a transaction across polls. A nil store, a
-// canceled context, or a read error is an error, not "no record"; an empty
-// owner provably has no record because Bind refuses empty session ids.
-func (g pollingFinalizationTerminalGate) hasActiveFinalization(ctx context.Context, ownerSessionID string) (bool, error) {
-	return g.store.HasActiveFinalization(ctx, ownerSessionID)
-}
-
-// AllowTerminal refuses only a readable active record; unreadable state
-// refuses too, so a broken store can never publish a premature terminal.
-func (g pollingFinalizationTerminalGate) AllowTerminal(ctx context.Context, ownerSessionID string) bool {
-	active, err := g.hasActiveFinalization(ctx, ownerSessionID)
-	return err == nil && !active
-}
-
-// AwaitSealed polls until the owner's record leaves the active phases, the
-// context is done, or a read fails.
-func (g pollingFinalizationTerminalGate) AwaitSealed(ctx context.Context, ownerSessionID string) error {
-	ticker := time.NewTicker(g.poll)
-	defer ticker.Stop()
-	for {
-		active, err := g.hasActiveFinalization(ctx, ownerSessionID)
-		if err != nil {
-			return err
-		}
-		if !active {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
+// NewRoutedFinalizationTerminalGate reads each owner from the database tree
+// names for it; a nil writer from tree means store.
+func NewRoutedFinalizationTerminalGate(store *AgentFinalizationStore, tree func(context.Context, string) (*sql.DB, func(), error), poll time.Duration) FinalizationTerminalGate {
+	return sessguard.NewRoutedTerminalGate(store, tree, poll)
 }
 
 // CreateTaskSession creates the durable per-delegation session row keyed by

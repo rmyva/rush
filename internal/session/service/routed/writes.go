@@ -72,6 +72,10 @@ func (s *Service) IncrementCostIfUnderMax(ctx context.Context, id string, delta,
 	return out, charged, err
 }
 
+func (s *Service) ResetCostBase(ctx context.Context, id string) error {
+	return s.write(ctx, id, func(t store) error { return t.ResetCostBase(ctx, id) })
+}
+
 func (s *Service) RequestCancel(ctx context.Context, id string) error {
 	return s.write(ctx, id, func(t store) error { return t.RequestCancel(ctx, id) })
 }
@@ -175,7 +179,8 @@ func (s *Service) BindRootRoleContract(ctx context.Context, id, logicalID string
 
 // Delete of a tree session: intent in the registry, its shared rows, the tree
 // commit, then the registry. A crash leaves the intent, which the next process
-// finishes before it serves (see finishDeletes).
+// finishes before it serves (see finishDeletes). A guarded intent is instead
+// cancelled unless its tree commit is done.
 
 func (s *Service) Delete(ctx context.Context, id string) error {
 	return s.DeleteTreeGuarded(ctx, []string{id}, nil)
@@ -262,8 +267,8 @@ func (s *Service) deleteInTree(ctx context.Context, treeID string, ids []string,
 			return fmt.Errorf("delete session tree transaction: %w", err)
 		}
 	}
-	// A guarded intent is recorded only once the guard has passed: the replay
-	// of an intent runs no guard.
+	// A guarded intent is recorded only once the guard has passed, and marked:
+	// no replay may delete on the strength of that old check.
 	if guard == nil {
 		if err := s.tree.AddDelete(ctx, treeID, ids); err != nil {
 			return fmt.Errorf("record session deletion: %w", err)
@@ -306,7 +311,7 @@ func (s *Service) finishDelete(ctx context.Context, treeID string, ids []string,
 		}
 		sharedGone = true
 		if guard != nil {
-			if err := s.tree.AddDelete(ctx, treeID, ids); err != nil {
+			if err := s.tree.AddGuardedDelete(ctx, treeID, ids); err != nil {
 				return fmt.Errorf("record session deletion: %w", err)
 			}
 		}
@@ -387,8 +392,13 @@ func (s *Service) finishDeletes(ctx context.Context) {
 	if err != nil {
 		slog.Warn("Failed to list unfinished session deletions", "error", err)
 	}
+	guarded, err := s.tree.GuardedDeletes(ctx)
+	if err != nil {
+		slog.Warn("Failed to list unfinished session deletions", "error", err)
+		return
+	}
 	for treeID, ids := range pending {
-		if err := s.replayDelete(ctx, treeID, ids); err != nil {
+		if err := s.replayDelete(ctx, treeID, ids, guarded); err != nil {
 			slog.Warn("Failed to finish a session deletion", "tree_id", treeID, "error", err)
 		}
 	}
@@ -397,16 +407,83 @@ func (s *Service) finishDeletes(ctx context.Context) {
 	}
 }
 
-func (s *Service) replayDelete(ctx context.Context, treeID string, ids []string) error {
+func (s *Service) replayDelete(ctx context.Context, treeID string, ids []string, guarded map[string]bool) error {
 	conns, release, err := s.tree.Lease(ctx, treeID)
 	if err != nil {
 		return err
 	}
 	defer release()
+	ids, err = s.cancelGuarded(ctx, ids, guarded, conns)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
 	_, err = s.finishDelete(ctx, treeID, ids, conns, release, nil)
 	// Adopted since the request: the deletion is refused for good.
 	if errors.Is(err, coresession.ErrSessionHasActiveAdoption) {
 		return errors.Join(err, s.tree.CancelDelete(ctx, ids))
 	}
 	return err
+}
+
+// cancelGuarded drops the guarded intents of sessions still in the tree and
+// returns the ids to finish. The next cleanup checks a kept session again.
+func (s *Service) cancelGuarded(ctx context.Context, ids []string, guarded map[string]bool, conns treestore.Conns) ([]string, error) {
+	t := coresession.OnHandles(s.store, conns.Write, conns.Read).(store)
+	var finish, cancelled []string
+	for _, id := range ids {
+		if guarded[id] {
+			_, err := t.Get(ctx, id)
+			if err == nil {
+				cancelled = append(cancelled, id)
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
+		finish = append(finish, id)
+	}
+	if len(cancelled) == 0 {
+		return finish, nil
+	}
+	return finish, s.tree.CancelDelete(ctx, cancelled)
+}
+
+// Finalization of a tree session: its records are in the tree, and authorities
+// lease it per operation.
+
+func (s *Service) lease(sessionID string) coresession.TreeLease {
+	return func(ctx context.Context) (*sql.DB, func(), error) {
+		conns, release, err := s.tree.Route(ctx, sessionID, s.shared)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conns.Write, release, nil
+	}
+}
+
+func (s *Service) WithFinalizationTx(ctx context.Context, id string, accept func(*sql.Tx) error) error {
+	return s.write(ctx, id, func(t store) error { return t.WithFinalizationTx(ctx, id, accept) })
+}
+
+func (s *Service) BindAgentFinalization(ctx context.Context, identity coresession.AgentFinalizationIdentity) (out *coresession.AgentFinalizationAuthority, err error) {
+	err = s.write(ctx, identity.SessionID, func(t store) error {
+		out, err = t.BindAgentFinalization(ctx, identity)
+		if err == nil && t != s.store {
+			out = out.InTree(s.lease(identity.SessionID))
+		}
+		return err
+	})
+	return out, err
+}
+
+func (s *Service) PrepareAgentFinalizationQueue(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (out *coresession.AgentFinalizationQueuePreparation, err error) {
+	err = s.write(ctx, data.SessionID, func(t store) error {
+		out, err = t.PrepareAgentFinalizationQueue(ctx, rowID, data)
+		if err == nil && t != s.store {
+			out.Through(s)
+		}
+		return err
+	})
+	return out, err
 }

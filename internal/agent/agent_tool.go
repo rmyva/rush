@@ -331,15 +331,11 @@ func sealFinalizationCandidate(ctx context.Context, execution *finalize.Finaliza
 		identity.Generation != uint64(execution.Scope.Identity.Generation) || identity.Revision > uint64(1<<63-1) {
 		return message.Message{}, gate.ErrFinalizationScopeChanged
 	}
-	writer, ok := messages.(coresession.FinalizationSealWriter)
-	if !ok {
-		return message.Message{}, gate.ErrFinalizationFactsUnavailable
-	}
 	sealed, ok := coresession.CandidateOf(candidate.MessageID, candidate.Hash, identity)
 	if !ok {
 		return message.Message{}, gate.ErrFinalizationScopeChanged
 	}
-	outcome, err := execution.Scope.Store.TrySeal(ctx, execution.Scope.Identity, sealed, writer, execution.ScopeFacts)
+	outcome, err := execution.Scope.TrySeal(ctx, sealed, messages, execution.ScopeFacts)
 	if err != nil {
 		return message.Message{}, err
 	}

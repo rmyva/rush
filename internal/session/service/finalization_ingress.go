@@ -370,7 +370,7 @@ func mergeFinalizationAuthorities(first, second []*AgentFinalizationAuthority) (
 			}
 			owner := authority.Identity.SessionID
 			if previous := byOwner[owner]; previous != nil {
-				if previous.Service != authority.Service || previous.Identity != authority.Identity {
+				if previous.Service.finalizationIdentity != authority.Service.finalizationIdentity || previous.Identity != authority.Identity {
 					return nil, ErrAgentFinalizationChanged
 				}
 				continue
@@ -417,7 +417,8 @@ func BatchFinalizationIdentityFromContext(ctx context.Context, id BatchCommitIde
 		if authority.Service == nil || authority.Service.finalizationIdentity != id.FinalizationService() {
 			return BatchCommitIdentity{}, errors.New("batch finalization authority belongs to another service")
 		}
-		innerAuthority := authority.Service.sessguardAuthority(authority)
+		writer, _ := id.FinalizationBinding()
+		innerAuthority := authority.bound(writer)
 		if innerAuthority == nil {
 			return BatchCommitIdentity{}, errors.New("batch finalization authority belongs to another service")
 		}
@@ -776,4 +777,71 @@ func HomeFlag(home bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+// TreeLease leases the writer of one tree database.
+type TreeLease = sessguard.TreeLease
+
+// InTree rebinds a to a tree database, keeping no handle of it.
+func (a *AgentFinalizationAuthority) InTree(lease TreeLease) *AgentFinalizationAuthority {
+	if a == nil {
+		return nil
+	}
+	return &AgentFinalizationAuthority{Service: a.Service, Identity: a.Identity, tree: lease}
+}
+
+// InTree is Authority.InTree for every capability of a restored snapshot.
+func (snapshot AgentFinalizationContext) InTree(lease TreeLease) AgentFinalizationContext {
+	authorities := make([]*AgentFinalizationAuthority, len(snapshot.authorities))
+	for i, authority := range snapshot.authorities {
+		authorities[i] = authority.InTree(lease)
+	}
+	snapshot.authorities = authorities
+	return snapshot
+}
+
+// holds reports whether writer is the database a was bound in.
+func (a *AgentFinalizationAuthority) holds(writer *sql.DB) bool {
+	switch {
+	case a == nil || a.Service == nil:
+		return false
+	case a.tree != nil:
+		return a.tree.Holds(writer)
+	}
+	return a.Service.DB == writer
+}
+
+// on is a's capability for one operation on writer; nil on another database.
+func (a *AgentFinalizationAuthority) on(writer *sql.DB) *sessguard.AgentFinalizationAuthority {
+	if !a.holds(writer) {
+		return nil
+	}
+	return a.bound(writer)
+}
+
+// bound is on without the database check of a shared authority, which
+// admission repeats; a tree authority is always checked.
+func (a *AgentFinalizationAuthority) bound(writer *sql.DB) *sessguard.AgentFinalizationAuthority {
+	if a.tree == nil {
+		return a.Service.sessguardAuthority(a)
+	}
+	if writer == nil || !a.Identity.Valid() || !a.tree.Holds(writer) {
+		return nil
+	}
+	return sessguard.NewAgentFinalizationAuthority(writer, writer, a.Identity, a.Service.finalizationIdentity)
+}
+
+// BatchIdentityOn binds id's finalization to the writer of a tree database.
+func BatchIdentityOn(id BatchCommitIdentity, writer, reader *sql.DB) (BatchCommitIdentity, error) {
+	out := BatchCommitIdentity{Host: id.Host, Runner: id.Runner, Owner: id.Owner, OwnerFor: id.OwnerFor}
+	service := id.FinalizationService()
+	if id.AuthorityFor == nil || service == nil {
+		return out, nil
+	}
+	out.AuthorityFor = id.AuthorityFor
+	bound, err := sessguard.NewGuard(writer, reader).WithAgentFinalizationAuthorities(sessguard.BindFinalizationService(componentIdentity(out), service))
+	if err != nil {
+		return BatchCommitIdentity{}, err
+	}
+	return serviceIdentity(out, bound), nil
 }

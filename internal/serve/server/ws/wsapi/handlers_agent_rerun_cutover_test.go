@@ -12,13 +12,17 @@ package wsapi
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -140,4 +144,46 @@ func TestTurnStartingCommandsRefuseChildSession(t *testing.T) {
 		handleSendMessage(ctx, a, newTestClient(), WSMessage{ID: "top", Payload: raw})
 		require.Equal(t, []string{parent.ID}, coord.started)
 	})
+}
+
+// cancelRecordingCoordinator also records the turns a handler cancels.
+type cancelRecordingCoordinator struct {
+	startRecordingCoordinator
+	cancelled []string
+}
+
+func (c *cancelRecordingCoordinator) CancelTurn(sessionID string) {
+	c.cancelled = append(c.cancelled, sessionID)
+}
+
+// A tree session cannot be truncated: the refusal must leave the live turn
+// running. Fails if handleRerunMessage drops its RequireShared check.
+func TestRerunOfTreeSessionRefusesBeforeCancel(t *testing.T) {
+	// No t.Parallel: t.Setenv.
+	t.Setenv(treestore.SwitchEnv, "1")
+	cwd := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(cwd, "rush.json"), []byte(`{"options":{"store":{"layout":"per_tree"}}}`), 0o600))
+	a := newAttachmentsTestApp(t, cwd, t.TempDir())
+	ctx := t.Context()
+	sess, err := a.Sessions.Create(ctx, "tree")
+	require.NoError(t, err)
+	require.ErrorIs(t, routed.RequireShared(ctx, a.Sessions, sess.ID), treestore.ErrNotRouted, "precondition: a tree session")
+	target, err := a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: "prompt"}},
+	})
+	require.NoError(t, err)
+	coord := &cancelRecordingCoordinator{}
+	a.AgentCoordinator = coord
+	raw, err := json.Marshal(RerunMessagePayload{SessionID: sess.ID, MessageID: target.ID})
+	require.NoError(t, err)
+	client := newTestClient()
+
+	handleRerunMessage(ctx, a, client, WSMessage{ID: "rerun", Payload: raw})
+
+	reply := decodeReply(t, client)
+	require.Equal(t, EventError, reply.Type)
+	require.Contains(t, reply.Error, "nothing was changed")
+	require.Empty(t, coord.cancelled)
+	require.Empty(t, coord.started)
 }

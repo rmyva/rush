@@ -63,6 +63,7 @@ type (
 	BatchCapturedRoots  = sessionbatchread.BatchCapturedRoots
 	BatchCapturedLevels = sessionbatchread.BatchCapturedLevels
 	BatchTimeoutCheckin = sessionbatchread.BatchTimeoutCheckin
+	BatchTreeWalk       = sessionbatchread.TreeWalk
 )
 
 const (
@@ -361,6 +362,15 @@ func NewSessionNoticeStore(sqlDB *sql.DB) *SessionNoticeStore {
 func (s *SessionNoticeStore) Routed(sessions any) *SessionNoticeStore {
 	s.treeWriter = NewBatchStore(s.sqlDB).Routed(sessions).TreeWriter
 	return s
+}
+
+// TreeWriter leases the tree writer holding sessionID, nil for shared. Call
+// release once done.
+func (s *SessionNoticeStore) TreeWriter(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+	if s.treeWriter == nil {
+		return nil, func() {}, nil
+	}
+	return s.treeWriter(ctx, sessionID)
 }
 
 // on returns the store holding owner's notices; call release once done.

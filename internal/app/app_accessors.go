@@ -569,23 +569,21 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 		driversFailed = driversErr != nil
 	}
 
+	// A tree that cannot be read marks only its own sessions unreadable.
+	readable, broken := routed.ReadableSessions(ctx, app.Sessions, ids)
+
 	// Fact kind 2: reaction debt, one statement (same predicates as the
 	// single-owner query, decision 13).
-	debts, debtErr := app.batchCutoverDebtOwners(ctx, ids)
+	debts, debtErr := app.batchCutoverDebtOwners(ctx, readable)
 
 	// Fact kind 3: live own jobs and descendant delegations, one batched
 	// walk (one query per BFS level, one probe per distinct host).
-	work := app.batchCutoverLiveWork(ctx, ids)
-
-	// Fact kind 4: RUNNING rows on provably DEAD hosts: the batch authority
-	// has no such fact -- host death never settles batch nodes -- so the
-	// count stays zero.
-	deadRows := map[string]int{}
+	work := app.batchCutoverLiveWork(ctx, readable)
 
 	// Fact kind 5: open once wake schedules, one statement.
 	schedules, wakeErr := map[string][]sessionwake.OpenWakeSchedule{}, error(nil)
 	if app.WakeScheduleStore() != nil {
-		schedules, wakeErr = sessionwake.OpenOnceWakeSchedulesForOwners(ctx, app.WakeScheduleStore(), ids)
+		schedules, wakeErr = sessionwake.OpenOnceWakeSchedulesForOwners(ctx, app.WakeScheduleStore(), readable)
 	}
 
 	// Fact kind 6: ended reasons, one statement over the requested ids --
@@ -596,7 +594,7 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 	var ends map[string]string
 	var endErr error
 	if app.activityConn() != nil {
-		ends, endErr = app.sessionEndReasons(ctx, ids)
+		ends, endErr = app.sessionEndReasons(ctx, readable)
 	}
 
 	for _, id := range ids {
@@ -624,11 +622,13 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 				f.Unreadable = append(f.Unreadable, "the session's delegations")
 			}
 		}
-		f.DeadHostRunningJobs = deadRows[id]
 		if wakeErr != nil {
 			f.Unreadable = append(f.Unreadable, "the session's wake schedules")
 		} else {
 			f.OpenSchedules = schedules[id]
+		}
+		if broken[id] {
+			f.Unreadable, f.EndUnreadable = append(f.Unreadable, "the session's tree database"), true
 		}
 		switch {
 		case endErr != nil:

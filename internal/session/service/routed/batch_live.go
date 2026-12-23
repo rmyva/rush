@@ -3,7 +3,9 @@ package routed
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"maps"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -125,4 +127,108 @@ func EachTreeWriter(ctx context.Context, sessions any, f func(*sql.DB) error) er
 		return nil
 	}
 	return tree.ReadTrees(ctx, func(conns treestore.Conns) error { return f(conns.Write) })
+}
+
+// EachTreeWriterAfter is EachTreeWriter rotating past the tree after; see
+// treestore.ReadTreesAfter.
+func EachTreeWriterAfter(ctx context.Context, sessions any, after string, f func(*sql.DB) error) (string, error) {
+	tree := treesOf(sessions)
+	if tree == nil {
+		return after, nil
+	}
+	return tree.ReadTreesAfter(ctx, after, func(conns treestore.Conns) error { return f(conns.Write) })
+}
+
+// RetentionStore is the periodic purge of finished batch work.
+type RetentionStore interface {
+	BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, budget time.Duration) (int64, error)
+}
+
+// Retention is shared, followed by every tree in turn; a nil shared stays nil.
+func Retention(shared *BatchStore, sessions any) RetentionStore {
+	tree := treesOf(sessions)
+	if tree == nil || shared == nil {
+		return shared
+	}
+	return retention{shared: shared, tree: tree}
+}
+
+type retention struct {
+	shared *BatchStore
+	tree   *treestore.Store
+}
+
+// The trees have their own budget: a shared backlog must not starve them.
+func (r retention) BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, budget time.Duration) (int64, error) {
+	total, sharedErr := r.shared.BatchPurgeExpiredWithin(ctx, cutoff, budget)
+	if budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+	err := r.tree.ReadTreesInTurn(ctx, func(conns treestore.Conns) error {
+		n, err := purgeTree(ctx, r.tree, conns, func(t *BatchStore) (int64, error) {
+			return t.BatchPurgeExpiredWithin(ctx, cutoff, budget)
+		})
+		total += n
+		return err
+	})
+	return total, errors.Join(sharedErr, err)
+}
+
+// PurgeEachTree runs purge on the batch store of every readable tree and sums
+// its results.
+func PurgeEachTree(ctx context.Context, sessions any, purge func(*BatchStore) (int64, error)) (int64, error) {
+	tree := treesOf(sessions)
+	if tree == nil {
+		return 0, nil
+	}
+	var total int64
+	err := tree.ReadTrees(ctx, func(conns treestore.Conns) error {
+		n, err := purgeTree(ctx, tree, conns, purge)
+		total += n
+		return err
+	})
+	return total, err
+}
+
+// purgeTree drops the index entries of the roots purge removed from one tree.
+// Only roots seen before the purge: an entry is written before its rows.
+func purgeTree(ctx context.Context, tree *treestore.Store, conns treestore.Conns, purge func(*BatchStore) (int64, error)) (int64, error) {
+	before, err := treeBatchRoots(ctx, conns.Read)
+	if err != nil {
+		return 0, err
+	}
+	n, purgeErr := purge(NewBatchStore(conns.Write, conns.Read))
+	if n == 0 {
+		return 0, purgeErr
+	}
+	ctx = context.WithoutCancel(ctx)
+	after, err := treeBatchRoots(ctx, conns.Read)
+	if err != nil {
+		return n, errors.Join(purgeErr, err)
+	}
+	for root := range before {
+		if !after[root] {
+			purgeErr = errors.Join(purgeErr, tree.DropRoot(ctx, root))
+		}
+	}
+	return n, purgeErr
+}
+
+func treeBatchRoots(ctx context.Context, conn *sql.DB) (map[string]bool, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT root_id FROM batch_nodes WHERE node_id = root_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }

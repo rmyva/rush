@@ -9,6 +9,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // batchResetRefusedError turns a *session.BatchResetRefusal into the same
@@ -48,11 +49,6 @@ func ResetLiveLoopRefusal(ctx context.Context, a *app.App, sessionID string) err
 // ledger. The plain-wipe fallback
 // exists only for a configless App (nil DB).
 func BatchResetSessionHistory(ctx context.Context, a *app.App, sessionID string) (session.BatchResetOutcome, error) {
-	// A tree session has no rows here: the wipe would change nothing and the
-	// counters would still be reset.
-	if err := routed.RequireShared(ctx, a.Sessions, sessionID); err != nil {
-		return session.BatchResetOutcome{}, err
-	}
 	if a.DB() == nil {
 		// No database can hold batch rows: the plain wipe is all there is.
 		if err := a.Messages.DeleteSessionMessages(ctx, sessionID); err != nil {
@@ -60,16 +56,23 @@ func BatchResetSessionHistory(ctx context.Context, a *app.App, sessionID string)
 		}
 		return session.BatchResetOutcome{}, nil
 	}
+	// The wipe runs in the database holding the session.
+	write, _, release, err := routed.SessionHandles(ctx, a.Sessions, sessionID, a.DB(), a.DB())
+	if err != nil {
+		return session.BatchResetOutcome{}, fmt.Errorf("failed to reset session %s: %w", sessionID, err)
+	}
+	defer release()
+	messages := message.OnHandles(a.Messages, write, write)
 	// H4 W2: the legacy reset's RecoverOwnerScope twin
 	// recovers dead-host roots before its refusal: a dead host's running
 	// roots become interrupted/host_lost FIRST, so the atomic refusal below
 	// judges only work a live host still holds. Best-effort: a failed
 	// recovery keeps the conservative refusal. Accepted without a budget:
 	// an explicit user command, not a hot path.
-	if _, err := session.NewBatchStore(a.DB()).BatchRecoverOwnerScope(ctx, sessionID, session.BatchSharedHostProbe(a.DataDirectory())); err != nil {
+	if _, err := session.NewBatchStore(write).BatchRecoverOwnerScope(ctx, sessionID, session.BatchSharedHostProbe(a.DataDirectory())); err != nil {
 		slog.Debug("sessions reset: batch dead-host recovery failed; refusal stays conservative", "session_id", sessionID, "err", err)
 	}
-	out, err := session.NewBatchStore(a.DB()).BatchResetOwnerHistory(ctx, a.Messages, sessionID)
+	out, err := session.NewBatchStore(write).BatchResetOwnerHistory(ctx, messages, sessionID)
 	var refusal *session.BatchResetRefusal
 	if errors.As(err, &refusal) {
 		return session.BatchResetOutcome{}, BatchResetRefusedError(sessionID, refusal)

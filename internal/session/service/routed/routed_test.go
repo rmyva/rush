@@ -48,14 +48,12 @@ var (
 		"UpdateWorkerReviewerReasoningEffort", "UpdateSmartReasoningEffort", "UpdateFastReasoningEffort",
 		"UpdateWorkerReasoningEffort", "UpdateReviewerReasoningEffort", "UpdateSystemPrompt", "Rename",
 		"SetEndedReason", "SetBudget", "LowerAgentDepth", "BindAgentModelRole", "BindSessionRoleContract",
-		"BindRootRoleContract", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
+		"BindRootRoleContract", "ResetCostBase", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
 		"StoreSessionCredentialRequirement", "CreatePendingInject", "DeleteInterruptInject",
 		"CreateTaskSession", "CreateTaskSessionWithAgentDepth",
+		"WithFinalizationTx", "BindAgentFinalization", "PrepareAgentFinalizationQueue",
 	}
-	refusedMethods = []string{
-		"ResetCostBase", "WithFinalizationTx", "BindAgentFinalization",
-		"PrepareAgentFinalizationQueue",
-	}
+	refusedMethods = []string{}
 	// Fork reads one database and writes another; delete spans three.
 	forkDeleteMethods = []string{"ForkSession", "ForkSessionTx", "Delete", "DeleteTree", "DeleteTreeGuarded"}
 	// Run queue and orphan outbox (queue.go): by session, by row id, or a scan.
@@ -71,6 +69,7 @@ var (
 )
 
 type fixture struct {
+	dataDir  string
 	shared   *sql.DB
 	base     coresession.Service
 	sessions coresession.Service
@@ -92,7 +91,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(func() { require.NoError(t, tree.Close()) })
 
 	q := db.New(conn)
-	f := &fixture{shared: conn}
+	f := &fixture{dataDir: dataDir, shared: conn}
 	f.base = coresession.NewServiceWithWorkspace(q, conn, nil, nil, "", "", true, coresession.WithTreeStore(tree))
 	f.sessions = routed.Wrap(f.base, tree)
 	f.messages = message.Routed(message.NewService(q), tree, conn, conn)
@@ -315,6 +314,10 @@ func TestTreeSessionWritesReachTheTree(t *testing.T) {
 	charged, err := f.sessions.IncrementCost(ctx, "resident", 1)
 	require.NoError(t, err)
 	require.InDelta(t, 3, charged.OwnCost, 1e-9)
+	require.NoError(t, f.sessions.ResetCostBase(ctx, "resident"))
+	reset, err := f.sessions.Get(ctx, "resident")
+	require.NoError(t, err)
+	require.InDelta(t, 3, reset.CostBase, 1e-9)
 	title, err := f.sessions.CreateTitleSession(ctx, "resident")
 	require.NoError(t, err)
 

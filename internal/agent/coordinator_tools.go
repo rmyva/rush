@@ -818,6 +818,7 @@ func newFinalizationWiring(deps FinalizationWiringDeps, coord *coordinator) (*fi
 		ResultGate:  deps.ResultGate,
 		BindScope:   finalizationBindScopeFor(coord),
 		ScopeFacts:  scopeFacts,
+		Database:    deps.NoticeStore.TreeWriter,
 		Poll:        defaultFinalizationPollInterval,
 	})
 	if err != nil {

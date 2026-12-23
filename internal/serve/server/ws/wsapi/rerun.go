@@ -16,6 +16,7 @@ import (
 	hub "github.com/PHPCraftdream/rush/internal/serve/server/hub"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -89,6 +90,14 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 
 	if a.AgentCoordinator == nil {
 		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
+		return
+	}
+
+	// A tree session's history cannot be truncated yet: refuse before the live
+	// turn is cancelled.
+	if err := routed.RequireShared(ctx, a.Sessions, sessionID); err != nil {
+		slog.Warn("ws: rerun: refusing", "sessionID", sessionID, "messageID", p.MessageID, "err", err)
+		c.Reply(msg.ID, wire.EventError, nil, "rerun is not available, nothing was changed: "+err.Error())
 		return
 	}
 

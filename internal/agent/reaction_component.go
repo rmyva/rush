@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/session"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -625,7 +626,7 @@ func (c *coordinator) RunMaintenanceSweep(ctx context.Context) {
 	// store the adapter used to expose through ReactionPort, passed only at
 	// this construction site (nil: not bound -- the sweep is then a no-op).
 	rc := newReactionComponent(c)
-	rc.Maintenance = batchCutoverReactionStore(c)
+	rc.Maintenance = routed.Retention(batchCutoverReactionStore(c), c.sessions)
 	rc.RunMaintenanceSweep(ctx)
 }
 

@@ -198,9 +198,6 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	// performs job retention. The batch retention API (R10c) owns the
 	// cutoff policy; no legacy ledger table is queried.
 	var batchAffectedTotal int64
-	if purgeJobs && sesslocks.HasTreeSessions(cmd.Context(), a) {
-		fmt.Fprintln(os.Stderr, "note: --jobs-older-than does not purge batch work of tree sessions")
-	}
 	if purgeJobs {
 		batchAffected, batchErr := sessbatch.GcBatchRetention(cmd.Context(), a, dryRun, jobsOlderThan)
 		if batchErr != nil {

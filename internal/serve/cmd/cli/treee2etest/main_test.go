@@ -32,14 +32,19 @@ func TestMain(m *testing.M) {
 }
 
 // runProgram prints "output-of-<name>". With a started and a release file it
-// first creates the former and waits for the latter; with "sleep" it sleeps.
+// first creates the former and waits for the latter (longer for "outlast"); with
+// "sleep" it sleeps.
 func runProgram(args []string) {
 	if len(args) == 2 && args[1] == "sleep" {
 		time.Sleep(3 * time.Second)
 	}
 	if len(args) == 3 {
 		_ = os.WriteFile(args[1], nil, 0o600)
-		for deadline := time.Now().Add(40 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		limit := 40 * time.Second
+		if args[0] == "outlast" {
+			limit = 100 * time.Second
+		}
+		for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 			if _, err := os.Stat(args[2]); err == nil {
 				break
 			}

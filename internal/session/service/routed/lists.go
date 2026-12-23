@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -83,6 +84,42 @@ func (s *Service) addTrees(ctx context.Context, out []coresession.Session, list 
 	}
 	slices.SortStableFunc(out, func(a, b coresession.Session) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
 	return out, err
+}
+
+// ReadableSessions drops from ids the tree sessions whose database cannot be
+// read and names them, so a reader of many sessions can go on; sessions is a
+// Service.
+func ReadableSessions(ctx context.Context, sessions any, ids []string) ([]string, map[string]bool) {
+	tree := treesOf(sessions)
+	if tree == nil || tree.Unavailable() != nil {
+		return ids, nil
+	}
+	readable := make([]string, 0, len(ids))
+	broken := map[string]bool{}
+	for _, id := range ids {
+		if err := readSession(ctx, tree, id); err != nil {
+			slog.Warn("Tree session cannot be read", "session_id", id, "error", err)
+			broken[id] = true
+			continue
+		}
+		readable = append(readable, id)
+	}
+	return readable, broken
+}
+
+// readSession queries the tree of a tree session: opening alone may read nothing.
+func readSession(ctx context.Context, tree *treestore.Store, id string) error {
+	// The zero shared handles come back for a shared session.
+	conns, release, err := tree.Route(ctx, id, treestore.Conns{})
+	if err != nil {
+		return err
+	}
+	defer release()
+	if conns.Read == nil {
+		return nil
+	}
+	var found bool
+	return conns.Read.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)`, id).Scan(&found)
 }
 
 // SessionEndReasonRows reads ended_reason of ids from the databases holding

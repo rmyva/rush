@@ -259,13 +259,12 @@ Remotes:
 
 - `origin` = `PHPCraftdream/rush`: our repository and the authoritative
   `main` ("upstream" in this document). Pull requests are merged here.
-- `rmyva` = `rmyva/rush`: the CI validation fork. **For now probes run
-  there and full runs on `origin`** (the operator sent runs upstream on
-  2026-12-23; before that everything ran in the fork). `flake-probe.yml` is
-  disabled on `origin`: do not enable it or rename around it. The two accounts
-  have separate runners, so probes do not delay a full run. The fork's
-  `main` is kept level by fast-forward only,
-  never forced. A local pre-push guard refuses a push to the fork while the
+- `rmyva` = `rmyva/rush`: the CI validation fork. **Every new CI run goes
+  there**, probes and full runs alike (operator's rule, 2026-12-23 evening;
+  it replaces full runs on `origin`). `flake-probe.yml` is disabled on
+  `origin`: do not enable it or rename around it. Probes share the fork's
+  runners with a full run. The fork's `main` is kept level by fast-forward
+  only, never forced. A local pre-push guard refuses a push to the fork while the
   account it watches has CI runs by someone else in the last two hours; our
   own runs do not count. Do not work around a refusal: wait until the time
   it names or ask the operator.
@@ -279,10 +278,10 @@ Workflow for a change:
 
 1. Work on a lane branch in its own worktree under `worktrees/`.
 2. Probe the lane in the fork (`flake-probe/<name>`), then push the train's
-   head to `origin` and run
-   `gh workflow run ci.yml --repo PHPCraftdream/rush --ref <branch> -f full=true`.
-3. On a green run of that exact head, open its pull request and merge it
-   there with
+   head to the fork as `validation/<slug>` and run
+   `gh workflow run ci.yml --repo rmyva/rush --ref validation/<slug> -f full=true`.
+3. On a green run of that exact head, push the branch to `origin`, open its
+   pull request and merge it there with
    `--merge --match-head-commit <sha>`. Read the job list, not only the
    failures: when `checks` fails, `tests` is skipped and proves nothing. If `origin/main` moved and
    shares a file with the pull request, merge `origin/main` into the
@@ -343,10 +342,10 @@ queue. These rules follow from that.
   proves first that it compiles. On 2026-12-23 such a check was dispatched as
   a whole affected run: it held four Windows runners while the full run of a
   train waited 28 minutes in the queue.
-- **One heavy run at a time per account.** While a train's full run is queued
-  or running on `origin`, nothing else is dispatched there; lanes go to the
-  fork as probes. An affected run took 50 minutes there and hides failures
-  behind `-failfast`; a probe names them all.
+- **One heavy run at a time.** While a train's full run is queued or running
+  in the fork, start no other full or affected run; lanes go as probes over
+  the touched packages only. An affected run took 50 minutes and hides
+  failures behind `-failfast`; a probe names them all.
 - **The `.githooks/check_*.sh` guards run before a probe.** Lint and tests do
   not check file sizes, directories or layers: on 2026-12-23 a lane with clean
   lint and a green probe was two lines over the 900-line guard.

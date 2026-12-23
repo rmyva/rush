@@ -23,12 +23,13 @@ var sharedBatchMethods = map[string]string{
 	"Reserve": "commit hook", "ReserveIdentity": "commit hook", "Project": "commit hook",
 	// Rootless or multi-owner maintenance of the shared store (step R3-5).
 	"BatchRecoverDeadHost": "R3-5", "BatchRecoverPass": "R3-5", "RecoverHostsOnce": "R3-5",
-	"BatchCountExpired": "R3-5", "BatchPurgeExpired": "R3-5", "BatchPurgeExpiredWithin": "R3-5",
+	"BatchCountExpired": "per tree: PurgeEachTree", "BatchPurgeExpired": "per tree: PurgeEachTree",
+	"BatchPurgeExpiredWithin": "per tree: Retention",
 	// Deletion, reset, rerun and history views are refused or not routed.
 	"BatchOwnerDeleteHistory": "R3-6", "BatchHistoryReconcileDelivery": "R3-6",
 	"BatchDisposeLegacyBoundNotices": "R3-6", "BatchResetOwnerHistory": "R3-6", "BatchRerunReconcile": "R3-6",
 	"BatchHistorySnapshot": "R3-7", "BatchHistoryRootViews": "R3-7",
-	"BatchCountJobsOlderThan": "R3-8", "BatchPurgeJobsOlderThan": "R3-8",
+	"BatchCountJobsOlderThan": "per tree: PurgeEachTree", "BatchPurgeJobsOlderThan": "per tree: PurgeEachTree",
 }
 
 func batchStoreMethods(t *testing.T, pattern string) []string {

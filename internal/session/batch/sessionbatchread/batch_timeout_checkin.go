@@ -86,6 +86,10 @@ LIMIT ?`
 // service resets neither the due time nor the one-shot receipt.
 type BatchTimeoutCheckin struct {
 	sqlDB *sql.DB
+	// walk runs scan on the writer of each tree database past after.
+	walk TreeWalk
+	// lastTree is the last tree scanned.
+	lastTree string
 
 	mu         sync.Mutex
 	now        func() time.Time
@@ -102,6 +106,10 @@ type BatchTimeoutCheckin struct {
 	// app runtime may Stop before ever Starting.
 	started atomic.Bool
 }
+
+// TreeWalk runs scan on the writer of every tree database, one lease at a
+// time, starting past the tree after; next is the last tree visited.
+type TreeWalk func(ctx context.Context, after string, scan func(*sql.DB) error) (next string, err error)
 
 // NewBatchTimeoutCheckin builds a scanner on the given *sql.DB with the
 // production clock, no wake hook, and the default page size. Construction
@@ -133,6 +141,13 @@ func (s *BatchTimeoutCheckin) SetWakeFunc(wake func(ctx context.Context, ownerSe
 	s.wake = wake
 }
 
+// SetTreeWalk makes the ticker scan the tree databases too. Call before Start.
+func (s *BatchTimeoutCheckin) SetTreeWalk(walk TreeWalk) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.walk = walk
+}
+
 // Start arms the ticker goroutine. Idempotent; safe to call before or after
 // Stop (a post-Stop Start does not resurrect the goroutine — the scanner
 // exits on the closed stop channel).
@@ -155,6 +170,12 @@ func (s *BatchTimeoutCheckin) Start() {
 					// tick rescans.
 					if _, err := s.ScanOnce(ctx); err != nil {
 						slog.Error("Batch timeout check-in scan failed", "err", err)
+					}
+					cancel()
+					// The trees have their own budget.
+					ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+					if _, err := s.ScanTreesOnce(ctx); err != nil {
+						slog.Debug("Batch timeout check-in scan of trees finished with errors", "err", err)
 					}
 					cancel()
 				}
@@ -197,6 +218,27 @@ type batchTimeoutCheckinPayload struct {
 	} `json:"timeout"`
 }
 
+// ScanTreesOnce is ScanOnce for the tree databases, resuming past the last one
+// scanned. A tree that fails is reported and the rest are still scanned.
+func (s *BatchTimeoutCheckin) ScanTreesOnce(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	walk, after := s.walk, s.lastTree
+	s.mu.Unlock()
+	if walk == nil {
+		return 0, nil
+	}
+	committed := 0
+	next, err := walk(ctx, after, func(conn *sql.DB) error {
+		n, err := s.scan(ctx, conn)
+		committed += n
+		return err
+	})
+	s.mu.Lock()
+	s.lastTree = next
+	s.mu.Unlock()
+	return committed, err
+}
+
 // ScanOnce pages every nonterminal candidate once and commits a check-in
 // (receipt + retained notice) for each DUE one. It returns the number of
 // check-ins committed. Only context/page errors abort with an error; a
@@ -210,6 +252,11 @@ type batchTimeoutCheckinPayload struct {
 // genuinely level-readable: the next pass resumes exactly where the
 // backlog stands (a committed check-in removes the node from the set).
 func (s *BatchTimeoutCheckin) ScanOnce(ctx context.Context) (int, error) {
+	return s.scan(ctx, s.sqlDB)
+}
+
+// scan is ScanOnce on one database.
+func (s *BatchTimeoutCheckin) scan(ctx context.Context, conn *sql.DB) (int, error) {
 	select {
 	case <-s.stop:
 		return 0, nil
@@ -232,7 +279,7 @@ func (s *BatchTimeoutCheckin) ScanOnce(ctx context.Context) (int, error) {
 		// transaction: checkinRow opens a BeginTx on the same single pooled
 		// connection a live iterator would hold, so checking in inside
 		// rows.Next() would deadlock.
-		page, err := s.readCandidatePage(ctx, now.Unix(), cursorTime, cursorNode, pageSize, budget)
+		page, err := s.readCandidatePage(ctx, conn, now.Unix(), cursorTime, cursorNode, pageSize, budget)
 		if err != nil {
 			return committed, fmt.Errorf("batch timeout check-in scan: %w", err)
 		}
@@ -241,7 +288,7 @@ func (s *BatchTimeoutCheckin) ScanOnce(ctx context.Context) (int, error) {
 			cursorTime, cursorNode = page[n-1].CreatedAt, page[n-1].NodeID
 		}
 		for _, row := range page {
-			ok, err := s.checkinRow(ctx, now, row)
+			ok, err := s.checkinRow(ctx, conn, now, row)
 			if err != nil {
 				// One row's failure never aborts the scan: it retries on
 				// the next pass.
@@ -261,8 +308,8 @@ func (s *BatchTimeoutCheckin) ScanOnce(ctx context.Context) (int, error) {
 
 // readCandidatePage reads one keyset page of at most limit candidate rows
 // and closes the iterator before returning (see ScanOnce).
-func (s *BatchTimeoutCheckin) readCandidatePage(ctx context.Context, nowUnix, cursorTime int64, cursorNode string, pageSize, limit int) ([]batchTimeoutCheckinRow, error) {
-	rows, err := s.sqlDB.QueryContext(ctx, batchTimeoutCheckinSelect, nowUnix, cursorTime, cursorNode, pageSize)
+func (s *BatchTimeoutCheckin) readCandidatePage(ctx context.Context, conn *sql.DB, nowUnix, cursorTime int64, cursorNode string, pageSize, limit int) ([]batchTimeoutCheckinRow, error) {
+	rows, err := conn.QueryContext(ctx, batchTimeoutCheckinSelect, nowUnix, cursorTime, cursorNode, pageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +330,7 @@ func (s *BatchTimeoutCheckin) readCandidatePage(ctx context.Context, nowUnix, cu
 
 // checkinRow handles one candidate: parse, due check, then the fenced
 // one-shot transaction. Returns whether a check-in was committed.
-func (s *BatchTimeoutCheckin) checkinRow(ctx context.Context, now time.Time, row batchTimeoutCheckinRow) (bool, error) {
+func (s *BatchTimeoutCheckin) checkinRow(ctx context.Context, conn *sql.DB, now time.Time, row batchTimeoutCheckinRow) (bool, error) {
 	var p batchTimeoutCheckinPayload
 	if len(row.Payload) == 0 {
 		// Most nonterminal task nodes carry no timeout payload at all: the
@@ -306,7 +353,7 @@ func (s *BatchTimeoutCheckin) checkinRow(ctx context.Context, now time.Time, row
 	text := fmt.Sprintf("Timeout reached for batch task %s (%s) — it is still running (requested %ds). This was a one-time check-in; it will not repeat automatically. Decide whether to keep waiting, check again later, or stop it with batch_stop.",
 		row.RootID, p.Tool, p.Timeout.Seconds)
 
-	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}

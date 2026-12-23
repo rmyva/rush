@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -133,4 +135,77 @@ func TestGuardedDeleteOfResidentSession(t *testing.T) {
 	_, err = f.sessions.Get(ctx, "resident")
 	require.ErrorIs(t, err, sql.ErrNoRows)
 	require.Zero(t, sharedRows(t, f.shared))
+}
+
+// Fails if finishDelete records a guarded deletion with AddDelete.
+func TestGuardedDeleteRecordsAGuardedIntent(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	registry, err := migrater.OpenWriter(ctx, filepath.Join(f.dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, registry.Close()) }()
+	for _, query := range []string{
+		`CREATE TABLE seen (session_id TEXT, guarded INTEGER)`,
+		`CREATE TRIGGER see AFTER INSERT ON pending_deletes BEGIN INSERT INTO seen VALUES (NEW.session_id, NEW.guarded); END`,
+	} {
+		_, err := registry.ExecContext(ctx, query)
+		require.NoError(t, err)
+	}
+	pass := func(context.Context, *sql.Tx) error { return nil }
+
+	require.NoError(t, f.sessions.(*routed.Service).DeleteResidentGuarded(ctx, []string{"child"}, pass))
+	require.NoError(t, f.sessions.Delete(ctx, "resident"))
+
+	var child, resident int
+	require.NoError(t, registry.QueryRowContext(ctx, `SELECT
+		(SELECT guarded FROM seen WHERE session_id = 'child'),
+		(SELECT guarded FROM seen WHERE session_id = 'resident')`).Scan(&child, &resident))
+	require.Equal(t, 1, child)
+	require.Zero(t, resident)
+}
+
+// A process died between the guard and the tree commit: the session stays.
+// Fails if replayDelete stops calling cancelGuarded. The second half fails if
+// addDelete lets a guarded intent overwrite an unguarded one.
+func TestGuardedIntentIsCancelledByTheNextProcess(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	trees := f.sessions.(*routed.Service).Trees()
+	require.NoError(t, trees.AddGuardedDelete(ctx, "resident", []string{"resident"}))
+
+	next := routed.Wrap(f.base, trees)
+
+	_, err := next.Get(ctx, "resident")
+	require.NoError(t, err)
+	pending, err := trees.PendingDeletes(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+
+	require.NoError(t, trees.AddDelete(ctx, "resident", []string{"resident"}))
+	require.NoError(t, trees.AddGuardedDelete(ctx, "resident", []string{"resident"}))
+	next = routed.Wrap(f.base, trees)
+	_, err = next.Get(ctx, "resident")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+}
+
+// The tree commit is done, the registry is not: the replay completes it. Fails
+// if cancelGuarded cancels without looking for the session.
+func TestCommittedGuardedDeleteIsCompleted(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	trees := f.sessions.(*routed.Service).Trees()
+	conns, release, err := trees.Lease(ctx, "resident")
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(ctx, `DELETE FROM sessions WHERE id = 'child'`)
+	release()
+	require.NoError(t, err)
+	require.NoError(t, trees.AddGuardedDelete(ctx, "resident", []string{"child"}))
+
+	routed.Wrap(f.base, trees)
+
+	_, err = trees.Resolve(ctx, "child")
+	require.ErrorIs(t, err, treestore.ErrUnknownSession)
+	pending, err := trees.PendingDeletes(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
 }
