@@ -429,3 +429,41 @@ func TestSwitchOffInstallsNothing(t *testing.T) {
 	base := coresession.NewService(db.New(conn), conn)
 	require.Same(t, base, routed.Wrap(base, tree))
 }
+
+// A tree holds data only behind the tree fence; without it the session stays
+// shared. Fails if reserveTree skips the fence, or if CreateWithID or
+// ForkSessionTx drops its errNoBarrier branch.
+func TestNoTreeWithoutTheTreeFence(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	trees := f.sessions.(*routed.Service).Trees()
+	_, err := f.shared.ExecContext(ctx, `CREATE TRIGGER no_fence BEFORE UPDATE ON goose_db_version
+		BEGIN SELECT RAISE(ABORT, 'no fence'); END`)
+	require.NoError(t, err)
+
+	created, err := f.sessions.Create(ctx, "new")
+	require.NoError(t, err)
+	byID, err := f.sessions.CreateWithID(ctx, "by-id", "new")
+	require.NoError(t, err)
+	fork, err := f.sessions.ForkSession(ctx, "resident", "copy")
+	require.NoError(t, err)
+	for _, id := range []string{created.ID, byID.ID, fork.ID} {
+		resident, err := trees.TreeResident(ctx, id)
+		require.NoError(t, err)
+		require.False(t, resident, id)
+		_, err = f.base.Get(ctx, id)
+		require.NoError(t, err, id)
+	}
+
+	_, err = f.shared.ExecContext(ctx, `DROP TRIGGER no_fence`)
+	require.NoError(t, err)
+	after, err := f.sessions.Create(ctx, "after")
+	require.NoError(t, err)
+	resident, err := trees.TreeResident(ctx, after.ID)
+	require.NoError(t, err)
+	require.True(t, resident)
+	var marks int
+	require.NoError(t, f.shared.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 99999999999998`).Scan(&marks))
+	require.Equal(t, 1, marks)
+}

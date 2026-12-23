@@ -713,7 +713,8 @@ func (l *cliLoop) quotaPhase() cliStepResult {
 	slices.Sort(childIDs)
 	questions := make(map[string]sessionnotice.ChildQuestion)
 	writer := l.host.batchCutoverWriter()
-	facts := agent.NewBatchCutoverNodeFacts(batchsession.NewBatchStoreWithReader(writer, l.host.batchCutoverReader(writer)).Routed(l.env.Sessions()), nil, writer)
+	store := batchsession.NewBatchStoreWithReader(writer, l.host.batchCutoverReader(writer)).Routed(l.env.Sessions())
+	facts := agent.NewBatchCutoverNodeFacts(store, nil, writer)
 	owners := make(map[string]bool)
 	for _, row := range rows {
 		if row.OwnerSessionID != "" {
@@ -727,8 +728,7 @@ func (l *cliLoop) quotaPhase() cliStepResult {
 			return cliStepResult{ev: evScopeWaitErr, final: final, err: exitErr}
 		}
 		for _, heldRow := range held {
-			var noticeText string
-			err := l.host.batchCutoverWriter().QueryRowContext(l.ctx, `SELECT text FROM session_notices WHERE id = ?1 AND owner = ?2 AND kind = ?3 AND delivery IN ('pending','done') AND wake = 1 AND reacted = 0`, heldRow.ID, owner, sessionnotice.NoticeKindChildQuestion).Scan(&noticeText)
+			noticeText, err := appbatch.HeldQuestionNotice(l.ctx, store, writer, owner, heldRow.ID)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					continue

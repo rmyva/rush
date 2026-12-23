@@ -156,9 +156,9 @@ func (c *cancelRecordingCoordinator) CancelTurn(sessionID string) {
 	c.cancelled = append(c.cancelled, sessionID)
 }
 
-// A tree session cannot be truncated: the refusal must leave the live turn
-// running. Fails if handleRerunMessage drops its RequireShared check.
-func TestRerunOfTreeSessionRefusesBeforeCancel(t *testing.T) {
+// A tree session is truncated in its tree. Fails if handleRerunMessage passes
+// a.DB() to batchRerunReconcile (the target is "not found" there).
+func TestRerunOfTreeSessionTruncatesInTree(t *testing.T) {
 	// No t.Parallel: t.Setenv.
 	t.Setenv(treestore.SwitchEnv, "1")
 	cwd := t.TempDir()
@@ -168,11 +168,17 @@ func TestRerunOfTreeSessionRefusesBeforeCancel(t *testing.T) {
 	sess, err := a.Sessions.Create(ctx, "tree")
 	require.NoError(t, err)
 	require.ErrorIs(t, routed.RequireShared(ctx, a.Sessions, sess.ID), treestore.ErrNotRouted, "precondition: a tree session")
-	target, err := a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
-		Role:  message.User,
-		Parts: []message.ContentPart{message.TextContent{Text: "prompt"}},
-	})
-	require.NoError(t, err)
+	create := func(role message.MessageRole, text string) message.Message {
+		m, createErr := a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
+			Role:  role,
+			Parts: []message.ContentPart{message.TextContent{Text: text}},
+		})
+		require.NoError(t, createErr)
+		return m
+	}
+	kept := create(message.User, "kept")
+	target := create(message.User, "prompt")
+	create(message.Assistant, "tail")
 	coord := &cancelRecordingCoordinator{}
 	a.AgentCoordinator = coord
 	raw, err := json.Marshal(RerunMessagePayload{SessionID: sess.ID, MessageID: target.ID})
@@ -182,8 +188,11 @@ func TestRerunOfTreeSessionRefusesBeforeCancel(t *testing.T) {
 	handleRerunMessage(ctx, a, client, WSMessage{ID: "rerun", Payload: raw})
 
 	reply := decodeReply(t, client)
-	require.Equal(t, EventError, reply.Type)
-	require.Contains(t, reply.Error, "nothing was changed")
-	require.Empty(t, coord.cancelled)
-	require.Empty(t, coord.started)
+	require.Equal(t, EventResponse, reply.Type, reply.Error)
+	require.Equal(t, []string{sess.ID}, coord.cancelled)
+	require.Equal(t, []string{sess.ID}, coord.started)
+	left, err := a.Messages.List(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, left, 1)
+	require.Equal(t, kept.ID, left[0].ID)
 }

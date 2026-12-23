@@ -176,6 +176,9 @@ func (s *Service) ReconcileInterruptInjectEnqueue(ctx context.Context, inject co
 func (s *Service) LeaseRunQueueEntry(ctx context.Context, id, leasedBy string, ttl time.Duration) (out *coresession.RunQueueEntry, err error) {
 	err = s.write(ctx, id, func(t store) error {
 		out, err = t.LeaseRunQueueEntry(ctx, id, leasedBy, ttl)
+		if out != nil && t != s.store {
+			out.FinalizationLease = out.FinalizationLease.InTree(s.lease(id))
+		}
 		return err
 	})
 	if out != nil {

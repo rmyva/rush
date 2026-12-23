@@ -2,6 +2,8 @@ package treee2etest
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -157,4 +159,32 @@ func TestTurnPointerOfTreeSession(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, found)
 	require.Empty(t, pointers())
+}
+
+// The first tree that holds data shuts older builds out. Fails if reserveTree
+// drops the FenceTreelessBuilds call.
+func TestFirstTreeShutsOutOlderBuilds(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "moved", "FIRST-TEXT")
+	f.requireFenced(t)
+}
+
+// The single layout without trees writes no marker. Fails if the tree fence is
+// written when the database is opened or migrated.
+func TestSingleLayoutKeepsOlderBuilds(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.cwd, "rush.json")
+	config, err := os.ReadFile(path)
+	require.NoError(t, err)
+	single := strings.Replace(string(config), `"layout":"per_tree"`, `"layout":"single"`, 1)
+	require.NotEqual(t, string(config), single)
+	require.NoError(t, os.WriteFile(path, []byte(single), 0o600))
+
+	f.run(t, "plain", "FIRST-TEXT")
+	f.rush(t, "sessions", "list")
+
+	conn, err := db.Connect(t.Context(), f.data)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	require.Zero(t, counter(t, conn)(`SELECT COUNT(*) FROM goose_db_version WHERE version_id IN (99999999999998, 99999999999999)`))
 }

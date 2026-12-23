@@ -73,8 +73,8 @@ func TestWebBatchQuestionPersonThenModel(t *testing.T) {
 	webPersonThenModel(t, newWebQuestionFixture(t))
 }
 
-// The same in a tree session. Fails if RefuseTreeTools refuses inspect_agent or
-// inject_agent, or the exact sink's ReplayRead reads the shared writer.
+// The same in a tree session. Fails if agent_turn.go again refuses inspect_agent
+// or inject_agent for a tree session, or the exact sink's ReplayRead reads the shared writer.
 func TestWebBatchQuestionPersonThenModelInTreeSession(t *testing.T) {
 	f := newWebQuestionFixture(t)
 	f.storeInTrees(t)

@@ -162,7 +162,7 @@ func sessionsInjectCmdRun(cmd *cobra.Command, args []string) error {
 		if a.DB == nil {
 			return fmt.Errorf("session %q cannot be injected: durable batch question state unavailable; refusing inject", sessionID)
 		}
-		return cliInjectDurableQuestionGuard(ctx, a.DB(), sessionID)
+		return cliInjectDurableQuestionGuard(ctx, a.DB(), a.Sessions, sessionID)
 	}
 	sess, msg, err := doInject(cmd.Context(), a.Sessions, a.Messages, args[0], text, interrupt, guard)
 	if err != nil {
@@ -420,12 +420,14 @@ func doInject(
 
 // cliInjectDurableQuestionGuard refuses generic CLI injection into a child
 // with an outstanding durable batch question before any message or pending
-// inject is created. It calls the one shared fail-closed batchlife guard.
-func cliInjectDurableQuestionGuard(ctx context.Context, writer *sql.DB, sessionID string) error {
+// inject is created. It calls the one shared fail-closed batchlife guard; a tree
+// session's question is in its tree, found through sessions.
+func cliInjectDurableQuestionGuard(ctx context.Context, writer *sql.DB, sessions any, sessionID string) error {
 	if writer == nil {
 		return fmt.Errorf("session %q cannot be injected: durable batch question state unavailable; refusing inject", sessionID)
 	}
-	facts := batchlife.NewBatchCutoverNodeFacts(nil, nil, writer)
+	store := session.NewBatchStore(writer).Routed(sessions)
+	facts := batchlife.NewBatchCutoverNodeFacts(store, nil, writer)
 	if err := batchlife.RefuseDurableQuestionAction(ctx, facts, sessionID, batchlife.DurableQuestionScopeChild); err != nil {
 		return fmt.Errorf("session %q cannot be injected: %w", sessionID, err)
 	}

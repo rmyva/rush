@@ -35,7 +35,7 @@ import (
 // session (non-default title plus one pre-existing user message, so
 // background title generation never fires and every provider request in
 // the test belongs to the main flow). Returns the app and the session id.
-func newAdmissionRaceApp(t *testing.T, handler http.HandlerFunc) (*App, string) {
+func newAdmissionRaceApp(t *testing.T, handler http.HandlerFunc, configure ...func(*config.ConfigStore)) (*App, string) {
 	t.Helper()
 
 	// Both GlobalConfig() and GlobalConfigData() resolution paths must be
@@ -83,6 +83,9 @@ func newAdmissionRaceApp(t *testing.T, handler http.HandlerFunc) (*App, string) 
 		Model:    "probe",
 	})
 	store.SetupAgents()
+	for _, f := range configure {
+		f(store)
+	}
 
 	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)

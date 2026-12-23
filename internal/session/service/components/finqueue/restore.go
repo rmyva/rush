@@ -105,7 +105,7 @@ func Restore[TData, TContext, TAncestry any](ctx context.Context, db *sql.DB, ro
 		return zero, port.Changed
 	}
 	proof := port.Lease(ctx)
-	if proof == nil || proof.Writer() != db || proof.RowID() != rowID || proof.Token == "" {
+	if proof == nil || !proof.holds(db) || proof.RowID() != rowID || proof.Token == "" {
 		return zero, port.Changed
 	}
 	if proof.Token != token {

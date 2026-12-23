@@ -1,6 +1,7 @@
 package treee2etest
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 
@@ -57,4 +58,33 @@ func TestKillReportsBatchWorkOfTreeSession(t *testing.T) {
 
 	require.NotZero(t, code, "stdout: %s\nstderr: %s", stdout, stderr)
 	require.Contains(t, strings.Join(strings.Fields(stderr), " "), "is not stopped by killing the lock holder")
+}
+
+// inject into a sub-agent with an open durable question is refused: the question
+// is in the tree. Fails if cliInjectDurableQuestionGuard drops Routed(sessions).
+func TestInjectIntoAskingChildOfTreeSessionIsRefused(t *testing.T) {
+	f := newFixture(t)
+	paused := f.pausedBatch(t)
+	var child string
+	var before int
+	f.treeDB(t, paused.Owner, func(conn *sql.DB) {
+		require.NoError(t, conn.QueryRowContext(t.Context(),
+			`SELECT child_session_id FROM batch_nodes WHERE child_session_id IS NOT NULL AND child_session_id != ''`).Scan(&child))
+		require.NoError(t, conn.QueryRowContext(t.Context(),
+			`SELECT COUNT(*) FROM messages WHERE session_id = ?`, child).Scan(&before))
+	})
+
+	code, stdout, stderr := f.exit(t, "", "sessions", "inject", child, "-m", "INJECTED-TEXT")
+
+	require.NotZero(t, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, strings.Join(strings.Fields(stderr), " "), "cannot be injected")
+	f.requireNothingShared(t)
+	f.treeDB(t, paused.Owner, func(conn *sql.DB) {
+		var after, pending int
+		require.NoError(t, conn.QueryRowContext(t.Context(),
+			`SELECT COUNT(*) FROM messages WHERE session_id = ?`, child).Scan(&after))
+		require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM pending_injects`).Scan(&pending))
+		require.Equal(t, before, after)
+		require.Zero(t, pending)
+	})
 }

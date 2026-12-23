@@ -263,7 +263,7 @@ func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case delegate && !delegated:
 		webToolCall(w, "call-delegate", "agent", map[string]any{"prompt": "report back"})
 	case read && !wasRead:
-		webToolCall(w, "call-read", "bash", map[string]any{"description": "echo", "command": "echo refused"})
+		webToolCall(w, "call-read", "bash", map[string]any{"description": "echo", "command": "echo ran-in-tree"})
 	default:
 		webText(w, "waiting")
 	}
@@ -651,10 +651,10 @@ func inTree(t *testing.T, dataDir, sessionID string, f func(*sql.DB)) {
 	f(conns.Write)
 }
 
-// A turn of a tree session is written to its tree database only: bash is
-// refused, delegation runs in the tree. Fails if RefuseTreeTools reports
-// ok=false (bash runs), HostStore ignores its session router (the run fails on
-// the driver marker), or routed.SetBudget writes the shared store.
+// A turn of a tree session is written to its tree database only: bash and
+// delegation run in the tree. Fails if agent_turn.go again refuses bash,
+// HostStore ignores its session router (the run fails on the driver marker), or
+// routed.SetBudget writes the shared store.
 func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 	f := newLayoutFixture(t)
 	f.env[treestore.SwitchEnv] = "1"
@@ -684,7 +684,7 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 		require.Equal(t, messages, count(`SELECT message_count FROM sessions WHERE id = 'moved'`))
 		require.Equal(t, 45, count(`SELECT budget_timeout_sec FROM sessions WHERE id = 'moved'`))
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'moved' AND ended_reason != ''`))
-		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%tools and delegation are unavailable%'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%ran-in-tree%'`))
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 'moved' AND id LIKE '%$$call-delegate'`))
 	})
 }

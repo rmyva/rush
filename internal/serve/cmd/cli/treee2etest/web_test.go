@@ -215,3 +215,41 @@ func TestAwaitTasksDeadlineFiresInTreeSession(t *testing.T) {
 	require.Empty(t, f.wakePointers(t))
 	f.requireNothingShared(t)
 }
+
+// Rerun cuts the history and the batch delivery of a tree session in its tree
+// and answers again. Fails if handleRerunMessage passes a.DB() to
+// batchRerunReconcile (the reply is an error).
+func TestWebSocketRerunsTreeSession(t *testing.T) {
+	const orphaned = `SELECT COUNT(*) FROM batch_nodes WHERE delivery = 'done' AND notice_message_id NOT IN (SELECT id FROM messages)`
+	f := newFixture(t)
+	f.model.scripts["wait"] = []step{
+		func([]string) toolCall { return batchRun(f.program("one", "sleep")) },
+		func([]string) toolCall { return toolCall{"await_tasks", map[string]any{"until": "all"}} },
+	}
+	f.run(t, "t", "CALL-plain FIRST-TEXT")
+	f.run(t, "t", "CALL-wait SECOND-TEXT")
+	f.run(t, "t", "CALL-plain THIRD-TEXT")
+	f.inTree(t, "t", func(count func(string) int) {
+		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE delivery = 'done'`))
+	})
+	target := f.treeText(t, "t", `SELECT id FROM messages WHERE role = 'user' AND parts LIKE '%SECOND-TEXT%'`)
+	// The replacement turn answers without launching the batch again.
+	f.model.mu.Lock()
+	delete(f.model.scripts, "wait")
+	f.model.mu.Unlock()
+	_, ws := f.serveWeb(t)
+
+	var reply struct {
+		Status string `json:"status"`
+	}
+	ws.request(t, wire.CmdRerunMessage, wire.RerunMessagePayload{SessionID: "t", MessageID: target}, wire.EventResponse, &reply)
+
+	f.inTree(t, "t", func(count func(string) int) {
+		require.Zero(t, count(`SELECT COUNT(*) FROM messages WHERE id = '`+target+`'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%FIRST-TEXT%'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%SECOND-TEXT%'`))
+		require.Zero(t, count(`SELECT COUNT(*) FROM messages WHERE parts LIKE '%THIRD-TEXT%'`))
+		require.Zero(t, count(orphaned))
+	})
+	f.requireNothingShared(t)
+}

@@ -287,7 +287,7 @@ func TestSessionsInjectDurableQuestionGuard(t *testing.T) {
 	beforeMessages := messageCount()
 	_, _, err = doInject(ctx, sessions, messages, child.ID, "unreadable", false,
 		func(ctx context.Context, sessionID string) error {
-			return cliInjectDurableQuestionGuard(ctx, closed, sessionID)
+			return cliInjectDurableQuestionGuard(ctx, closed, nil, sessionID)
 		})
 	require.ErrorIs(t, err, batchlife.ErrDurableQuestionStateUnavailable, "unreadable ledger fails closed")
 	require.False(t, errors.Is(err, batchlife.ErrDurableQuestionOutstanding))

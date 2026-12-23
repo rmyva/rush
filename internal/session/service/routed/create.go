@@ -8,12 +8,26 @@ import (
 	"log/slog"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/google/uuid"
 )
 
 // A new root session keeps its data in its own tree database.
+
+// errNoBarrier: older builds could not be shut out, so the session stays shared.
+var errNoBarrier = errors.New("older builds could not be shut out")
+
+// reserveTree reserves a tree that will hold data, behind the tree fence.
+func (s *Service) reserveTree(ctx context.Context, id string) error {
+	return s.tree.ReserveTreeRoot(ctx, id, func(ctx context.Context) error {
+		if err := migrater.FenceTreelessBuilds(ctx, s.shared.Write); err != nil {
+			return fmt.Errorf("%w: %w", errNoBarrier, err)
+		}
+		return nil
+	})
+}
 
 func (s *Service) Create(ctx context.Context, title string) (coresession.Session, error) {
 	return s.CreateWithOrigin(ctx, title, message.OriginUnspecified)
@@ -22,7 +36,7 @@ func (s *Service) Create(ctx context.Context, title string) (coresession.Session
 func (s *Service) CreateWithOrigin(ctx context.Context, title string, origin message.Origin) (coresession.Session, error) {
 	if s.tree.NewRootsInTrees() {
 		id := uuid.New().String()
-		err := s.tree.ReserveTreeRoot(ctx, id)
+		err := s.reserveTree(ctx, id)
 		if err == nil {
 			return s.insertInTree(ctx, id, title, origin)
 		}
@@ -67,7 +81,10 @@ func (s *Service) CreateWithIDAndOrigin(ctx context.Context, id, title string, o
 		if !errors.Is(err, sql.ErrNoRows) {
 			return none, fmt.Errorf("look up session %q: %w", id, err)
 		}
-		if err := s.tree.ReserveTreeRoot(ctx, id); err != nil {
+		if err := s.reserveTree(ctx, id); errors.Is(err, errNoBarrier) {
+			slog.Warn("Failed to reserve a tree, creating the session in the shared store", "error", err)
+			return s.store.CreateWithIDAndOrigin(ctx, id, title, origin)
+		} else if err != nil {
 			return none, fmt.Errorf("refusing new session %q: its tree could not be reserved: %w", id, err)
 		}
 	}
@@ -191,7 +208,10 @@ func (s *Service) ForkSessionTx(ctx context.Context, srcID string, o coresession
 			return none, 0, fmt.Errorf("refusing new session %q: its tree registry entry could not be written: %w", id, err)
 		}
 	default:
-		if err := s.tree.ReserveTreeRoot(ctx, id); err != nil {
+		if err := s.reserveTree(ctx, id); errors.Is(err, errNoBarrier) {
+			slog.Warn("Failed to reserve a tree, forking into the shared store", "error", err)
+			return coresession.WriteFork(ctx, s.store, src, o)
+		} else if err != nil {
 			return none, 0, fmt.Errorf("refusing new session %q: its tree could not be reserved: %w", id, err)
 		}
 	}

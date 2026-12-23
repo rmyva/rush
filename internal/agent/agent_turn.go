@@ -149,9 +149,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// set of pointers shared by every concurrent turn on this agent, and two
 	// turns marking "their" last tool wrote the same field (a real -race
 	// finding). See toolwrap.WithProviderOptionsOnLast.
-	if refused, ok := toolwrap.RefuseTreeTools(ctx, a.sessions, call.SessionID, agentTools); ok {
-		agentTools, call.Tools = refused, refused
-	}
 	recoveryTools := append([]fantasy.AgentTool{}, agentTools...)
 	agentTools = toolwrap.WithStopGate(agentTools, stopChecker, a.effectiveStopToolGrace())
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())

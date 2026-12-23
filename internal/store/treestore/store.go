@@ -123,18 +123,20 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 
 // ReserveTreeRoot registers a new root whose session data is in its own
 // database. The caller has checked that no store holds rootID. Idempotent.
-func (s *Store) ReserveTreeRoot(ctx context.Context, rootID string) error {
+// before runs once the tree database exists and ahead of the registry entry; its
+// error leaves the tree unregistered.
+func (s *Store) ReserveTreeRoot(ctx context.Context, rootID string, before ...func(context.Context) error) error {
 	if rootID == "" {
 		return errors.New("empty root session id")
 	}
 	if !s.NewRootsInTrees() || s.readOnly {
 		return errors.New("tree store does not take new tree roots")
 	}
-	return s.register(ctx, rootID, true)
+	return s.register(ctx, rootID, true, before...)
 }
 
 // register makes the tree of rootID; resident moves its data to the tree.
-func (s *Store) register(ctx context.Context, rootID string, resident bool) error {
+func (s *Store) register(ctx context.Context, rootID string, resident bool, before ...func(context.Context) error) error {
 	if err := s.keepDir(ctx, rootID); err != nil {
 		return err
 	}
@@ -149,6 +151,11 @@ func (s *Store) register(ctx context.Context, rootID string, resident bool) erro
 	}
 	if err := conn.Close(); err != nil {
 		return err
+	}
+	for _, f := range before {
+		if err := f(ctx); err != nil {
+			return err
+		}
 	}
 	tx, err := s.registry.BeginTx(ctx, nil)
 	if err != nil {

@@ -93,13 +93,15 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		return
 	}
 
-	// A tree session's history cannot be truncated yet: refuse before the live
-	// turn is cancelled.
-	if err := routed.RequireShared(ctx, a.Sessions, sessionID); err != nil {
+	// The truncation runs in the database holding the session, under one lease
+	// taken before the live turn is cancelled.
+	write, _, releaseDB, err := routed.SessionHandles(ctx, a.Sessions, sessionID, a.DB(), a.DB())
+	if err != nil {
 		slog.Warn("ws: rerun: refusing", "sessionID", sessionID, "messageID", p.MessageID, "err", err)
 		c.Reply(msg.ID, wire.EventError, nil, "rerun is not available, nothing was changed: "+err.Error())
 		return
 	}
+	defer releaseDB()
 
 	// Web sessions never prompt for permissions.
 	autoApproveWebSession(a, sessionID)
@@ -318,9 +320,11 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 	// jobs and notices are exactly as before, no job was stopped, no turn is
 	// started, and the deferred releases free the reservation and the probe.
 	// SAME transaction shape commits over batch_nodes; the Voided set carries exact root incarnations.
-	batchTrunc, truncErr := batchRerunReconcile(deleteCtx, a.DB(), a.Messages, session.RerunTruncateParams{
+	batchTrunc, truncErr := batchRerunReconcile(deleteCtx, write, message.OnHandles(a.Messages, write, write), session.RerunTruncateParams{
 		Owner: sessionID, TargetID: targetMsg.ID, TailIDs: tailIDs,
 	})
+	// The replacement turn leases per operation; do not pin the tree across it.
+	releaseDB()
 	batchVoided := batchTrunc.Voided
 	if truncErr != nil {
 		if errors.Is(truncErr, session.ErrRerunTargetGone) {

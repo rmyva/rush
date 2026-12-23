@@ -102,7 +102,8 @@ func TestRunBatchQuestionAnsweredWithExactFields(t *testing.T) {
 }
 
 // The same in a session whose data is in its tree database. Fails if
-// RefuseTreeTools refuses ask_question or inject_agent, BatchPublishQuestion is
+// agent_turn.go again refuses ask_question or inject_agent for a tree session,
+// BatchPublishQuestion is
 // not routed, or InstallRuntime drops RouteHeldAnswerSink.
 func TestRunBatchQuestionAnsweredInTreeSession(t *testing.T) {
 	model := &runModel{}

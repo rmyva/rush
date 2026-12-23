@@ -24,8 +24,7 @@ func batchRun(items ...map[string]any) toolCall {
 func rootOf(result string) string { return strings.Trim(result, `"`) }
 
 // Detached jobs reach the model only through notices, after await_tasks ended
-// the turn. Fails if RefuseTreeTools refuses batch_run or await_tasks, or
-// BatchPullNotices stays on the shared store.
+// the turn. Fails if BatchPullNotices stays on the shared store.
 func TestDetachedJobsReachModelInTreeSession(t *testing.T) {
 	f := newFixture(t)
 	f.model.scripts["wait"] = []step{
@@ -87,21 +86,22 @@ func TestBatchControlsInTreeSession(t *testing.T) {
 	})
 }
 
-// A batch is no way around the tool refusal. Fails if batch_run runs a leaf
-// RefuseTreeTools refuses.
-func TestBatchRefusesUnroutedLeafInTreeSession(t *testing.T) {
+// A batch of a tree session runs a bash leaf. Fails if agent_turn.go again
+// replaces the tools of a tree session outside a fixed list with refusals.
+func TestBatchRunsBashLeafInTreeSession(t *testing.T) {
 	f := newFixture(t)
-	f.model.scripts["bash"] = []step{func([]string) toolCall {
-		return batchRun(map[string]any{"batch": map[string]any{"mode": "parallel", "items": []any{
-			map[string]any{"tool": "bash", "input": map[string]any{"command": "echo leaked", "description": "leaf"}},
-		}}})
-	}}
+	f.model.scripts["bash"] = []step{
+		func([]string) toolCall {
+			return batchRun(map[string]any{"tool": "bash", "input": map[string]any{"command": "echo output-of-leaf", "description": "leaf"}})
+		},
+		func([]string) toolCall { return toolCall{"await_tasks", map[string]any{"until": "all"}} },
+	}
 
 	f.run(t, "t", "CALL-bash")
 
-	require.Len(t, f.model.results["bash"], 1)
-	require.Contains(t, f.model.results["bash"][0], `batch item "bash" refused`)
+	f.requireNothingShared(t)
 	f.inTree(t, "t", func(count func(string) int) {
-		require.Zero(t, count(`SELECT COUNT(*) FROM batch_nodes`))
+		require.Equal(t, 2, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'completed'`))
+		require.Positive(t, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%Async job %output-of-leaf%'`))
 	})
 }

@@ -240,6 +240,11 @@ func (f *fixture) run(t *testing.T, session, prompt string) string {
 // inTree runs check on the tree database of the session.
 func (f *fixture) inTree(t *testing.T, session string, check func(count func(query string) int)) {
 	t.Helper()
+	f.treeDB(t, session, func(conn *sql.DB) { check(counter(t, conn)) })
+}
+
+func (f *fixture) treeDB(t *testing.T, session string, check func(*sql.DB)) {
+	t.Helper()
 	ctx := context.Background()
 	store, err := treestore.New(ctx, f.data, 1)
 	require.NoError(t, err)
@@ -249,7 +254,7 @@ func (f *fixture) inTree(t *testing.T, session string, check func(count func(que
 	conns, err := store.Open(ctx, treeID)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Release(treeID)) }()
-	check(counter(t, conns.Write))
+	check(conns.Write)
 }
 
 func counter(t *testing.T, conn *sql.DB) func(string) int {

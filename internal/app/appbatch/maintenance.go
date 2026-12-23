@@ -37,6 +37,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -572,4 +573,21 @@ func (rt *BatchRuntime) faultErrLocked() error {
 		return r.FaultErr()
 	}
 	return nil
+}
+
+// HeldQuestionNotice reads the text of owner's held child question in the
+// database holding owner; sql.ErrNoRows once it no longer holds.
+func HeldQuestionNotice(ctx context.Context, store *session.BatchStore, shared *sql.DB, owner string, id int64) (string, error) {
+	writer, release, err := store.TreeWriter(ctx, owner)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if writer == nil {
+		writer = shared
+	}
+	var text string
+	err = writer.QueryRowContext(ctx, `SELECT text FROM session_notices WHERE id = ?1 AND owner = ?2 AND kind = ?3 AND delivery IN ('pending','done') AND wake = 1 AND reacted = 0`,
+		id, owner, sessionnotice.NoticeKindChildQuestion).Scan(&text)
+	return text, err
 }

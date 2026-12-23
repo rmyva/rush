@@ -238,6 +238,34 @@ const (
 // no-op.
 const FenceOlderWritersSQL = "UPDATE goose_db_version SET version_id = 99999999999999 WHERE version_id = 20261022000001"
 
+// Tree fence, the second barrier: builds that pass the first one but do not
+// read trees would clean up and recover from partial data. Same device, on the
+// agent_depth row.
+const (
+	agentDepthVersion int64 = 20261107000001
+	treeFenceVersion  int64 = 99999999999998
+)
+
+// FenceTreelessBuilds shuts out every build that does not read trees; run it
+// before the first tree holds data. Irreversible; a repeat is a no-op. One
+// statement renames both rows, so neither fence can stand alone.
+func FenceTreelessBuilds(ctx context.Context, conn *sql.DB) error {
+	if _, err := conn.ExecContext(ctx, `UPDATE goose_db_version
+		SET version_id = CASE version_id WHEN 20261022000001 THEN 99999999999999 ELSE 99999999999998 END
+		WHERE version_id IN (20261022000001, 20261107000001)`); err != nil {
+		return fmt.Errorf("fence builds without trees: %w", err)
+	}
+	var marks int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(DISTINCT version_id) FROM goose_db_version
+		WHERE is_applied = 1 AND version_id IN (99999999999998, 99999999999999)`).Scan(&marks); err != nil {
+		return fmt.Errorf("fence builds without trees: %w", err)
+	}
+	if marks != 2 {
+		return fmt.Errorf("fence builds without trees: %d of 2 markers are in place", marks)
+	}
+	return nil
+}
+
 // SchemaDivergedError reports applied unknown versions combined with pending versions.
 type SchemaDivergedError struct {
 	Unknown []int64
@@ -330,9 +358,11 @@ func migrate(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, opts 
 			}
 		}
 		upOpts := []goose.ProviderOption{goose.WithAllowOutofOrder(true)}
-		if !slices.Contains(pending, initialVersion) {
-			// A fenced store has no row under this version; goose must not run it again.
-			upOpts = append(upOpts, goose.WithExcludeVersions([]int64{initialVersion}))
+		// A fenced store has no row under these versions; goose must not run them again.
+		done := slices.DeleteFunc([]int64{initialVersion, agentDepthVersion},
+			func(v int64) bool { return slices.Contains(pending, v) })
+		if len(done) > 0 {
+			upOpts = append(upOpts, goose.WithExcludeVersions(done))
 		}
 		upProvider, err := newMigrationProvider(conn, fsys, upOpts...)
 		if err != nil {
@@ -411,8 +441,11 @@ func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider
 		if err := rows.Scan(&v); err != nil {
 			return nil, fmt.Errorf("failed to read applied migration versions: %w", err)
 		}
-		if v == writerFenceVersion {
+		switch v {
+		case writerFenceVersion:
 			v = initialVersion
+		case treeFenceVersion:
+			v = agentDepthVersion
 		}
 		add(v)
 	}
