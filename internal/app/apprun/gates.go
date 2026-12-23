@@ -8,6 +8,7 @@
 package apprun
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,8 @@ type GateParams struct {
 	// WaitNoticeFirst delays the first one (0: the WaitNoticeFirst const).
 	Stderr          io.Writer
 	WaitNoticeFirst time.Duration
+	// LeaseWait bounds the wait for another owner's lease (0: drainLeaseWait).
+	LeaseWait time.Duration
 }
 
 // sleepOrCtxDone sleeps for d, or returns false early if ctx is done first.
@@ -477,7 +480,13 @@ func ResolveRunSession(p GateParams, ctx context.Context, drainTurn bool, contin
 	return ResolveSession(p, ctx, continueSessionID, useLast)
 }
 
-const drainPendingMaxAttempts = 3
+const (
+	drainPendingMaxAttempts = 3
+	drainLeasePoll          = 500 * time.Millisecond
+	// One TTL frees a dead owner's row; a live owner keeps renewing, and the
+	// run then fails instead of waiting out its whole deadline.
+	drainLeaseWait = runq.RunQueueLeaseTTL + 15*time.Second
+)
 
 // DrainPendingBeforeRun executes outstanding durable rows before the new turn.
 func DrainPendingBeforeRun(p GateParams, ctx context.Context, sessionID string) error {
@@ -485,22 +494,53 @@ func DrainPendingBeforeRun(p GateParams, ctx context.Context, sessionID string) 
 		return nil
 	}
 
-	for attempt := 1; attempt <= drainPendingMaxAttempts; attempt++ {
+	leaseWait := WaitNotice{
+		Out: p.Stderr, SessionID: sessionID, First: p.WaitNoticeFirst,
+		What: "another owner's lease on pending durable work to end",
+	}
+	var leaseDeadline time.Time
+	for attempt := 1; attempt <= drainPendingMaxAttempts; {
 		outstanding, err := p.Env.Sessions().HasOutstandingRunQueueEntriesForSession(ctx, sessionID)
 		if err != nil {
 			return fmt.Errorf("run: failed to check pending durable work before the turn: %w", err)
 		}
 		if !outstanding {
+			leaseWait.End(nil)
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("run: canceled before pending durable work drained: %w", err)
 		}
 
+		// A dead owner's lapsed lease must not depend on the pump's tick
+		// having run first: the drain only executes 'pending' rows.
+		if err := p.Env.Pump().RecoverExpiredLeases(ctx); err != nil {
+			slog.Warn("run: failed to recover expired run-queue leases", "session_id", sessionID, "err", err)
+		}
+
 		slog.Info("run: executing pending durable work for this session before the new turn", "session_id", sessionID)
 		result, drainErr := p.Env.Pump().DrainSessionNow(ctx, sessionID)
 		if p.AfterDrainAttempt != nil {
 			p.AfterDrainAttempt(sessionID)
+		}
+
+		// A lease not yet lapsed: its owner is live, or died within one TTL.
+		// Wait for it to finish or lapse; this spends no attempt.
+		if errors.Is(drainErr, runq.ErrOutstandingRunQueueEntry) {
+			if leaseDeadline.IsZero() {
+				leaseDeadline = time.Now().Add(cmp.Or(p.LeaseWait, drainLeaseWait))
+			}
+			if time.Now().Before(leaseDeadline) {
+				leaseWait.Tick()
+				select {
+				case <-ctx.Done():
+					leaseWait.End(ctx.Err())
+					return fmt.Errorf("run: canceled while waiting for pending durable work: %w", ctx.Err())
+				case <-time.After(drainLeasePoll):
+				}
+				continue
+			}
+			leaseWait.End(drainErr)
 		}
 
 		localBusy := p.Env.Coord() != nil && p.Env.Coord().IsSessionBusy(sessionID)
@@ -540,6 +580,7 @@ func DrainPendingBeforeRun(p GateParams, ctx context.Context, sessionID string) 
 			case <-timer.C:
 			}
 		}
+		attempt++
 	}
 	return fmt.Errorf("run: pending durable work remains after %d drain attempts", drainPendingMaxAttempts)
 }

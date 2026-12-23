@@ -28,7 +28,25 @@ import (
 // fake. What the browser renders is not covered here.
 
 func TestWebBatchQuestionAnsweredByPerson(t *testing.T) {
+	webAnsweredByPerson(t, newWebQuestionFixture(t))
+}
+
+// The same in a session whose data is in its tree database. Fails if the panel
+// reads rows from the shared store (defaultBatchSourceFor), handleBatchAnswer
+// looks the node up there, BatchAcceptChildAnswerExact is not routed, or
+// parkReaders reads the shared writer.
+func TestWebBatchQuestionAnsweredByPersonInTreeSession(t *testing.T) {
 	f := newWebQuestionFixture(t)
+	f.storeInTrees(t)
+	session := webAnsweredByPerson(t, f)
+
+	count := f.onlyInTree(t, session)
+	require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_questions WHERE question_text = 'Which port?'`))
+	require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_answers WHERE answer_text = '8080' AND consumed_message_id IS NOT NULL`))
+}
+
+func webAnsweredByPerson(t *testing.T, f *webQuestionFixture) string {
+	t.Helper()
 	page := f.start(t).connect(t)
 	session := page.createSession(t)
 	page.send(t, session, "DELEGATE the port question")
@@ -46,12 +64,29 @@ func TestWebBatchQuestionAnsweredByPerson(t *testing.T) {
 
 	answers, _, _ := f.model.state()
 	require.Equal(t, [][]string{nil, {"8080"}}, answers, "one ask and one continuation of the same child")
+	return session
 }
 
 // The chat model keeps its own way to answer, and a second question of the same
 // child is not hidden by the first one.
 func TestWebBatchQuestionPersonThenModel(t *testing.T) {
+	webPersonThenModel(t, newWebQuestionFixture(t))
+}
+
+// The same in a tree session. Fails if RefuseTreeTools refuses inspect_agent or
+// inject_agent, or the exact sink's ReplayRead reads the shared writer.
+func TestWebBatchQuestionPersonThenModelInTreeSession(t *testing.T) {
 	f := newWebQuestionFixture(t)
+	f.storeInTrees(t)
+	session := webPersonThenModel(t, f)
+
+	count := f.onlyInTree(t, session)
+	require.Equal(t, 2, count(`SELECT COUNT(*) FROM batch_questions`))
+	require.Equal(t, 2, count(`SELECT COUNT(*) FROM batch_answers WHERE consumed_message_id IS NOT NULL`))
+}
+
+func webPersonThenModel(t *testing.T, f *webQuestionFixture) string {
+	t.Helper()
 	page := f.start(t).connect(t)
 	session := page.createSession(t)
 	page.send(t, session, "DELEGATE with ASK-BOTH; the host is db.local")
@@ -69,6 +104,7 @@ func TestWebBatchQuestionPersonThenModel(t *testing.T) {
 	require.Equal(t, port.NodeID, held.NodeID)
 	require.NotEqual(t, port.Token+"/"+port.Sequence, fmt.Sprintf("%d/%d", held.Token, held.Sequence),
 		"the newer question, not the answered one")
+	return session
 }
 
 func TestWebBatchQuestionRestartInterrupts(t *testing.T) {

@@ -93,6 +93,15 @@ func (o *Observer) Close() error {
 	return errors.Join(o.tree.Close(), o.DB.Close())
 }
 
+// Reader returns the database holding sessionID; call release once done.
+func (o *Observer) Reader(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+	conns, release, err := o.tree.RouteRead(ctx, sessionID, treestore.Conns{Write: o.DB, Read: o.DB})
+	if err != nil {
+		return nil, nil, err
+	}
+	return conns.Read, release, nil
+}
+
 // ResolveDataDirFrom resolves exactly the data directory the writer
 // commands select today from an already-resolved absolute working directory
 // (resolve --cwd once per command): --data-dir first, then the project's

@@ -98,7 +98,7 @@ func FindSessionInStores(ctx context.Context, cwd string, cmd *cobra.Command, ex
 			// A clean miss (the store simply does not hold the id) is not
 			// a skip reason; an I/O or deadline failure is.
 			reason := ""
-			if !strings.Contains(resErr.Error(), "not found") {
+			if treestore.IsUnreadable(resErr) || !strings.Contains(resErr.Error(), "not found") {
 				reason = foldStorePath(resErr.Error(), cand.Path, cand.Label)
 			}
 			probes = append(probes, StoreProbe{Label: cand.Label, Reason: reason})

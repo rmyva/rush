@@ -18,16 +18,16 @@ func (s *Service) List(ctx context.Context) ([]coresession.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.addTreeRoots(ctx, shared)
+	return s.addTrees(ctx, shared, store.List)
 }
 
-// ListAll is List plus shared children; tree children are not listed yet.
+// ListAll is List plus the child sessions.
 func (s *Service) ListAll(ctx context.Context) ([]coresession.Session, error) {
 	shared, err := s.store.ListAll(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.addTreeRoots(ctx, shared)
+	return s.addTrees(ctx, shared, store.ListAll)
 }
 
 // GetLast picks the most recently active root anywhere. An unreadable tree
@@ -71,10 +71,10 @@ func (s *Service) eachTree(ctx context.Context, f func(store) error) error {
 	})
 }
 
-func (s *Service) addTreeRoots(ctx context.Context, out []coresession.Session) ([]coresession.Session, error) {
+func (s *Service) addTrees(ctx context.Context, out []coresession.Session, list func(store, context.Context) ([]coresession.Session, error)) ([]coresession.Session, error) {
 	err := s.eachTree(ctx, func(t store) error {
-		roots, err := t.List(ctx)
-		out = append(out, roots...)
+		part, err := list(t, ctx)
+		out = append(out, part...)
 		return err
 	})
 	if err != nil && !treestore.IsUnreadable(err) {

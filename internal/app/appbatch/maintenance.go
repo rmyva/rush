@@ -33,6 +33,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -168,12 +169,17 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	}
 }
 
-// maintainQuestions closes questions left open on settled nodes and fails the
+// maintainQuestions is maintainQuestionsOn for the shared store and every tree.
+func maintainQuestions(ctx context.Context, p BatchCLIParams, now int64, limit int) error {
+	one := func(conn *sql.DB) error { return maintainQuestionsOn(ctx, p, conn, now, limit) }
+	return errors.Join(one(CutoverWriter(p)), routed.EachTreeWriter(ctx, cutoverSessions(p), one))
+}
+
+// maintainQuestionsOn closes questions left open on settled nodes and fails the
 // parked steps of this Runner whose question passed its deadline. The row is
 // decided first, so only one of answer and expiry wins; node, slot and park
 // then settle through the engine, retried next pass if it refuses.
-func maintainQuestions(ctx context.Context, p BatchCLIParams, now int64, limit int) error {
-	conn := CutoverWriter(p)
+func maintainQuestionsOn(ctx context.Context, p BatchCLIParams, conn *sql.DB, now int64, limit int) error {
 	_, closeErr := resume.CloseSettledQuestions(ctx, conn, now, limit)
 	if p.BatchInstall == nil || p.BatchInstall() == nil || p.BatchInstall().Runner == nil {
 		return closeErr

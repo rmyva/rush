@@ -166,6 +166,12 @@ func (p *RunQueuePump) run() {
 	}
 }
 
+// RecoverExpiredLeases returns rows with a lapsed lease to 'pending',
+// charging each one attempt.
+func (p *RunQueuePump) RecoverExpiredLeases(ctx context.Context) error {
+	return p.cfg.Sessions.CleanupExpiredLeases(ctx, p.now().Unix())
+}
+
 // tick performs one scan of the queue and attempts to execute pending work.
 func (p *RunQueuePump) tick() {
 	// Use a deadline-bound context for DB reads to prevent indefinite hangs
@@ -177,8 +183,7 @@ func (p *RunQueuePump) tick() {
 	defer cancel()
 
 	// Step 1: Cleanup expired leases (recovery from crashed pumps)
-	expiredBefore := p.now().Unix()
-	if err := p.cfg.Sessions.CleanupExpiredLeases(ctx, expiredBefore); err != nil {
+	if err := p.RecoverExpiredLeases(ctx); err != nil {
 		logTickDBErr(err, "run_queue_pump: cleanup expired leases failed", p.cfg.PumpInstanceID)
 		p.diagnoseTickDeadline(err)
 	}

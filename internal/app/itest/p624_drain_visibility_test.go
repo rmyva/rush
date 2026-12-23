@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/PHPCraftdream/rush/internal/session/run/sessiontest"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -292,4 +293,99 @@ func TestDrainSessionNow_OnlyUnattributed_StillReportsIt(t *testing.T) {
 
 	require.Equal(t, runq.DrainFailed, result, "a ctx death after a clean commit is not a completed drain (task #607)")
 	require.ErrorIs(t, drainErr, context.Canceled, "with no row-attributed failure on record, the unattributed ctx error must still be the representative -- the priority rule only re-ranks, it must not drop the tier-2 entry")
+}
+
+// The pre-turn gate over a row a killed `rush run` left leased (#655). The
+// pump is never Start()ed: no tick may recover the lease for the gate.
+func drainGateOverDeadLease(t *testing.T, name string, ttl time.Duration, afterAttempt func(coresession.Service, string)) (attempts int) {
+	t.Helper()
+	sess, svc := setupTestSession(t, name)
+	coord := &countingCoordinatorForDrain{}
+	pump := runq.NewRunQueuePump(runq.RunQueuePumpConfig{
+		Sessions:       svc,
+		Coordinator:    coord,
+		PumpInstanceID: "test-pump-" + name,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rowID := name + "-row"
+	callData, err := json.Marshal(map[string]any{"SessionID": sess.ID, "Prompt": "left by a dead run"})
+	require.NoError(t, err)
+	require.NoError(t, svc.EnqueueRunQueueEntry(ctx, rowID, sess.ID, callData))
+	leased, err := svc.LeaseRunQueueEntry(ctx, sess.ID, "a-killed-process", ttl)
+	require.NoError(t, err)
+	require.NotNil(t, leased)
+
+	err = apprun.DrainPendingBeforeRun(apprun.GateParams{
+		Env: apprun.RunEnv{
+			Sessions: func() coresession.Service { return svc },
+			Pump:     func() *runq.RunQueuePump { return pump },
+			Coord:    func() agent.Coordinator { return nil },
+		},
+		AfterDrainAttempt: func(string) {
+			attempts++
+			if attempts == 1 && afterAttempt != nil {
+				require.Zero(t, coord.calls.Load(), "an unexpired lease must not be taken over")
+				afterAttempt(svc, rowID)
+			}
+		},
+	}, ctx, sess.ID)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), coord.calls.Load())
+	row, err := svc.GetRunQueueEntry(ctx, rowID)
+	require.NoError(t, err)
+	require.Nil(t, row)
+	return attempts
+}
+
+func TestDrainPendingBeforeRun_ExpiredDeadLease_RunsWithoutPumpTick(t *testing.T) {
+	t.Parallel()
+	sessiontest.LimitParallel(t)
+	attempts := drainGateOverDeadLease(t, "w655-expired", -time.Hour, nil)
+	require.Equal(t, 1, attempts, "a lapsed lease needs no waiting")
+}
+
+// A lease that never lapses stands for a live owner. Fails if the wait has no
+// deadline: the gate then ends with the test context instead.
+func TestDrainPendingBeforeRun_LiveLease_GivesUp(t *testing.T) {
+	t.Parallel()
+	sessiontest.LimitParallel(t)
+	sess, svc := setupTestSession(t, "w655-live")
+	coord := &countingCoordinatorForDrain{}
+	pump := runq.NewRunQueuePump(runq.RunQueuePumpConfig{
+		Sessions: svc, Coordinator: coord, PumpInstanceID: "test-pump-w655-live",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	callData, err := json.Marshal(map[string]any{"SessionID": sess.ID, "Prompt": "held by a live owner"})
+	require.NoError(t, err)
+	require.NoError(t, svc.EnqueueRunQueueEntry(ctx, "w655-live-row", sess.ID, callData))
+	_, err = svc.LeaseRunQueueEntry(ctx, sess.ID, "a-live-process", time.Hour)
+	require.NoError(t, err)
+
+	err = apprun.DrainPendingBeforeRun(apprun.GateParams{
+		Env: apprun.RunEnv{
+			Sessions: func() coresession.Service { return svc },
+			Pump:     func() *runq.RunQueuePump { return pump },
+			Coord:    func() agent.Coordinator { return nil },
+		},
+		LeaseWait: time.Second,
+	}, ctx, sess.ID)
+	require.ErrorIs(t, err, runq.ErrOutstandingRunQueueEntry)
+	require.Zero(t, coord.calls.Load())
+}
+
+func TestDrainPendingBeforeRun_UnexpiredDeadLease_WaitsForLapse(t *testing.T) {
+	t.Parallel()
+	sessiontest.LimitParallel(t)
+	attempts := drainGateOverDeadLease(t, "w655-unexpired", time.Hour, func(svc coresession.Service, rowID string) {
+		// Stands for the TTL running out.
+		ok, err := svc.RenewRunQueueLease(context.Background(), rowID, "a-killed-process", time.Now().Add(-time.Hour).Unix())
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+	require.Equal(t, 2, attempts)
 }

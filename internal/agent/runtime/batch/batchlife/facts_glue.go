@@ -123,6 +123,34 @@ func NewBatchHeldAnswerSinkExact(writer *sql.DB, runner BatchInjectRunner, exact
 	return &exactCapableSink{BatchHeldAnswerSink: legacy, exact: exactSink}, nil
 }
 
+// RouteHeldAnswerSink makes a sink of this package answer each owner in its
+// database; route returns a nil writer for a shared owner.
+func RouteHeldAnswerSink(sink BatchHeldAnswerSink, route func(context.Context, string) (*sql.DB, func(), error)) BatchHeldAnswerSink {
+	legacy := sink
+	if exact, ok := sink.(*exactCapableSink); ok {
+		legacy = exact.BatchHeldAnswerSink
+	}
+	if s, ok := legacy.(*batchHeldAnswerStoreSink); ok {
+		s.route = route
+	}
+	return sink
+}
+
+// on returns the writer holding owner's questions.
+func (s *batchHeldAnswerStoreSink) on(ctx context.Context, owner string) (*sql.DB, func(), error) {
+	if s.route == nil {
+		return s.writer, func() {}, nil
+	}
+	writer, release, err := s.route(ctx, owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	if writer == nil {
+		writer = s.writer
+	}
+	return writer, release, nil
+}
+
 type expectedHeldKey struct{}
 
 type expectedHeld struct {

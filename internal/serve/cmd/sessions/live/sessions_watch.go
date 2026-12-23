@@ -747,7 +747,7 @@ func formatWatchSummary(sess coresession.Session, costUSD float64, reason string
 // without selecting.
 func pickSessionForWatch(ctx context.Context, a *app.App) (string, error) {
 	sessions, err := a.Sessions.List(ctx)
-	if err != nil {
+	if err = sesskit.TolerateUnreadable(os.Stderr, err); err != nil {
 		return "", fmt.Errorf("failed to list sessions: %w", err)
 	}
 	// Filter out internal child sessions — same convention as sessions pick.

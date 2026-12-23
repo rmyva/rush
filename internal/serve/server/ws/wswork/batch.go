@@ -42,7 +42,46 @@ func defaultBatchSourceFor(a *appPkg.App) BatchNodeSource {
 	if a == nil || a.DB == nil {
 		return nil
 	}
+	if _, trees := a.Sessions.(interface {
+		TreeResident(context.Context, string) (bool, error)
+	}); trees {
+		return ownerNodes{a}
+	}
 	return db.New(a.DB())
+}
+
+// ownerNodes reads each owner's node rows from the database holding it.
+type ownerNodes struct{ app *appPkg.App }
+
+func (s ownerNodes) read(ctx context.Context, owner string, f func(*db.Queries) ([]db.BatchNode, error)) ([]db.BatchNode, error) {
+	conn, release, err := s.app.BatchOwnerDB(ctx, owner, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return f(db.New(conn))
+}
+
+func (s ownerNodes) BatchLiveNodesForOwners(ctx context.Context, owners []string) ([]db.BatchNode, error) {
+	var out []db.BatchNode
+	for _, owner := range owners {
+		rows, err := s.read(ctx, owner, func(q *db.Queries) ([]db.BatchNode, error) {
+			return q.BatchLiveNodesForOwners(ctx, []string{owner})
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
+}
+
+func (s ownerNodes) BatchHistoryRootsForOwner(ctx context.Context, owner string) ([]db.BatchNode, error) {
+	return s.read(ctx, owner, func(q *db.Queries) ([]db.BatchNode, error) { return q.BatchHistoryRootsForOwner(ctx, owner) })
+}
+
+func (s ownerNodes) BatchLevelNodes(ctx context.Context, p db.BatchLevelNodesParams) ([]db.BatchNode, error) {
+	return s.read(ctx, p.Owner, func(q *db.Queries) ([]db.BatchNode, error) { return q.BatchLevelNodes(ctx, p) })
 }
 
 func defaultBatchDataDir(a *appPkg.App) string {
@@ -87,7 +126,12 @@ func (s Seams) logicImageFor() func(context.Context, *appPkg.App, string, string
 		if a == nil || a.DB == nil {
 			return db.BatchLogicImage{}, nil
 		}
-		return db.New(a.DB()).ReadBatchLogicImage(ctx, owner, root)
+		conn, release, err := a.BatchOwnerDB(ctx, owner, false)
+		if err != nil {
+			return db.BatchLogicImage{}, err
+		}
+		defer release()
+		return db.New(conn).ReadBatchLogicImage(ctx, owner, root)
 	}
 }
 

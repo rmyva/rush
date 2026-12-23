@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -340,7 +341,7 @@ func sessionsLocksCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 	// id carrying a driver marker): the lock-file stem -> real ids map comes
 	// straight from the batch result (D11), and the per-stem verdict decides
 	// "between turns" and the prune guard -- no local lock-name aggregation.
-	allIDs := stemIDsForLocks(cmd.Context(), a)
+	allIDs := stemIDsForLocks(cmd.Context(), a, cmd.ErrOrStderr())
 	acts, actErr := a.SessionActivityBatch(cmd.Context(), allIDs)
 	stemIDs := map[string][]string{}
 	if acts.LockStems != nil {
@@ -699,9 +700,10 @@ func verdictPulse(pulse string, v sessionfacts.ActivityVerdict) (label string, b
 // stemIDsForLocks is the id universe the locks view classifies: every
 // top-level session plus every id carrying a driver marker (a deleted
 // session's marker can outlive its row until the purge sweep).
-func stemIDsForLocks(ctx context.Context, a *app.App) []string {
+func stemIDsForLocks(ctx context.Context, a *app.App, warn io.Writer) []string {
 	seen := map[string]struct{}{}
-	if sessions, err := a.Sessions.List(ctx); err == nil {
+	sessions, err := a.Sessions.List(ctx)
+	if sesskit.TolerateUnreadable(warn, err) == nil {
 		for _, s := range sessions {
 			seen[s.ID] = struct{}{}
 		}

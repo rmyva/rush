@@ -2,10 +2,13 @@ package clie2etest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,6 +18,8 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,9 +98,28 @@ func (m *runModel) results() []string {
 // exact_* fields, and the same worker finishes with that answer.
 func TestRunBatchQuestionAnsweredWithExactFields(t *testing.T) {
 	model := &runModel{}
-	f := newQuestionFixture(t, model)
+	runQuestion(t, newQuestionFixture(t, model), model)
+}
 
-	args, err := json.Marshal([]string{"--cwd", f.workspace, "run", "--role", "smart", "--timeout", "90s", "DELEGATE the port question"})
+// The same in a session whose data is in its tree database. Fails if
+// RefuseTreeTools refuses ask_question or inject_agent, BatchPublishQuestion is
+// not routed, or InstallRuntime drops RouteHeldAnswerSink.
+func TestRunBatchQuestionAnsweredInTreeSession(t *testing.T) {
+	model := &runModel{}
+	f := newQuestionFixture(t, model)
+	f.storeInTrees(t)
+	runQuestion(t, f, model, "--session", "t")
+
+	count := f.onlyInTree(t, "t")
+	require.Positive(t, count(`SELECT COUNT(*) FROM session_notices WHERE owner = 't' AND text LIKE '[batch-question %Which port?%'`))
+	require.Zero(t, count(`SELECT COUNT(*) FROM session_notices WHERE text LIKE '[batch-question %' AND wake = 1`))
+	require.Positive(t, count(`SELECT COUNT(*) FROM messages WHERE session_id != 't' AND role = 'tool' AND parts LIKE '%8080%'`))
+}
+
+func runQuestion(t *testing.T, f *webQuestionFixture, model *runModel, flags ...string) {
+	t.Helper()
+	line := append([]string{"--cwd", f.workspace, "run", "--role", "smart", "--timeout", "90s"}, flags...)
+	args, err := json.Marshal(append(line, "DELEGATE the port question"))
 	require.NoError(t, err)
 	executable, err := os.Executable()
 	require.NoError(t, err)
@@ -119,4 +143,60 @@ func TestRunBatchQuestionAnsweredWithExactFields(t *testing.T) {
 	require.NotEmpty(t, answers, diagnostics())
 	require.Equal(t, []string{"8080"}, answers[len(answers)-1], diagnostics())
 	require.Contains(t, stdout.String(), "owner done", diagnostics())
+}
+
+// storeInTrees turns the per-tree store on for the fixture's processes.
+func (f *webQuestionFixture) storeInTrees(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(f.workspace, "rush.json")
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	const options = `"disable_default_providers":true`
+	require.Contains(t, string(raw), options)
+	raw = []byte(strings.Replace(string(raw), options, options+`,"store":{"layout":"per_tree"}`, 1))
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	f.env = append(f.env, treestore.SwitchEnv+"=1")
+}
+
+// onlyInTree fails on any session, message, notice or batch row in the shared
+// store and returns a counter over the tree database of session.
+func (f *webQuestionFixture) onlyInTree(t *testing.T, session string) func(string) int {
+	t.Helper()
+	ctx := context.Background()
+	data := filepath.Join(f.workspace, ".rush")
+	counter := func(conn *sql.DB) func(string) int {
+		return func(query string) (n int) {
+			t.Helper()
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&n), query)
+			return n
+		}
+	}
+	shared, err := db.Connect(ctx, data)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(shared)) })
+	rows, err := shared.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND (name IN ('sessions', 'messages', 'session_notices') OR name LIKE 'batch\_%' ESCAPE '\') AND name != 'batch_runner_checkpoints'`)
+	require.NoError(t, err)
+	// Next returning false already frees the connection for the counts below.
+	defer func() { require.NoError(t, rows.Close()) }()
+	var tables []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		tables = append(tables, name)
+	}
+	require.NoError(t, rows.Err())
+	require.Greater(t, len(tables), 3)
+	for _, table := range tables {
+		require.Zero(t, counter(shared)(fmt.Sprintf(`SELECT COUNT(*) FROM %q`, table)), table)
+	}
+
+	store, err := treestore.New(ctx, data, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	treeID, err := store.Resolve(ctx, session)
+	require.NoError(t, err)
+	conns, err := store.Open(ctx, treeID)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Release(treeID)) })
+	return counter(conns.Write)
 }

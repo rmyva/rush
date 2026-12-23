@@ -6,9 +6,12 @@ package sesskit
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"sort"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // SessionBudget returns the session's subtree budget (own + delegation
@@ -47,4 +50,14 @@ func OrderBySubtreeActivity(ctx context.Context, svc session.Service, sessions [
 	sort.SliceStable(sessions, func(i, j int) bool {
 		return active[sessions[i].ID] > active[sessions[j].ID]
 	})
+}
+
+// TolerateUnreadable keeps a listing that lacks only unreadable trees, warning
+// on w.
+func TolerateUnreadable(w io.Writer, err error) error {
+	if treestore.IsUnreadable(err) {
+		fmt.Fprintln(w, "warning: the list is incomplete:", err)
+		return nil
+	}
+	return err
 }

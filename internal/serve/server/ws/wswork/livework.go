@@ -665,10 +665,9 @@ func readBatchPendingQuestions(ctx context.Context, a *appPkg.App, visited []str
 	if a == nil || a.DB == nil {
 		return questions, false
 	}
-	q := db.New(a.DB())
 	ok := true
 	for _, owner := range visited {
-		rows, err := q.ListPendingSessionNoticesForOwner(ctx, owner)
+		rows, err := pendingNotices(ctx, a, owner)
 		if err != nil {
 			slog.Warn("live_work: could not read pending session notices", "session", owner, "err", err)
 			ok = false
@@ -693,4 +692,13 @@ func readBatchPendingQuestions(ctx context.Context, a *appPkg.App, visited []str
 		}
 	}
 	return questions, ok
+}
+
+func pendingNotices(ctx context.Context, a *appPkg.App, owner string) ([]db.SessionNotice, error) {
+	conn, release, err := a.BatchOwnerDB(ctx, owner, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return db.New(conn).ListPendingSessionNoticesForOwner(ctx, owner)
 }

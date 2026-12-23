@@ -45,6 +45,14 @@ const (
 
 // ── Batch snapshot / control ────────────────────────────────────────────────
 
+// DefaultBatchSourceFor and DefaultBatchLogicImage are the production reads:
+// each owner's rows from the database holding them.
+func DefaultBatchSourceFor(a *appPkg.App) BatchNodeSource { return defaultBatchSourceFor(a) }
+
+func DefaultBatchLogicImage(ctx context.Context, a *appPkg.App, owner, root string) (db.BatchLogicImage, error) {
+	return Seams{}.logicImageFor()(ctx, a, owner, root)
+}
+
 func BuildBatchWorkSnapshot(ctx context.Context, a *appPkg.App, sessionID string, seams Seams) BatchWorkSnapshotWire {
 	return buildBatchWorkSnapshot(ctx, a, sessionID, seams)
 }

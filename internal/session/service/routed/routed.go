@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 
@@ -148,7 +149,12 @@ func (s *Service) GetCallTreeActivityBatch(ctx context.Context, rootIDs []string
 		}
 		activity, ok, err := s.GetCallTreeActivity(ctx, id)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			// One broken tree must not blank the others.
+			slog.Warn("Tree session activity cannot be read", "session_id", id, "error", err)
+			continue
 		}
 		if ok {
 			trees[id] = activity

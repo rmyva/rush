@@ -9,6 +9,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/spf13/cobra"
 )
@@ -62,7 +63,7 @@ func sessionsTreeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	ctx := cmd.Context()
 
 	sessions, err := a.Sessions.ListAll(ctx)
-	if err != nil {
+	if err = sesskit.TolerateUnreadable(cmd.ErrOrStderr(), err); err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 

@@ -70,7 +70,7 @@ func sessionsPickCmdRun(cmd *cobra.Command, args []string) error {
 	dataDir := a.Config().Options.DataDirectory
 
 	sessions, err := a.Sessions.List(cmd.Context())
-	if err != nil {
+	if err = sesskit.TolerateUnreadable(cmd.ErrOrStderr(), err); err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 

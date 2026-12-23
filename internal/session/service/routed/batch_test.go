@@ -19,9 +19,6 @@ var sharedBatchMethods = map[string]string{
 	// Rootless or multi-owner maintenance of the shared store (step R3-5).
 	"BatchRecoverDeadHost": "R3-5", "BatchRecoverPass": "R3-5", "RecoverHostsOnce": "R3-5",
 	"BatchCountExpired": "R3-5", "BatchPurgeExpired": "R3-5", "BatchPurgeExpiredWithin": "R3-5",
-	// Questions are refused.
-	"BatchPublishQuestion": "E1", "BatchPublishQuestionExact": "E1", "BatchNextQuestionSequence": "E1",
-	"BatchConsumeChildAnswer": "E1", "BatchResolveChildQuestions": "E1", "BatchAcceptChildAnswerExact": "E1",
 	// rush batch and API batches keep their owner in the shared store.
 	"BatchCLIIdentities": "E2", "BatchCLIFind": "E2", "BatchCLIGetNode": "E2", "BatchCLIPollControl": "E2",
 	"BatchSettleCLIWakeDebt": "E2", "BatchRemoveFinishedRoot": "E2", "DeleteRoot": "E2",

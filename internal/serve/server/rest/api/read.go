@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 
@@ -16,6 +17,7 @@ import (
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // APIReadStore is the small read seam used by the session and message endpoints.
@@ -32,7 +34,9 @@ type apiAppReadStore struct {
 
 func (s apiAppReadStore) ListSessions(ctx context.Context) ([]core.Session, error) {
 	items, err := s.app.Sessions.List(ctx)
-	if err != nil {
+	if treestore.IsUnreadable(err) {
+		slog.Warn("The session list is incomplete", "error", err)
+	} else if err != nil {
 		return nil, err
 	}
 	return withoutServiceSessions(items), nil

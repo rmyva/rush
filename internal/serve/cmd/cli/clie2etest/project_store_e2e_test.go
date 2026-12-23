@@ -736,7 +736,7 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 }
 
 // The session lists and --continue see both stores. Fails if routed.List drops
-// addTreeRoots (moved is not listed) or routed.GetLast drops eachTree (--continue
+// addTrees (moved is not listed) or routed.GetLast drops eachTree (--continue
 // writes to kept).
 func TestStoreTreeDataListsAndContinuesBothStores(t *testing.T) {
 	f := newLayoutFixture(t)

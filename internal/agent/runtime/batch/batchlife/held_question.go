@@ -400,6 +400,7 @@ func batchNodeStateLive(state string) bool { return BatchNodeStateLive(state) }
 // what keeps the reacted-independent lookup set from growing forever.
 type batchHeldAnswerStoreSink struct {
 	writer *sql.DB
+	route  func(context.Context, string) (*sql.DB, func(), error) // tree writer of an owner
 	runner BatchInjectRunner
 	closed atomic.Bool
 }
@@ -431,8 +432,8 @@ type batchHeldQuestionNoticeRow struct {
 // UPDATE below is what prevents this set from growing forever. The result
 // set is fully read and closed before the caller issues another query on
 // the pool.
-func (s *batchHeldAnswerStoreSink) heldQuestionNotices(ctx context.Context, owner string) ([]batchHeldQuestionNoticeRow, error) {
-	rows, err := s.writer.QueryContext(ctx,
+func (s *batchHeldAnswerStoreSink) heldQuestionNotices(ctx context.Context, writer *sql.DB, owner string) ([]batchHeldQuestionNoticeRow, error) {
+	rows, err := writer.QueryContext(ctx,
 		`SELECT id, text FROM session_notices WHERE owner = ?1 AND kind = ?2 AND delivery IN ('pending','done') AND wake = 1 ORDER BY id`,
 		owner, session.NoticeKindChildQuestion)
 	if err != nil {
@@ -454,11 +455,15 @@ func (s *batchHeldAnswerStoreSink) DeliverHeldAnswer(ctx context.Context, owner,
 	if s.closed.Load() {
 		return BatchHeldQuestionFact{}, closedErr()
 	}
-	// Phase 1: collect ALL candidate notice rows; the rows are closed when
-	// the helper returns, before any second pool query -- the
-	// single-connection writer would otherwise deadlock on the nested
-	// batch_nodes reads.
-	notices, err := s.heldQuestionNotices(ctx, owner)
+	// Phase 1: collect ALL candidate notice rows; the helper closes them
+	// before any second query of the single-connection writer, which would
+	// otherwise deadlock on the nested batch_nodes reads.
+	writer, release, err := s.on(ctx, owner)
+	if err != nil {
+		return BatchHeldQuestionFact{}, err
+	}
+	defer release()
+	notices, err := s.heldQuestionNotices(ctx, writer, owner)
 	if err != nil {
 		return BatchHeldQuestionFact{}, err
 	}
@@ -483,7 +488,7 @@ func (s *batchHeldAnswerStoreSink) DeliverHeldAnswer(ctx context.Context, owner,
 		hit, hitSeq, fenceErr = nil, 0, nil
 		var rowToken int64
 		var state, rootDelivery string
-		ferr := s.writer.QueryRowContext(ctx,
+		ferr := writer.QueryRowContext(ctx,
 			`SELECT n.token, n.state, r.delivery FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id WHERE n.node_id = ?1 AND n.owner_session_id = ?2`,
 			node, owner).Scan(&rowToken, &state, &rootDelivery)
 		switch {
@@ -553,7 +558,7 @@ func (s *batchHeldAnswerStoreSink) DeliverHeldAnswer(ctx context.Context, owner,
 	closeSQL := fmt.Sprintf(
 		`UPDATE session_notices SET delivery = 'void', wake = 0, updated_at = ?1 WHERE kind = ?2 AND id IN (%s)`,
 		strings.Join(placeholders, ", "))
-	if _, cerr := s.writer.ExecContext(ctx, closeSQL, args...); cerr != nil {
+	if _, cerr := writer.ExecContext(ctx, closeSQL, args...); cerr != nil {
 		return *hit, fmt.Errorf("batch node %s: close answered question notice: %w", hit.NodeID, cerr)
 	}
 	return *hit, nil

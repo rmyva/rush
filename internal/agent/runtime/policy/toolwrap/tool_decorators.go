@@ -405,6 +405,10 @@ var treeTools = map[string]bool{
 	tools.TodosToolName:      true,
 	// Delegation: the child lives in the same tree.
 	"agent": true,
+	// Questions of a child and their answers.
+	tools.AskQuestionToolName: true,
+	"inspect_agent":           true,
+	"inject_agent":            true,
 }
 
 // treeControls read and control those batches.

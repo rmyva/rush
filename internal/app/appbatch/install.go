@@ -342,7 +342,7 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 		factory.Deps.Registries = agent.NewBatchLeafRegistryStore()
 	}
 	if p.ParkResume.Enable {
-		factory.Deps.AgentDeps.ReadParkAnswer, factory.Deps.AgentDeps.ReadParkImages = parkReaders(CutoverWriter(p.CLI))
+		factory.Deps.AgentDeps.ReadParkAnswer, factory.Deps.AgentDeps.ReadParkImages = parkReaders(factory.Deps.Store, CutoverWriter(p.CLI))
 	}
 	rt, install, err := factory.Build(ctx)
 	if err != nil {
@@ -376,7 +376,7 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 		if berr != nil {
 			return berr
 		}
-		p.SetBatchHeldAnswerSink(bound)
+		p.SetBatchHeldAnswerSink(batchlife.RouteHeldAnswerSink(bound, factory.Deps.Store.TreeWriter))
 		return nil
 	}
 	stopWake := func() {
@@ -737,19 +737,24 @@ func newExactCapableSink(writer *sql.DB, runner batchlife.BatchInjectRunner, dep
 		return nil, errors.New("batch exact answer: store or writer unavailable")
 	}
 	store := deps.Store
-	_, readImages := parkReaders(writer)
+	_, readImages := parkReaders(store, writer)
 	return batchlife.NewBatchHeldAnswerSinkExact(writer, runner, batchlife.ExactAnswerDeps{
 		Accept: func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
 			return store.BatchAcceptChildAnswerExact(ctx, owner, in)
 		},
 		ReplayRead: func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
-			q, qerr := db.New(writer).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+			conn, release, rerr := store.OwnerWriter(ctx, owner, writer)
+			if rerr != nil {
+				return db.BatchAnswer{}, false, rerr
+			}
+			defer release()
+			q, qerr := db.New(conn).GetBatchQuestion(ctx, db.GetBatchQuestionParams{
 				RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
 			})
 			if qerr != nil || q.OwnerSessionID != owner || q.ChildSessionID != childSessionID {
 				return db.BatchAnswer{}, false, nil
 			}
-			ans, aerr := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+			ans, aerr := db.New(conn).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
 				RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
 			})
 			if errors.Is(aerr, sql.ErrNoRows) {
@@ -822,12 +827,17 @@ func typedAnswerError(err error) error {
 }
 
 // parkReaders are the read-only answer and park-image reads of an answer drive.
-func parkReaders(writer *sql.DB) (
+func parkReaders(store *session.BatchStore, writer *sql.DB) (
 	func(context.Context, resume.QuestionRef) (db.BatchAnswer, bool, error),
 	func(context.Context, string, string) ([]db.BatchParkImageRow, error),
 ) {
 	answer := func(ctx context.Context, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
-		row, err := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+		conn, release, err := store.RootWriter(ctx, ref.RootID, writer)
+		if err != nil {
+			return db.BatchAnswer{}, false, err
+		}
+		defer release()
+		row, err := db.New(conn).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
 			RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
 		})
 		if errors.Is(err, sql.ErrNoRows) {
@@ -839,7 +849,12 @@ func parkReaders(writer *sql.DB) (
 		return row, true, nil
 	}
 	images := func(ctx context.Context, owner, root string) ([]db.BatchParkImageRow, error) {
-		return db.New(writer).ReadBatchParkImages(ctx, owner, root)
+		conn, release, err := store.OwnerWriter(ctx, owner, writer)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return db.New(conn).ReadBatchParkImages(ctx, owner, root)
 	}
 	return answer, images
 }

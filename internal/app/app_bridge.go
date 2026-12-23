@@ -371,13 +371,11 @@ func (app *App) BatchAddWithQuestionRoute(ctx context.Context, root, node string
 // park-resume profile declares) was reached by. It reads through the App's read pool: it opens no connection and runs no
 // migration. A store fault is an error, never an empty list.
 func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]appbatch.LocalQuestion, bool, error) {
-	conn := app.readDB
-	if conn == nil && app.DB != nil {
-		conn = app.DB()
+	conn, release, err := app.BatchOwnerDB(ctx, owner, true)
+	if err != nil {
+		return nil, false, err
 	}
-	if conn == nil {
-		return nil, false, errors.New("appbatch: exact questions: no database handle")
-	}
+	defer release()
 	actor, err := appbatch.QuestionActor(ctx, conn, app.batchParkResume.Principal, owner, root)
 	if err != nil {
 		return nil, false, err
@@ -411,11 +409,16 @@ func (app *App) BatchOwnerAnswerExact(ctx context.Context, owner, root, node str
 	if app == nil || app.DB == nil {
 		return appbatch.BatchOwnerAnswerReceipt{}, errors.New("appbatch: exact answer: no database handle")
 	}
-	actor, err := appbatch.QuestionActor(ctx, app.DB(), app.batchParkResume.Principal, owner, root)
+	conn, release, err := app.BatchOwnerDB(ctx, owner, false)
 	if err != nil {
 		return appbatch.BatchOwnerAnswerReceipt{}, err
 	}
-	return appbatch.BatchActorAnswerExact(ctx, app.DB(), actor, owner, root, node, token, sequence, routeRevision, text,
+	defer release()
+	actor, err := appbatch.QuestionActor(ctx, conn, app.batchParkResume.Principal, owner, root)
+	if err != nil {
+		return appbatch.BatchOwnerAnswerReceipt{}, err
+	}
+	return appbatch.BatchActorAnswerExact(ctx, conn, actor, owner, root, node, token, sequence, routeRevision, text,
 		appbatch.DrivenAccept(app.batchParkResume, app.AgentCoordinator))
 }
 
@@ -424,13 +427,11 @@ func (app *App) BatchOwnerAnswerExact(ctx context.Context, owner, root, node str
 // The owner is a parameter, never read from a request body; an unknown or
 // foreign ref and a foreign root are the same resume.ErrUnknownQuestion.
 func (app *App) BatchOwnerAnswerStatus(ctx context.Context, owner, root, node, ref string) (appbatch.BatchOwnerAnswerStatus, error) {
-	conn := app.readDB
-	if conn == nil && app.DB != nil {
-		conn = app.DB()
+	conn, release, err := app.BatchOwnerDB(ctx, owner, true)
+	if err != nil {
+		return appbatch.BatchOwnerAnswerStatus{}, err
 	}
-	if conn == nil {
-		return appbatch.BatchOwnerAnswerStatus{}, errors.New("appbatch: exact answer status: no database handle")
-	}
+	defer release()
 	return appbatch.ReadOwnerAnswerStatus(ctx, conn, owner, root, node, ref)
 }
 

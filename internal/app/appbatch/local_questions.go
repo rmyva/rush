@@ -650,7 +650,7 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	if err := localAttachStage(dir, root, "drive_before_consume"); err != nil {
 		return res, err
 	}
-	readAnswer, readImages := parkReaders(writer)
+	readAnswer, readImages := parkReaders(nil, writer)
 	deps := childagent.ExactDriveDeps{
 		Park:       install.ParkResumePort(),
 		Registry:   install.ParkResumeRegistry(),

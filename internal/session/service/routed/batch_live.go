@@ -2,6 +2,7 @@ package routed
 
 import (
 	"context"
+	"database/sql"
 	"maps"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
@@ -105,4 +106,23 @@ func SessionDriverRows(ctx context.Context, sessions any, shared *db.Queries) ([
 		return nil, err
 	}
 	return rows, nil
+}
+
+// SessionHandles returns write and read, or those of the tree holding
+// sessionID. Call release once done.
+func SessionHandles(ctx context.Context, sessions any, sessionID string, write, read *sql.DB) (*sql.DB, *sql.DB, func(), error) {
+	conns, release, err := treesOf(sessions).Route(ctx, sessionID, treestore.Conns{Write: write, Read: read})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return conns.Write, conns.Read, release, nil
+}
+
+// EachTreeWriter runs f on the writer of every readable tree.
+func EachTreeWriter(ctx context.Context, sessions any, f func(*sql.DB) error) error {
+	tree := treesOf(sessions)
+	if tree == nil {
+		return nil
+	}
+	return tree.ReadTrees(ctx, func(conns treestore.Conns) error { return f(conns.Write) })
 }

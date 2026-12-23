@@ -71,6 +71,41 @@ func (s *BatchStore) TreeWriter(ctx context.Context, sessionID string) (*sql.DB,
 	return conns.Write, release, nil
 }
 
+// OwnerWriter is shared, or the writer of the tree holding sessionID. s may be
+// nil. Call release once done.
+func (s *BatchStore) OwnerWriter(ctx context.Context, sessionID string, shared *sql.DB) (*sql.DB, func(), error) {
+	if s == nil {
+		return shared, func() {}, nil
+	}
+	writer, release, err := s.TreeWriter(ctx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if writer == nil {
+		writer = shared
+	}
+	return writer, release, nil
+}
+
+// RootWriter is OwnerWriter for a caller that knows only the root.
+func (s *BatchStore) RootWriter(ctx context.Context, rootID string, shared *sql.DB) (*sql.DB, func(), error) {
+	if s == nil {
+		return shared, func() {}, nil
+	}
+	treeID, err := s.tree.RootTree(ctx, rootID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if treeID == "" {
+		return shared, func() {}, nil
+	}
+	conns, release, err := s.tree.Lease(ctx, treeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conns.Write, release, nil
+}
+
 func (s *BatchStore) at(conns treestore.Conns) *sessionbatch.BatchStore {
 	if conns.Write == s.shared.Write {
 		return s.BatchStore

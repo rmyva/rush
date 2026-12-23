@@ -200,7 +200,7 @@ func (c *installedBatchModelControl) modelMutations() modelcontrol.Mutations[Bat
 		},
 		StampCredentials: stampBatchCallCredentials, Hash: batchInvocationHash,
 		ValidateResumeTarget: func(ctx context.Context, child string) error {
-			return batchlife.RefuseDurableQuestionAction(ctx, batchlife.NewBatchCutoverNodeFacts(nil, nil, c.resumeDB), child, batchlife.DurableQuestionScopeChild)
+			return batchlife.RefuseDurableQuestionAction(ctx, batchlife.NewBatchCutoverNodeFacts(c.store, nil, c.resumeDB), child, batchlife.DurableQuestionScopeChild)
 		},
 		RoleUnconfigured: ErrAgentRoleUnconfigured, DiskUnavailable: ErrDiskProviderUnavailable, MissingCallID: errBatchMissingCallID,
 	}

@@ -156,23 +156,39 @@ func ReadDelegationEvidence(ctx context.Context, obs *sessobs.Observer, owners [
 		}
 		return out
 	}
-	// One short snapshot: every read below runs inside this single deferred
-	// read-only transaction, so the walk cannot observe a mixed state while
-	// roots, hierarchy and messages are read.
-	tx, err := obs.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		for owner := range out {
-			out[owner] = DelegationEvidence{Owner: owner, Unknown: []string{EvidenceUnknownRead}}
+	// One short deferred read-only snapshot per database, so a walk cannot
+	// observe a mixed state; an owner that cannot be read stays unknown.
+	w := &evidenceWalk{budget: newEvidenceBudget(), owners: map[string]bool{}, workers: map[string]*EvidenceWorker{}}
+	var shared *sql.Tx
+	defer func() {
+		if shared != nil {
+			_ = shared.Rollback()
 		}
-		return out
-	}
-	defer func() { _ = tx.Rollback() }()
-	w := &evidenceWalk{tx: tx, budget: newEvidenceBudget(), owners: map[string]bool{}, workers: map[string]*EvidenceWorker{}}
-	for _, owner := range unique {
-		if owner == "" {
-			continue
+	}()
+	read := func(owner string) {
+		conn, release, err := obs.Reader(ctx, owner)
+		if err != nil {
+			return
 		}
+		defer release()
+		tx := shared
+		if conn != obs.DB || tx == nil {
+			if tx, err = conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true}); err != nil {
+				return
+			}
+			if conn == obs.DB {
+				shared = tx
+			} else {
+				defer func() { _ = tx.Rollback() }()
+			}
+		}
+		w.tx = tx
 		out[owner] = w.walkOwner(ctx, owner, 0)
+	}
+	for _, owner := range unique {
+		if owner != "" {
+			read(owner)
+		}
 	}
 	return out
 }

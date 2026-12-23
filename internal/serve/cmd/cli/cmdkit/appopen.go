@@ -16,6 +16,7 @@ import (
 	journal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -318,9 +319,9 @@ func ResolveSessionID(ctx context.Context, svc session.Service, id string) (sess
 		return s, nil
 	}
 
-	sessions, err := svc.List(ctx)
-	if err != nil {
-		return session.Session{}, err
+	sessions, listErr := svc.List(ctx)
+	if listErr != nil && !treestore.IsUnreadable(listErr) {
+		return session.Session{}, listErr
 	}
 
 	var matches []session.Session
@@ -332,7 +333,13 @@ func ResolveSessionID(ctx context.Context, svc session.Service, id string) (sess
 	}
 
 	if len(matches) == 0 {
+		if listErr != nil {
+			return session.Session{}, fmt.Errorf("session not found: %s (%w)", id, listErr)
+		}
 		return session.Session{}, fmt.Errorf("session not found: %s", id)
+	}
+	if listErr != nil {
+		fmt.Fprintln(os.Stderr, "warning: the list is incomplete:", listErr)
 	}
 	if len(matches) == 1 {
 		return matches[0], nil

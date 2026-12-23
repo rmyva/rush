@@ -595,13 +595,8 @@ const (
 // handlers_batch_control.go / handlers_livework_batch.go. Package vars only
 // so the staying root tests can fake them; production never reassigns.
 var (
-	batchSourceFor = func(a *appPkg.App) batchNodeSource {
-		if a == nil || a.DB == nil {
-			return nil
-		}
-		return db.New(a.DB())
-	}
-	batchDataDir = func(a *appPkg.App) string {
+	batchSourceFor = wswork.DefaultBatchSourceFor
+	batchDataDir   = func(a *appPkg.App) string {
 		if a == nil || a.Config() == nil {
 			return ""
 		}
@@ -626,12 +621,7 @@ var (
 	// batchLogicImageFor is the durable author-logic read the batch-work
 	// snapshot uses ONCE per root; production reads the stored image, tests
 	// may fake it.
-	batchLogicImageFor = func(ctx context.Context, a *appPkg.App, owner, root string) (db.BatchLogicImage, error) {
-		if a == nil || a.DB == nil {
-			return db.BatchLogicImage{}, nil
-		}
-		return db.New(a.DB()).ReadBatchLogicImage(ctx, owner, root)
-	}
+	batchLogicImageFor = wswork.DefaultBatchLogicImage
 )
 
 // batchCollectRows delegates the delegation-tree row walk.

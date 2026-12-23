@@ -47,6 +47,33 @@ func (app *App) Store() *config.ConfigStore {
 	return app.config
 }
 
+// BatchOwnerDB is the database holding owner's batch rows: shared, or its
+// tree's. read selects the read handle. Call release once done.
+func (app *App) BatchOwnerDB(ctx context.Context, owner string, read bool) (*sql.DB, func(), error) {
+	var write *sql.DB
+	if app.DB != nil {
+		write = app.DB()
+	}
+	reader := app.readDB
+	if reader == nil {
+		reader = write
+	}
+	if reader == nil {
+		return nil, nil, fmt.Errorf("appbatch: exact questions: no database handle")
+	}
+	if write == nil {
+		write = reader
+	}
+	write, reader, release, err := routed.SessionHandles(ctx, app.Sessions, owner, write, reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	if read {
+		return reader, release, nil
+	}
+	return write, release, nil
+}
+
 // Events returns a per-caller subscription channel for application events.
 // Each caller receives its own channel; all callers receive every event.
 func (app *App) Events(ctx context.Context) <-chan pubsub.Event[any] {

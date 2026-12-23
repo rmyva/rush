@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
@@ -277,8 +278,28 @@ func BatchRuntimeFacts(ctx context.Context, a *app.App, dataDir string, ids []st
 	if conn == nil {
 		return UnavailableBatchFacts(ids)
 	}
-	reader := session.NewBatchLiveReader(db.New(conn), dataDir)
-	return ReduceBatchSessionFacts(ctx, reader, session.NewBatchStore(conn), db.New(conn), ids)
+	shared := db.New(conn)
+	store := session.NewBatchStore(conn).Routed(a.Sessions)
+	out := make(map[string]BatchSessionFacts, len(ids))
+	var plain []string
+	for _, id := range ids {
+		q, release, err := session.BatchSessionQueries(ctx, a.Sessions, id, shared)
+		if err != nil {
+			maps.Copy(out, UnavailableBatchFacts([]string{id}))
+			continue
+		}
+		if q == shared {
+			plain = append(plain, id)
+		} else {
+			// A tree session: its whole call tree is in q's database.
+			reader := session.NewBatchLiveReader(q, dataDir)
+			maps.Copy(out, ReduceBatchSessionFacts(ctx, reader, store, q, []string{id}))
+		}
+		release()
+	}
+	reader := session.NewBatchLiveReader(shared, dataDir)
+	maps.Copy(out, ReduceBatchSessionFacts(ctx, reader, store, shared, plain))
+	return out
 }
 
 // ReclaimBatchLiveSessions is the shared store-wide reclaim gate. Any held,

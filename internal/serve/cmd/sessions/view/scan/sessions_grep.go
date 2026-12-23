@@ -101,7 +101,7 @@ func sessionsGrepCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	ctx := cmd.Context()
 
 	sessions, err := a.Sessions.List(ctx)
-	if err != nil {
+	if err = sesskit.TolerateUnreadable(cmd.ErrOrStderr(), err); err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 

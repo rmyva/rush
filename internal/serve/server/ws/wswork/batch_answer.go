@@ -2,7 +2,6 @@ package wswork
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -223,7 +222,7 @@ func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSna
 // marks the snapshot partial: the client keeps what it already shows.
 func attachEndedAnswers(ctx context.Context, a *appPkg.App, snap *batchWorkSnapshotWire, owners []string, live map[string]bool) {
 	for _, owner := range owners {
-		roots, err := answeredRoots(ctx, a.DB(), owner)
+		roots, err := answeredRoots(ctx, a, owner)
 		if err != nil {
 			snap.Complete = false
 			continue
@@ -246,7 +245,12 @@ func attachEndedAnswers(ctx context.Context, a *appPkg.App, snap *batchWorkSnaps
 	}
 }
 
-func answeredRoots(ctx context.Context, conn *sql.DB, owner string) ([]string, error) {
+func answeredRoots(ctx context.Context, a *appPkg.App, owner string) ([]string, error) {
+	conn, release, err := a.BatchOwnerDB(ctx, owner, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	rows, err := conn.QueryContext(ctx, answeredRootsSQL, owner, batchAnsweredRootCap)
 	if err != nil {
 		return nil, err
@@ -290,7 +294,12 @@ func batchAnswerStatus(ctx context.Context, a *appPkg.App, owner, root string, q
 	if tokenErr != nil || sequenceErr != nil {
 		return nil
 	}
-	queries := db.New(a.DB())
+	conn, release, err := a.BatchOwnerDB(ctx, owner, false)
+	if err != nil {
+		return nil
+	}
+	defer release()
+	queries := db.New(conn)
 	answer, err := queries.GetBatchAnswer(ctx, db.GetBatchAnswerParams{RootID: root, NodeID: q.NodeID, LogicalToken: token, QuestionSeq: sequence})
 	if err != nil {
 		return nil
@@ -352,12 +361,14 @@ func handleBatchAnswer(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		batchAnswerReply(c, msg, p, "unknown", false, "nodeID required")
 		return
 	}
-	fac, err := a.BatchCLIStore()
+	conn, release, err := a.BatchOwnerDB(ctx, p.SessionID, false)
 	if err != nil {
 		batchAnswerReply(c, msg, p, "unknown", false, err.Error())
 		return
 	}
-	identity, nodeID, err := fac.Store.BatchCLIFind(ctx, p.NodeID)
+	// Only the caller's own database: a foreign node is denied either way.
+	identity, nodeID, err := sessionbatch.NewBatchStore(conn).BatchCLIFind(ctx, p.NodeID)
+	release()
 	if err != nil || identity.Owner != p.SessionID || (p.RootID != "" && identity.Root != p.RootID) {
 		batchAnswerReply(c, msg, p, "denied", false, "")
 		return
