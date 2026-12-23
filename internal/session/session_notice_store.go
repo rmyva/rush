@@ -37,6 +37,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -85,7 +86,7 @@ func SetBatchLiveServedSeamForTest(hook func()) (restore func()) {
 }
 
 type (
-	BatchStore              = sessionbatch.BatchStore
+	BatchStore              = routed.BatchStore
 	BatchReservation        = sessionbatch.BatchReservation
 	BatchReservationNode    = sessionbatch.BatchReservationNode
 	BatchReservationResult  = sessionbatch.BatchReservationResult
@@ -100,7 +101,7 @@ type (
 	BatchControlTarget      = sessionbatch.BatchControlTarget
 	BatchControlAccepted    = sessionbatch.BatchControlAccepted
 	BatchControlCommit      = sessionbatch.BatchControlCommit
-	BatchControlPump        = sessionbatch.BatchControlPump
+	BatchControlPump        = routed.BatchControlPump
 	BatchInlineAnnouncement = sessionbatch.BatchInlineAnnouncement
 	BatchToolResultIdentity = sessionbatch.BatchToolResultIdentity
 	BatchRerunVoidedNode    = sessionbatch.BatchRerunVoidedNode
@@ -155,19 +156,29 @@ var (
 )
 
 func NewBatchStore(writer *sql.DB) *BatchStore {
-	return sessionbatch.NewBatchStore(writer)
+	return routed.NewBatchStore(writer, nil)
 }
 
 func NewBatchStoreWithReader(writer, reader *sql.DB) *BatchStore {
-	return sessionbatch.NewBatchStoreWithReader(writer, reader)
+	return routed.NewBatchStore(writer, reader)
 }
 
 func NewBatchControlPump(s *BatchStore, owningHost string, commit BatchControlCommit) *BatchControlPump {
-	return sessionbatch.NewBatchControlPump(s, owningHost, commit)
+	return routed.NewBatchControlPump(s, owningHost, commit)
 }
 
 func NewBatchCommitHook(store *BatchStore, id session.BatchCommitIdentity) func(context.Context, jobbatch.Transition) error {
-	return sessionbatch.NewBatchCommitHook(store, id)
+	return routed.NewBatchCommitHook(store, id)
+}
+
+// RouteBatchLiveReader makes r read tree sessions of sessions from their trees.
+func RouteBatchLiveReader(r *BatchLiveReader, sessions any) *BatchLiveReader {
+	return routed.RouteLiveReader(r, sessions)
+}
+
+// BatchSessionQueries returns the Queries reading sessionID's batch rows.
+func BatchSessionQueries(ctx context.Context, sessions any, sessionID string, shared *db.Queries) (*db.Queries, func(), error) {
+	return routed.BatchQueries(ctx, sessions, sessionID, shared)
 }
 
 func BatchSharedHostProbe(dataDir string) BatchHostProbe {

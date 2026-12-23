@@ -34,7 +34,7 @@ func NewBatchCommitHook(store *BatchStore, id session.BatchCommitIdentity) func(
 		if err != nil {
 			return err
 		}
-		err = batchCommitTransition(ctx, store, activeIdentity, closing, t)
+		err = BatchCommitTransition(ctx, store, activeIdentity, closing, t)
 		if err == nil && t.Event.Type == jobbatch.EventHostClosing {
 			closing = true
 		}
@@ -51,7 +51,8 @@ func batchCommitUint64(v uint64) (int64, error) {
 	return int64(v), nil
 }
 
-func batchCommitTransition(ctx context.Context, store *BatchStore, id session.BatchCommitIdentity, closing bool, t jobbatch.Transition) error {
+// BatchCommitTransition writes one transition to store.
+func BatchCommitTransition(ctx context.Context, store *BatchStore, id session.BatchCommitIdentity, closing bool, t jobbatch.Transition) error {
 	// Sequence 0 is never a real Runner transition; guard it like overflow.
 	if t.Sequence == 0 || t.Sequence >= batchCommitInt63 {
 		return ErrBatchValueOverflow

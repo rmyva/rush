@@ -147,10 +147,27 @@ func (n NodeBatchCutoverFacts) Store() *session.BatchStore { return n.store }
 // Live returns the bound live reader (nil when degraded-conservative).
 func (n NodeBatchCutoverFacts) Live() *session.BatchLiveReader { return n.live }
 
+// on rebinds the raw reads to the database holding sessionID.
+func (n NodeBatchCutoverFacts) on(ctx context.Context, sessionID string) (NodeBatchCutoverFacts, func(), error) {
+	if n.store == nil || n.writer == nil {
+		return n, func() {}, nil
+	}
+	writer, release, err := n.store.TreeWriter(ctx, sessionID)
+	if writer != nil {
+		n.writer = writer
+	}
+	return n, release, err
+}
+
 func (n NodeBatchCutoverFacts) DurableQuestionOutstanding(ctx context.Context, child string) (bool, error) {
 	if n.writer == nil {
 		return false, ErrBatchFactsUnavailable
 	}
+	n, release, err := n.on(ctx, child)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	return resume.HasOutstandingQuestionForChild(ctx, n.writer, child)
 }
 
@@ -158,6 +175,11 @@ func (n NodeBatchCutoverFacts) DurableQuestionOutstandingForOwner(ctx context.Co
 	if n.writer == nil {
 		return false, ErrBatchFactsUnavailable
 	}
+	n, release, err := n.on(ctx, owner)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	return resume.HasOutstandingQuestionForOwner(ctx, n.writer, owner)
 }
 
@@ -303,6 +325,11 @@ func (n NodeBatchCutoverFacts) DelegationChildEver(ctx context.Context, parent, 
 	if n.writer == nil {
 		return false, ErrBatchFactsUnavailable
 	}
+	n, release, err := n.on(ctx, parent)
+	if err != nil {
+		return true, err
+	}
+	defer release()
 	var one int
 	herr := n.writer.QueryRowContext(ctx,
 		`SELECT 1 FROM batch_nodes WHERE owner_session_id = ?1 AND child_session_id = ?2 LIMIT 1`,
@@ -404,6 +431,11 @@ func (n NodeBatchCutoverFacts) DebtToolCallIDs(ctx context.Context, snap session
 	if n.writer == nil {
 		return nil
 	}
+	n, release, err := n.on(ctx, snap.Owner)
+	if err != nil {
+		return nil
+	}
+	defer release()
 	seen := make(map[string]bool, len(snap.Nodes))
 	var ids []string
 	for _, ref := range snap.Nodes {
@@ -453,6 +485,11 @@ func (n NodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner stri
 	if n.writer == nil {
 		return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, ErrBatchFactsUnavailable
 	}
+	n, release, err := n.on(ctx, owner)
+	if err != nil {
+		return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, err
+	}
+	defer release()
 	rows, err := n.writer.QueryContext(ctx,
 		// The retained-debt predicate (BatchOutboxDebtNotices, batch_outbox.sql):
 		// pending OR already-delivered rows still hold the session while
@@ -504,6 +541,11 @@ func (n NodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner stri
 // one unknown route plus ErrBatchFactsUnavailable, mirroring
 // LiveHeldQuestions.
 func (n NodeBatchCutoverFacts) ActionableHeldQuestions(ctx context.Context, owner string) ([]BatchHeldQuestionRoute, error) {
+	n, release, err := n.on(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return ActionableHeldQuestionRoutes(ctx, n.writer, owner, HeldQuestionRouteDeps{
 		ParseMarker:      ParseBatchQuestionMarker,
 		MarkerChild:      BatchQuestionMarkerChild,
@@ -550,6 +592,15 @@ func (n NodeBatchCutoverFacts) PullPendingSessionNotices(ctx context.Context, me
 	// inside ONE read-only transaction on the reader's TxStarter
 	// (BatchLiveForSessions' own dispatch); a reader built without a
 	// TxStarter falls back to the single-statement join.
+	shared := n.writer
+	n, release, err := n.on(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if n.writer != shared {
+		messages = message.OnHandles(messages, n.writer, n.writer)
+	}
 	rows, err := n.writer.QueryContext(ctx,
 		`SELECT id, kind, text, wake FROM session_notices WHERE owner = ?1 AND delivery = 'pending' ORDER BY id`,
 		owner)

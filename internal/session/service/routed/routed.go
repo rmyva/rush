@@ -227,3 +227,6 @@ func (s *Service) LoadSessionExecutionRequirement(ctx context.Context, id string
 func (s *Service) HasSessionCredentialRequirement(ctx context.Context, id string) (bool, error) {
 	return read(ctx, s, id, func(t store) (bool, error) { return t.HasSessionCredentialRequirement(ctx, id) })
 }
+
+// Trees returns the tree store the Service routes through.
+func (s *Service) Trees() *treestore.Store { return s.tree }

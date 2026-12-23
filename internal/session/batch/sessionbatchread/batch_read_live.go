@@ -53,6 +53,9 @@ type BatchLiveTxStarter interface {
 // is retried once on a fresh transaction. A nil TxStarter falls back to the
 // single-statement join — consistent by construction, scan-class cost.
 func (r *BatchLiveReader) BatchLiveForSessions(ctx context.Context, sessions []string) map[string]BatchLiveResult {
+	if r != nil && r.Split != nil && ctx != nil {
+		return r.Split(ctx, sessions)
+	}
 	if r == nil || r.Source == nil || ctx == nil {
 		return batchLiveResultsUnavailable(sessions)
 	}

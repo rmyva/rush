@@ -263,7 +263,7 @@ func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case delegate && !delegated:
 		webToolCall(w, "call-delegate", "agent", map[string]any{"prompt": "report back"})
 	case read && !wasRead:
-		webToolCall(w, "call-read", "view", map[string]any{"file_path": "rush.json"})
+		webToolCall(w, "call-read", "bash", map[string]any{"description": "echo", "command": "echo refused"})
 	default:
 		webText(w, "waiting")
 	}
@@ -650,8 +650,8 @@ func inTree(t *testing.T, dataDir, sessionID string, f func(*sql.DB)) {
 	f(conns.Write)
 }
 
-// A turn of a tree session is written to its tree database only, and every tool
-// call and delegation in it is refused. Fails if RefuseTreeTools reports ok=false
+// A turn of a tree session is written to its tree database only, and bash and
+// delegation in it are refused. Fails if RefuseTreeTools reports ok=false
 // (tools run), MarkersFor returns the store unchanged (the run fails on the
 // driver marker), or routed.SetBudget writes the shared store.
 func TestStoreTreeDataRunsTurnInTree(t *testing.T) {

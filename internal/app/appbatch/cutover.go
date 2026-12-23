@@ -67,7 +67,7 @@ func BatchCutoverDebtOwners(p BatchCLIParams, ctx context.Context, ids []string)
 	if writer == nil {
 		return map[string]bool{}, nil
 	}
-	return session.NewBatchStore(writer).BatchReactionDebtOwners(ctx, ids)
+	return session.NewBatchStore(writer).Routed(cutoverSessions(p)).BatchReactionDebtOwners(ctx, ids)
 }
 
 // BatchCutoverLiveWork derives the live own-work and live-delegation facts
@@ -83,7 +83,7 @@ func BatchCutoverLiveWork(p BatchCLIParams, ctx context.Context, ids []string) m
 	if writer == nil {
 		return out
 	}
-	reader := session.NewBatchLiveReader(db.New(CutoverReader(p, writer)), p.DataDir())
+	reader := session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(CutoverReader(p, writer)), p.DataDir()), cutoverSessions(p))
 	// TxStarter: every live read runs in ONE read-only tx on the writer.
 	reader.TxStarter = writer
 	for id, r := range reader.BatchLiveForSessions(ctx, ids) {
@@ -163,6 +163,12 @@ func BatchFinishedWork(p BatchCLIParams, ctx context.Context, sessionID string) 
 	if conn == nil {
 		return nil, false, nil
 	}
+	// Delegated sessions share their parent's tree.
+	conn, release, err := session.BatchSessionQueries(ctx, cutoverSessions(p), sessionID, conn)
+	if err != nil {
+		return nil, true, fmt.Errorf("quota exit: batch finished work: %w", err)
+	}
+	defer release()
 	visited := map[string]bool{sessionID: true}
 	frontier := []string{sessionID}
 	var out []QuotaWorkRow

@@ -569,7 +569,7 @@ type exactProfileSink struct {
 // the post-Y callback (YCallbackParkPort) invokes the SAME DriveExactAnswer.
 type exactAnswerFixture struct {
 	env               fakeEnv
-	store             *sessionbatch.BatchStore
+	store             *session.BatchStore
 	coord             *coordinator
 	reg               *childagent.ResumeRegistry
 	scopes            map[string]*childagent.Scope

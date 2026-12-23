@@ -53,8 +53,16 @@ func CompletionRootOwner(p BatchCLIParams) func(context.Context, string) (string
 		if w == nil {
 			return "", errors.New("batch completion wake: no cutover writer")
 		}
-		return session.NewBatchStore(w).RootOwner(ctx, root)
+		return session.NewBatchStore(w).Routed(cutoverSessions(p)).RootOwner(ctx, root)
 	}
+}
+
+// cutoverSessions is the Service that routes batch reads; nil without one.
+func cutoverSessions(p BatchCLIParams) any {
+	if p.Sessions == nil {
+		return nil
+	}
+	return p.Sessions()
 }
 
 type batchTimeoutWakeRuntime struct {

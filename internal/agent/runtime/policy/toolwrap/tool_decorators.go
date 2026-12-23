@@ -392,9 +392,27 @@ func mergeHookMetadata(existing string, result hooks.AggregateResult) string {
 	return merged
 }
 
-// RefuseTreeTools makes every tool of a tree session answer with a refusal
-// before anything runs: tools and delegation write batch tables, which are not
-// routed yet. ok is false, and list unused, for any other session.
+// treeTools keep their data in the tree database of a tree session. They are
+// also the tools its batches may run.
+var treeTools = map[string]bool{
+	tools.RunCommandToolName: true,
+	tools.WriteToolName:      true,
+	tools.EditToolName:       true,
+	tools.ViewToolName:       true,
+	tools.LSToolName:         true,
+	tools.GlobToolName:       true,
+	tools.GrepToolName:       true,
+	tools.TodosToolName:      true,
+}
+
+// treeControls read and control those batches.
+var treeControls = map[string]bool{"batch_status": true, "batch_output": true, "batch_stop": true}
+
+// RefuseTreeTools makes every tool of a tree session outside treeTools and the
+// batch controls answer with a refusal before anything runs: the others, and
+// delegation, are not routed yet. batch_run, batch_add and await_tasks refuse
+// only the unrouted part of a call. ok is false, and list unused, for any other
+// session.
 func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list []fantasy.AgentTool) (out []fantasy.AgentTool, ok bool) {
 	err := routed.RequireShared(ctx, sessions, sessionID)
 	if err == nil {
@@ -402,9 +420,84 @@ func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list [
 	}
 	out = make([]fantasy.AgentTool, len(list))
 	for i, inner := range list {
-		out[i] = refusedTool{AgentTool: inner, cause: err}
+		switch name := inner.Info().Name; {
+		case treeTools[name], treeControls[name]:
+			out[i] = inner
+		case name == "batch_run", name == "batch_add":
+			out[i] = treeGatedTool{AgentTool: inner, check: checkTreeBatch}
+		case name == tools.AwaitTasksToolName:
+			out[i] = treeGatedTool{AgentTool: inner, check: checkTreeAwait}
+		default:
+			out[i] = refusedTool{AgentTool: inner, cause: err}
+		}
 	}
 	return out, true
+}
+
+type treeGatedTool struct {
+	fantasy.AgentTool
+	check func(input string) error
+}
+
+func (t treeGatedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if err := t.check(call.Input); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
+	return t.AgentTool.Run(ctx, call)
+}
+
+func (t treeGatedTool) RestrictedRunAction() string {
+	if p, ok := t.AgentTool.(interface{ RestrictedRunAction() string }); ok {
+		return p.RestrictedRunAction()
+	}
+	return ""
+}
+
+type treeItem struct {
+	Tool  string     `json:"tool"`
+	Batch *treeBatch `json:"batch"`
+}
+
+type treeBatch struct {
+	Items []treeItem `json:"items"`
+}
+
+// checkTreeBatch refuses a batch_run or batch_add call with a leaf outside
+// treeTools: a batch resolves leaves from its own registry, past the refusal.
+func checkTreeBatch(input string) error {
+	var call struct {
+		Spec  treeBatch  `json:"spec"`
+		Items []treeItem `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(input), &call); err != nil {
+		return fmt.Errorf("batch input: %w", err)
+	}
+	return checkTreeItems(append(call.Spec.Items, call.Items...))
+}
+
+func checkTreeItems(items []treeItem) error {
+	for _, item := range items {
+		if item.Tool != "" && !treeTools[item.Tool] {
+			return fmt.Errorf("batch item %q refused: it is unavailable in a session stored in its tree", item.Tool)
+		}
+		if item.Batch != nil {
+			if err := checkTreeItems(item.Batch.Items); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkTreeAwait refuses a deadline: its wake schedule is not routed.
+func checkTreeAwait(input string) error {
+	var call struct {
+		MaxWaitSeconds int `json:"max_wait_seconds"`
+	}
+	if err := json.Unmarshal([]byte(input), &call); err == nil && call.MaxWaitSeconds != 0 {
+		return errors.New("max_wait_seconds is unavailable in a session stored in its tree; omit it")
+	}
+	return nil
 }
 
 type refusedTool struct {

@@ -435,7 +435,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	}()
 	base := coresession.NewServiceWithWorkspace(q, conn, qRead, readConn, workspaceRoot, workingDir, home, coresession.WithTreeStore(treeStore))
 	sessions, messages := routed.Wrap(base, treeStore), message.Routed(message.NewServiceWithReader(q, qRead), treeStore, conn, readConn)
-	files := history.NewService(q, conn)
+	files := history.Routed(history.NewService(q, conn), treeStore, conn, readConn)
 	if cfg.Permissions != nil && cfg.Permissions.Run != nil {
 		lockwrap.SetLockWrapPatterns(cfg.Permissions.Run.LockWrap)
 	} else {
@@ -452,7 +452,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		Messages:               messages,
 		History:                files,
 		Permissions:            permission.NewPermissionService(ctx, store.WorkingDir(), skipPermissionsRequests, allowedTools, q),
-		FileTracker:            filetracker.NewService(q),
+		FileTracker:            filetracker.Routed(filetracker.NewService(q), treeStore, conn, readConn),
 		BackgroundShellManager: shellbg.NewBackgroundShellManager(),
 
 		DB:      func() *sql.DB { return conn },

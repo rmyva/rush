@@ -65,8 +65,8 @@ Registry layout notes (verified this pass):
 `internal/store/db/sql` | 0 | sqlc source `.sql` queries (embedded, no Go files) | consumed by `db` via sqlc codegen | store
 `internal/store/db/storepath` | 1 | Store file path helpers | `ActivePath`, `StoreV1Path`, `DataDirPath` | store
 `internal/store/message` | 7 | Message content model and CRUD over the store | `Message`, `MessageRole`, `TextContent`, `ToolCall`, `ContentPart`, `PromptWithTextAttachments`, `Service` | store
-`internal/store/history` | 1 | File history service (prompt/file snapshots) | `NewService`, `Service`, `File` | store
-`internal/store/filetracker` | 1 | Tracked-file registry service | `NewService`, `Service` | store
+`internal/store/history` | 2 | File history service (prompt/file snapshots) | `NewService`, `Service`, `File` | store
+`internal/store/filetracker` | 2 | Tracked-file registry service | `NewService`, `Service` | store
 `internal/session` | 1 | Session layer root: `session_notice_store.go` plus package tests; state/batch/run/service families live in subpackages below | `NoticeStore` and re-exports of subpackages | session
 `internal/session/batch` | 0 | Batch persistence family grouping | aggregates sub-packages below | session
 `internal/session/batch/findebt` | 3 | Finalization debt tracking and settle | — | session

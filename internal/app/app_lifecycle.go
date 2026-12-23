@@ -184,11 +184,11 @@ func (app *App) InitCoderAgent(ctx context.Context) error {
 	if writer := app.batchCutoverWriter(); writer != nil {
 		live := app.batchLiveReader
 		if live == nil {
-			live = session.NewBatchLiveReader(db.New(writer), app.dataDir)
+			live = session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(writer), app.dataDir), app.Sessions)
 			// TxStarter: every live read runs in ONE read-only tx on the writer.
 			live.TxStarter = writer
 		}
-		batchCaps.CutoverFacts = agent.NewBatchCutoverNodeFacts(session.NewBatchStoreWithReader(writer, app.batchCutoverReader(writer)), live, writer)
+		batchCaps.CutoverFacts = agent.NewBatchCutoverNodeFacts(session.NewBatchStoreWithReader(writer, app.batchCutoverReader(writer)).Routed(app.Sessions), live, writer)
 	}
 	var execCaps agent.SessionExecutionCapabilities
 	// R12-H2b §2.3: wire the durable session-execution-fence store so

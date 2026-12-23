@@ -24,6 +24,9 @@ func (v BatchLevelResult) HasLive() bool { return !v.Complete || v.Disappeared |
 // BatchLevel reads a root or nested node without inferring settlement from
 // control answers, selected notices, announcement, delivery or host death.
 func (r *BatchLiveReader) BatchLevel(ctx context.Context, ref BatchLiveRef, nodeID string) BatchLevelResult {
+	if r != nil && r.SplitLevel != nil && ctx != nil {
+		return r.SplitLevel(ctx, ref, nodeID)
+	}
 	v := BatchLevelResult{Ref: ref}
 	if r == nil || r.Source == nil || ctx == nil || ref.OwnerSessionID == "" || ref.RootID == "" {
 		v.Err = ErrBatchReadUnavailable

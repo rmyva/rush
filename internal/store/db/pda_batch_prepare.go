@@ -365,6 +365,9 @@ func (q *Queries) PdbBatchRawExec(ctx context.Context, query string, args ...int
 	return q.exec(ctx, nil, query, args...)
 }
 
+// PdaBatchDrop drops the statement cache of a writer the pool does not own.
+func PdaBatchDrop(writer *sql.DB) error { return pdaDropBatchStmts(writer) }
+
 // pdaDropBatchStmts removes and closes the cached statement set for writer.
 // Idempotent: a second call is a no-op. After the drop, any Queries built by
 // the PdaBatch helpers keeps returning closed statements whose use fails

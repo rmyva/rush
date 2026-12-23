@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
@@ -25,7 +26,7 @@ func (c Conns) close() error {
 	if c.Read != c.Write {
 		readErr = c.Read.Close()
 	}
-	return errors.Join(readErr, c.Write.Close())
+	return errors.Join(db.PdaBatchDrop(c.Write), readErr, c.Write.Close())
 }
 
 type entry struct {

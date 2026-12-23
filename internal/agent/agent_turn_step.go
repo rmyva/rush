@@ -25,7 +25,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -783,8 +782,8 @@ func (ts *turnStream) persistStepFinish() error {
 	if stepIsReaction(snap) {
 		// The batch one-transaction write marks the BATCH debt reacted
 		// (batch_nodes + session_notices, reacted_failed cleared on both).
-		// Nothing bound, or a tree session: a plain update, so the finish lands.
-		if store := batchCutoverReactionStore(ts.a.coord); store != nil && routed.RequireShared(ts.genCtx, ts.a.sessions, ts.call.SessionID) == nil {
+		// Nothing bound falls back to the plain update so the finish lands.
+		if store := batchCutoverReactionStore(ts.a.coord); store != nil {
 			return store.BatchReactionMarkReactedWithMessageUpdate(ts.genCtx, ts.a.messages, ts.call.SessionID, snap)
 		}
 	}

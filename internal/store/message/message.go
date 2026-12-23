@@ -212,8 +212,6 @@ type service struct {
 	// today's serialized behavior unchanged.
 	qRead db.Querier
 
-	// deleteGenMu guards deleteGen.
-	deleteGenMu sync.Mutex
 	// deleteGen is the task #737 per-session delete-generation counter:
 	// keyed by sessionID, incremented once on every Delete/ForceDelete
 	// call for that session. Replaces task #731's MAX(rowid)-based
@@ -232,7 +230,8 @@ type service struct {
 	// needed. That is the conservative direction — it can never cause a
 	// resurrection, only an occasional unnecessary merge. Do NOT persist
 	// this counter to the DB to "fix" that; it is not broken.
-	deleteGen map[string]int64
+	// Shared by pointer with the per-database copies.
+	deleteGen *deleteGens
 
 	// tree and shared are set by Routed; a nil tree means shared only.
 	tree   *treestore.Store
@@ -267,7 +266,25 @@ func (s *service) on(ctx context.Context, sessionID string) (*service, func(), e
 	if conns.Write == s.shared.Write {
 		return s, release, nil
 	}
-	return &service{Broker: s.Broker, q: db.New(conns.Write), qRead: db.New(conns.Read)}, release, nil
+	return s.copyOn(conns.Write, conns.Read), release, nil
+}
+
+func (s *service) copyOn(write, read *sql.DB) *service {
+	return &service{Broker: s.Broker, q: db.New(write), qRead: db.New(read), deleteGen: s.deleteGen}
+}
+
+// OnHandles copies svc onto the handles of one tree database, without routing.
+func OnHandles(svc Service, write, read *sql.DB) Service {
+	s, ok := svc.(*service)
+	if !ok {
+		return svc
+	}
+	return s.copyOn(write, read)
+}
+
+type deleteGens struct {
+	mu sync.Mutex
+	by map[string]int64
 }
 
 // writer returns the Querier that writes sessionID's messages; call release once
@@ -301,7 +318,7 @@ func NewService(q db.Querier) Service {
 		Broker:    pubsub.NewBroker[Message](),
 		q:         q,
 		qRead:     q,
-		deleteGen: make(map[string]int64),
+		deleteGen: &deleteGens{by: make(map[string]int64)},
 	}
 }
 

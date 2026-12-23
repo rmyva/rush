@@ -106,7 +106,7 @@ func (l *cliLoop) describeOpenWorkBatch(schedule []string, generic string) strin
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 2*time.Second)
 	defer cancel()
 	readQ := db.New(l.host.batchCutoverReader(writer))
-	reader := batchsession.NewBatchLiveReader(readQ, l.env.DataDir())
+	reader := batchsession.RouteBatchLiveReader(batchsession.NewBatchLiveReader(readQ, l.env.DataDir()), l.env.Sessions())
 	// TxStarter: every live read runs in ONE read-only tx on the writer.
 	reader.TxStarter = writer
 	res := reader.BatchLiveForOwner(ctx, l.sessionID)
@@ -713,7 +713,7 @@ func (l *cliLoop) quotaPhase() cliStepResult {
 	slices.Sort(childIDs)
 	questions := make(map[string]sessionnotice.ChildQuestion)
 	writer := l.host.batchCutoverWriter()
-	facts := agent.NewBatchCutoverNodeFacts(batchsession.NewBatchStoreWithReader(writer, l.host.batchCutoverReader(writer)), nil, writer)
+	facts := agent.NewBatchCutoverNodeFacts(batchsession.NewBatchStoreWithReader(writer, l.host.batchCutoverReader(writer)).Routed(l.env.Sessions()), nil, writer)
 	owners := make(map[string]bool)
 	for _, row := range rows {
 		if row.OwnerSessionID != "" {

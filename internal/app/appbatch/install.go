@@ -575,7 +575,7 @@ func NewBatchRuntimeFactory(p InstallParams, deps agent.BatchInstallDeps) (*Batc
 			deps.Host = hs.HostID()
 		}
 	}
-	deps.Store = session.NewBatchStoreWithReader(writer, CutoverReader(p.CLI, writer))
+	deps.Store = session.NewBatchStoreWithReader(writer, CutoverReader(p.CLI, writer)).Routed(p.CLI.Sessions())
 	deps.Messages = p.CLI.Messages()
 	deps.Sessions = p.CLI.Sessions()
 	// Package psv: restore legacy supervision arming at the batch started
@@ -599,7 +599,7 @@ func NewBatchRuntimeFactory(p InstallParams, deps agent.BatchInstallDeps) (*Batc
 		// store-backed live-descendant reader over the same writer pool the
 		// batch store uses; a nil reader would report an incomplete read
 		// forever (scope never closes).
-		reader := session.NewBatchLiveReader(db.New(writer), p.CLI.DataDir())
+		reader := session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(writer), p.CLI.DataDir()), p.CLI.Sessions())
 		// TxStarter: every live read runs in ONE read-only tx on the writer.
 		reader.TxStarter = writer
 		// Package S (jb/psc): keep the delegation open through the child's
@@ -628,7 +628,7 @@ func NewBatchRuntimeFactory(p InstallParams, deps agent.BatchInstallDeps) (*Batc
 	if deps.RecordRetention <= 0 {
 		deps.RecordRetention = 256
 	}
-	live := session.NewBatchLiveReader(db.New(writer), p.CLI.DataDir())
+	live := session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(writer), p.CLI.DataDir()), p.CLI.Sessions())
 	// TxStarter: every live read runs in ONE read-only tx on the writer.
 	live.TxStarter = writer
 	f := &BatchRuntimeFactory{Deps: deps, live: live, Writer: writer}

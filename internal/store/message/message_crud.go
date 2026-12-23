@@ -26,10 +26,10 @@ var ErrMessageStillStreaming = errors.New("message is still streaming and cannot
 // ListWithWatermark's doc comment for the read-ordering requirement this
 // pairs with.
 func (s *service) bumpDeleteGeneration(sessionID string) int64 {
-	s.deleteGenMu.Lock()
-	defer s.deleteGenMu.Unlock()
-	s.deleteGen[sessionID]++
-	return s.deleteGen[sessionID]
+	s.deleteGen.mu.Lock()
+	defer s.deleteGen.mu.Unlock()
+	s.deleteGen.by[sessionID]++
+	return s.deleteGen.by[sessionID]
 }
 
 // currentDeleteGeneration returns sessionID's delete-generation counter as
@@ -37,9 +37,9 @@ func (s *service) bumpDeleteGeneration(sessionID string) int64 {
 // this process). Used by ListWithWatermark, which MUST call this BEFORE
 // running the List query -- see that method's doc comment.
 func (s *service) currentDeleteGeneration(sessionID string) int64 {
-	s.deleteGenMu.Lock()
-	defer s.deleteGenMu.Unlock()
-	return s.deleteGen[sessionID]
+	s.deleteGen.mu.Lock()
+	defer s.deleteGen.mu.Unlock()
+	return s.deleteGen.by[sessionID]
 }
 
 func (s *service) SetSummaryCreatedAt(ctx context.Context, sessionID, messageID string, createdAt int64) (bool, error) {
@@ -489,7 +489,7 @@ func (s *service) List(ctx context.Context, sessionID string) ([]Message, error)
 // highest-rowid message in a session, not deletion in general.
 //
 // The fix: the watermark is now an in-memory per-session counter
-// (s.deleteGen, guarded by s.deleteGenMu) that increments once on EVERY
+// (s.deleteGen) that increments once on EVERY
 // Delete/ForceDelete call for that session, regardless of which message was
 // removed -- see bumpDeleteGeneration/currentDeleteGeneration and
 // Message.DeleteGeneration's doc comment. An in-memory map is sufficient
