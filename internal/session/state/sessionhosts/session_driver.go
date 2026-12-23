@@ -96,7 +96,12 @@ func (s *HostStore) ClaimSessionDriverReady(ctx context.Context, sessionID strin
 	if hostID == "" {
 		return fmt.Errorf("%w: host identity not registered", ErrDriverMarkerUnavailable)
 	}
-	row, err := s.q.GetSessionDriver(ctx, sessionID)
+	q, release, err := s.markers(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	row, err := q.GetSessionDriver(ctx, sessionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

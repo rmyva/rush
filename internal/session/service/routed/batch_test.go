@@ -19,9 +19,6 @@ var sharedBatchMethods = map[string]string{
 	// Rootless or multi-owner maintenance of the shared store (step R3-5).
 	"BatchRecoverDeadHost": "R3-5", "BatchRecoverPass": "R3-5", "RecoverHostsOnce": "R3-5",
 	"BatchCountExpired": "R3-5", "BatchPurgeExpired": "R3-5", "BatchPurgeExpiredWithin": "R3-5",
-	// A tree root is not listed here: batch_stop then finds it through the
-	// caller's ancestry, which reaches no descendant's root. Delegation is refused.
-	"LiveRootsForHost": "part D", "BatchBindChildSession": "part D",
 	// Questions are refused.
 	"BatchPublishQuestion": "E1", "BatchPublishQuestionExact": "E1", "BatchNextQuestionSequence": "E1",
 	"BatchConsumeChildAnswer": "E1", "BatchResolveChildQuestions": "E1", "BatchAcceptChildAnswerExact": "E1",

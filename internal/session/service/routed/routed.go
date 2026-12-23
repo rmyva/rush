@@ -8,6 +8,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
@@ -34,6 +36,9 @@ type Service struct {
 	store
 	tree   *treestore.Store
 	shared treestore.Conns
+
+	rows sync.Map      // run queue or outbox row id -> session id
+	turn atomic.Uint32 // rotates the tree a scan starts at
 }
 
 // Wrap routes svc through tree. Without the tree data switch svc is unchanged.

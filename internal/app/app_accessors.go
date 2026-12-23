@@ -23,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
@@ -627,7 +628,7 @@ func (app *App) sessionDriverFacts(ctx context.Context, ids []string, hostLivene
 	if conn == nil {
 		return live, dead, fmt.Errorf("session activity: no database handle")
 	}
-	rows, err := conn.ListSessionDrivers(ctx)
+	rows, err := routed.SessionDriverRows(ctx, app.Sessions, conn)
 	if err != nil {
 		return live, dead, fmt.Errorf("session activity: driver markers: %w", err)
 	}
@@ -698,15 +699,11 @@ func (app *App) activityConn() *db.Queries {
 // Liveness is the host's (this process's own host and sibling Apps' hosts are
 // alive; anything else goes through the shared probe; unknown counts as alive,
 // only a provably dead host's marker is dropped) and is decided once per
-// distinct host. The whole table is read in ONE statement on the read pool
+// distinct host. Each table is read in ONE statement, shared and per tree
 // (never per session, never on the writer connection): it holds one row per
 // running or crashed-uncleaned loop, and the maintenance sweep purges dead
 // hosts' rows. An App without a database
 // handle answers an empty map. Liveness is the shared lock probe.
-//
-// The statement is a plain read here rather than a store method because the
-// session store exposes only the per-session ForeignLiveDriver, which also
-// hides this process's own host's marker.
 func (app *App) LiveSessionDrivers(ctx context.Context) (map[string]sessionhosts.SessionDriver, error) {
 	liveness := app.batchCutoverHostLiveness()
 	conn := app.readDB
@@ -716,31 +713,24 @@ func (app *App) LiveSessionDrivers(ctx context.Context) (map[string]sessionhosts
 	if conn == nil {
 		return nil, nil
 	}
-	rows, err := conn.QueryContext(ctx, `SELECT session_id, host_id, pid FROM session_drivers`)
+	rows, err := routed.SessionDriverRows(ctx, app.Sessions, db.New(conn))
 	if err != nil {
 		return nil, fmt.Errorf("session drivers: read: %w", err)
 	}
-	defer rows.Close()
 	status := make(map[string]sessionhosts.HostLockStatus)
 	live := make(map[string]sessionhosts.SessionDriver)
-	for rows.Next() {
-		var d sessionhosts.SessionDriver
-		if err := rows.Scan(&d.SessionID, &d.HostID, &d.PID); err != nil {
-			return nil, fmt.Errorf("session drivers: scan: %w", err)
-		}
-		st, ok := status[d.HostID]
+	for _, row := range rows {
+		st, ok := status[row.HostID]
 		if !ok {
-			st = liveness(d.HostID)
-			status[d.HostID] = st
+			st = liveness(row.HostID)
+			status[row.HostID] = st
 		}
 		if st == session.HostStatusDead {
 			continue
 		}
-		d.Status = st
-		live[d.SessionID] = d
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("session drivers: read: %w", err)
+		live[row.SessionID] = sessionhosts.SessionDriver{
+			SessionID: row.SessionID, HostID: row.HostID, PID: row.Pid, Status: st,
+		}
 	}
 	return live, nil
 }

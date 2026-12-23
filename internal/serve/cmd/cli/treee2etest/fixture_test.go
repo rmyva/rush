@@ -35,6 +35,9 @@ type model struct {
 	scripts map[string][]step
 	results map[string][]string // name -> tool results of its script, latest
 	exe     string
+	// hold, when set, gets the user texts of a turn request; true means it
+	// blocked the request and no answer is due.
+	hold func(users string) bool
 }
 
 // step makes the next call of a script from the results so far.
@@ -89,6 +92,17 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	call, custom := m.tools[name]
 	script, scripted := m.scripts[name]
 	m.mu.Unlock()
+	if len(request.Tools) > 0 && m.hold != nil {
+		var users strings.Builder
+		for _, message := range request.Messages {
+			if message.Role == "user" {
+				users.WriteString(message.text())
+			}
+		}
+		if m.hold(users.String()) {
+			return
+		}
+	}
 	if len(request.Tools) == 0 || !known && !custom && !scripted {
 		text(w, "ok")
 		return

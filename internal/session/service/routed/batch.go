@@ -161,6 +161,30 @@ func (s *BatchStore) RootOwner(ctx context.Context, root string) (string, error)
 	return onRoot(ctx, s, root, func(t *sessionbatch.BatchStore) (string, error) { return t.RootOwner(ctx, root) })
 }
 
+// LiveRootsForHost reads shared and every readable tree.
+func (s *BatchStore) LiveRootsForHost(ctx context.Context, host string) ([]db.BatchNode, error) {
+	out, err := s.BatchStore.LiveRootsForHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	err = s.tree.ReadTrees(ctx, func(conns treestore.Conns) error {
+		part, err := s.at(conns).LiveRootsForHost(ctx, host)
+		out = append(out, part...)
+		return err
+	})
+	if err != nil && !treestore.IsUnreadable(err) {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *BatchStore) BatchBindChildSession(ctx context.Context, owner, host, runner, root, node string, token uint64, child string) error {
+	_, err := onOwner(ctx, s, owner, func(t *sessionbatch.BatchStore, _ treestore.Conns) (struct{}, error) {
+		return struct{}{}, t.BatchBindChildSession(ctx, owner, host, runner, root, node, token, child)
+	})
+	return err
+}
+
 func (s *BatchStore) BatchExportedAnswer(ctx context.Context, node jobbatch.ID) (string, bool, error) {
 	root, _, _ := strings.Cut(string(node), ".")
 	treeID, err := s.tree.RootTree(ctx, root)

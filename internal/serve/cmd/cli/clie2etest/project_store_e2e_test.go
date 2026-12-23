@@ -650,10 +650,10 @@ func inTree(t *testing.T, dataDir, sessionID string, f func(*sql.DB)) {
 	f(conns.Write)
 }
 
-// A turn of a tree session is written to its tree database only, and bash and
-// delegation in it are refused. Fails if RefuseTreeTools reports ok=false
-// (tools run), MarkersFor returns the store unchanged (the run fails on the
-// driver marker), or routed.SetBudget writes the shared store.
+// A turn of a tree session is written to its tree database only: bash is
+// refused, delegation runs in the tree. Fails if RefuseTreeTools reports
+// ok=false (bash runs), HostStore ignores its session router (the run fails on
+// the driver marker), or routed.SetBudget writes the shared store.
 func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 	f := newLayoutFixture(t)
 	f.env[treestore.SwitchEnv] = "1"
@@ -667,8 +667,9 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 	})
 
 	f.run(t, "moved", "again")
-	f.run(t, "moved", "DELEGATE this")
+	// Before DELEGATE: the model answers any history holding the report.
 	f.run(t, "moved", "READ the config")
+	f.run(t, "moved", "DELEGATE this")
 
 	require.Empty(t, sharedRows(t, dataDir, "moved"))
 	inTree(t, dataDir, "moved", func(tree *sql.DB) {
@@ -682,9 +683,8 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 		require.Equal(t, messages, count(`SELECT message_count FROM sessions WHERE id = 'moved'`))
 		require.Equal(t, 45, count(`SELECT budget_timeout_sec FROM sessions WHERE id = 'moved'`))
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'moved' AND ended_reason != ''`))
-		require.Equal(t, 2, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%tools and delegation are unavailable%'`))
-		require.Zero(t, count(`SELECT COUNT(*) FROM batch_nodes`))
-		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%tools and delegation are unavailable%'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 'moved' AND id LIKE '%$$call-delegate'`))
 	})
 
 	// Fails if BatchResetSessionHistory drops RequireShared.
@@ -699,8 +699,7 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 
 // An inject into a tree session is queued in its tree database and the next run
 // consumes it. Fails if routed.CreatePendingInject writes s.store (the shared
-// foreign key fails). --interrupt writes nothing: fails if doInject drops its
-// RequireShared (the message is saved before the service refuses).
+// foreign key fails).
 func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	f := newLayoutFixture(t)
 	f.env[treestore.SwitchEnv] = "1"
@@ -720,17 +719,9 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	before, _ := rows()
 
 	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
-		[]string{"sessions", "inject", "moved", "-m", "now", "--interrupt"}, f.env)
-	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
-	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treedatabase")
-	messages, injects := rows()
-	require.Equal(t, before, messages)
-	require.Zero(t, injects)
-
-	stdout, stderr, err = runCLIProcess(t, f.cwd, cliE2EDispatch,
 		[]string{"sessions", "inject", "moved", "-m", layoutInjected}, f.env)
 	require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
-	messages, injects = rows()
+	messages, injects := rows()
 	require.Equal(t, before+1, messages)
 	require.Equal(t, 1, injects)
 

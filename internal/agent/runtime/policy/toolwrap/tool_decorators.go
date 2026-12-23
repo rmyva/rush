@@ -403,14 +403,16 @@ var treeTools = map[string]bool{
 	tools.GlobToolName:       true,
 	tools.GrepToolName:       true,
 	tools.TodosToolName:      true,
+	// Delegation: the child lives in the same tree.
+	"agent": true,
 }
 
 // treeControls read and control those batches.
 var treeControls = map[string]bool{"batch_status": true, "batch_output": true, "batch_stop": true}
 
 // RefuseTreeTools makes every tool of a tree session outside treeTools and the
-// batch controls answer with a refusal before anything runs: the others, and
-// delegation, are not routed yet. batch_run, batch_add and await_tasks refuse
+// batch controls answer with a refusal before anything runs: the others are not
+// routed yet. batch_run, batch_add and await_tasks refuse
 // only the unrouted part of a call. ok is false, and list unused, for any other
 // session.
 func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list []fantasy.AgentTool) (out []fantasy.AgentTool, ok bool) {

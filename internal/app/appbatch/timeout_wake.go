@@ -2,11 +2,14 @@ package appbatch
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
 	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/session"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -55,6 +58,16 @@ func CompletionRootOwner(p BatchCLIParams) func(context.Context, string) (string
 		}
 		return session.NewBatchStore(w).Routed(cutoverSessions(p)).RootOwner(ctx, root)
 	}
+}
+
+// newHostStore is the App's host store; a tree session's driver marker goes to
+// its tree database.
+func newHostStore(p BatchCLIParams, writer *sql.DB) *sessionhosts.HostStore {
+	s := sessionhosts.NewHostStore(writer, p.DataDir(), os.Getpid(), appHostLabel)
+	s.RouteSessions(func(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+		return session.NewBatchStore(writer).Routed(cutoverSessions(p)).TreeWriter(ctx, sessionID)
+	})
+	return s
 }
 
 // cutoverSessions is the Service that routes batch reads; nil without one.

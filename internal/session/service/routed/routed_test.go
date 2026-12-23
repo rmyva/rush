@@ -33,11 +33,7 @@ var (
 	// Shared: no session id, a row id, pure, or the broker.
 	sharedMethods = []string{
 		"CreateAgentToolSessionID", "ParseAgentToolSessionID", "IsAgentToolSession",
-		"RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
-		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
-		"ListStaleLeasedRunQueueEntries", "CleanupExpiredLeases", "GetRunQueueEntry",
-		"ListPendingOrphanOutboxEntries", "DrainOrphanOutboxEntry", "GetOrphanOutboxEntry",
-		"RecordOrphanOutboxFailure", "WithAgentFinalizationAuthorities",
+		"WithAgentFinalizationAuthorities",
 		"Subscribe", "Shutdown",
 	}
 	// Broker methods outside the Service interface; the wrapper has none of them.
@@ -54,14 +50,22 @@ var (
 		"SetEndedReason", "SetBudget", "LowerAgentDepth", "BindAgentModelRole", "BindSessionRoleContract",
 		"BindRootRoleContract", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
 		"StoreSessionCredentialRequirement", "CreatePendingInject", "DeleteInterruptInject",
+		"CreateTaskSession", "CreateTaskSessionWithAgentDepth",
 	}
 	refusedMethods = []string{
-		"CreateTaskSession",
-		"CreateTaskSessionWithAgentDepth", "ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
-		"ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
-		"EnqueueRunQueueEntry", "LeaseRunQueueEntry", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
-		"WithFinalizationTx", "BindAgentFinalization", "RestoreAgentFinalizationQueue",
+		"ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
+		"WithFinalizationTx", "BindAgentFinalization",
 		"PrepareAgentFinalizationQueue", "DeleteTree", "DeleteTreeGuarded",
+	}
+	// Run queue and orphan outbox (queue.go): by session, by row id, or a scan.
+	queueMethods = []string{
+		"EnqueueRunQueueEntry", "ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
+		"LeaseRunQueueEntry", "RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
+		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
+		"ListStaleLeasedRunQueueEntries", "CleanupExpiredLeases", "GetRunQueueEntry",
+		"RestoreAgentFinalizationQueue", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
+		"ListPendingOrphanOutboxEntries", "DrainOrphanOutboxEntry", "GetOrphanOutboxEntry",
+		"RecordOrphanOutboxFailure",
 	}
 )
 
@@ -152,7 +156,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 	f := newFixture(t)
 	require.IsType(t, &routed.Service{}, f.sessions)
 	base, wrapper := reflect.TypeOf(f.base), reflect.TypeOf(f.sessions)
-	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods)
+	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods, queueMethods)
 	for i := range base.NumMethod() {
 		name := base.Method(i).Name
 		if slices.Contains(brokerMethods, name) {
@@ -162,7 +166,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 		_, ok := wrapper.MethodByName(name)
 		require.True(t, ok, "the wrapper lost %s", name)
 	}
-	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods) {
+	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods, queueMethods) {
 		method, ok := wrapper.MethodByName(name)
 		require.True(t, ok, name)
 		pc := method.Func.Pointer()
@@ -315,7 +319,8 @@ func TestTreeSessionWritesReachTheTree(t *testing.T) {
 	require.NoError(t, f.sessions.CreatePendingInject(ctx, inject))
 	require.NoError(t, f.sessions.DeleteInterruptInject(ctx, "resident", inject.ID))
 	inject.Interrupt = true
-	require.ErrorIs(t, f.sessions.CreatePendingInject(ctx, inject), treestore.ErrNotRouted)
+	require.NoError(t, f.sessions.CreatePendingInject(ctx, inject))
+	require.NoError(t, f.sessions.DeleteInterruptInject(ctx, "resident", inject.ID))
 
 	added, err := f.messages.Create(ctx, "resident", message.CreateMessageParams{Role: message.User})
 	require.NoError(t, err)
@@ -334,10 +339,45 @@ func TestTreeSessionWritesReachTheTree(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, count)
 
+	// Fails if createChild creates a tree parent's child in shared.
+	task, err := f.sessions.CreateTaskSession(ctx, "task", "resident", "task")
+	require.NoError(t, err)
+	require.Equal(t, "resident", task.ParentSessionID)
+	depths := f.sessions.(coresession.AgentDepthStore)
+	_, err = depths.CreateTaskSessionWithAgentDepth(ctx, "deep", "resident", "deep", 1)
+	require.NoError(t, err)
+	depth, err := depths.ResolveSavedAgentDepth(ctx, "deep")
+	require.NoError(t, err)
+	require.Equal(t, 1, depth)
+	// Fails if createChild does not index the child.
+	for _, id := range []string{"task", "deep"} {
+		_, err = f.sessions.Get(ctx, id)
+		require.NoError(t, err, id)
+	}
+
 	var rows int
 	require.NoError(t, f.shared.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`).Scan(&rows))
 	require.Zero(t, rows)
+}
+
+// Fails if SessionDriverRows reads the shared store only.
+func TestSessionDriverRowsReadTheTrees(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	tree := f.sessions.(*routed.Service).Trees()
+	conns, err := tree.Open(ctx, "resident")
+	require.NoError(t, err)
+	_, err = db.New(conns.Write).InsertSessionDriver(ctx, db.InsertSessionDriverParams{
+		SessionID: "resident", HostID: "host", Pid: 1, ClaimedAt: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, tree.Release("resident"))
+
+	rows, err := routed.SessionDriverRows(ctx, f.sessions, db.New(f.shared))
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "resident", rows[0].SessionID)
 }
 
 // Each call fails if that message write drops its refusal.

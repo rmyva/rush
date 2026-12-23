@@ -87,3 +87,22 @@ func BatchQueries(ctx context.Context, sessions any, sessionID string, shared *d
 	}
 	return db.New(conns.Read), release, nil
 }
+
+// SessionDriverRows returns the driver markers of shared and of every readable
+// tree; sessions is a Service.
+func SessionDriverRows(ctx context.Context, sessions any, shared *db.Queries) ([]db.SessionDriver, error) {
+	rows, err := shared.ListSessionDrivers(ctx)
+	tree := treesOf(sessions)
+	if err != nil || tree == nil {
+		return rows, err
+	}
+	err = tree.ReadTrees(ctx, func(conns treestore.Conns) error {
+		part, err := db.New(conns.Read).ListSessionDrivers(ctx)
+		rows = append(rows, part...)
+		return err
+	})
+	if err != nil && !treestore.IsUnreadable(err) {
+		return nil, err
+	}
+	return rows, nil
+}

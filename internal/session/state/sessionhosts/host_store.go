@@ -53,6 +53,8 @@ type HostStore struct {
 	dataDir string
 	pid     int
 	label   string
+	// route finds the tree database of a session; nil keeps every marker here.
+	route SessionRouter
 
 	// regMu serialises host registration and teardown (EnsureHost, Close,
 	// CloseKeepLock, SimulateCrashForTest).
@@ -69,6 +71,29 @@ type HostStore struct {
 // EnsureHost (lazy), not performed here.
 func NewHostStore(sqlDB *sql.DB, dataDir string, pid int, label string) *HostStore {
 	return &HostStore{sqlDB: sqlDB, q: db.New(sqlDB), dataDir: dataDir, pid: pid, label: label}
+}
+
+// SessionRouter returns the writer of the tree database holding sessionID, or
+// nil for a session of the store's own database. Call release once done.
+type SessionRouter func(ctx context.Context, sessionID string) (writer *sql.DB, release func(), err error)
+
+// RouteSessions keeps the driver marker of a tree session in its tree. Call it
+// before the store is shared.
+func (s *HostStore) RouteSessions(route SessionRouter) { s.route = route }
+
+// markers returns the queries over sessionID's driver marker.
+func (s *HostStore) markers(ctx context.Context, sessionID string) (*db.Queries, func(), error) {
+	if s.route == nil {
+		return s.q, func() {}, nil
+	}
+	writer, release, err := s.route(ctx, sessionID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("session driver: route: %w", err)
+	}
+	if writer == nil {
+		return s.q, release, nil
+	}
+	return db.New(writer), release, nil
 }
 
 // hostQueries returns the AsyncHostStore view of this store's writer
@@ -174,19 +199,38 @@ func (s *HostStore) ClaimSessionDriver(ctx context.Context, sessionID string) er
 		}
 		return fmt.Errorf("session driver: register host: %w", err)
 	}
-	return claimSessionDriverFor(ctx, hostID, s.q, s.dataDir, s.pid, sessionID)
+	q, release, err := s.markers(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return claimSessionDriverFor(ctx, hostID, q, s.dataDir, s.pid, sessionID)
 }
 
 // ReleaseSessionDriver deletes this store's own claim on sessionID (never
 // another host's). A no-op for a store that never registered a host.
 func (s *HostStore) ReleaseSessionDriver(ctx context.Context, sessionID string) error {
-	return releaseSessionDriverFor(ctx, s.HostID(), s.q, sessionID)
+	hostID := s.HostID()
+	if hostID == "" {
+		return nil
+	}
+	q, release, err := s.markers(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return releaseSessionDriverFor(ctx, hostID, q, sessionID)
 }
 
 // ForeignLiveDriver reports whether ANOTHER host that is alive or unknown
 // drives sessionID: no marker, or a marker naming this store's own host, is
-// not foreign; a dead host's marker is not foreign either. This store has a
-// single connection, so the PK read goes through s.q.
+// not foreign; a dead host's marker is not foreign either. The PK read goes
+// through the writer.
 func (s *HostStore) ForeignLiveDriver(ctx context.Context, sessionID string) (SessionDriver, bool, error) {
-	return foreignLiveDriverFor(ctx, s.HostID(), s.q, s.dataDir, sessionID)
+	q, release, err := s.markers(ctx, sessionID)
+	if err != nil {
+		return SessionDriver{}, false, err
+	}
+	defer release()
+	return foreignLiveDriverFor(ctx, s.HostID(), q, s.dataDir, sessionID)
 }

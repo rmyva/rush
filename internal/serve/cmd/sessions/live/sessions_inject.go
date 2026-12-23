@@ -13,7 +13,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
@@ -393,14 +392,6 @@ func doInject(
 			if err := guard(ctx, sess.ID); err != nil {
 				return coresession.Session{}, message.Message{}, err
 			}
-		}
-	}
-
-	// An interrupt cannot reach a tree session yet: refuse before the message
-	// is saved.
-	if interrupt {
-		if err := routed.RequireShared(ctx, sessions, sess.ID); err != nil {
-			return coresession.Session{}, message.Message{}, err
 		}
 	}
 

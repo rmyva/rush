@@ -93,3 +93,44 @@ func (s *Service) insertInTree(ctx context.Context, id, title string, origin mes
 	defer release()
 	return svc.CreateWithIDAndOrigin(ctx, id, title, origin)
 }
+
+// A child session is created in its parent's database.
+
+func (s *Service) CreateTaskSession(ctx context.Context, toolCallID, parentID, title string) (coresession.Session, error) {
+	return s.createChild(ctx, toolCallID, parentID, func(t store) (coresession.Session, error) {
+		return t.CreateTaskSession(ctx, toolCallID, parentID, title)
+	})
+}
+
+func (s *Service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, parentID, title string, remaining int) (coresession.Session, error) {
+	return s.createChild(ctx, callID, parentID, func(t store) (coresession.Session, error) {
+		return t.CreateTaskSessionWithAgentDepth(ctx, callID, parentID, title, remaining)
+	})
+}
+
+func (s *Service) createChild(ctx context.Context, id, parentID string, create func(store) (coresession.Session, error)) (coresession.Session, error) {
+	var none coresession.Session
+	resident := false
+	if s.tree.Unavailable() == nil {
+		var err error
+		if resident, err = s.tree.TreeResident(ctx, parentID); err != nil {
+			return none, err
+		}
+	}
+	if !resident {
+		if err := s.refuseNew(ctx, id); err != nil {
+			return none, err
+		}
+		return create(s.store)
+	}
+	// Indexed before the row: an unindexed row in a tree is never found.
+	if err := s.tree.AddChild(ctx, id, parentID); err != nil {
+		return none, fmt.Errorf("refusing new session %q: its tree registry entry could not be written: %w", id, err)
+	}
+	svc, release, err := s.onWrite(ctx, parentID)
+	if err != nil {
+		return none, err
+	}
+	defer release()
+	return create(svc)
+}
