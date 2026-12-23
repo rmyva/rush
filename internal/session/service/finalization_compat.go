@@ -770,6 +770,7 @@ func (s *service) createTitleSession(ctx context.Context, parentSessionID string
 	if err := tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("commit title session creation: %w", err)
 	}
+	s.indexTree(ctx, dbSession.ID, parentSessionID)
 	result := s.fromDBItem(dbSession)
 	s.Publish(pubsub.CreatedEvent, result)
 	return result, nil
@@ -805,6 +806,7 @@ func (s *service) createTaskSession(ctx context.Context, toolCallID, parentSessi
 		if err := tx.Commit(); err != nil {
 			return Session{}, fmt.Errorf("commit task session creation: %w", err)
 		}
+		s.indexTree(ctx, toolCallID, parentSessionID)
 		result := s.fromDBItem(created)
 		s.Publish(pubsub.CreatedEvent, result)
 		return result, nil
@@ -851,6 +853,7 @@ func (s *service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, p
 	if err = tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("commit agent child creation: %w", err)
 	}
+	s.indexTree(ctx, callID, parentID)
 	result := s.fromDBItem(created)
 	s.Publish(pubsub.CreatedEvent, result)
 	return result, nil

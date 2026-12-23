@@ -152,6 +152,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	if err := validateAutoPurgeOptions(cfg.Options); err != nil {
 		return nil, err
 	}
+	if err := cfg.Options.Store.Validate(); err != nil {
+		return nil, err
+	}
 	if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
 		return nil, err
 	}

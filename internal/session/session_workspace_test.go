@@ -20,6 +20,7 @@ import (
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -413,4 +414,61 @@ func TestP1142_LegacyWakeClaimedByGitCheckoutProcess(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, claimed, 1, "the legacy schedule must be claimable by its home process")
 	require.Equal(t, row.ID, claimed[0].ID)
+}
+
+// treeService is service with the per-tree registry attached.
+func (f *wsFx) treeService(tree *treestore.Store) session.Service {
+	return session.NewServiceWithWorkspace(f.q, f.conn, f.q, f.conn, wsOwn, "", true, session.WithTreeStore(tree))
+}
+
+// Fails if any creation path drops its indexTree call.
+func TestEveryCreationPathIndexesItsTree(t *testing.T) {
+	f := newWsFx(t)
+	tree, err := treestore.New(f.ctx, t.TempDir(), 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, tree.Close()) })
+	svc := f.treeService(tree)
+
+	_, err = svc.CreateWithID(f.ctx, "root", "root")
+	require.NoError(t, err)
+	_, err = svc.CreateTaskSession(f.ctx, "task", "root", "task")
+	require.NoError(t, err)
+	_, err = svc.(session.AgentDepthStore).CreateTaskSessionWithAgentDepth(f.ctx, "agent-child", "task", "child", 1)
+	require.NoError(t, err)
+	title, err := svc.CreateTitleSession(f.ctx, "root")
+	require.NoError(t, err)
+	_, _, err = svc.ForkSessionTx(f.ctx, "root", session.ForkOptions{NewID: "fork-child", ParentID: "root"})
+	require.NoError(t, err)
+	_, _, err = svc.ForkSessionTx(f.ctx, "root", session.ForkOptions{NewID: "fork-root"})
+	require.NoError(t, err)
+
+	for id, want := range map[string]string{
+		"root": "root", "task": "root", "agent-child": "root",
+		title.ID: "root", "fork-child": "root", "fork-root": "fork-root",
+	} {
+		got, err := tree.Resolve(f.ctx, id)
+		require.NoError(t, err, id)
+		require.Equal(t, want, got, id)
+	}
+}
+
+// A closed registry stands for any registry failure. Fails if indexTree's
+// failure undoes the session row or reaches the caller.
+func TestBrokenRegistryNeverFailsCreation(t *testing.T) {
+	f := newWsFx(t)
+	tree, err := treestore.New(f.ctx, t.TempDir(), 1)
+	require.NoError(t, err)
+	require.NoError(t, tree.Close())
+	svc := f.treeService(tree)
+
+	_, err = svc.CreateWithID(f.ctx, "root", "root")
+	require.NoError(t, err)
+	_, err = svc.(session.AgentDepthStore).CreateTaskSessionWithAgentDepth(f.ctx, "child", "root", "child", 1)
+	require.NoError(t, err)
+	_, _, err = svc.ForkSessionTx(f.ctx, "root", session.ForkOptions{NewID: "fork"})
+	require.NoError(t, err)
+	for _, id := range []string{"root", "child", "fork"} {
+		_, err = svc.Get(f.ctx, id)
+		require.NoError(t, err, id)
+	}
 }

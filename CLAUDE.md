@@ -307,23 +307,35 @@ queue. These rules follow from that.
 - **Lanes that touch the same shared file merge as one train.** Collect up
   to four accepted lanes in one integration branch, resolve the shared
   files and regenerate the command-tree golden once, and validate once.
-- **An accepted lane is finished before a new one starts.** Merging and
-  cleanup come before launching.
+- **Finish accepted lanes first, but do not idle while CI runs.** Reading,
+  merging and cleanup come before launching. While a train only waits for
+  its run, start independent lanes from the train's head: that head becomes
+  part of `main` unchanged, because trains land as merge commits. A task is
+  blocked by a train only when it edits the same files or needs its deploy.
+- **A train closes when its first full run starts.** After that only fixes
+  for that run go in; new lanes wait for the next train. Train 6 kept
+  growing to 53 commits and 201 files while its runs failed.
+- **A full run goes with a probe run.** CI uses `-failfast`, and the fork
+  accepts a new push only about every two hours, so learning one failure per run
+  costs a two-hour window each. Push a probe branch that runs the touched packages without
+  `-failfast` in the same `git push`, and never merge it.
 - **No nested pull requests.** Never keep two open pull requests where one
   contains the other. On 2026-12-22 three nested ones ran together: their
   jobs waited 754 job-minutes and ran 572, and the middle one could not be
   merged once the first had landed. One train is one pull request.
 - **One run for the merge and for the deploy.** The last train before a
-  deploy gets the `full-ci` label before its final push, so the run that
+  deploy is dispatched on the fork with `full=true`, so the run that
   validates it is also the full run; no second full run on `main` follows.
+  The run is still named `ci [quick]`: the name reads only the pull request
+  label.
 - **A dormant step is done only when the real path reaches it.** A test that
   replaces the executor, the question's assignee or the tool registry proves
   everything except what it replaced. An enabling task begins with an
   end-to-end test through the public entry, written first and failing.
   LOCAL-Q looked ready to switch on and needed six more fixes because every
   earlier step was tested with a substitute.
-- **Lanes are written by `sh` sub-agents** (operator's decision of
-  2026-12-22), one worktree each. They write code and tests, name for each
+- **Lanes are written by `sm` sub-agents** (the operator's latest decision
+  of 2026-12-22; it replaces `rush run` lanes), one worktree each. They write code and tests, name for each
   test the one-line change that must break it, and commit nothing; the
   orchestrator reads the diff, runs lint and commits.
 - **The task list shows real execution.** `in_progress` means somebody works

@@ -2,13 +2,22 @@ package clie2etest
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -196,4 +205,197 @@ func TestLinkedWorktreeUsesMainProjectStoreCLI(t *testing.T) {
 	require.NoError(t, err, stderr)
 	require.FileExists(t, filepath.Join(store, "rush_store_v1.db"))
 	require.NoFileExists(t, filepath.Join(worktree, ".rush", "rush_store_v1.db"))
+}
+
+const layoutChildReport = "layout-child-report-7f3a"
+
+// layoutModel is the fake provider of the store layout tests. The chat model
+// "chat" delegates when asked to; the sub-agent answers with a fixed report.
+type layoutModel struct {
+	mu             sync.Mutex
+	parentSawChild bool
+}
+
+func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	var request struct {
+		Model    string            `json:"model"`
+		Messages []webMessage      `json:"messages"`
+		Tools    []json.RawMessage `json:"tools"`
+	}
+	_ = json.Unmarshal(body, &request)
+	w.Header().Set("Content-Type", "text/event-stream")
+	if len(request.Tools) == 0 {
+		webText(w, "ok")
+		return
+	}
+	if request.Model != "chat" {
+		webText(w, layoutChildReport)
+		return
+	}
+	delegate, delegated, reported := false, false, false
+	for _, message := range request.Messages {
+		text := message.text()
+		delegate = delegate || message.Role == "user" && strings.Contains(text, "DELEGATE")
+		delegated = delegated || message.ToolCallID == "call-delegate"
+		reported = reported || message.Role != "system" && strings.Contains(text, layoutChildReport)
+	}
+	switch {
+	case reported:
+		m.mu.Lock()
+		m.parentSawChild = true
+		m.mu.Unlock()
+		webText(w, "parent done")
+	case delegate && !delegated:
+		webToolCall(w, "call-delegate", "agent", map[string]any{"prompt": "report back"})
+	default:
+		webText(w, "waiting")
+	}
+}
+
+type layoutFixture struct {
+	cwd, config string
+	env         map[string]string
+	model       *layoutModel
+}
+
+func newLayoutFixture(t *testing.T) *layoutFixture {
+	t.Helper()
+	base := t.TempDir()
+	f := &layoutFixture{cwd: filepath.Join(base, "workspace"), model: &layoutModel{}}
+	require.NoError(t, os.MkdirAll(f.cwd, 0o700))
+	server := httptest.NewServer(f.model)
+	t.Cleanup(server.Close)
+	model := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"name":%q,"context_window":200000,"default_max_tokens":1000}`, id, id)
+	}
+	f.config = fmt.Sprintf(`"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[%s,%s]}},"models":{"smart":{"provider":"local","model":"chat"},"fast":{"provider":"local","model":"probe"},"worker":{"provider":"local","model":"probe"}}`,
+		server.URL, model("chat"), model("probe"))
+	global := filepath.Join(base, "global-config")
+	f.env = map[string]string{
+		"RUSH_GLOBAL_DIR": "", "RUSH_GLOBAL_DATA": filepath.Join(base, "global-data"), "RUSH_GLOBAL_CONFIG": global,
+		"XDG_DATA_HOME": filepath.Join(base, "global-data"), "XDG_CONFIG_HOME": global,
+		"HOME": filepath.Join(base, "home"), "USERPROFILE": filepath.Join(base, "home"),
+		"RUSH_PROVIDER_CACHE_ONLY": "1",
+	}
+	return f
+}
+
+// layout rewrites the project config; an empty value leaves the option unset.
+func (f *layoutFixture) layout(t *testing.T, value string) {
+	t.Helper()
+	options := `"disable_default_providers":true`
+	if value != "" {
+		options += fmt.Sprintf(`,"store":{"layout":%q}`, value)
+	}
+	if err := os.Remove(filepath.Join(f.cwd, "rush.ktav")); !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(f.cwd, "rush.json"), []byte(`{"options":{`+options+`},`+f.config+`}`), 0o600))
+}
+
+func (f *layoutFixture) run(t *testing.T, session, prompt string) {
+	t.Helper()
+	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
+		[]string{"run", "--role", "smart", "--json", "--session", session, "--timeout", "45s", prompt}, f.env)
+	require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+}
+
+// trees lists the tree directories under the data directory.
+func (f *layoutFixture) trees(t *testing.T) []string {
+	t.Helper()
+	root := filepath.Join(f.cwd, ".rush", "trees")
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			require.Regexp(t, regexp.MustCompile(`^[0-9a-f]{32}$`), e.Name())
+			require.FileExists(t, filepath.Join(root, e.Name(), "tree.db"))
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+func TestStoreLayoutSingleCreatesNoTreeFiles(t *testing.T) {
+	for _, layout := range []string{"", "single"} {
+		t.Run("layout="+layout, func(t *testing.T) {
+			f := newLayoutFixture(t)
+			f.layout(t, layout)
+			f.run(t, "plain", "hello")
+			// Fails if OpenForLayout stops checking for per_tree.
+			require.NoDirExists(t, filepath.Join(f.cwd, ".rush", "trees"))
+		})
+	}
+}
+
+// Fails if createWithOrigin drops its indexTree call.
+func TestStoreLayoutPerTreeCreatesATreePerRoot(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.layout(t, "per_tree")
+	f.run(t, "Tree-Case", "hello")
+	require.Len(t, f.trees(t), 1)
+	// Ids that differ only in case must not share a directory on Windows.
+	f.run(t, "tree-case", "hello")
+	require.Len(t, f.trees(t), 2)
+
+	store, err := treestore.New(context.Background(), filepath.Join(f.cwd, ".rush"), 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	for _, id := range []string{"Tree-Case", "tree-case"} {
+		tree, err := store.Resolve(context.Background(), id)
+		require.NoError(t, err)
+		require.Equal(t, id, tree)
+	}
+}
+
+// A session made before the switch is in no tree. Delegating from it must still
+// work. Fails if indexTree creates a tree for a child (ignores parentID).
+func TestStoreLayoutSwitchKeepsDelegation(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.layout(t, "single")
+	f.run(t, "old-session", "hello")
+	f.layout(t, "per_tree")
+	f.run(t, "old-session", "DELEGATE this")
+
+	f.model.mu.Lock()
+	sawChild := f.model.parentSawChild
+	f.model.mu.Unlock()
+	require.True(t, sawChild, "the parent never received the sub-agent report")
+	require.Empty(t, f.trees(t))
+
+	dataDir := filepath.Join(f.cwd, ".rush")
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	var child string
+	require.NoError(t, conn.QueryRowContext(context.Background(),
+		`SELECT id FROM sessions WHERE parent_session_id = ? ORDER BY id LIMIT 1`, "old-session").Scan(&child))
+	store, err := treestore.New(context.Background(), dataDir, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	_, err = store.Resolve(context.Background(), child)
+	require.ErrorIs(t, err, treestore.ErrUnknownSession)
+}
+
+// An unusable registry must not stop a run. Fails if OpenForLayout's failure
+// becomes an error of app.New.
+func TestStoreLayoutUnusableRegistryStillRuns(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.layout(t, "per_tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "trees"), []byte("not a directory"), 0o600))
+	f.run(t, "plain", "hello")
+}
+
+// Fails if the loader stops validating the layout.
+func TestStoreLayoutRejectsUnknownValue(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.layout(t, "per-tree")
+	_, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, []string{"sessions", "locks"}, f.env)
+	require.Error(t, err)
+	// The CLI error renderer capitalises the first word.
+	require.Contains(t, stderr, "store.layout must be single or per_tree")
 }

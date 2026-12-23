@@ -768,6 +768,7 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 	if err := tx.Commit(); err != nil {
 		return Session{}, 0, fmt.Errorf("commit fork transaction: %w", err)
 	}
+	s.indexTree(ctx, forkID, o.ParentID)
 
 	// Re-read the committed fork to return its final, fully-populated state.
 	fork, err := s.q.GetSessionByID(ctx, forkID)

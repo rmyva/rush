@@ -30,6 +30,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 	"github.com/PHPCraftdream/rush/internal/store/history"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // coordinatorAdapterImpl wraps agent.Coordinator to satisfy runq.Coordinator,
@@ -359,7 +360,7 @@ func (a *App) MCPOwner() *mcp.Owner {
 func (a *App) BatchExactQuestions() bool { return a.batchExactQuestions }
 
 // New initializes a new application instance.
-func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...Option) (*App, error) {
+func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...Option) (_ *App, retErr error) {
 	var o newOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -425,7 +426,13 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		}
 	}
 
-	sessions := coresession.NewServiceWithWorkspace(q, conn, qRead, readConn, workspaceRoot, workingDir, home)
+	treeStore := treestore.OpenForLayout(ctx, dataDir, cfg.Options.Store.Layout)
+	defer func() {
+		if retErr != nil {
+			_ = treeStore.Close()
+		}
+	}()
+	sessions := coresession.NewServiceWithWorkspace(q, conn, qRead, readConn, workspaceRoot, workingDir, home, coresession.WithTreeStore(treeStore))
 	messages := message.NewServiceWithReader(q, qRead)
 	files := history.NewService(q, conn)
 	if cfg.Permissions != nil && cfg.Permissions.Run != nil {
@@ -596,6 +603,8 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 			return app.mcpOwner.Close(ctx)
 		})
 	}
+
+	app.cleanupFuncs = append(app.cleanupFuncs, func(context.Context) error { return treeStore.Close() })
 
 	// Config-only commands (SkipAgentSetup) never touch AgentCoordinator or
 	// RunQueuePump, so both are left nil/zero and construction stops here.

@@ -785,6 +785,7 @@ func TestHandoffRefusesConsumedAnswerAwaitingCapacity(t *testing.T) {
 	require.NoError(t, err)
 	sp := <-e.starts
 	require.Equal(t, "pb.1", string(sp.launch.ID))
+	handoffAwaitRunning(t, r, sp.launch.ID) // A starting leaf refuses park_published.
 	park := func(typ jobbatch.EventType) {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()

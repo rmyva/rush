@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/google/uuid"
 )
 
@@ -442,6 +444,34 @@ func (s *service) bindWorkspace(p db.CreateSessionParams) db.CreateSessionParams
 	return p
 }
 
+// ServiceOption adjusts a service built by NewServiceWithWorkspace.
+type ServiceOption func(*service)
+
+// WithTreeStore indexes every session this service creates. Nil is a no-op.
+func WithTreeStore(t *treestore.Store) ServiceOption {
+	return func(s *service) { s.treeStore = t }
+}
+
+// indexTree records a committed session row in the per-tree registry; parentID
+// is empty for a root. The shared store holds all the data, so a registry
+// failure is only logged and never undoes or fails the creation.
+func (s *service) indexTree(ctx context.Context, id, parentID string) {
+	if s.treeStore == nil {
+		return
+	}
+	// The row exists already: a cancelled caller must not skip its entry.
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	if parentID == "" {
+		err = s.treeStore.Create(ctx, id)
+	} else {
+		err = s.treeStore.AddChild(ctx, id, parentID)
+	}
+	if err != nil {
+		slog.Warn("Failed to index session in the per-tree registry", "session_id", id, "error", err)
+	}
+}
+
 func (s *service) createWithOrigin(ctx context.Context, id string, title string, origin message.Origin) (Session, error) {
 	dbSession, err := s.q.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{
 		ID:     id,
@@ -451,6 +481,7 @@ func (s *service) createWithOrigin(ctx context.Context, id string, title string,
 	if err != nil {
 		return Session{}, err
 	}
+	s.indexTree(ctx, id, "")
 	session := s.fromDBItem(dbSession)
 	s.Publish(pubsub.CreatedEvent, session)
 	return session, nil

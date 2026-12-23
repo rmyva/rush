@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/service/components/sesstypes"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/zeebo/xxh3"
 )
 
@@ -591,6 +592,8 @@ type service struct {
 	// empty (a working directory outside any git tree) without changing what
 	// the process is: home/not-home is the SEPARATE home flag below.
 	workspaceRoot string
+	// treeStore is the per-tree registry, nil under the single layout.
+	treeStore *treestore.Store
 	// workDir is the directory the git branch stamped on created sessions is
 	// read from (<git-dir>/HEAD, no git subprocess). Empty means "no branch
 	// information".
@@ -745,7 +748,7 @@ func NewService(q *db.Queries, conn *sql.DB) Service {
 // workspace root, decides whether legacy unbound (”) rows are drivable here.
 // Every session the service creates is filled with workspaceRoot/workDir in
 // createWithOrigin, and every ownership-filtered read is scoped by Owns.
-func NewServiceWithWorkspace(q *db.Queries, conn *sql.DB, qRead *db.Queries, readConn *sql.DB, workspaceRoot string, workDir string, home bool) Service {
+func NewServiceWithWorkspace(q *db.Queries, conn *sql.DB, qRead *db.Queries, readConn *sql.DB, workspaceRoot string, workDir string, home bool, opts ...ServiceOption) Service {
 	broker := pubsub.NewBroker[Session]()
 	svc := &service{
 		Broker:               broker,
@@ -761,6 +764,9 @@ func NewServiceWithWorkspace(q *db.Queries, conn *sql.DB, qRead *db.Queries, rea
 	if qRead != nil && readConn != nil {
 		svc.qRead = qRead
 		svc.readDB = readConn
+	}
+	for _, opt := range opts {
+		opt(svc)
 	}
 	return svc
 }
