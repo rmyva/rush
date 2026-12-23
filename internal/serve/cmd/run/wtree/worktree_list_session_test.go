@@ -16,6 +16,8 @@ import (
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -195,4 +197,62 @@ func TestWorktreeListShowsTheRunBetweenTurnsNotItsSubAgent(t *testing.T) {
 	require.NoError(t, host.Close(t.Context()))
 	require.NoError(t, db.ReleaseConn(conn))
 	_ = db.Release(mainData)
+}
+
+// wtSeedTreeSession puts one top-level session in its tree database only.
+func wtSeedTreeSession(t *testing.T, dataDir, id, workspaceRoot string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := treestore.New(ctx, dataDir, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	require.NoError(t, store.Create(ctx, id))
+	conns, err := store.Open(ctx, id)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Release(id)) }()
+	now := time.Now().Unix()
+	_, err = conns.Write.ExecContext(ctx,
+		`INSERT INTO sessions (id, title, created_at, updated_at, ended_reason, workspace_root) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, "seeded", now-10, now, "", workspaceRoot)
+	require.NoError(t, err)
+	registry, err := migrater.OpenWriter(ctx, filepath.Join(dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, registry.Close()) }()
+	_, err = registry.ExecContext(ctx, `UPDATE trees SET residency = ? WHERE tree_id = ?`, treestore.ResidencyTree, id)
+	require.NoError(t, err)
+}
+
+// The check made before a worktree is removed sees a live run whose session is
+// in a tree. Revert-check: drop treeRecordedSessions from recordedSessions.
+func TestWorktreeLiveCheckSeesATreeSession(t *testing.T) {
+	t.Setenv(treestore.SwitchEnv, "1")
+	main := makeWorktreeTestRepo(t)
+	t.Cleanup(func() { wtWaitRemove(t, filepath.Dir(main)) })
+	lane := wtAddWorktree(t, main, "task-a")
+	mainData := filepath.Join(main, ".rush")
+	// The shared store exists, as it does beside any tree.
+	wtSeedSession(t, mainData, "finished-sess", lane)
+	wtSeedTreeSession(t, mainData, "tree-sess", lane)
+	lock, err := sessionlock.TryAcquireSessionLock(mainData, "tree-sess")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lock.Release() })
+
+	wtMergeMu.Lock()
+	defer wtMergeMu.Unlock()
+	live, err := worktreeLiveSession(t.Context(), lane, main)
+	require.NoError(t, err)
+	require.Equal(t, "tree-sess", live.SessionID)
+
+	// Revert-check: swallow the ReadTrees error and a broken tree reads idle.
+	trees, err := filepath.Glob(filepath.Join(mainData, "trees", "*", "tree.db"))
+	require.NoError(t, err)
+	require.Len(t, trees, 1)
+	for _, side := range []string{"-wal", "-shm"} {
+		if err := os.Remove(trees[0] + side); !os.IsNotExist(err) {
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, os.WriteFile(trees[0], []byte(strings.Repeat("not a database\n", 512)), 0o600))
+	_, err = worktreeLiveSession(t.Context(), lane, main)
+	require.ErrorContains(t, err, "tree-sess")
 }

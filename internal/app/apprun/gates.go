@@ -28,6 +28,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // GateParams is the port threaded through every run-gate call from the
@@ -449,6 +450,9 @@ func ResolveSession(p GateParams, ctx context.Context, continueSessionID string,
 
 	case useLast:
 		sess, err := p.Env.Sessions().GetLast(ctx)
+		if treestore.IsUnreadable(err) {
+			return core.Session{}, fmt.Errorf("cannot tell which session is the last: %w", err)
+		}
 		if err != nil {
 			return core.Session{}, fmt.Errorf("no sessions found to continue")
 		}

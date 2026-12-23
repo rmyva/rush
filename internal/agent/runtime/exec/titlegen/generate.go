@@ -13,6 +13,7 @@ import (
 	_ "embed"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -218,6 +219,8 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 			fantasy.WithSystemPrompt(string(p)+"\n /no_think"),
 			fantasy.WithMaxOutputTokens(tok),
 			fantasy.WithUserAgent(agentcall.UserAgent),
+			// No tools: a tool-call answer must not buy a second step.
+			fantasy.WithStopConditions(fantasy.StepCountIs(1)),
 		)
 	}
 
@@ -482,6 +485,12 @@ func (g *Gen) Start(genCtx context.Context, needsTitle bool, sessionID, prompt s
 		defer g.host.RunWg().Done()
 		defer reg.unregister(titleGenID)
 		defer titleCancel()
+		// A title is cosmetic: its panic must not kill the run.
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("title generation panic", "session_id", sessionID, "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
 		g.Generate(titleCtx, sessionID, prompt, cfg)
 	}()
 	return done

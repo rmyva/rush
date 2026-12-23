@@ -117,6 +117,23 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 	if s.sharedRoots {
 		return s.forget(ctx, rootID)
 	}
+	return s.register(ctx, rootID, false)
+}
+
+// ReserveTreeRoot registers a new root whose session data is in its own
+// database. The caller has checked that no store holds rootID. Idempotent.
+func (s *Store) ReserveTreeRoot(ctx context.Context, rootID string) error {
+	if rootID == "" {
+		return errors.New("empty root session id")
+	}
+	if !s.NewRootsInTrees() || s.readOnly {
+		return errors.New("tree store does not take new tree roots")
+	}
+	return s.register(ctx, rootID, true)
+}
+
+// register makes the tree of rootID; resident moves its data to the tree.
+func (s *Store) register(ctx context.Context, rootID string, resident bool) error {
 	// The database comes first, so a registered tree always has one.
 	dir := s.treeDir(rootID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -137,6 +154,16 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO trees(tree_id, created_at) VALUES(?, ?) ON CONFLICT(tree_id) DO NOTHING`,
 		rootID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
+	}
+	if resident {
+		// Sessions left from a shared tree of this id have their rows in shared.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM session_index WHERE tree_id = ? AND session_id != ? AND EXISTS (SELECT 1 FROM trees WHERE tree_id = ? AND residency != ?)`,
+			rootID, rootID, rootID, ResidencyTree); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE trees SET residency = ? WHERE tree_id = ?`, ResidencyTree, rootID); err != nil {
+			return err
+		}
 	}
 	// The caller has just inserted the session, so an older entry is stale.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_index(session_id, tree_id) VALUES(?, ?) ON CONFLICT(session_id) DO UPDATE SET tree_id = excluded.tree_id`,

@@ -215,3 +215,13 @@ func TestPrepareExecuteRun_EffortIsExplicitAndSlotScoped(t *testing.T) {
 	require.Equal(t, "high", smart.ReasoningEffort)
 	require.Empty(t, fast.ReasoningEffort, "the effort targets the smart slot, not the fast one")
 }
+
+// The fast model's own suffix rides the root fast slot, not the smart one.
+func TestPrepareExecuteRun_FastSuffixEffortRidesTheFastOverride(t *testing.T) {
+	app := newModelEffortApp(t)
+
+	smart, fast := preparedOverrides(t, app, RunOverrides{SmartModel: "smart-b", FastModel: "fast-b", FastReasoningEffort: "high", RoleSmart: true})
+
+	require.Empty(t, smart.ReasoningEffort)
+	require.Equal(t, "high", fast.ReasoningEffort)
+}

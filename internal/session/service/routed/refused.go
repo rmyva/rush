@@ -6,7 +6,6 @@ import (
 	"time"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // Writes that are not routed yet. In the shared store an UPDATE of a tree
@@ -20,20 +19,6 @@ func (s *Service) refuse(ctx context.Context, sessionIDs ...string) error {
 // when the registry cannot be used.
 func (s *Service) refuseNew(ctx context.Context, sessionIDs ...string) error {
 	return s.tree.RefuseResident(ctx, sessionIDs...)
-}
-
-func (s *Service) CreateWithID(ctx context.Context, id, title string) (coresession.Session, error) {
-	if err := s.refuseNew(ctx, id); err != nil {
-		return coresession.Session{}, err
-	}
-	return s.store.CreateWithID(ctx, id, title)
-}
-
-func (s *Service) CreateWithIDAndOrigin(ctx context.Context, id, title string, origin message.Origin) (coresession.Session, error) {
-	if err := s.refuseNew(ctx, id); err != nil {
-		return coresession.Session{}, err
-	}
-	return s.store.CreateWithIDAndOrigin(ctx, id, title, origin)
 }
 
 func (s *Service) CreateTaskSession(ctx context.Context, toolCallID, parentID, title string) (coresession.Session, error) {

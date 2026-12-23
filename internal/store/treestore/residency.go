@@ -33,11 +33,12 @@ func openByState(ctx context.Context, dataDir, layout string) *Store {
 	// Folders first: the registry is created before any tree folder.
 	orphans := hasTreeDirs(dir)
 	if !fileMayExist(path) {
-		if !perTree {
-			return nil
-		}
+		// Where the data is depends on the folders, not on this process's layout.
 		if orphans {
 			return unavailableStore(dir, fmt.Errorf("tree registry %s is missing but tree folders exist", path))
+		}
+		if !perTree {
+			return nil
 		}
 	}
 	s, err := New(ctx, dataDir, DefaultMaxOpen)
@@ -77,6 +78,11 @@ func fileMayExist(path string) bool {
 
 // Reserving reports that sessions are indexed before their row is inserted.
 func (s *Store) Reserving() bool { return s != nil && s.reserve }
+
+// NewRootsInTrees reports that a new root session's data goes to its own tree.
+func (s *Store) NewRootsInTrees() bool {
+	return s.Reserving() && !s.sharedRoots && s.unavailable == nil
+}
 
 // Unavailable is why the registry cannot be used, or nil.
 func (s *Store) Unavailable() error { return s.unavailable }

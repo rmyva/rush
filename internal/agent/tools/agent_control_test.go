@@ -224,16 +224,33 @@ func TestInjectAgentTool_ExactAddressRouted(t *testing.T) {
 	require.Zero(t, ctrl.interrupt, "the exact route is interrupt-independent")
 }
 
-// TestInjectAgentTool_PartialExactAddressRefused: any exact member requires
-// the FULL address; a partial address is refused before any control call.
+// What inspect_agent reports for an unstored question (no root, no revision)
+// addresses it. Fails if the tool requires either of the two.
+func TestInjectAgentTool_AddressWithoutRootAndRevisionRouted(t *testing.T) {
+	t.Parallel()
+	for name, root := range map[string]string{"neither": "", "derived root": "root-9"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := &fakeAgentControl{answer: "accepted"}
+			resp := runToolTool(t, NewInjectAgentTool(ctrl), agentControlContext("parent-1"),
+				InjectAgentParams{
+					ChildSessionID: "child-1", Message: "8080",
+					ExactRootID: root, ExactNodeID: "node-9", ExactToken: 7, ExactSequence: 1,
+				})
+			require.False(t, resp.IsError, resp.Content)
+			require.Equal(t, AgentExactAddress{RootID: root, NodeID: "node-9", Token: 7, Sequence: 1}, ctrl.exactAddr)
+		})
+	}
+}
+
+// TestInjectAgentTool_PartialExactAddressRefused: node, token and sequence come
+// together; a partial address is refused before any control call.
 func TestInjectAgentTool_PartialExactAddressRefused(t *testing.T) {
 	t.Parallel()
 	drops := map[string]func(*InjectAgentParams){
-		"root":     func(p *InjectAgentParams) { p.ExactRootID = "" },
 		"node":     func(p *InjectAgentParams) { p.ExactNodeID = "" },
 		"token":    func(p *InjectAgentParams) { p.ExactToken = 0 },
 		"sequence": func(p *InjectAgentParams) { p.ExactSequence = 0 },
-		"revision": func(p *InjectAgentParams) { p.ExactRouteRevision = 0 },
 		"negative": func(p *InjectAgentParams) { p.ExactSequence = -1 },
 	}
 	for name, drop := range drops {

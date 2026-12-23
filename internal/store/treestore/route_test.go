@@ -105,11 +105,9 @@ func TestLostRegistryServesOnlySharedSessions(t *testing.T) {
 	registry := filepath.Join(dataDir, "trees", registryName)
 	require.NoError(t, os.Remove(registry))
 
-	// Fails if openByState changes single without a registry.
-	require.Nil(t, OpenForLayout(ctx, dataDir, "single"))
-
-	// Fails if openByState or OpenReadOnly ignores the tree folders.
-	for _, s := range []*Store{OpenForLayout(ctx, dataDir, "per_tree"), OpenReadOnly(ctx, dataDir)} {
+	// Fails if openByState or OpenReadOnly ignores the tree folders, or
+	// openByState looks at the layout before them.
+	for _, s := range []*Store{OpenForLayout(ctx, dataDir, "single"), OpenForLayout(ctx, dataDir, "per_tree"), OpenReadOnly(ctx, dataDir)} {
 		require.NotNil(t, s)
 		require.ErrorContains(t, s.Unavailable(), registryName)
 		requireShared(t, s, "known", shared)
@@ -172,4 +170,27 @@ func TestOpenReadOnlyDoesNotMigrate(t *testing.T) {
 	var columns int
 	require.NoError(t, old.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('trees') WHERE name = 'residency'`).Scan(&columns))
 	require.Zero(t, columns)
+}
+
+// Each block names its own breaking change.
+func TestReserveTreeRoot(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(SwitchEnv, "1")
+	s := OpenForLayout(ctx, t.TempDir(), "per_tree")
+	require.NotNil(t, s)
+	defer func() { require.NoError(t, s.Close()) }()
+	require.NoError(t, s.Create(ctx, "old"))
+	require.NoError(t, s.AddChild(ctx, "left", "old"))
+
+	// Fails if register keeps the members of a shared tree: "left" has its rows
+	// in the shared store.
+	require.NoError(t, s.ReserveTreeRoot(ctx, "old"))
+	requireUnindexed(t, s, "left")
+	// Fails if the second reservation drops members, or residency stays shared.
+	require.NoError(t, s.AddChild(ctx, "title", "old"))
+	require.NoError(t, s.ReserveTreeRoot(ctx, "old"))
+	requireTree(t, s, "title", "old")
+	resident, err := s.TreeResident(ctx, "old")
+	require.NoError(t, err)
+	require.True(t, resident)
 }

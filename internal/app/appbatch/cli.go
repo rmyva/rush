@@ -101,7 +101,7 @@ func DataDirectory(p BatchCLIParams) string {
 
 func BatchCLISession(p BatchCLIParams, ctx context.Context, id string) (coresession.Session, error) {
 	if id == "" {
-		return p.Sessions().Create(ctx, "rush batch")
+		return p.Sessions().Create(routed.SharedRoot(ctx), "rush batch")
 	}
 	if p.Sessions().IsAgentToolSession(id) {
 		return coresession.Session{}, fmt.Errorf("cannot continue an agent tool session: %s", id)

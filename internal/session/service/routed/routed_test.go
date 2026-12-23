@@ -26,10 +26,12 @@ var (
 		"HasOutstandingRunQueueEntriesForSession", "GetSessionRoleContract", "GetRootRoleContract",
 		"GetAgentModelRole", "ResolveAgentDepth", "ResolveSavedAgentDepth",
 		"LoadSessionExecutionRequirement", "HasSessionCredentialRequirement",
+		"GetLast", "List", "ListAll",
 	}
-	// Shared: no session id, a row id, pure, the broker, or lists (part E).
+	// A new root goes to its own tree database.
+	createMethods = []string{"Create", "CreateWithOrigin", "CreateWithID", "CreateWithIDAndOrigin"}
+	// Shared: no session id, a row id, pure, or the broker.
 	sharedMethods = []string{
-		"Create", "CreateWithOrigin", "GetLast", "List", "ListAll",
 		"CreateAgentToolSessionID", "ParseAgentToolSessionID", "IsAgentToolSession",
 		"RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
 		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
@@ -54,7 +56,7 @@ var (
 		"StoreSessionCredentialRequirement", "CreatePendingInject", "DeleteInterruptInject",
 	}
 	refusedMethods = []string{
-		"CreateWithID", "CreateWithIDAndOrigin", "CreateTaskSession",
+		"CreateTaskSession",
 		"CreateTaskSessionWithAgentDepth", "ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
 		"ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
 		"EnqueueRunQueueEntry", "LeaseRunQueueEntry", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
@@ -150,7 +152,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 	f := newFixture(t)
 	require.IsType(t, &routed.Service{}, f.sessions)
 	base, wrapper := reflect.TypeOf(f.base), reflect.TypeOf(f.sessions)
-	listed := slices.Concat(routedMethods, routedWrites, sharedMethods, refusedMethods)
+	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods)
 	for i := range base.NumMethod() {
 		name := base.Method(i).Name
 		if slices.Contains(brokerMethods, name) {
@@ -160,7 +162,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 		_, ok := wrapper.MethodByName(name)
 		require.True(t, ok, "the wrapper lost %s", name)
 	}
-	for _, name := range slices.Concat(routedMethods, routedWrites, refusedMethods) {
+	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods) {
 		method, ok := wrapper.MethodByName(name)
 		require.True(t, ok, name)
 		pc := method.Func.Pointer()
@@ -182,6 +184,49 @@ func TestTreeSessionWritesAreRefused(t *testing.T) {
 	require.NoError(t, f.shared.QueryRowContext(context.Background(),
 		`SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`).Scan(&rows))
 	require.Zero(t, rows)
+}
+
+// Each block names its own breaking change.
+func TestNewRootsAreCreatedInTheirTrees(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	creator := f.sessions.(coresession.OriginCreator)
+	sharedSessions := func() (n int) {
+		t.Helper()
+		require.NoError(t, f.shared.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&n))
+		return n
+	}
+	// Fails if CreateWithOrigin or CreateWithIDAndOrigin stays on shared.
+	generated, err := f.sessions.Create(ctx, "generated")
+	require.NoError(t, err)
+	_, err = creator.CreateWithIDAndOrigin(ctx, "named", "named", message.OriginCLI)
+	require.NoError(t, err)
+	for _, id := range []string{generated.ID, "named"} {
+		got, err := f.sessions.Get(ctx, id)
+		require.NoError(t, err, id)
+		require.Equal(t, id, got.ID)
+	}
+	require.Zero(t, sharedSessions())
+	// Fails if a resident id is refused instead of inserted into its tree: a
+	// lost create race must report the sessions.id constraint.
+	_, err = f.sessions.CreateWithID(ctx, "named", "again")
+	require.ErrorContains(t, err, "sessions.id")
+	// Fails if a child of a tree can become a root inside that tree.
+	_, err = f.sessions.CreateWithID(ctx, "child", "again")
+	require.ErrorIs(t, err, treestore.ErrNotRouted)
+	// Fails if newRootInTree ignores SharedRoot.
+	_, err = f.sessions.CreateWithID(routed.SharedRoot(ctx), "service", "service")
+	require.NoError(t, err)
+	require.Equal(t, 1, sharedSessions())
+	// Fails if the shared lookup before ReserveTreeRoot is dropped: the id gets
+	// a second row in a tree.
+	_, err = f.sessions.CreateWithID(ctx, "service", "again")
+	require.ErrorContains(t, err, "sessions.id")
+	// Fails if a fork without a parent leaves the shared store.
+	fork, _, err := f.sessions.ForkSessionTx(ctx, "service", coresession.ForkOptions{})
+	require.NoError(t, err)
+	require.NoError(t, routed.RequireShared(ctx, f.sessions, fork.ID))
+	require.Equal(t, 2, sharedSessions())
 }
 
 // Fails if on() returns the shared store for a tree session.

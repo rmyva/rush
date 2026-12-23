@@ -451,3 +451,47 @@ func TestTurnTitleJoinerWaitPaths(t *testing.T) {
 		})
 	})
 }
+
+type panicTitleModel struct {
+	fantasy.LanguageModel
+	calls *atomic.Int64
+}
+
+func (m panicTitleModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+	m.calls.Add(1)
+	panic("title stream boom")
+}
+func (panicTitleModel) Provider() string { return "fake" }
+func (panicTitleModel) Model() string    { return "fake-model" }
+
+// Without the recover in titlegen.Gen.Start this panic kills the whole test
+// process.
+func TestRun_TitlePanicLeavesRunAndSessionUsable(t *testing.T) {
+	env := testEnv(t)
+
+	// Only the default name is asked for again; the web placeholder is not.
+	sess, err := env.sessions.Create(t.Context(), DefaultSessionName)
+	require.NoError(t, err)
+
+	var titleCalls atomic.Int64
+	a, _ := newTitleTestAgent(t, env, nil, "unused", 0, func(o *SessionAgentOptions) {
+		o.FastModel.Model = panicTitleModel{calls: &titleCalls}
+	})
+
+	for i, prompt := range []string{"first message", "second message"} {
+		res, err := a.Run(t.Context(), SessionAgentCall{
+			SessionID:       sess.ID,
+			Prompt:          prompt,
+			MaxOutputTokens: 1000,
+		})
+		require.NoError(t, err, "turn %d", i)
+		require.NotNil(t, res, "turn %d", i)
+	}
+	a.(*sessionAgent).runWg.Wait()
+
+	// The session is still untitled, so both turns tried.
+	require.Equal(t, int64(2), titleCalls.Load())
+	updated, err := env.sessions.Get(t.Context(), sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, DefaultSessionName, updated.Title)
+}

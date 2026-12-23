@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	runwtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -180,7 +181,7 @@ func WorktreeRefsForDiscovery(ctx context.Context, mainRoot string) []datadir.Wo
 		sessions, listErr := obs.App.Sessions.List(openCtx)
 		cancel()
 		_ = obs.Close()
-		if listErr != nil {
+		if listErr != nil && !treestore.IsUnreadable(listErr) {
 			continue
 		}
 		for _, s := range sessions {

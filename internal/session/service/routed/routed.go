@@ -1,6 +1,7 @@
-// Package routed wraps session.Service for the per-tree store: reads and turn
-// writes by session id go to the database holding the session, and writes that
-// cannot reach a tree database yet are refused with treestore.ErrNotRouted.
+// Package routed wraps session.Service for the per-tree store: new roots are
+// created in their tree database, reads and turn writes by session id go to the
+// database holding the session, and writes that cannot reach a tree database yet
+// are refused with treestore.ErrNotRouted.
 package routed
 
 import (

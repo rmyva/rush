@@ -267,13 +267,13 @@ func NewInjectAgentTool(control AgentControl) fantasy.AgentTool {
 			if strings.TrimSpace(params.Message) == "" {
 				return fantasy.NewTextErrorResponse("message is required"), nil
 			}
-			// Exact-addressed answer (opt-in ExactModelAnswer): any exact
-			// member requires the FULL address and an exact-capable control.
+			// Addressed answer: node, token and sequence pin one held question.
+			// Root and revision are absent from inspect_agent for an unstored
+			// one; the coordinator requires them where it reads them.
 			if params.ExactRootID != "" || params.ExactNodeID != "" || params.ExactToken != 0 ||
 				params.ExactSequence != 0 || params.ExactRouteRevision != 0 {
-				if params.ExactRootID == "" || params.ExactNodeID == "" || params.ExactToken <= 0 ||
-					params.ExactSequence <= 0 || params.ExactRouteRevision <= 0 {
-					return fantasy.NewTextErrorResponse("exact_root_id, exact_node_id, exact_token, exact_sequence and exact_route_revision are all required together to address one held question exactly; if inspect_agent's held_question has no root_id and route_revision, send child_session_id and message only (no exact_* fields)"), nil
+				if params.ExactNodeID == "" || params.ExactToken <= 0 || params.ExactSequence <= 0 {
+					return fantasy.NewTextErrorResponse("exact_node_id, exact_token and exact_sequence are all required together to address one held question exactly; otherwise send child_session_id and message only (no exact_* fields)"), nil
 				}
 				exact, ok := control.(AgentBatchExactAnswerer)
 				if !ok {

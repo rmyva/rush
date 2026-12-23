@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -120,7 +122,9 @@ rush sessions list --all-stores
 		a := obs.App
 
 		sessions, err := a.Sessions.List(cmd.Context())
-		if err != nil {
+		if treestore.IsUnreadable(err) {
+			fmt.Fprintln(cmd.ErrOrStderr(), "warning: the list is incomplete:", err)
+		} else if err != nil {
 			return fmt.Errorf("failed to list sessions: %w", err)
 		}
 
@@ -558,12 +562,17 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 	}
 	defer obs.Close()
 
+	// Trees that cannot be read get one row; the other sessions are still listed.
+	var rows []crossStoreRow
 	sessions, err := obs.App.Sessions.List(openCtx)
 	if err != nil {
-		return []crossStoreRow{{
+		rows = []crossStoreRow{{
 			state: "unreadable: session list failed: " + strings.ReplaceAll(err.Error(), cand.Path, storeCell),
 			store: storeCell,
 		}}
+		if !treestore.IsUnreadable(err) {
+			return rows
+		}
 	}
 
 	var cutoff int64
@@ -596,7 +605,7 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 			store: storeCell,
 		}}
 	}
-	rows := make([]crossStoreRow, 0, len(visible))
+	rows = slices.Grow(rows, len(visible))
 	for _, s := range visible {
 		worktree, branch := crossStoreRowWorktree(s, cand, worktrees)
 		rows = append(rows, crossStoreRow{

@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -62,4 +67,64 @@ func TestFinalizationRecomposeWithoutProvisionalFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// finalizationRevisionRaceProbe runs race before a finalization write, which is
+// after the compose stamp was taken.
+type finalizationRevisionRaceProbe struct {
+	coresession.Service
+	writes int
+	race   func(write int)
+}
+
+func (p *finalizationRevisionRaceProbe) WithFinalizationTx(ctx context.Context, id string, accept func(*sql.Tx) error) error {
+	p.writes++
+	p.race(p.writes)
+	return p.Service.(coresession.FinalizationTransaction).WithFinalizationTx(ctx, id, accept)
+}
+
+// moveFinalizationRevision advances the durable revision and the facts with it.
+func moveFinalizationRevision(t *testing.T, f *finalizationWaitFixture, ticket string) {
+	t.Helper()
+	store, id := f.env.scope.Store, f.env.scope.Identity
+	_, err := store.Admit(t.Context(), id, ticket)
+	require.NoError(t, err)
+	require.NoError(t, store.Release(t.Context(), id, ticket))
+	record, err := store.Snapshot(t.Context(), id)
+	require.NoError(t, err)
+	f.facts.set(func(x *gate.Facts) { x.DurableRevision = uint64(record.Revision) })
+}
+
+func TestFinalizationRecomposeSurvivesRevisionMoveBeforeWrite(t *testing.T) {
+	f := newFinalizationRecomposeFixture(t)
+	probe := &finalizationRevisionRaceProbe{Service: f.env.sessions}
+	probe.race = func(write int) {
+		if write == 1 {
+			moveFinalizationRevision(t, f, "race")
+		}
+	}
+	f.ts.a.sessions = probe
+	require.NoError(t, f.hook(nil)(t.Context(), f.ts))
+	recordAccepted(t, f)
+	require.Equal(t, 3, probe.writes, "lost write, recomposed write, publication")
+	record, err := f.env.scope.Store.Snapshot(t.Context(), f.env.scope.Identity)
+	require.NoError(t, err)
+	require.EqualValues(t, record.Revision, f.ts.currentAssistant.FinishPart().FinalizationRevision)
+}
+
+func TestFinalizationRecomposeLostWritesSpendTheBudget(t *testing.T) {
+	f := newFinalizationRecomposeFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	probe := &finalizationRevisionRaceProbe{Service: f.env.sessions}
+	probe.race = func(write int) {
+		moveFinalizationRevision(t, f, fmt.Sprintf("race-%d", write))
+		if write > 2 {
+			cancel() // fails instead of spinning if the budget is not spent
+		}
+	}
+	f.ts.a.sessions = probe
+	err := f.hook(func(d *FinalizationWaitDeps) { d.MaxRecompositions = 2 })(ctx, f.ts)
+	require.ErrorIs(t, err, ErrFinalizationRecomposeLimit)
+	require.Equal(t, 2, probe.writes)
 }

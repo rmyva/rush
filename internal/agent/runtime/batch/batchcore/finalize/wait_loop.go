@@ -240,7 +240,9 @@ func RunFinalizationWait(ctx context.Context, turn FinalizationWaitTurn, deps Fi
 			}
 			allowed--
 			deps.emit(FinalizationPhaseComposing, facts)
-			if err := turn.Compose(ctx, execution); err != nil {
+			// A revision moved between stamp and write loses only this round;
+			// the budget spent above bounds the retries.
+			if err := turn.Compose(ctx, execution); err != nil && !errors.Is(err, gate.ErrFinalizationScopeChanged) {
 				deps.emit(FinalizationPhaseFailed, facts)
 				return err
 			}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -418,7 +419,7 @@ func TestStoreLayoutRejectsUnknownValue(t *testing.T) {
 // With a registry that is damaged or lost, an id the shared store does not know
 // may live in a tree: a run that names it is refused and writes nothing. Fails
 // if openByState returns nil for an unopenable registry, or (missing) creates an
-// empty one over the tree folders.
+// empty one over the tree folders, or (missing single) ignores them.
 func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 	for _, tc := range []struct {
 		name, layout string
@@ -427,13 +428,20 @@ func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 		{name: "damaged per_tree", layout: "per_tree"},
 		{name: "damaged single", layout: "single"},
 		{name: "missing per_tree", layout: "per_tree", missing: true},
+		{name: "missing single", layout: "single", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			layout := tc.layout
 			f := newLayoutFixture(t)
 			f.env[treestore.SwitchEnv] = "1"
+			// "old" is a shared session; a lost registry needs tree folders.
+			if tc.missing {
+				f.layout(t, "per_tree")
+			} else {
+				f.layout(t, layout)
+			}
+			f.runShared(t, "old", "hello")
 			f.layout(t, layout)
-			f.run(t, "old", "hello")
 
 			dataDir := filepath.Join(f.cwd, ".rush")
 			registry := filepath.Join(dataDir, "trees", "tree_registry.db")
@@ -483,59 +491,82 @@ func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 	}
 }
 
-// moveToTree moves the session and its messages into its tree database, which
-// no rush command does yet.
-func moveToTree(t *testing.T, dataDir, sessionID string) {
+// runShared runs with the tree data switch off: the session is created in the
+// shared store.
+func (f *layoutFixture) runShared(t *testing.T, session, prompt string) {
 	t.Helper()
-	ctx := context.Background()
-	store, err := treestore.New(ctx, dataDir, 1)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
-	treeID, err := store.Resolve(ctx, sessionID)
-	require.NoError(t, err)
-	trees, err := store.Open(ctx, treeID)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Release(treeID)) }()
-	var seq int
-	var name, treePath string
-	require.NoError(t, trees.Write.QueryRowContext(ctx, `PRAGMA database_list`).Scan(&seq, &name, &treePath))
+	on := f.env[treestore.SwitchEnv]
+	f.env[treestore.SwitchEnv] = ""
+	defer func() { f.env[treestore.SwitchEnv] = on }()
+	f.run(t, session, prompt)
+}
 
-	shared, err := db.Connect(ctx, dataDir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.ReleaseConn(shared)) }()
-	conn, err := shared.Conn(ctx)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, conn.Close()) }()
-	exec := func(query string, args ...any) {
-		t.Helper()
-		_, err := conn.ExecContext(ctx, query, args...)
-		require.NoError(t, err, query)
-	}
-	columns := func(table string) string {
-		t.Helper()
-		var list string
-		require.NoError(t, conn.QueryRowContext(ctx, `SELECT group_concat(name, ',') FROM pragma_table_info(?)`, table).Scan(&list))
-		return list
-	}
-	var count int
-	require.NoError(t, conn.QueryRowContext(ctx, `SELECT message_count FROM sessions WHERE id = ?`, sessionID).Scan(&count))
-	exec(`ATTACH DATABASE ? AS tree`, treePath)
-	defer exec(`DETACH DATABASE tree`)
-	for _, table := range []struct{ name, key string }{{"sessions", "id"}, {"messages", "session_id"}} {
-		list := columns(table.name)
-		exec(fmt.Sprintf(`INSERT INTO tree.%[1]s (%[2]s) SELECT %[2]s FROM main.%[1]s WHERE %[3]s = ?`,
-			table.name, list, table.key), sessionID)
-	}
-	// Deleting the session cascades to its messages.
-	exec(`DELETE FROM main.sessions WHERE id = ?`, sessionID)
-	// The tree's triggers counted the moved messages again.
-	exec(`UPDATE tree.sessions SET message_count = ? WHERE id = ?`, count, sessionID)
+// A new root session lives only in its tree database. Fails if routed drops
+// CreateWithIDAndOrigin (the --session row is shared), or CreateWithOrigin (the
+// run without --session leaves a shared row).
+func TestStoreTreeDataCreatesRootInTree(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	f.run(t, "fresh", "hello from the new tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	require.Empty(t, sharedRows(t, dataDir, "fresh"))
 
-	registry, err := migrater.OpenWriter(ctx, filepath.Join(dataDir, "trees", "tree_registry.db"))
+	rush := func(args ...string) string {
+		t.Helper()
+		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
+		require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+		return string(stdout)
+	}
+	out := rush("sessions", "show", "fresh", "--with-messages")
+	require.Contains(t, out, "hello from the new tree")
+	require.Contains(t, out, "waiting")
+	require.Contains(t, rush("sessions", "list", "--json"), `"id":"fresh"`)
+	rush("run", "--role", "smart", "--json", "--continue", "--timeout", "45s", "CONTINUE-NEW")
+	require.Contains(t, rush("sessions", "show", "fresh", "--with-messages"), "CONTINUE-NEW")
+	require.Empty(t, sharedRows(t, dataDir, "fresh"))
+	// Fails if the step finish is written through the shared store.
+	inTree(t, dataDir, "fresh", func(tree *sql.DB) {
+		var answers, open int
+		require.NoError(t, tree.QueryRowContext(context.Background(), `SELECT COUNT(*), COUNT(*) - COUNT(finished_at)
+			FROM messages WHERE session_id = 'fresh' AND role = 'assistant'`).Scan(&answers, &open))
+		require.Positive(t, answers)
+		require.Zero(t, open)
+	})
+
+	rush("run", "--role", "smart", "--json", "--timeout", "45s", "generated")
+	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, registry.Close()) }()
-	_, err = registry.ExecContext(ctx, `UPDATE trees SET residency = ? WHERE tree_id = ?`, treestore.ResidencyTree, treeID)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	var rows int
+	require.NoError(t, conn.QueryRowContext(context.Background(),
+		`SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`).Scan(&rows))
+	require.Zero(t, rows)
+	require.Len(t, f.trees(t), 2)
+}
+
+// rush batch is not routed, so its owner session stays shared. Fails if
+// BatchCLISession drops routed.SharedRoot.
+func TestStoreTreeDataBatchOwnerStaysShared(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	program, args := "sh", `["-c","printf OWNED"]`
+	if runtime.GOOS == "windows" {
+		program, args = "cmd", `["/c","echo","OWNED"]`
+	}
+	spec := fmt.Sprintf(`{"items":[{"tool":"run_command","input":{"program":%q,"args":%s}}]}`, program, args)
+	require.NoError(t, os.WriteFile(filepath.Join(f.cwd, "spec.json"), []byte(spec), 0o600))
+	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, []string{"batch", "run", "--json", "-f", "spec.json"}, f.env)
+	require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, string(stdout), "OWNED")
+	conn, err := db.Connect(context.Background(), filepath.Join(f.cwd, ".rush"))
 	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	var owners int
+	require.NoError(t, conn.QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM sessions WHERE title = 'rush batch'`).Scan(&owners))
+	require.Equal(t, 1, owners)
 }
 
 // A session whose rows are only in its tree database is still read. Fails if app.New stops wrapping the two services (show, last),
@@ -546,7 +577,7 @@ func TestStoreTreeDataReadsTranscriptFromTree(t *testing.T) {
 	f.layout(t, "per_tree")
 	f.run(t, "moved", "hello from the tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
-	moveToTree(t, dataDir, "moved")
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
 
 	rush := func(args ...string) string {
 		t.Helper()
@@ -629,7 +660,6 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 	f.layout(t, "per_tree")
 	f.run(t, "moved", "hello from the tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
-	moveToTree(t, dataDir, "moved")
 	require.Empty(t, sharedRows(t, dataDir, "moved"))
 	inTree(t, dataDir, "moved", func(tree *sql.DB) {
 		_, err := tree.ExecContext(context.Background(), `UPDATE sessions SET budget_timeout_sec = 0, ended_reason = ''`)
@@ -677,7 +707,7 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	f.layout(t, "per_tree")
 	f.run(t, "moved", "hello from the tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
-	moveToTree(t, dataDir, "moved")
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
 
 	rows := func() (messages, injects int) {
 		t.Helper()
@@ -712,4 +742,84 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	_, injects = rows()
 	require.Zero(t, injects)
 	require.Empty(t, sharedRows(t, dataDir, "moved"))
+}
+
+// The session lists and --continue see both stores. Fails if routed.List drops
+// addTreeRoots (moved is not listed) or routed.GetLast drops eachTree (--continue
+// writes to kept).
+func TestStoreTreeDataListsAndContinuesBothStores(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	f.runShared(t, "kept", "hello from shared")
+	// updated_at has one second resolution.
+	time.Sleep(1100 * time.Millisecond)
+	f.run(t, "moved", "hello from the tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
+	require.NotEmpty(t, sharedRows(t, dataDir, "kept"))
+
+	rush := func(args ...string) (string, string, error) {
+		t.Helper()
+		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
+		return string(stdout), string(stderr), err
+	}
+	continueLast := func(prompt string) {
+		t.Helper()
+		stdout, stderr, err := rush("run", "--role", "smart", "--json", "--continue", "--timeout", "45s", prompt)
+		require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	}
+	transcript := func(id string) string {
+		t.Helper()
+		stdout, stderr, err := rush("sessions", "show", id, "--with-messages")
+		require.NoError(t, err, stderr)
+		return stdout
+	}
+
+	stdout, stderr, err := rush("sessions", "list", "--json")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, `"id":"kept"`)
+	require.Contains(t, stdout, `"id":"moved"`)
+
+	continueLast("CONTINUE-TREE")
+	require.Contains(t, transcript("moved"), "CONTINUE-TREE")
+	require.NotContains(t, transcript("kept"), "CONTINUE-TREE")
+
+	// Fails if GetLast lets a tree session win regardless of its activity.
+	time.Sleep(1100 * time.Millisecond)
+	f.run(t, "kept", "again")
+	continueLast("CONTINUE-SHARED")
+	require.Contains(t, transcript("kept"), "CONTINUE-SHARED")
+
+	// A tree that cannot be opened is named. Fails if sessions list drops the
+	// warning, or ResolveSession reports "no sessions found" instead.
+	var tree string
+	for _, dir := range f.trees(t) {
+		conn, err := migrater.OpenReadDB(filepath.Join(dataDir, "trees", dir, "tree.db"))
+		require.NoError(t, err)
+		var n int
+		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sessions`).Scan(&n))
+		require.NoError(t, conn.Close())
+		if n > 0 {
+			tree = filepath.Join(dataDir, "trees", dir, "tree.db")
+		}
+	}
+	require.NotEmpty(t, tree)
+	for _, side := range []string{"-wal", "-shm"} {
+		if err := os.Remove(tree + side); !os.IsNotExist(err) {
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, os.WriteFile(tree, []byte(strings.Repeat("not a database\n", 512)), 0o600))
+
+	stdout, stderr, err = rush("sessions", "list", "--json")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, `"id":"kept"`)
+	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treesession(s)moved")
+
+	before := transcript("kept")
+	stdout, stderr, err = rush("run", "--role", "smart", "--continue", "--timeout", "45s", "lost")
+	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "whichsessionisthelast")
+	require.Equal(t, before, transcript("kept"))
 }

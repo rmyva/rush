@@ -37,9 +37,9 @@ func TestSuccessfulAddRemoveReclaimsEveryLeaseReference(t *testing.T) {
 	}
 
 	require.NoError(t, addServerWithInitializer(context.Background(), store, name, mcpConfig, initialize))
-	require.Zero(t, leases.Len(), "a successful add must release its initialization identity reference")
+	requireNoLeases(t, "a successful add must release its initialization identity reference")
 	require.NoError(t, RemoveServer(store, name))
-	require.Zero(t, leases.Len(), "add followed by remove must reclaim the lease registry entry")
+	requireNoLeases(t, "add followed by remove must reclaim the lease registry entry")
 }
 
 func TestDisableReleasesServerLeaseBeforeClosingDetachedTransport(t *testing.T) {
@@ -183,7 +183,7 @@ func TestAddRollbackConsumesItsLastLeaseReferenceOnce(t *testing.T) {
 			} else {
 				require.ErrorIs(t, got, test.want)
 			}
-			require.Zero(t, leases.Len())
+			requireNoLeases(t)
 			_, exists := store.MCPConfig(serverName)
 			require.False(t, exists)
 		})
@@ -318,7 +318,7 @@ func TestLockContextRejectsCanceledContextWithoutAcquisition(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			require.False(t, lease.lockContext(ctx, write))
-			require.Zero(t, leases.Len())
+			requireNoLeases(t)
 		})
 	}
 }

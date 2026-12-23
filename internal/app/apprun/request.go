@@ -225,6 +225,15 @@ type RunOverrides struct {
 	SlotWaitMs int64
 }
 
+// OwnModel is the run's own model flag; on a fast run FastModel stands in
+// for a missing SmartModel.
+func OwnModel(o RunOverrides) string {
+	if o.SmartModel == "" && o.ModelRole == config.SelectedModelTypeFast {
+		return o.FastModel
+	}
+	return o.SmartModel
+}
+
 // RoleContract returns the immutable contract snapshot shared only within
 // this invocation's turns (nil when none was resolved).
 func (o RunOverrides) RoleContract() *session.RoleContract {

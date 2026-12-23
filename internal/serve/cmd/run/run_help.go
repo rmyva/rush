@@ -84,9 +84,11 @@ worker/reviewer are configured with "rush models use <smart> <fast>
 models.worker / models.reviewer directly). The actual model id behind
 each role comes from "rush models show"; --model overrides it for one
 invocation. Append @low, @medium, or @high to --model or --fast-model to
-set this run's reasoning effort (for example, --model openai/gpt-5@high);
-the suffix is removed from the model id. The --effort flag can set the same
-value explicitly, but conflicting values are rejected. If the session
+set reasoning effort (for example, --model openai/gpt-5@high); the suffix
+is removed from the model id. A --model suffix is this run's effort; a
+--fast-model suffix applies to the fast model only (with --role fast that is
+this run). The --effort flag sets the run's effort explicitly; conflicting
+values are rejected. If the session
 already has a per-session worker/reviewer override (set via the web UI's
 model selector), that override wins over
 the config default — same precedence as the smart/fast per-session pin.

@@ -69,7 +69,7 @@ func TestServerLeaseContentionUsesOneCancelableQueueWait(t *testing.T) {
 	require.Equal(t, int32(1), attempts.Load())
 
 	lease.Unlock()
-	require.Zero(t, leases.Len())
+	requireNoLeases(t)
 }
 
 func TestRetirementReleaseQueuesExactlyOneBlockingClose(t *testing.T) {

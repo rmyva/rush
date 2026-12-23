@@ -43,7 +43,7 @@ func TestCanceledAddAfterRetainReclaimsUniqueLeaseReferences(t *testing.T) {
 			},
 		)
 		require.ErrorIs(t, err, ErrOwnerBusy)
-		require.Zero(t, leases.Len(), "canceled Add %d leaked its retained lease", i)
+		requireNoLeases(t, "canceled Add %d leaked its retained lease", i)
 	}
 	require.Equal(t, 256, retained)
 	leases.mu.Lock()

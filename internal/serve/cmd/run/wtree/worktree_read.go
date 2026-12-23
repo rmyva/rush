@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -256,10 +257,52 @@ func storeLiveRuns(ctx context.Context, dataDir string, isolated bool) ([]record
 // hostID names the host of its `rush run` driver marker, if any.
 type recordedSession struct{ id, root, hostID string }
 
-// recordedSessions reads those rows strictly read-only. A missing store, or
-// one this build cannot query (an old schema), records nothing. A read that
-// ran out of time is an error: it must not pass for "no session".
+const recordedSessionsQuery = `SELECT s.id, s.workspace_root, COALESCE(d.host_id, '')
+	FROM sessions s LEFT JOIN session_drivers d ON d.session_id = s.id
+	WHERE s.workspace_root <> '' AND COALESCE(s.parent_session_id, '') = '' ORDER BY s.id`
+
+// recordedSessions reads those rows of the shared store and of every tree.
 func recordedSessions(ctx context.Context, dataDir string) ([]recordedSession, error) {
+	found, err := sharedRecordedSessions(ctx, dataDir)
+	if err != nil {
+		return nil, err
+	}
+	inTrees, err := treeRecordedSessions(ctx, dataDir)
+	return append(found, inTrees...), err
+}
+
+// treeRecordedSessions fails on any tree it cannot read: that one may be live.
+func treeRecordedSessions(ctx context.Context, dataDir string) ([]recordedSession, error) {
+	qctx, cancel := context.WithTimeout(ctx, worktreeSessionReadTimeout)
+	defer cancel()
+	tree := treestore.OpenReadOnly(qctx, dataDir)
+	defer tree.Close()
+	var found []recordedSession
+	err := tree.ReadTrees(qctx, func(conns treestore.Conns) error {
+		rows, err := conns.Read.QueryContext(qctx, recordedSessionsQuery)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s recordedSession
+			if err := rows.Scan(&s.id, &s.root, &s.hostID); err != nil {
+				return err
+			}
+			found = append(found, s)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("could not read the sessions of %s: %w", dataDir, err)
+	}
+	return found, nil
+}
+
+// sharedRecordedSessions reads strictly read-only. A missing store, or one
+// this build cannot query (an old schema), records nothing. A read that ran
+// out of time is an error: it must not pass for "no session".
+func sharedRecordedSessions(ctx context.Context, dataDir string) ([]recordedSession, error) {
 	dbPath := storepath.ActivePath(dataDir)
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, nil
@@ -277,9 +320,7 @@ func recordedSessions(ctx context.Context, dataDir string) ([]recordedSession, e
 		return timedOut(nil)
 	}
 	defer conn.Close()
-	rows, err := conn.QueryContext(qctx, `SELECT s.id, s.workspace_root, COALESCE(d.host_id, '')
-		FROM sessions s LEFT JOIN session_drivers d ON d.session_id = s.id
-		WHERE s.workspace_root <> '' AND COALESCE(s.parent_session_id, '') = '' ORDER BY s.id`)
+	rows, err := conn.QueryContext(qctx, recordedSessionsQuery)
 	if err != nil {
 		return timedOut(nil)
 	}

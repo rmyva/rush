@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/pprof"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -56,11 +57,18 @@ func describeOwnerForTest(o *Owner, names ...string) string {
 		fmt.Fprintf(&b, "state[%s]: present=%v %+v\n", name, ok, info)
 	}
 
+	count, dump := stacksForTest("mcp.(*Owner)", "contextlock.")
+	fmt.Fprintf(&b, "goroutines inside the owner: %d\n%s\n", count, dump)
+	return b.String()
+}
+
+// stacksForTest returns the stacks of the goroutines naming any of match.
+func stacksForTest(match ...string) (int, string) {
 	var buf bytes.Buffer
 	_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
 	var keep []string
 	for _, g := range strings.Split(buf.String(), "\n\n") {
-		if strings.Contains(g, "mcp.(*Owner)") || strings.Contains(g, "contextlock.") {
+		if slices.ContainsFunc(match, func(m string) bool { return strings.Contains(g, m) }) {
 			keep = append(keep, g)
 		}
 	}
@@ -68,8 +76,26 @@ func describeOwnerForTest(o *Owner, names ...string) string {
 	if len(dump) > 12000 {
 		dump = dump[:12000] + "\n...(truncated)"
 	}
-	fmt.Fprintf(&b, "goroutines inside the owner: %d\n%s\n", len(keep), dump)
-	return b.String()
+	return len(keep), dump
+}
+
+// requireNoLeases fails naming who still holds the lease registry: each entry
+// with its references, and the package's goroutine stacks at that instant.
+func requireNoLeases(t *testing.T, msgAndArgs ...any) {
+	t.Helper()
+	leases.mu.Lock()
+	var held []string
+	for name, lease := range leases.entries {
+		held = append(held, fmt.Sprintf("%s refs=%d", name, lease.refs))
+	}
+	leases.mu.Unlock()
+	if len(held) == 0 {
+		return
+	}
+	sort.Strings(held)
+	count, dump := stacksForTest("/tools/mcp.")
+	t.Logf("[failure diagnostics] leases held: %v; goroutines in the package: %d\n%s", held, count, dump)
+	require.Empty(t, held, msgAndArgs...)
 }
 
 // logOwnerOnFailure registers the dump to run first on cleanup, only when the
