@@ -449,7 +449,7 @@ func (c *coordinator) wakeLaunchPorts() wakectl.LaunchPorts {
 	return wakectl.LaunchPorts{
 		BuildErrorPorts:  c.wakeBuildErrorPorts(),
 		BumpHint:         func(id string) { c.driverHints.BumpHint(id) },
-		IsExternalDriver: func(id string) bool { return c.driverHints.IsExternalDriver(id) },
+		IsExternalDriver: c.wakeHasDriver,
 		DecisionBudget:   func() time.Duration { return recheckDebtCheckBudget },
 		Decide: func(ctx context.Context, id string, fact bool) (bool, drainctl.DrainVerdict, error) {
 			debt, verdict, err := c.drainDecision(ctx, id, fact)

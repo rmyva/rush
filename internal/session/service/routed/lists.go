@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
@@ -82,4 +83,30 @@ func (s *Service) addTrees(ctx context.Context, out []coresession.Session, list 
 	}
 	slices.SortStableFunc(out, func(a, b coresession.Session) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
 	return out, err
+}
+
+// SessionEndReasonRows reads ended_reason of ids from the databases holding
+// them; sessions is a Service.
+func SessionEndReasonRows(ctx context.Context, sessions any, shared *db.Queries, ids []string) ([]db.ListSessionEndReasonsForIDsRow, error) {
+	rows, err := shared.ListSessionEndReasonsForIDs(ctx, ids)
+	if err != nil || treesOf(sessions) == nil {
+		return rows, err
+	}
+	for _, id := range ids {
+		// A nil fallback leaves q nil for a shared session, already read above.
+		q, release, err := BatchQueries(ctx, sessions, id, nil)
+		if err != nil {
+			return nil, err
+		}
+		if q != nil {
+			var part []db.ListSessionEndReasonsForIDsRow
+			part, err = q.ListSessionEndReasonsForIDs(ctx, []string{id})
+			rows = append(rows, part...)
+		}
+		release()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
 }

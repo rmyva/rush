@@ -59,6 +59,12 @@ func treesOf(sessions any) *treestore.Store {
 	return nil
 }
 
+// Trees is a tree store as Routed takes it, for a process without a Service.
+type Trees struct{ Store *treestore.Store }
+
+// Trees returns the store.
+func (t Trees) Trees() *treestore.Store { return t.Store }
+
 // TreeWriter returns the tree writer holding sessionID, or nil for shared.
 func (s *BatchStore) TreeWriter(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
 	conns, release, err := s.tree.Route(ctx, sessionID, s.shared)

@@ -545,9 +545,9 @@ func TestStoreTreeDataCreatesRootInTree(t *testing.T) {
 	require.Len(t, f.trees(t), 2)
 }
 
-// rush batch is not routed, so its owner session stays shared. Fails if
-// BatchCLISession drops routed.SharedRoot.
-func TestStoreTreeDataBatchOwnerStaysShared(t *testing.T) {
+// The owner session of rush batch lives in its tree. Fails if BatchCLISession
+// keeps it in the shared store.
+func TestStoreTreeDataBatchOwnerLivesInTree(t *testing.T) {
 	f := newLayoutFixture(t)
 	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
@@ -565,8 +565,9 @@ func TestStoreTreeDataBatchOwnerStaysShared(t *testing.T) {
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
 	var owners int
 	require.NoError(t, conn.QueryRowContext(context.Background(),
-		`SELECT COUNT(*) FROM sessions WHERE title = 'rush batch'`).Scan(&owners))
-	require.Equal(t, 1, owners)
+		`SELECT COUNT(*) FROM sessions`).Scan(&owners))
+	require.Zero(t, owners)
+	require.Len(t, f.trees(t), 1)
 }
 
 // A session whose rows are only in its tree database is still read. Fails if app.New stops wrapping the two services (show, last),

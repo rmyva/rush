@@ -27,6 +27,8 @@ type auditDBReport struct {
 	// Batch is the additive flag-on block: batch facts from batch_nodes and
 	// the unfinished_jobs rule's status. Absent with the flag off.
 	Batch *auditBatchReport `json:"batch,omitempty"`
+	// Incomplete names the trees missing from the report.
+	Incomplete string `json:"incomplete,omitempty"`
 	// Summary is the always-present scan total (text line + JSON object).
 	Summary auditSummary `json:"summary"`
 }
@@ -69,6 +71,11 @@ func auditPrintSummary(w io.Writer, summary auditSummary) {
 // JSON array (one object per database, so --worktrees' many databases share
 // one shape).
 func auditPrintReports(cmd *cobra.Command, reports []auditDBReport, asJSON bool) error {
+	for _, report := range reports {
+		if report.Incomplete != "" {
+			fmt.Fprintln(cmd.ErrOrStderr(), "warning: the totals are incomplete:", report.Incomplete)
+		}
+	}
 	if asJSON {
 		encoded, err := json.MarshalIndent(reports, "", "  ")
 		if err != nil {

@@ -3,6 +3,7 @@ package sesslocks
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 	_ "modernc.org/sqlite"
 )
@@ -250,7 +252,13 @@ func expireDryRunReadOnly(cmd *cobra.Command, cwd string, age time.Duration) err
 	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("read session store: %w", err)
 	}
-	return evaluateExpireDryRun(ctx, db, dataDir, age, time.Now())
+	trees := treestore.OpenReadOnly(ctx, dataDir)
+	defer func() {
+		if err := trees.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: close tree databases: %v\n", err)
+		}
+	}()
+	return evaluateExpireDryRun(ctx, db, trees, dataDir, age, time.Now())
 }
 
 type expireQuerier interface {
@@ -259,6 +267,7 @@ type expireQuerier interface {
 }
 
 type expireCandidate struct {
+	Tree    bool // rows are in a tree database
 	Root    string
 	Members []string
 	Newest  int64
@@ -622,11 +631,16 @@ func findExpireCandidate(candidates []expireCandidate, root string) (expireCandi
 	return expireCandidate{}, false
 }
 
-func evaluateExpireDryRun(ctx context.Context, db *sql.DB, dataDir string, age time.Duration, now time.Time) error {
+func evaluateExpireDryRun(ctx context.Context, db *sql.DB, trees *treestore.Store, dataDir string, age time.Duration, now time.Time) error {
 	candidates, err := discoverExpireCandidates(ctx, db, dataDir, age, now)
 	if err != nil {
 		return err
 	}
+	inTrees, err := discoverTreeExpireCandidates(ctx, db, trees, dataDir, age, now)
+	if err != nil {
+		return err
+	}
+	candidates = append(candidates, inTrees...)
 	for _, c := range candidates {
 		fmt.Fprintf(os.Stderr, "would expire tree %s members=%d age=%s size~%s\n", cliout.Short(session.HashID(c.Root)), len(c.Members), now.Sub(time.Unix(c.Newest, 0)).Round(time.Hour), sesskit.HumanBytes(c.Size))
 	}
@@ -685,7 +699,13 @@ func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time
 	if err != nil {
 		return err
 	}
+	inTrees, err := discoverTreeExpireCandidates(ctx, a.DB(), sessionTrees(a), a.Config().Options.DataDirectory, age, now)
+	if err != nil {
+		return err
+	}
+	candidates = append(candidates, inTrees...)
 	removed := 0
+	var kept []error
 	for _, candidate := range candidates {
 		rootID := candidate.Root
 		if maxTrees > 0 && time.Since(started) > expireDiscoveryBudget {
@@ -716,67 +736,26 @@ func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time
 		err = withExpireCandidateProbes(a.Config().Options.DataDirectory, rootID, tree, func() error {
 			deleteCtx, cancelDelete := context.WithTimeout(ctx, expireDeleteBudget)
 			defer cancelDelete()
+			guard := expireGuard(rootID, tree, age, now, caller)
+			if candidate.Tree {
+				return deleteResidentSessions(deleteCtx, a, tree, guard)
+			}
 			deleter, ok := a.Sessions.(interface {
 				DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
 			})
 			if !ok {
 				return fmt.Errorf("session store does not support guarded atomic tree deletion")
 			}
-			return deleter.DeleteTreeGuarded(deleteCtx, tree, func(txCtx context.Context, tx *sql.Tx) error {
-				if expireGuardTestHook != nil {
-					if err := expireGuardTestHook(txCtx, tx); err != nil {
-						return err
-					}
-				}
-				members, err := expireTreeMembers(txCtx, tx, rootID)
-				if err != nil {
-					return err
-				}
-				if !sameSessionIDs(tree, members) {
-					return fmt.Errorf("session tree changed while expiring %q", rootID)
-				}
-				var newest int64
-				for _, id := range members {
-					var updated, messageAt, batchAt int64
-					if err := tx.QueryRowContext(txCtx, "SELECT updated_at FROM sessions WHERE id=?", id).Scan(&updated); err != nil {
-						return err
-					}
-					if err := tx.QueryRowContext(txCtx, "SELECT COALESCE(MAX(updated_at),0) FROM messages WHERE session_id=?", id).Scan(&messageAt); err != nil {
-						return err
-					}
-					if err := tx.QueryRowContext(txCtx, "SELECT COALESCE(MAX(updated_at),0) FROM batch_nodes WHERE owner_session_id=?", id).Scan(&batchAt); err != nil {
-						return err
-					}
-					for _, at := range []int64{updated, messageAt, batchAt} {
-						if at > newest {
-							newest = at
-						}
-					}
-					work, err := countSessionWorkReferences(txCtx, tx, id)
-					if err != nil {
-						return err
-					}
-					if work > 0 {
-						return fmt.Errorf("session tree has pending work: %q", id)
-					}
-				}
-				if newest == 0 || now.Sub(time.Unix(newest, 0)) < age {
-					return fmt.Errorf("session tree is no longer expired: %q", rootID)
-				}
-				if caller != "" {
-					for _, id := range members {
-						if id == caller {
-							return fmt.Errorf("caller is in session tree: %q", id)
-						}
-					}
-				}
-				// Session lock probes are held from before the transaction through commit.
-				return nil
-			})
+			return deleter.DeleteTreeGuarded(deleteCtx, tree, guard)
 		})
 		if err != nil {
 			if strings.HasPrefix(err.Error(), "skip tree ") {
 				fmt.Fprintln(os.Stderr, err)
+				continue
+			}
+			if candidate.Tree {
+				// One tree that refuses does not stop the others.
+				kept = append(kept, fmt.Errorf("keep tree %s: %w", cliout.Short(session.HashID(rootID)), err))
 				continue
 			}
 			return err
@@ -786,7 +765,62 @@ func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time
 	if removed > 0 && !dryRun {
 		reclaimCtx, cancelReclaim := context.WithTimeout(ctx, expireDeleteBudget)
 		defer cancelReclaim()
-		return sesskit.ReclaimStore(reclaimCtx, a.DB(), false, nil)
+		kept = append(kept, sesskit.ReclaimStore(reclaimCtx, a.DB(), false, nil))
 	}
-	return nil
+	return errors.Join(kept...)
+}
+
+// expireGuard rechecks a candidate inside the write transaction holding its rows.
+// Session lock probes are held from before the transaction through commit.
+func expireGuard(rootID string, tree []string, age time.Duration, now time.Time, caller string) func(context.Context, *sql.Tx) error {
+	return func(txCtx context.Context, tx *sql.Tx) error {
+		if expireGuardTestHook != nil {
+			if err := expireGuardTestHook(txCtx, tx); err != nil {
+				return err
+			}
+		}
+		members, err := expireTreeMembers(txCtx, tx, rootID)
+		if err != nil {
+			return err
+		}
+		if !sameSessionIDs(tree, members) {
+			return fmt.Errorf("session tree changed while expiring %q", rootID)
+		}
+		var newest int64
+		for _, id := range members {
+			var updated, messageAt, batchAt int64
+			if err := tx.QueryRowContext(txCtx, "SELECT updated_at FROM sessions WHERE id=?", id).Scan(&updated); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(txCtx, "SELECT COALESCE(MAX(updated_at),0) FROM messages WHERE session_id=?", id).Scan(&messageAt); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(txCtx, "SELECT COALESCE(MAX(updated_at),0) FROM batch_nodes WHERE owner_session_id=?", id).Scan(&batchAt); err != nil {
+				return err
+			}
+			for _, at := range []int64{updated, messageAt, batchAt} {
+				if at > newest {
+					newest = at
+				}
+			}
+			work, err := countSessionWorkReferences(txCtx, tx, id)
+			if err != nil {
+				return err
+			}
+			if work > 0 {
+				return fmt.Errorf("session tree has pending work: %q", id)
+			}
+		}
+		if newest == 0 || now.Sub(time.Unix(newest, 0)) < age {
+			return fmt.Errorf("session tree is no longer expired: %q", rootID)
+		}
+		if caller != "" {
+			for _, id := range members {
+				if id == caller {
+					return fmt.Errorf("caller is in session tree: %q", id)
+				}
+			}
+		}
+		return nil
+	}
 }

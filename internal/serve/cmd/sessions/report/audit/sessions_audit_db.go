@@ -107,32 +107,27 @@ func auditDataDir(ctx context.Context, dataDir string, args []string, all bool, 
 	}
 	report.Health = &health
 
-	rows, notices, err := auditSelectSessions(ctx, db, args, all, since)
+	parts := []auditPart{}
+	part, err := auditScanDB(ctx, db, schema, dataDir, args, all, since)
 	if err != nil {
 		return report, err
 	}
+	parts = append(parts, part)
+	parts, unread, err := auditScanTrees(ctx, parts, dataDir, args, all, since)
+	if err != nil {
+		return report, err
+	}
+	report.Incomplete = unread
+
+	rows, findings, batch := auditMergeParts(parts)
+	rows, notices := auditPickSessions(rows, args, all)
 	report.Notices = append(report.Notices, notices...)
 	report.Sessions = rows
 	if len(rows) == 0 {
 		return report, nil
 	}
-
-	ids := make([]string, 0, len(rows))
-	for _, row := range rows {
-		ids = append(ids, row.ID)
-	}
-	// The batch facts come from batch_nodes over the same
-	// read-only handle, and the unfinished_jobs rule counts held roots; a
-	// leftover legacy async_jobs table is reported, not read.
-	batch, err := auditScanBatchFacts(ctx, db, dataDir, ids)
-	if err != nil {
-		return report, fmt.Errorf("read batch facts of %s: %w", dataDir, err)
-	}
+	findings, batch = auditKeepSelected(rows, findings, batch)
 	report.Batch = batch.report()
-	findings, err := auditFindings(ctx, db, schema, ids, since, batch)
-	if err != nil {
-		return report, err
-	}
 	if len(findings) > 0 {
 		report.Findings = findings
 	}
@@ -278,36 +273,31 @@ func auditCollectHealth(ctx context.Context, db *sql.DB, dbPath string) (auditDB
 	return health, nil
 }
 
-// auditSelectSessions resolves the selection (all, an exact id, or a prefix)
-// into session rows. Ambiguity is a notice, never a guess.
-func auditSelectSessions(ctx context.Context, db *sql.DB, args []string, all bool, since time.Duration) ([]auditSessionRow, []string, error) {
+// auditMatchSessions reads one database's sessions matching the selection:
+// all, or an exact id or prefix.
+func auditMatchSessions(ctx context.Context, db *sql.DB, args []string, all bool, since time.Duration) ([]auditSessionRow, error) {
 	const query = `SELECT id, title, created_at, updated_at, message_count FROM sessions`
-
-	var notices []string
-	var selection []auditSessionRow
-	var err error
 	if all {
-		selection, err = auditQuerySessions(ctx, db,
+		return auditQuerySessions(ctx, db,
 			query+auditRecentSessionsFilter(since)+" ORDER BY updated_at DESC", auditSinceParams(since))
-	} else {
-		id := args[0]
-		// An exact id or a prefix: a single match is unambiguous, more than
-		// one is not — the operator has to say which session they meant.
-		selection, err = auditQuerySessions(ctx, db,
-			query+" WHERE id = ? OR id LIKE ? || '%' ORDER BY updated_at DESC", []any{id, id})
 	}
-	if err != nil {
-		return nil, nil, err
-	}
+	return auditQuerySessions(ctx, db,
+		query+" WHERE id = ? OR id LIKE ? || '%' ORDER BY updated_at DESC", []any{args[0], args[0]})
+}
+
+// auditPickSessions resolves the matches of every database. A single match is
+// unambiguous; ambiguity is a notice, never a guess.
+func auditPickSessions(selection []auditSessionRow, args []string, all bool) ([]auditSessionRow, []string) {
+	var notices []string
 	if all {
-		return selection, notices, nil
+		return selection, notices
 	}
 
 	id := args[0]
 	// The exact id wins outright, even when the prefix also matches others.
 	for _, row := range selection {
 		if row.ID == id {
-			return []auditSessionRow{row}, notices, nil
+			return []auditSessionRow{row}, notices
 		}
 	}
 	if len(selection) > 1 {
@@ -315,12 +305,12 @@ func auditSelectSessions(ctx context.Context, db *sql.DB, args []string, all boo
 		for _, row := range selection {
 			notices = append(notices, "  "+auditFormatUnix(row.UpdatedAt)+"  "+row.ID)
 		}
-		return nil, notices, nil
+		return nil, notices
 	}
 	if len(selection) == 0 {
 		notices = append(notices, fmt.Sprintf("no session matches %q", id))
 	}
-	return selection, notices, nil
+	return selection, notices
 }
 
 // auditRecentSessionsFilter limits --all's selection to sessions that have at

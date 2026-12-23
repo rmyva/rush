@@ -225,7 +225,11 @@ func AttachLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string) 
 	if hs == nil {
 		return nil, unavailable("host store unavailable")
 	}
-	writer := CutoverWriter(p)
+	writer, _, release, err := ownerDB(ctx, p, owner)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrLocalAttachScope, err)
+	}
+	defer release()
 
 	// 2. Host identity; the per-host driver mutex is held for the WHOLE attach.
 	host, err := hs.EnsureHost(ctx)

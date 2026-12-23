@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -83,11 +84,10 @@ func GcDropServiceBatchOwners(ctx context.Context, a *app.App, candidates []GcIt
 			service[item.ID] = true
 		}
 	}
-	store := session.NewBatchStore(a.DB())
 	kept := make([]GcItem, 0, len(candidates))
 	for _, c := range candidates {
 		if service[c.ID] {
-			owns, err := store.BatchOwnsRows(ctx, c.ID)
+			owns, err := batchOwnsRows(ctx, a, c.ID)
 			if err != nil || owns {
 				reason := "it is an API service session that owns batch rows"
 				if err != nil {
@@ -100,6 +100,16 @@ func GcDropServiceBatchOwners(ctx context.Context, a *app.App, candidates []GcIt
 		kept = append(kept, c)
 	}
 	return kept
+}
+
+// batchOwnsRows reads the database holding the session.
+func batchOwnsRows(ctx context.Context, a *app.App, owner string) (bool, error) {
+	write, _, release, err := routed.SessionHandles(ctx, a.Sessions, owner, a.DB(), a.DB())
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return session.NewBatchStore(write).BatchOwnsRows(ctx, owner)
 }
 
 // GcBatchRetention runs the batch-side numbers of --jobs-older-than through

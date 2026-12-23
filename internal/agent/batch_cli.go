@@ -166,6 +166,9 @@ func (b *BatchCLIBuilder) translate(ctx context.Context, bind batchCLIBinding, s
 		if batchControlTarget(task.Tool) || !batchWorkTarget(task.Tool) {
 			return jobbatch.Spec{}, fmt.Errorf("batch CLI: tool %q is unavailable or control-plane; use a supported work tool", task.Tool)
 		}
+		if err := toolwrap.CheckTreeTool(ctx, b.coord.sessions, bind.session, task.Tool); err != nil {
+			return jobbatch.Spec{}, err
+		}
 		var selectedRoleContract *session.RoleContract
 		if task.Tool == modelkit.AgentToolName {
 			if err := validateAgentRoleInput(task.Input); err != nil {

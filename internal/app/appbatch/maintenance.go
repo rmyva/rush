@@ -34,6 +34,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	"github.com/PHPCraftdream/rush/internal/session/service/routed"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -210,6 +211,41 @@ func deliverQuestionExpiry(ctx context.Context, install *agent.BatchInstall, own
 	return nil
 }
 
+// ownerDB is the database holding owner's batch rows: shared, or its tree's.
+// Call release once done.
+func ownerDB(ctx context.Context, p BatchCLIParams, owner string) (write, read *sql.DB, release func(), err error) {
+	write = CutoverWriter(p)
+	read = write
+	if p.ReadDB != nil {
+		read = CutoverReader(p, write)
+	}
+	return routed.SessionHandles(ctx, cutoverSessions(p), owner, write, read)
+}
+
+// releaseDrivenRoot forgets a handed-off root. The child drivers are released
+// so the next host can claim them while this process is still alive.
+func releaseDrivenRoot(ctx context.Context, hs *sessionhosts.HostStore, driver *localAttachHostDriver, root string, children []string) {
+	driver.mu.Lock()
+	delete(driver.attached, root)
+	driver.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, child := range children {
+		_ = hs.ReleaseSessionDriver(ctx, child)
+	}
+}
+
+// localDriveRootState reads the committed root state.
+func localDriveRootState(ctx context.Context, writer *sql.DB, owner, root string) (jobbatch.State, error) {
+	node, err := db.New(writer).GetBatchNode(ctx, db.GetBatchNodeParams{
+		RootID: root, NodeID: root, OwnerSessionID: owner,
+	})
+	if err != nil {
+		return "", fmt.Errorf("batch drive: root state: %w", err)
+	}
+	return jobbatch.State(node.State), nil
+}
+
 // endClosedQuestions ends every parked step of one claimed root whose question
 // time has closed: unanswered past its deadline, or answered and past resume-by
 // (the answer stays stored). Maintenance skips claimed roots, so the claimant
@@ -217,7 +253,11 @@ func deliverQuestionExpiry(ctx context.Context, install *agent.BatchInstall, own
 // node, so a crash in between is repeated by the next resume. It returns the
 // nodes it ended.
 func endClosedQuestions(ctx context.Context, p BatchCLIParams, owner, root string, now int64) (map[string]bool, error) {
-	conn := CutoverWriter(p)
+	conn, _, release, err := ownerDB(ctx, p, owner)
+	if err != nil {
+		return nil, fmt.Errorf("question expiry: %w", err)
+	}
+	defer release()
 	images, err := db.New(conn).ReadBatchParkImages(ctx, owner, root)
 	if err != nil {
 		return nil, fmt.Errorf("question expiry: park images: %w", err)

@@ -134,6 +134,9 @@ func (s *Store) ReserveTreeRoot(ctx context.Context, rootID string) error {
 
 // register makes the tree of rootID; resident moves its data to the tree.
 func (s *Store) register(ctx context.Context, rootID string, resident bool) error {
+	if err := s.keepDir(ctx, rootID); err != nil {
+		return err
+	}
 	// The database comes first, so a registered tree always has one.
 	dir := s.treeDir(rootID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

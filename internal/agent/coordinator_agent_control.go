@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -738,6 +739,29 @@ func (c *coordinator) deliverBatchHeldAnswer(ctx context.Context, callerSessionI
 
 func (c *coordinator) wakeSession(ctx context.Context, sessionID string, fact bool) error {
 	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).WakeSession(ctx, sessionID, fact)
+}
+
+// StartWakeWorker starts c's durable wake worker over store. awaitDriver is for
+// a process whose own loop claims a session (`rush run`): a wake launched
+// before the claim would own the session, and the user's prompt would queue
+// behind it and die with the process.
+func StartWakeWorker(c Coordinator, store *sessionwake.WakeScheduleStore, awaitDriver bool) {
+	if co, ok := c.(*coordinator); ok && awaitDriver {
+		co.driverHints.AwaitDriver()
+	}
+	if ctrl, ok := c.(WakeScheduleController); ok && store != nil {
+		ctrl.SetWakeScheduleStore(store)
+	}
+}
+
+// wakeHasDriver reports that a wake of sessionID must launch nothing here. A
+// held wake goes to the recheck set; its notice is already durable.
+func (c *coordinator) wakeHasDriver(sessionID string) bool {
+	if c.driverHints.AwaitingDriver() {
+		c.addToRecheckSet(sessionID)
+		return true
+	}
+	return c.driverHints.IsExternalDriver(sessionID)
 }
 
 func (c *coordinator) handleDrainBuildError(sessionID string, buildErr error) error {

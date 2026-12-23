@@ -52,6 +52,8 @@ type Stats struct {
 	AvgResponseTimeMs float64            `json:"avg_response_time_ms"`
 	ToolUsage         []ToolUsage        `json:"tool_usage"`
 	HourDayHeatmap    []HourDayHeatmapPt `json:"hour_day_heatmap"`
+	// Incomplete names the trees missing from every number above.
+	Incomplete string `json:"incomplete,omitempty"`
 }
 
 type TotalStats struct {
@@ -128,11 +130,15 @@ func runStats(cmd *cobra.Command, _ []string) error {
 	}
 	defer db.ReleaseConn(conn) //nolint:errcheck
 
-	stats, err := gatherStats(ctx, conn)
+	stats, unread, err := gatherAllStats(ctx, conn, dataDir)
 	if err != nil {
 		return fmt.Errorf("failed to gather stats: %w", err)
 	}
 
+	if unread != nil {
+		fmt.Fprintln(cmd.ErrOrStderr(), "warning: the totals are incomplete:", unread)
+		stats.Incomplete = unread.Error()
+	}
 	if stats.Total.TotalSessions == 0 {
 		return fmt.Errorf("no data available: no sessions found in database")
 	}
@@ -258,13 +264,6 @@ func gatherStats(ctx context.Context, conn *sql.DB) (*Stats, error) {
 		})
 	}
 
-	// Average response time.
-	avgResp, err := queries.GetAverageResponseTime(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get average response time: %w", err)
-	}
-	stats.AvgResponseTimeMs = toFloat64(avgResp) * 1000
-
 	// Tool usage.
 	toolUsage, err := queries.GetToolUsage(ctx)
 	if err != nil {
@@ -346,6 +345,7 @@ func generateHTML(stats *Stats, projName, username, path string) error {
 		GeneratedAt string
 		ProjectName string
 		Username    string
+		Incomplete  string
 	}{
 		StatsJSON:   template.JS(statsJSON),
 		CSS:         template.CSS(statsCSS),
@@ -353,6 +353,7 @@ func generateHTML(stats *Stats, projName, username, path string) error {
 		GeneratedAt: stats.GeneratedAt.Format("2006-01-02"),
 		ProjectName: projName,
 		Username:    username,
+		Incomplete:  stats.Incomplete,
 	}
 
 	var buf bytes.Buffer

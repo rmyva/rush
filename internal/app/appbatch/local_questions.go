@@ -20,7 +20,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	park "github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
-	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -593,7 +592,11 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	if iHost != host {
 		return res, unavailable("installed host is not this host")
 	}
-	writer := CutoverWriter(p)
+	writer, _, release, err := ownerDB(ctx, p, owner)
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrLocalDriveUnavailable, err)
+	}
+	defer release()
 
 	// Per-root serialization for the whole call.
 	dir := DataDirectory(p)
@@ -736,28 +739,19 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	return res, nil
 }
 
-// releaseDrivenRoot forgets a handed-off root. The child drivers are released
-// so the next host can claim them while this process is still alive.
-func releaseDrivenRoot(ctx context.Context, hs *sessionhosts.HostStore, driver *localAttachHostDriver, root string, children []string) {
-	driver.mu.Lock()
-	delete(driver.attached, root)
-	driver.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	for _, child := range children {
-		_ = hs.ReleaseSessionDriver(ctx, child)
+// resumeDriveRefusal classifies one DriveLocalRoot error into the resume
+// vocabulary.
+func resumeDriveRefusal(err error) error {
+	switch {
+	case errors.Is(err, portable.ErrGateClockRollback):
+		return resumeRefuse(ResumeReasonClockRollback, err)
+	case errors.Is(err, portable.ErrGateNotClaimed):
+		return resumeRefuse(ResumeReasonClaimLost, err)
+	case errors.Is(err, ErrLocalDriveAborted):
+		return resumeRefuse(ResumeReasonStaleQuestion, err)
+	default:
+		return resumeRefuse(ResumeReasonUnavailable, err)
 	}
-}
-
-// localDriveRootState reads the committed root state.
-func localDriveRootState(ctx context.Context, writer *sql.DB, owner, root string) (jobbatch.State, error) {
-	node, err := db.New(writer).GetBatchNode(ctx, db.GetBatchNodeParams{
-		RootID: root, NodeID: root, OwnerSessionID: owner,
-	})
-	if err != nil {
-		return "", fmt.Errorf("batch drive: root state: %w", err)
-	}
-	return jobbatch.State(node.State), nil
 }
 
 // localDeliverOwnerReturns delivers the recorded owner return points once the

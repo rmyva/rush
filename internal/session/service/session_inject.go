@@ -541,6 +541,120 @@ func (s *service) ForkSession(ctx context.Context, srcID, title string) (Session
 // See the Service interface doc on ForkSessionTx for ForkOptions defaults
 // and the pubsub-publish contract (this method does NOT publish; callers do).
 func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions) (Session, int, error) {
+	return s.fork(ctx, o, func(tx *sql.Tx) (ForkSource, error) {
+		return s.readForkSource(ctx, tx, srcID, o.LimitMsgs)
+	})
+}
+
+// ForkSource is a snapshot of the session to fork.
+type ForkSource struct {
+	session  db.Session
+	messages []db.Message
+	marked   bool // the source or an ancestor requires a credential
+}
+
+// ReadForkSource snapshots srcID; limit is ForkOptions.LimitMsgs.
+func ReadForkSource(ctx context.Context, svc Service, srcID string, limit int) (ForkSource, error) {
+	s := svc.(*service)
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return ForkSource{}, fmt.Errorf("begin fork transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	return s.readForkSource(ctx, tx, srcID, limit)
+}
+
+// WriteFork creates the fork of src in svc's database, in one transaction.
+func WriteFork(ctx context.Context, svc Service, src ForkSource, o ForkOptions) (Session, int, error) {
+	return svc.(*service).fork(ctx, o, func(*sql.Tx) (ForkSource, error) { return src, nil })
+}
+
+// PublishCreated announces a session made by WriteFork.
+func PublishCreated(svc Service, sess Session) {
+	svc.(*service).Publish(pubsub.CreatedEvent, sess)
+}
+
+// DeleteTreeSessions is DeleteTree on a tree database; guard (may be nil) and,
+// after the adoption fence, beforeCommit run in its transaction and may run again.
+func DeleteTreeSessions(ctx context.Context, svc Service, ids []string, guard func(context.Context, *sql.Tx) error, beforeCommit func(context.Context) error) error {
+	return svc.(*service).DeleteTreeGuarded(ctx, ids, func(ctx context.Context, tx *sql.Tx) error {
+		if guard != nil {
+			if err := guard(ctx, tx); err != nil {
+				return err
+			}
+		}
+		root, err := activeAdoptionRootForSessions(ctx, tx, ids)
+		if err != nil {
+			return err
+		}
+		if root != "" {
+			return fmt.Errorf("delete session tree: root %s has an active adoption: %w", root, ErrSessionHasActiveAdoption)
+		}
+		return beforeCommit(ctx)
+	})
+}
+
+// sharedRowTables names a session's tables that only the shared store has.
+func (s *service) sharedRowTables() []string {
+	if s.treeLocal {
+		return nil
+	}
+	return []string{"session_permissions", "queue_tasks"}
+}
+
+func (s *service) readForkSource(ctx context.Context, tx *sql.Tx, srcID string, limit int) (ForkSource, error) {
+	var none ForkSource
+	qtx := s.q.WithTx(tx)
+
+	// Read the source inside the tx so the copy is consistent with itself.
+	src, err := qtx.GetSessionByID(ctx, srcID)
+	if err != nil {
+		return none, fmt.Errorf("load source session: %w", err)
+	}
+
+	srcMsgs, err := qtx.ListMessagesBySession(ctx, srcID)
+	if err != nil {
+		return none, fmt.Errorf("list source messages: %w", err)
+	}
+
+	// 0 copies everything, also from an empty source; otherwise 1..len(srcMsgs).
+	if limit == 0 {
+		limit = len(srcMsgs)
+	} else if limit < 1 || limit > len(srcMsgs) {
+		return none, fmt.Errorf("--at %d is out of range (1..%d)", limit, len(srcMsgs))
+	}
+	srcMsgs = srcMsgs[:limit]
+
+	// The fork carries the credential marker of the source or any ancestor. A
+	// broken chain or a read error fails closed.
+	var credentialMarker string
+	marked := false
+	ancestorID := srcID
+	for ancestorID != "" {
+		markerErr := tx.QueryRowContext(ctx,
+			`SELECT call_data FROM session_run_queue WHERE id = ? AND session_id = ?`,
+			SessionCredentialMarkerRowID(ancestorID), ancestorID).Scan(&credentialMarker)
+		if markerErr == nil {
+			marked = true
+		} else if markerErr != sql.ErrNoRows {
+			return none, fmt.Errorf("load credential marker for session %s: %w", ancestorID, markerErr)
+		}
+
+		var parentID sql.NullString
+		parentErr := tx.QueryRowContext(ctx,
+			`SELECT parent_session_id FROM sessions WHERE id = ?`, ancestorID).Scan(&parentID)
+		if parentErr != nil {
+			return none, fmt.Errorf("load parent for session %s: %w", ancestorID, parentErr)
+		}
+		if !parentID.Valid {
+			break
+		}
+		ancestorID = parentID.String
+	}
+	return ForkSource{session: src, messages: srcMsgs, marked: marked}, nil
+}
+
+func (s *service) fork(ctx context.Context, o ForkOptions, read func(*sql.Tx) (ForkSource, error)) (Session, int, error) {
 	forkID := o.NewID
 	if forkID == "" {
 		forkID = uuid.New().String()
@@ -557,28 +671,11 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 
 	qtx := s.q.WithTx(tx)
 
-	// Read the source inside the tx so the copy is consistent with itself.
-	src, err := qtx.GetSessionByID(ctx, srcID)
+	source, err := read(tx)
 	if err != nil {
-		return Session{}, 0, fmt.Errorf("load source session: %w", err)
+		return Session{}, 0, err
 	}
-
-	srcMsgs, err := qtx.ListMessagesBySession(ctx, srcID)
-	if err != nil {
-		return Session{}, 0, fmt.Errorf("list source messages: %w", err)
-	}
-
-	// LimitMsgs == 0 means "copy everything" and is always valid, including
-	// against an empty source (forking a brand-new, message-less session is
-	// a legitimate operation). A non-zero LimitMsgs must fall within
-	// 1..len(srcMsgs).
-	limit := o.LimitMsgs
-	if limit == 0 {
-		limit = len(srcMsgs)
-	} else if limit < 1 || limit > len(srcMsgs) {
-		return Session{}, 0, fmt.Errorf("--at %d is out of range (1..%d)", limit, len(srcMsgs))
-	}
-	srcMsgs = srcMsgs[:limit]
+	src, srcMsgs := source.session, source.messages
 
 	resolvedTitle := o.Title
 	if resolvedTitle == "" {
@@ -610,35 +707,7 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 		return Session{}, 0, fmt.Errorf("create forked session: %w", err)
 	}
 
-	// Carry the secret-free credential marker into a fork when the source or
-	// any ancestor has it. Walk the complete parent chain in this transaction;
-	// a broken chain or any read error fails closed rather than losing the
-	// credential requirement on continuation.
-	var credentialMarker string
-	marked := false
-	ancestorID := srcID
-	for ancestorID != "" {
-		markerErr := tx.QueryRowContext(ctx,
-			`SELECT call_data FROM session_run_queue WHERE id = ? AND session_id = ?`,
-			SessionCredentialMarkerRowID(ancestorID), ancestorID).Scan(&credentialMarker)
-		if markerErr == nil {
-			marked = true
-		} else if markerErr != sql.ErrNoRows {
-			return Session{}, 0, fmt.Errorf("load credential marker for session %s: %w", ancestorID, markerErr)
-		}
-
-		var parentID sql.NullString
-		parentErr := tx.QueryRowContext(ctx,
-			`SELECT parent_session_id FROM sessions WHERE id = ?`, ancestorID).Scan(&parentID)
-		if parentErr != nil {
-			return Session{}, 0, fmt.Errorf("load parent for session %s: %w", ancestorID, parentErr)
-		}
-		if !parentID.Valid {
-			break
-		}
-		ancestorID = parentID.String
-	}
-	if marked {
+	if source.marked {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO session_run_queue (id, session_id, call_data, status, attempts, terminal_failure, created_at, updated_at)
 			 VALUES (?, ?, ?, 'acked', 0, 1, strftime('%s', 'now'), strftime('%s', 'now'))`,

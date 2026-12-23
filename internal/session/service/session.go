@@ -632,6 +632,7 @@ type service struct {
 	readDB               *sql.DB
 	qRead                *db.Queries
 	finalizationIdentity *sessguard.FinalizationServiceIdentity
+	treeLocal            bool // handles of one tree database
 }
 
 // CallTreeActivity is the freshest message activity found anywhere in a

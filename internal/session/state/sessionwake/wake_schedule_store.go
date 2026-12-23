@@ -76,6 +76,8 @@ type WakeScheduleStore struct {
 	workspaceRoot string
 	workDir       string
 	home          bool
+
+	route *route // nil: shared only
 }
 
 // NewWakeScheduleStore wires the store onto an already-migrated DB handle.
@@ -158,6 +160,15 @@ func (s *WakeScheduleStore) CreateSchedule(ctx context.Context, p CreateWakeSche
 	if err := p.Validate(now); err != nil {
 		return db.WakeSchedule{}, err
 	}
+	var row db.WakeSchedule
+	err := s.addWork(ctx, p.Owner, func(t *WakeScheduleStore) (err error) {
+		row, err = t.insertSchedule(ctx, p, now)
+		return err
+	})
+	return row, err
+}
+
+func (s *WakeScheduleStore) insertSchedule(ctx context.Context, p CreateWakeScheduleParams, now time.Time) (db.WakeSchedule, error) {
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return db.WakeSchedule{}, fmt.Errorf("wake schedule: begin: %w", err)
@@ -197,13 +208,23 @@ func (s *WakeScheduleStore) CreateSchedule(ctx context.Context, p CreateWakeSche
 
 // ListSchedules returns the owner's schedules, soonest first (wake_list).
 func (s *WakeScheduleStore) ListSchedules(ctx context.Context, owner string) ([]db.WakeSchedule, error) {
-	return s.q.ListWakeSchedulesForOwner(ctx, owner)
+	t, release, err := s.on(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return t.q.ListWakeSchedulesForOwner(ctx, owner)
 }
 
 // CountActive returns the owner's active schedule count (limit checks,
 // wake_list summaries).
 func (s *WakeScheduleStore) CountActive(ctx context.Context, owner string) (int64, error) {
-	return s.q.CountActiveWakeSchedulesForOwner(ctx, owner)
+	t, release, err := s.on(ctx, owner)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return t.q.CountActiveWakeSchedulesForOwner(ctx, owner)
 }
 
 // CancelSchedule moves an active schedule to cancelled. Idempotent: an
@@ -219,7 +240,15 @@ func (s *WakeScheduleStore) CancelSchedule(ctx context.Context, owner, id string
 // moved the row from active to cancelled -- the CAS's own rows-affected, so a
 // schedule that fired between the caller's look and the cancel reads as
 // "nothing cancelled", never as a disguised success.
-func (s *WakeScheduleStore) CancelScheduleReport(ctx context.Context, owner, id string, now time.Time) (bool, error) {
+func (s *WakeScheduleStore) CancelScheduleReport(ctx context.Context, owner, id string, now time.Time) (cancelled bool, err error) {
+	err = s.endWork(ctx, owner, func(t *WakeScheduleStore) (err error) {
+		cancelled, err = t.cancelOne(ctx, owner, id, now)
+		return err
+	})
+	return cancelled, err
+}
+
+func (s *WakeScheduleStore) cancelOne(ctx context.Context, owner, id string, now time.Time) (bool, error) {
 	row, err := s.q.GetWakeSchedule(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil // nothing to cancel
@@ -241,7 +270,15 @@ func (s *WakeScheduleStore) CancelScheduleReport(ctx context.Context, owner, id 
 
 // CancelAllForOwner cancels every active schedule of the owner
 // (`sessions reset` sibling of ResetOwnerHistory's void passes).
-func (s *WakeScheduleStore) CancelAllForOwner(ctx context.Context, owner string, now time.Time) (int64, error) {
+func (s *WakeScheduleStore) CancelAllForOwner(ctx context.Context, owner string, now time.Time) (n int64, err error) {
+	err = s.endWork(ctx, owner, func(t *WakeScheduleStore) (err error) {
+		n, err = t.cancelAll(ctx, owner, now)
+		return err
+	})
+	return n, err
+}
+
+func (s *WakeScheduleStore) cancelAll(ctx context.Context, owner string, now time.Time) (int64, error) {
 	n, err := s.q.CancelAllWakeSchedulesForOwner(ctx, db.CancelAllWakeSchedulesForOwnerParams{
 		UpdatedAt: now.Unix(), OwnerSessionID: owner,
 	})
@@ -260,6 +297,25 @@ func (s *WakeScheduleStore) ClaimDue(ctx context.Context, leaseOwner string, now
 	if limit <= 0 {
 		return nil, nil
 	}
+	claimed, err := s.claimDue(ctx, leaseOwner, now, limit, leaseTTL)
+	if err != nil {
+		return nil, err
+	}
+	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
+		if len(claimed) >= limit {
+			return nil
+		}
+		part, err := t.claimDue(ctx, leaseOwner, now, limit-len(claimed), leaseTTL)
+		for _, row := range part {
+			s.route.rows.Store(row.ID, row.OwnerSessionID)
+		}
+		claimed = append(claimed, part...)
+		return err
+	})
+	return claimed, nil
+}
+
+func (s *WakeScheduleStore) claimDue(ctx context.Context, leaseOwner string, now time.Time, limit int, leaseTTL time.Duration) ([]db.WakeSchedule, error) {
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("wake schedule: claim begin: %w", err)
@@ -311,6 +367,19 @@ func (s *WakeScheduleStore) ClaimDue(ctx context.Context, leaseOwner string, now
 // transaction as the state change, so recovery never duplicates an
 // occurrence.
 func (s *WakeScheduleStore) RecoverExpiredLeases(ctx context.Context, now time.Time) (int64, error) {
+	total, err := s.recoverLeases(ctx, now)
+	if err != nil {
+		return 0, err
+	}
+	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
+		n, err := t.recoverLeases(ctx, now)
+		total += n
+		return err
+	})
+	return total, nil
+}
+
+func (s *WakeScheduleStore) recoverLeases(ctx context.Context, now time.Time) (int64, error) {
 	n, err := s.q.RecoverExpiredWakeLeases(ctx, db.RecoverExpiredWakeLeasesParams{
 		UpdatedAt: now.Unix(), LeaseExpiresAt: sql.NullInt64{Int64: now.Unix(), Valid: true},
 	})
@@ -326,6 +395,21 @@ func (s *WakeScheduleStore) RecoverExpiredLeases(ctx context.Context, now time.T
 // ClaimDue, so a foreign workspace's due schedule can never move this
 // process's timer (that would wake it to an empty claim, forever).
 func (s *WakeScheduleStore) NextDue(ctx context.Context) (*time.Time, error) {
+	next, err := s.nextDue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
+		due, err := t.nextDue(ctx)
+		if due != nil && (next == nil || due.Before(*next)) {
+			next = due
+		}
+		return err
+	})
+	return next, nil
+}
+
+func (s *WakeScheduleStore) nextDue(ctx context.Context) (*time.Time, error) {
 	workspaceRoot, home := s.ownsArgs()
 	v, err := s.q.NextDueWakeScheduleAt(ctx, db.NextDueWakeScheduleAtParams{
 		WorkspaceRoot: workspaceRoot,
@@ -382,7 +466,7 @@ func OpenOnceWakeSchedules(ctx context.Context, s *WakeScheduleStore, owner stri
 // each owner. Test-binding vs the single-owner read:
 // TestOpenOnceWakeSchedulesForOwners_MatchesSingleOwnerRead.
 func OpenOnceWakeSchedulesForOwners(ctx context.Context, s *WakeScheduleStore, owners []string) (map[string][]OpenWakeSchedule, error) {
-	rows, err := s.q.ListOpenOnceWakeSchedulesForOwners(ctx, owners)
+	rows, err := s.openOnceRows(ctx, owners)
 	if err != nil {
 		return nil, err
 	}
@@ -394,4 +478,35 @@ func OpenOnceWakeSchedulesForOwners(ctx context.Context, s *WakeScheduleStore, o
 		})
 	}
 	return out, nil
+}
+
+// openOnceRows is one statement for the shared owners and one per tree owner.
+func (s *WakeScheduleStore) openOnceRows(ctx context.Context, owners []string) ([]db.WakeSchedule, error) {
+	if s.route == nil {
+		return s.q.ListOpenOnceWakeSchedulesForOwners(ctx, owners)
+	}
+	var shared []string
+	var out []db.WakeSchedule
+	for _, owner := range owners {
+		t, release, err := s.on(ctx, owner)
+		if err != nil {
+			return nil, err
+		}
+		if t == s {
+			release()
+			shared = append(shared, owner)
+			continue
+		}
+		rows, err := t.q.ListOpenOnceWakeSchedulesForOwners(ctx, []string{owner})
+		release()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	if len(shared) == 0 {
+		return out, nil
+	}
+	rows, err := s.q.ListOpenOnceWakeSchedulesForOwners(ctx, shared)
+	return append(out, rows...), err
 }

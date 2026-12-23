@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -228,9 +229,9 @@ func sessionsCacheCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 	if len(args) == 0 {
 		switch by {
 		case "day":
-			return cacheByDay(ctx, a, rng, asJSON)
+			return cacheByDay(ctx, a, rng, asJSON, cmd.ErrOrStderr())
 		case "model", "":
-			return cacheByModel(ctx, a, rng, asJSON)
+			return cacheByModel(ctx, a, rng, asJSON, cmd.ErrOrStderr())
 		default:
 			return fmt.Errorf("--by: unknown grouping %q (want model or day)", by)
 		}
@@ -496,9 +497,9 @@ func formatHitRatio(u message.TokenUsage) string {
 
 // ── Cross-session period views ───────────────────────────────────────────────
 
-func cacheByModel(ctx context.Context, a *app.App, rng timeRange, asJSON bool) error {
+func cacheByModel(ctx context.Context, a *app.App, rng timeRange, asJSON bool, warn io.Writer) error {
 	report, err := a.Messages.UsageByModelInRange(ctx, rng.since, rng.until)
-	if err != nil {
+	if err = sesskit.WarnIncomplete(warn, err); err != nil {
 		return err
 	}
 	sort.Slice(report.ByModel, func(i, j int) bool {
@@ -561,9 +562,9 @@ func renderByDayText(days []message.DayUsage) string {
 	return output.String()
 }
 
-func cacheByDay(ctx context.Context, a *app.App, rng timeRange, asJSON bool) error {
+func cacheByDay(ctx context.Context, a *app.App, rng timeRange, asJSON bool, warn io.Writer) error {
 	days, err := a.Messages.UsageByDayInRange(ctx, rng.since, rng.until)
-	if err != nil {
+	if err = sesskit.WarnIncomplete(warn, err); err != nil {
 		return err
 	}
 	if asJSON {

@@ -334,6 +334,7 @@ type SessionNoticeStore struct {
 	boundNoticeGone   func(ctx context.Context, q *db.Queries, ownerSessionID, toolCallID string) (bool, error)
 	liveRootsForOwner func(ctx context.Context, q *db.Queries, ownerSessionID string) ([]db.BatchNode, error)
 	hostNotDeadF      func(ownHostID, hostID string) bool
+	treeWriter        func(context.Context, string) (*sql.DB, func(), error) // nil: shared only
 }
 
 // NewSessionNoticeStore builds the store over sqlDB with the batch
@@ -353,6 +354,31 @@ func NewSessionNoticeStore(sqlDB *sql.DB) *SessionNoticeStore {
 		return q.ListLiveBatchRootsForOwner(ctx, ownerSessionID)
 	}
 	return s
+}
+
+// Routed makes s keep a tree session's notices in its tree database; sessions
+// is a session Service. It changes and returns s.
+func (s *SessionNoticeStore) Routed(sessions any) *SessionNoticeStore {
+	s.treeWriter = NewBatchStore(s.sqlDB).Routed(sessions).TreeWriter
+	return s
+}
+
+// on returns the store holding owner's notices; call release once done.
+func (s *SessionNoticeStore) on(ctx context.Context, owner string) (*SessionNoticeStore, func(), error) {
+	if s.treeWriter == nil {
+		return s, func() {}, nil
+	}
+	writer, release, err := s.treeWriter(ctx, owner)
+	if err != nil {
+		return nil, nil, err
+	}
+	if writer == nil {
+		return s, release, nil
+	}
+	return &SessionNoticeStore{
+		sqlDB: writer, q: db.New(writer), hostIDF: s.hostIDF, hostNotDeadF: s.hostNotDeadF,
+		boundNoticeGone: s.boundNoticeGone, liveRootsForOwner: s.liveRootsForOwner,
+	}, release, nil
 }
 
 // batchBoundNoticeGone is the batch implementation of the bound-notice
@@ -418,6 +444,14 @@ func (s *SessionNoticeStore) PullSessionNotices(ctx context.Context, messages me
 	// Captured before any transaction opens (R2A-2): nothing a writer
 	// transaction runs may wait on store state.
 	ownHostID := s.HostID()
+	t, done, err := s.on(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	if t != s {
+		s, messages = t, message.OnHandles(messages, t.sqlDB, t.sqlDB)
+	}
 	rows, err := s.q.ListPendingSessionNoticesForOwner(ctx, owner)
 	if err != nil {
 		return nil, err
@@ -591,6 +625,11 @@ func (s *SessionNoticeStore) InsertSessionNoticeReturningID(ctx context.Context,
 }
 
 func (s *SessionNoticeStore) insertSessionNotice(ctx context.Context, owner, kind, text string, wake bool, jobToolCallID string) (row db.SessionNotice, retErr error) {
+	s, done, err := s.on(ctx, owner)
+	if err != nil {
+		return db.SessionNotice{}, err
+	}
+	defer done()
 	release, admission, err := session.AdmitFinalizationMutation(ctx, s.sqlDB, owner)
 	if release != nil {
 		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
@@ -631,6 +670,11 @@ func (s *SessionNoticeStore) insertSessionNotice(ctx context.Context, owner, kin
 // ListSessionNotices is the legacy reader (notice_pull.go), unchanged:
 // every row for owner, oldest first, regardless of delivery state.
 func (s *SessionNoticeStore) ListSessionNotices(ctx context.Context, owner string) ([]sessionnotice.SessionNoticeRow, error) {
+	s, done, err := s.on(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	rows, err := s.q.ListSessionNoticesForOwner(ctx, owner)
 	if err != nil {
 		return nil, err
@@ -658,6 +702,11 @@ func (s *SessionNoticeStore) BatchPendingInclusiveDebtRows(ctx context.Context, 
 	// Go-side predicate: BatchOutboxDebtNodes + the root-void exclusion (see
 	// batchOutboxDebtNodesVoidAware in batch_reaction.go; fold back into
 	// batch_outbox.sql when sqlc regeneration is available).
+	s, done, err := s.on(ctx, owner)
+	if err != nil {
+		return BatchPendingDebt{}, err
+	}
+	defer done()
 	nodes, err := sessionbatch.ReadBatchDebtNodeRefs(ctx, s.sqlDB, owner)
 	if err != nil {
 		return BatchPendingDebt{}, fmt.Errorf("session notice store: pending-inclusive debt rows: batch_nodes: %w", err)
@@ -682,6 +731,11 @@ func (s *SessionNoticeStore) BatchPendingInclusiveDebtRows(ctx context.Context, 
 // !row.JobToolCallID short-circuit; bound rows keep the legacy parser and
 // the bound-notice void check.
 func (s *SessionNoticeStore) PendingChildQuestions(ctx context.Context, owner string) ([]sessionnotice.ChildQuestion, error) {
+	s, done, err := s.on(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	rq := s.readQuerier()
 	rows, err := rq.ListPendingSessionNoticesForOwner(ctx, owner)
 	if err != nil {

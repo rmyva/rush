@@ -60,6 +60,20 @@ func nextLoopRun(sched int64, everyMs int64, now time.Time) time.Time {
 // one transaction, so a fire either fully happened or did not. A stale or
 // expired lease returns Fired=false and changes nothing.
 func (s *WakeScheduleStore) FireOccurrence(ctx context.Context, id, leaseOwner string, now time.Time) (WakeFire, error) {
+	if s.route != nil {
+		if owner, ok := s.route.rows.LoadAndDelete(id); ok {
+			var fire WakeFire
+			err := s.endWork(ctx, owner.(string), func(t *WakeScheduleStore) (err error) {
+				fire, err = t.fire(ctx, id, leaseOwner, now)
+				return err
+			})
+			return fire, err
+		}
+	}
+	return s.fire(ctx, id, leaseOwner, now)
+}
+
+func (s *WakeScheduleStore) fire(ctx context.Context, id, leaseOwner string, now time.Time) (WakeFire, error) {
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return WakeFire{}, fmt.Errorf("wake schedule: fire begin: %w", err)

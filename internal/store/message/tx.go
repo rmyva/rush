@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // deleteTxChunk bounds the IN-list of one DELETE statement (well under
@@ -71,7 +73,15 @@ type InterruptedAssistantCandidate struct {
 // the query's own doc comment (internal/db/sql/messages.sql) for the full
 // rationale and correctness notes.
 func (s *service) ListCandidateInterruptedAssistantSessions(ctx context.Context) ([]InterruptedAssistantCandidate, error) {
-	rows, err := s.qRead.ListCandidateInterruptedAssistantSessions(ctx)
+	out, err := interruptedCandidates(ctx, s.qRead)
+	if err != nil || s.tree == nil || s.tree.Unavailable() != nil {
+		return out, err
+	}
+	return append(out, s.treeInterruptedCandidates(ctx)...), nil
+}
+
+func interruptedCandidates(ctx context.Context, q db.Querier) ([]InterruptedAssistantCandidate, error) {
+	rows, err := q.ListCandidateInterruptedAssistantSessions(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +96,83 @@ func (s *service) ListCandidateInterruptedAssistantSessions(ctx context.Context)
 	return out, nil
 }
 
+// The unfinished answers of a tree session are in its database, named by the
+// tree's turn pointer.
+
+// turnTreeBudget bounds one tree within the candidate scan.
+const turnTreeBudget = 2 * time.Second
+
+// underTurnPointer runs insert, under the tree's turn pointer when it creates
+// an assistant message of a tree session.
+func (s *service) underTurnPointer(ctx context.Context, sessionID string, role MessageRole, insert func() error) error {
+	if s.tree == nil || role != Assistant {
+		return insert()
+	}
+	treeID, err := s.tree.ResidentTree(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if treeID == "" {
+		return insert()
+	}
+	return s.tree.WithWork(ctx, treeID, treestore.WorkTurn, insert)
+}
+
+// treeInterruptedCandidates reads the pointed trees one lease at a time. A tree
+// that fails is skipped; one without candidates loses its pointer.
+func (s *service) treeInterruptedCandidates(ctx context.Context) []InterruptedAssistantCandidate {
+	trees, err := s.tree.WorkTrees(ctx, treestore.WorkTurn)
+	if err != nil {
+		slog.Warn("Failed to list trees with unfinished turns", "error", err)
+		return nil
+	}
+	// The caller gives up once its deadline passes: leave it half to stamp.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	var out []InterruptedAssistantCandidate
+	for _, treeID := range trees {
+		if ctx.Err() != nil {
+			break
+		}
+		found, err := s.candidatesOfTree(ctx, treeID)
+		switch {
+		case err != nil:
+			slog.Warn("Skipping a tree with unfinished turns", "tree_id", treeID, "error", err)
+		case len(found) == 0:
+			s.settleTurn(ctx, treeID)
+		default:
+			out = append(out, found...)
+		}
+	}
+	return out
+}
+
+func (s *service) candidatesOfTree(ctx context.Context, treeID string) ([]InterruptedAssistantCandidate, error) {
+	ctx, cancel := context.WithTimeout(ctx, turnTreeBudget)
+	defer cancel()
+	conns, release, err := s.tree.Lease(ctx, treeID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return interruptedCandidates(ctx, db.New(conns.Read))
+}
+
+// settleTurn drops the turn pointer of a tree without candidates; a failure
+// only keeps it. Call it holding no lease.
+func (s *service) settleTurn(ctx context.Context, treeID string) {
+	err := s.tree.SettleWork(ctx, treeID, treestore.WorkTurn, func(c treestore.Conns) (bool, error) {
+		left, err := interruptedCandidates(ctx, db.New(c.Read))
+		return len(left) > 0, err
+	})
+	if err != nil {
+		slog.Warn("Failed to settle tree turns", "tree_id", treeID, "error", err)
+	}
+}
+
 // StampInterruptedAssistantIfStillLast implementation: thin wrapper around
 // the sqlc-generated conditional query. See the Service interface doc
 // comment and the query's own doc comment (internal/db/sql/messages.sql) for
@@ -96,9 +183,11 @@ func (s *service) ListCandidateInterruptedAssistantSessions(ctx context.Context)
 // conditioned on the row still being both unfinished and the session's last
 // message as of this single statement.
 func (s *service) StampInterruptedAssistantIfStillLast(ctx context.Context, sessionID string, msg Message) (bool, error) {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return false, err
 	}
+	defer release()
 	parts, err := marshalParts(msg.Parts)
 	if err != nil {
 		return false, err
@@ -108,7 +197,7 @@ func (s *service) StampInterruptedAssistantIfStillLast(ctx context.Context, sess
 		finishedAt.Int64 = finish.Time
 		finishedAt.Valid = true
 	}
-	rowsAffected, err := s.q.StampInterruptedAssistantIfStillLast(ctx, db.StampInterruptedAssistantIfStillLastParams{
+	rowsAffected, err := q.StampInterruptedAssistantIfStillLast(ctx, db.StampInterruptedAssistantIfStillLastParams{
 		Parts:      string(parts),
 		FinishedAt: finishedAt,
 		ID:         msg.ID,
@@ -128,6 +217,12 @@ func (s *service) StampInterruptedAssistantIfStillLast(ctx context.Context, sess
 	// silently eat this state).
 	msg.UpdatedAt = time.Now().Unix()
 	s.PublishMustDeliver(ctx, pubsub.UpdatedEvent, msg.Clone())
+	release()
+	if s.tree != nil {
+		if treeID, err := s.tree.ResidentTree(ctx, sessionID); err == nil && treeID != "" {
+			s.settleTurn(ctx, treeID)
+		}
+	}
 	return true, nil
 }
 

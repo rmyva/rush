@@ -119,7 +119,7 @@ func sessionsCostCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 	defer a.Shutdown()
 
 	sessions, err := a.Sessions.List(cmd.Context())
-	if err != nil {
+	if err = sesskit.WarnIncomplete(cmd.ErrOrStderr(), err); err != nil {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 

@@ -155,12 +155,16 @@ func (s *service) ForceDelete(ctx context.Context, sessionID, id string) error {
 }
 
 func (s *service) Create(ctx context.Context, sessionID string, params CreateMessageParams) (Message, error) {
-	q, release, err := s.writer(ctx, sessionID)
-	if err != nil {
-		return Message{}, err
-	}
-	defer release()
-	message, err := s.createWith(ctx, q, sessionID, params)
+	var message Message
+	err := s.underTurnPointer(ctx, sessionID, params.Role, func() error {
+		q, release, err := s.writer(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		defer release()
+		message, err = s.createWith(ctx, q, sessionID, params)
+		return err
+	})
 	if err != nil {
 		return Message{}, err
 	}

@@ -257,6 +257,7 @@ type App struct {
 
 	// batchParkResume is the park-resume profile of the batch runtime; zero = off.
 	batchParkResume appbatch.ParkResumeInstall
+	awaitDriver     bool // see WithWakesAfterDriverClaim
 }
 
 // Option configures New's behavior. See SkipAgentSetup.
@@ -271,21 +272,21 @@ type newOptions struct {
 	batchFaultSessionID string
 	batchExactQuestions bool
 	batchParkResume     appbatch.ParkResumeInstall
+	awaitDriver         bool
 }
 
 // SkipAgentSetup builds the App without recoverInterruptedTurns,
-// mcp.Initialize, or InitCoderAgent (task #773). For commands that only
-// read/write config (`models`, `providers`, `mcp`, `login`, `queue add/
-// list/show/rm/clear`) none of the three ever get used: recovery sweeps
-// session/message state, mcp.Initialize starts MCP servers, and
-// InitCoderAgent builds the full AgentCoordinator (incl. skill
-// discovery) — all pure overhead for a config-only invocation. Callers
-// that pass this option get an App with AgentCoordinator == nil and
-// RunQueuePump == nil; any code path that dereferences those must not be
-// reached from a command using this option (setupAppLite in
-// internal/cmd/root.go documents which commands qualify).
+// mcp.Initialize or InitCoderAgent (task #773), for commands that only
+// read/write config: AgentCoordinator and RunQueuePump stay nil, so nothing
+// dereferencing them may be reached (setupAppLite says which commands qualify).
 func SkipAgentSetup() Option {
 	return func(o *newOptions) { o.skipAgentSetup = true }
+}
+
+// WithWakesAfterDriverClaim holds wake launches until the run loop claims its
+// session; `rush run` passes it.
+func WithWakesAfterDriverClaim() Option {
+	return func(o *newOptions) { o.awaitDriver = true }
 }
 
 // WithBatchFaultJSONOutput installs the stdout writer and session identity used
@@ -471,6 +472,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 
 	app.batchExactQuestions = o.batchExactQuestions
 	app.batchParkResume = o.batchParkResume
+	app.awaitDriver = o.awaitDriver
 
 	if o.batchFaultOutput != nil {
 		app.batchFaultWriter = appbatch.NewFaultEnvelopeWriter(o.batchFaultOutput, batchFaultRunResult)
@@ -484,13 +486,10 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		}
 	}
 
-	// Stage 4b: the durable wake-schedule store over the writer pool,
-	// built whenever this App has a data dir and isn't a config-only
-	// SkipAgentSetup command. Construction does no I/O; the worker is
-	// started by InitCoderAgent's SetWakeScheduleStore (a config-only App
-	// never needs the timer).
+	// Stage 4b: the durable wake-schedule store; InitCoderAgent starts its
+	// worker, so a config-only App never needs the timer.
 	if !o.skipAgentSetup && dataDir != "" {
-		app.wakeScheduleStore = sessionwake.NewWakeScheduleStoreWithWorkspace(conn, workspaceRoot, workingDir, home)
+		app.wakeScheduleStore = sessionwake.NewWakeScheduleStoreWithWorkspace(conn, workspaceRoot, workingDir, home).Routed(treeStore)
 	} else if !o.skipAgentSetup && dataDir == "" {
 		// Ephemeral library-mode App (sdk.ModeLibrary with no WorkingDir):
 		// no persisted batch install runs here, hence no

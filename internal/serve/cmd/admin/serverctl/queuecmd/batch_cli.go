@@ -13,7 +13,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
@@ -299,29 +298,6 @@ func batchLeafLine(leaf batchRunLeafResult) string {
 	return line
 }
 
-func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, *sql.DB, *sql.DB, func(), error) {
-	cwd, err := cmdkit.ResolveCwd(cmd)
-	if err != nil {
-		return nil, nil, nil, nil, nil, err
-	}
-	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
-	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
-	if err != nil {
-		return nil, nil, nil, nil, nil, err
-	}
-	conn, err := db.Connect(cmd.Context(), dataDir)
-	if err != nil {
-		return nil, nil, nil, nil, nil, err
-	}
-	read, err := db.ConnectRead(cmd.Context(), dataDir)
-	if err != nil {
-		_ = db.ReleaseConn(conn)
-		return nil, nil, nil, nil, nil, err
-	}
-	closeStore := func() { _ = db.ReleaseConn(read); _ = db.ReleaseConn(conn) }
-	return session.NewBatchStore(conn), session.NewBatchLiveReader(db.New(read), dataDir), read, conn, closeStore, nil
-}
-
 type (
 	batchShowNode struct {
 		NodeID   string `json:"node_id"`
@@ -412,70 +388,6 @@ func batchShowQuestionLines(qs []appbatch.LocalQuestion) []string {
 		}
 	}
 	return lines
-}
-
-func batchShow(cmd *cobra.Command, args []string) error {
-	store, reader, readConn, _, closeStore, err := batchReadStore(cmd)
-	if err != nil {
-		return err
-	}
-	defer closeStore()
-	identity, nodeID, err := findBatchCLIIdentity(cmd.Context(), store, args[0])
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("batch not found: %s", args[0])
-		}
-		return err
-	}
-	if nodeID != identity.Root {
-		return errors.New("batch show requires a root id or root prefix")
-	}
-	level := reader.BatchLevel(cmd.Context(), session.BatchLiveRef{OwnerSessionID: identity.Owner, RootID: identity.Root}, identity.Root)
-	tree, err := renderBatchShow(identity, level)
-	if err != nil {
-		return err
-	}
-	if tree.Handoff, err = batchShowHandoffOf(cmd.Context(), readConn, identity); err != nil {
-		return err
-	}
-	// Read-only question inbox: the read handle only (never the writer, no
-	// migration), zero scope renders nothing at all.
-	if scope := batchCLIQuestionScope(); !scope.IsZero() {
-		questions, _, err := appbatch.ReadLocalRootQuestions(cmd.Context(), readConn, scope, identity.Root, resume.LocalInboxMax)
-		if err != nil {
-			return err
-		}
-		if len(questions) > 0 {
-			tree.Questions = questions
-		}
-	}
-	if j, _ := cmd.Flags().GetBool("json"); j {
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(tree)
-	}
-	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "owner_session_id=%s host_id=%s incarnation=%s\n", identity.Owner, identity.Host, identity.Runner); err != nil {
-		return err
-	}
-	if h := tree.Handoff; h != nil {
-		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "handed off, not taken: since=%d expires_after=%d; continue with: rush batch resume %s\n",
-			h.Since, h.ExpiresAfter, identity.Root); err != nil {
-			return err
-		}
-	}
-	for _, node := range tree.Nodes {
-		suffix := ""
-		if node.Tolerated {
-			suffix = toleratedSuffix
-		}
-		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s%s %s %s%s\n", strings.Repeat("  ", node.Depth), node.NodeID, node.Kind, node.State, suffix); err != nil {
-			return err
-		}
-	}
-	for _, line := range batchShowQuestionLines(tree.Questions) {
-		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 type batchCLIAppContextKey struct{}
@@ -616,6 +528,11 @@ func batchStop(cmd *cobra.Command, args []string) error {
 		}
 		return batchRemove(cmd, store, identity, session.BatchSharedHostProbe(reader.DataDir))
 	}
+	writeConn, readConn, release, err := store.OwnerDB(cmd.Context(), identity.Owner, writeConn, readConn)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if !jobbatch.State(identity.State).Terminal() {
 		adoption, adoptionErr := resume.GetAdoption(cmd.Context(), readConn, identity.Root)
 		if adoptionErr == nil && adoption.State == resume.AdoptionClaimed && adoption.ClaimHostID == portable.HandoffClaimHost {

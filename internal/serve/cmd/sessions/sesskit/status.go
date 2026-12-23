@@ -2,6 +2,7 @@ package sesskit
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // endedReasonPeakHours is the ended_reason a provider peak-hours pause
@@ -111,7 +113,26 @@ func SessionQuestionReaderForApp(a *app.App) PendingChildQuestionReader {
 	if conn == nil {
 		return nil
 	}
-	return session.NewSessionNoticeStore(conn)
+	trees := SessionTrees(a)
+	if !trees.Reserving() {
+		return session.NewSessionNoticeStore(conn)
+	}
+	return treeQuestionReader{trees: trees, shared: conn}
+}
+
+// treeQuestionReader reads an owner's questions from the database holding it.
+type treeQuestionReader struct {
+	trees  *treestore.Store
+	shared *sql.DB
+}
+
+func (r treeQuestionReader) PendingChildQuestions(ctx context.Context, owner string) ([]sessionnotice.ChildQuestion, error) {
+	conns, release, err := r.trees.RouteRead(ctx, owner, treestore.Conns{Write: r.shared, Read: r.shared})
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return session.NewSessionNoticeStore(conns.Read).PendingChildQuestions(ctx, owner)
 }
 
 // DelegationWait maps the classifier's wait list and a held question onto the

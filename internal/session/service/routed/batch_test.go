@@ -1,6 +1,7 @@
 package routed
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -9,6 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,10 +24,6 @@ var sharedBatchMethods = map[string]string{
 	// Rootless or multi-owner maintenance of the shared store (step R3-5).
 	"BatchRecoverDeadHost": "R3-5", "BatchRecoverPass": "R3-5", "RecoverHostsOnce": "R3-5",
 	"BatchCountExpired": "R3-5", "BatchPurgeExpired": "R3-5", "BatchPurgeExpiredWithin": "R3-5",
-	// rush batch and API batches keep their owner in the shared store.
-	"BatchCLIIdentities": "E2", "BatchCLIFind": "E2", "BatchCLIGetNode": "E2", "BatchCLIPollControl": "E2",
-	"BatchSettleCLIWakeDebt": "E2", "BatchRemoveFinishedRoot": "E2", "DeleteRoot": "E2",
-	"BatchAPIRoots": "E2", "BatchAPIHeldQuestions": "E2", "BatchOwnsRows": "E2",
 	// Deletion, reset, rerun and history views are refused or not routed.
 	"BatchOwnerDeleteHistory": "R3-6", "BatchHistoryReconcileDelivery": "R3-6",
 	"BatchDisposeLegacyBoundNotices": "R3-6", "BatchResetOwnerHistory": "R3-6", "BatchRerunReconcile": "R3-6",
@@ -69,4 +70,39 @@ func TestEveryBatchStoreMethodHasARoute(t *testing.T) {
 	for name := range sharedBatchMethods {
 		require.Contains(t, inner, name)
 	}
+}
+
+// Older builds are shut out before a tree holds a durable root. Fails without
+// the FenceOlderWritersSQL call in byTree.
+func TestDurableSubmitFencesSharedBeforeTheTreeWrite(t *testing.T) {
+	t.Setenv(treestore.SwitchEnv, "1")
+	ctx := context.Background()
+	data := t.TempDir()
+	shared, err := db.Connect(ctx, data)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(shared)) })
+	tree := treestore.OpenForLayout(ctx, data, "per_tree")
+	require.NotNil(t, tree)
+	t.Cleanup(func() { require.NoError(t, tree.Close()) })
+	require.NoError(t, tree.ReserveTreeRoot(ctx, "owner"))
+	store := NewBatchStore(shared, nil).Routed(Trees{Store: tree})
+	fenced := func() (n int) {
+		t.Helper()
+		require.NoError(t, shared.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 99999999999999`).Scan(&n))
+		return n
+	}
+	submit := func(root string, stamp *jobbatch.AdmissionStamp) {
+		t.Helper()
+		parts, err := store.byTree(ctx, coresession.BatchCommitIdentity{Owner: "owner"}, jobbatch.Transition{
+			Event: jobbatch.Event{Type: jobbatch.EventSubmit, Root: jobbatch.ID(root), Stamp: stamp},
+		})
+		require.NoError(t, err)
+		require.Contains(t, parts, "owner")
+	}
+
+	submit("plain", nil)
+	require.Zero(t, fenced())
+	submit("durable", &jobbatch.AdmissionStamp{})
+	require.Equal(t, 1, fenced())
 }

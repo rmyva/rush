@@ -131,7 +131,12 @@ func (s *APIBatchService) textAnswerRefusal(ctx context.Context, tokenID, root, 
 	if s.app == nil || !s.app.BatchExactQuestions() || s.app.DB == nil {
 		return nil
 	}
-	question, found, err := resume.OpenNodeQuestion(ctx, s.app.DB(), ServiceSessionID(tokenID), root, node)
+	conn, release, err := s.app.BatchOwnerDB(ctx, ServiceSessionID(tokenID), false)
+	if err != nil {
+		return fmtUnavailable(err)
+	}
+	question, found, err := resume.OpenNodeQuestion(ctx, conn, ServiceSessionID(tokenID), root, node)
+	release()
 	switch {
 	case err != nil:
 		return fmtUnavailable(err)

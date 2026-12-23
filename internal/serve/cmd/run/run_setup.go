@@ -9,7 +9,7 @@ import (
 )
 
 func setupRunApp(cmd *cobra.Command, asJSON bool, sessionID string) (*app.App, error) {
-	appOpts := cmdkit.McpAppOptions(cmd)
+	appOpts := append(cmdkit.McpAppOptions(cmd), app.WithWakesAfterDriverClaim())
 	if asJSON {
 		appOpts = append(appOpts, app.WithBatchFaultJSONOutput(os.Stdout, sessionID))
 	}

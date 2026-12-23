@@ -53,10 +53,11 @@ var (
 		"CreateTaskSession", "CreateTaskSessionWithAgentDepth",
 	}
 	refusedMethods = []string{
-		"ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
-		"WithFinalizationTx", "BindAgentFinalization",
-		"PrepareAgentFinalizationQueue", "DeleteTree", "DeleteTreeGuarded",
+		"ResetCostBase", "WithFinalizationTx", "BindAgentFinalization",
+		"PrepareAgentFinalizationQueue",
 	}
+	// Fork reads one database and writes another; delete spans three.
+	forkDeleteMethods = []string{"ForkSession", "ForkSessionTx", "Delete", "DeleteTree", "DeleteTreeGuarded"}
 	// Run queue and orphan outbox (queue.go): by session, by row id, or a scan.
 	queueMethods = []string{
 		"EnqueueRunQueueEntry", "ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
@@ -156,7 +157,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 	f := newFixture(t)
 	require.IsType(t, &routed.Service{}, f.sessions)
 	base, wrapper := reflect.TypeOf(f.base), reflect.TypeOf(f.sessions)
-	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods, queueMethods)
+	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods, queueMethods, forkDeleteMethods)
 	for i := range base.NumMethod() {
 		name := base.Method(i).Name
 		if slices.Contains(brokerMethods, name) {
@@ -166,7 +167,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 		_, ok := wrapper.MethodByName(name)
 		require.True(t, ok, "the wrapper lost %s", name)
 	}
-	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods, queueMethods) {
+	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods, queueMethods, forkDeleteMethods) {
 		method, ok := wrapper.MethodByName(name)
 		require.True(t, ok, name)
 		pc := method.Func.Pointer()
@@ -188,6 +189,19 @@ func TestTreeSessionWritesAreRefused(t *testing.T) {
 	require.NoError(t, f.shared.QueryRowContext(context.Background(),
 		`SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`).Scan(&rows))
 	require.Zero(t, rows)
+}
+
+// Fails if DeleteTreeGuarded stops refusing a guarded tree delete (expire).
+func TestGuardedDeleteOfTreeSessionIsRefused(t *testing.T) {
+	f := newFixture(t)
+	deleter := f.sessions.(interface {
+		DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
+	})
+	err := deleter.DeleteTreeGuarded(context.Background(), []string{"resident"},
+		func(context.Context, *sql.Tx) error { return nil })
+	require.ErrorIs(t, err, treestore.ErrNotRouted)
+	_, err = f.sessions.Get(context.Background(), "resident")
+	require.NoError(t, err)
 }
 
 // Each block names its own breaking change.
@@ -218,8 +232,8 @@ func TestNewRootsAreCreatedInTheirTrees(t *testing.T) {
 	// Fails if a child of a tree can become a root inside that tree.
 	_, err = f.sessions.CreateWithID(ctx, "child", "again")
 	require.ErrorIs(t, err, treestore.ErrNotRouted)
-	// Fails if newRootInTree ignores SharedRoot.
-	_, err = f.sessions.CreateWithID(routed.SharedRoot(ctx), "service", "service")
+	// A session already in the shared store stays there.
+	_, err = f.base.CreateWithID(ctx, "service", "service")
 	require.NoError(t, err)
 	require.Equal(t, 1, sharedSessions())
 	// Fails if the shared lookup before ReserveTreeRoot is dropped: the id gets
@@ -386,8 +400,6 @@ func TestTreeSessionMessageWritesAreRefused(t *testing.T) {
 	ctx := context.Background()
 	id := f.written.ID
 	require.ErrorIs(t, f.messages.DeleteSessionMessages(ctx, "resident"), treestore.ErrNotRouted)
-	_, err := f.messages.StampInterruptedAssistantIfStillLast(ctx, "resident", f.written)
-	require.ErrorIs(t, err, treestore.ErrNotRouted)
 
 	tx, err := f.shared.BeginTx(ctx, nil)
 	require.NoError(t, err)

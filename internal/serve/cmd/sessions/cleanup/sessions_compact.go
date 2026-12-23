@@ -23,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
+	sesslocks "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks"
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -203,6 +204,9 @@ func sessionsCompactCmdRun(cmd *cobra.Command, args []string) error {
 	defer a.Shutdown()
 
 	ctx := cmd.Context()
+	if sesslocks.HasTreeSessions(ctx, a) {
+		fmt.Fprintln(os.Stderr, "note: tree session databases are not compacted, only the shared store")
+	}
 	dataDir := a.Config().Options.DataDirectory
 	dbPath := storepath.ActivePath(dataDir)
 	conn := a.DB()

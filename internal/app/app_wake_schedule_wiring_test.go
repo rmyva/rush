@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newWakeWiringApp(t *testing.T, seed func(q *db.Queries, conn *sql.DB) error) *App {
+func newWakeWiringApp(t *testing.T, seed func(q *db.Queries, conn *sql.DB) error, opts ...Option) *App {
 	t.Helper()
 	isolateAppNewTestEnv(t)
 
@@ -69,7 +69,7 @@ func newWakeWiringApp(t *testing.T, seed func(q *db.Queries, conn *sql.DB) error
 	if seed != nil {
 		require.NoError(t, seed(db.New(conn), conn))
 	}
-	application, err := New(context.Background(), conn, store)
+	application, err := New(context.Background(), conn, store, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = application.ShutdownWithResult() })
 	require.NotNil(t, application.AgentCoordinator)
@@ -148,4 +148,37 @@ func TestWakeScheduleWorker_WiredByInitCoderAgentAndStoppedOnRelease(t *testing.
 		return err == nil && got.State != "active"
 	}, 500*time.Millisecond, 50*time.Millisecond,
 		"after StopWakeScheduler the worker must never claim or fire anything again")
+}
+
+// An overdue schedule of a `rush run` process fires at startup but launches no
+// turn before the loop claims its session (shared store). Fails if
+// StartWakeWorker drops awaitDriver: the turn then pulls the notice at once.
+func TestOverdueWakeLaunchesNothingBeforeTheDriverClaim(t *testing.T) {
+	var owner, rowID string
+	application := newWakeWiringApp(t, func(q *db.Queries, conn *sql.DB) error {
+		ctx := context.Background()
+		sess, err := coresession.NewService(q, conn).Create(ctx, "held-wake-owner")
+		if err != nil {
+			return err
+		}
+		owner = sess.ID
+		then := time.Now().Add(-time.Hour)
+		row, err := sessionwake.NewWakeScheduleStore(conn).CreateSchedule(ctx, sessionwake.CreateWakeScheduleParams{
+			Owner: owner, Kind: sessionwake.WakeKindOnce, Message: "overdue",
+			RunAt: then.Add(sessionwake.MinWakeOnceDelay),
+		}, then)
+		rowID = row.ID
+		return err
+	}, WithWakesAfterDriverClaim())
+
+	ctx := context.Background()
+	q := db.New(application.DB())
+	require.Eventually(t, func() bool {
+		got, err := q.GetWakeSchedule(ctx, rowID)
+		return err == nil && got.State == "done"
+	}, 30*time.Second, 50*time.Millisecond, "the worker still fires")
+	require.Never(t, func() bool {
+		notices, err := q.ListSessionNoticesForOwner(ctx, owner)
+		return err == nil && (len(notices) != 1 || notices[0].Delivery != "pending")
+	}, 2*time.Second, 50*time.Millisecond, "no turn may pull the notice before the claim")
 }

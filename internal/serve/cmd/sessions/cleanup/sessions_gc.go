@@ -1,6 +1,7 @@
 package sessclean
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
+	sesslocks "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks"
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -155,6 +157,7 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 
 	now := time.Now()
 	var toDelete []sessbatch.GcItem
+	inTree := map[string]bool{}
 
 	for _, s := range sessions {
 		age := now.Sub(time.Unix(s.CreatedAt, 0))
@@ -162,6 +165,13 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 		if reason == "" {
 			continue
 		}
+		// A tree session is listed only if its own database allows it.
+		resident, protection := sesslocks.TreeSessionProtection(cmd.Context(), a, s.ID)
+		if protection != "" {
+			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40), protection)
+			continue
+		}
+		inTree[s.ID] = resident
 		toDelete = append(toDelete, sessbatch.GcItem{
 			ID:       s.ID,
 			Title:    s.Title,
@@ -188,6 +198,9 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	// performs job retention. The batch retention API (R10c) owns the
 	// cutoff policy; no legacy ledger table is queried.
 	var batchAffectedTotal int64
+	if purgeJobs && sesslocks.HasTreeSessions(cmd.Context(), a) {
+		fmt.Fprintln(os.Stderr, "note: --jobs-older-than does not purge batch work of tree sessions")
+	}
 	if purgeJobs {
 		batchAffected, batchErr := sessbatch.GcBatchRetention(cmd.Context(), a, dryRun, jobsOlderThan)
 		if batchErr != nil {
@@ -242,7 +255,11 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(item.ID)), cliout.Truncate(item.Title, 40), protectionReason)
 			continue
 		}
-		if err := a.Sessions.Delete(cmd.Context(), item.ID); err != nil {
+		remove := a.Sessions.Delete
+		if inTree[item.ID] {
+			remove = func(ctx context.Context, id string) error { return sesslocks.DeleteTreeSession(ctx, a, id) }
+		}
+		if err := remove(cmd.Context(), item.ID); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: failed to delete session %s: %v\n", item.ID, err)
 			continue
 		}

@@ -21,7 +21,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -85,7 +84,9 @@ func NewBatchCLIStore(p BatchCLIParams) (*BatchCLIStore, error) {
 	if read == nil {
 		read = writer
 	}
-	return &BatchCLIStore{session.NewBatchStoreWithReader(writer, read), session.NewBatchLiveReader(db.New(read), p.DataDir())}, nil
+	store := session.NewBatchStoreWithReader(writer, read).Routed(cutoverSessions(p))
+	live := session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(read), p.DataDir()), cutoverSessions(p))
+	return &BatchCLIStore{store, live}, nil
 }
 
 func BatchOwnerRuntime(p BatchCLIParams) bool {
@@ -101,17 +102,13 @@ func DataDirectory(p BatchCLIParams) string {
 
 func BatchCLISession(p BatchCLIParams, ctx context.Context, id string) (coresession.Session, error) {
 	if id == "" {
-		return p.Sessions().Create(routed.SharedRoot(ctx), "rush batch")
+		return p.Sessions().Create(ctx, "rush batch")
 	}
 	if p.Sessions().IsAgentToolSession(id) {
 		return coresession.Session{}, fmt.Errorf("cannot continue an agent tool session: %s", id)
 	}
 	sess, err := p.Sessions().Get(ctx, id)
 	if err != nil {
-		return coresession.Session{}, err
-	}
-	// Before any write of the batch: batch tables are not routed yet.
-	if err := routed.RequireShared(ctx, p.Sessions(), id); err != nil {
 		return coresession.Session{}, err
 	}
 	sess, err = ValidateResolvedSession(sess, id, p.WorkspaceRoot, p.ProcessHome())
@@ -470,10 +467,11 @@ func batchAddRoute(p BatchCLIParams, ctx context.Context, root, node string, ite
 	// translated, written or noticed on the refusal path.
 	route := questionRoute
 	if resolveRoute {
-		writer := p.DB()
-		if conns := p.DBConns(); len(conns) > 0 {
-			writer = conns[0]
+		writer, _, release, err := ownerDB(ctx, p, rootIdentity.Owner)
+		if err != nil {
+			return err
 		}
+		defer release()
 		// The identity and scope resolve lazily: a legacy root (no durable
 		// row) must keep adding on a host whose OS identity cannot be read.
 		inherited, ref := resume.InheritAddRoute(ctx, writer, rootID, func() (resume.CurrentProfile, *resume.AddRouteRefusal) {

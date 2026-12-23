@@ -9,6 +9,7 @@ package agent
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"charm.land/fantasy"
@@ -124,6 +125,36 @@ func TestWakeSession_ReArmsChildRunAllowlistBeforeWaking(t *testing.T) {
 	defer spy.mu.Unlock()
 	require.NotEmpty(t, spy.inherits, "wakeSession must re-inherit the allowlist before waking a driver-owned child")
 	require.Equal(t, [2]string{"parent-1", "child-1"}, spy.inherits[len(spy.inherits)-1])
+}
+
+// A process that waits for its driver launches no wake until the claim. Fails
+// if wakeHasDriver ignores AwaitingDriver, or the claim keeps the hold.
+func TestWakeSessionWaitsForTheDriverClaim(t *testing.T) {
+	var runs atomic.Int32
+	agent := &mockSessionAgent{
+		runFunc: func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+			runs.Add(1)
+			return agentResultWithText("done"), nil
+		},
+	}
+	coord := &coordinator{
+		permissions: newAllowlistSpy(t), subAgentDrivers: toolwrap.NewRegistry(), driverHints: newBatchDriverHints(),
+	}
+	conn, dataDir := batchFixtureConn(t)
+	coord.noticeStore = session.NewSessionNoticeStore(conn)
+	bindBatchNodeFacts(t, coord, conn, dataDir)
+	ensureFixtureSession(t, conn, "child-1")
+	coord.subAgentDrivers.Register("child-1", toolwrap.Driver{Agent: agent, ParentSessionID: "parent-1"})
+	require.NoError(t, coord.noticeStore.InsertSessionNotice(t.Context(), "child-1", "manual_test_notice", "owed", true, ""))
+	StartWakeWorker(coord, nil, true)
+
+	require.NoError(t, coord.wakeSession(t.Context(), "child-1", true))
+	require.Zero(t, runs.Load(), "no launch before the claim")
+	require.Equal(t, []string{"child-1"}, coord.drainRecheckSet(), "the held wake is kept")
+
+	coord.driverHints.ClaimExternalDriver("root")
+	require.NoError(t, coord.wakeSession(t.Context(), "child-1", true))
+	require.EqualValues(t, 1, runs.Load())
 }
 
 // TestRunSubAgent_DoesNotClearChildAllowlistOnReturn pins §6.2: runSubAgent

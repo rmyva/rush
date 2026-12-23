@@ -20,13 +20,14 @@ import (
 // schedules. Only the REQUESTED session's rows are ever read (isolation:
 // no delegation-tree walk, unlike live work).
 
-// wakeScheduleStoreFor builds a store handle over the App's DB. The store
-// is stateless over the pool, so a per-call handle is safe; nil (with a
-// logged warning at the caller) means this App has no DB, which no
-// reachable server does.
+// wakeScheduleStoreFor is the App's store, which routes tree sessions, or one
+// over its DB; nil means this App has no DB, which no reachable server does.
 func wakeScheduleStoreFor(a *appPkg.App) *sessionwake.WakeScheduleStore {
 	if a == nil || a.DB == nil || a.DB() == nil {
 		return nil
+	}
+	if store := a.WakeScheduleStore(); store != nil {
+		return store
 	}
 	return sessionwake.NewWakeScheduleStore(a.DB())
 }

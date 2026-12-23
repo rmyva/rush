@@ -862,7 +862,12 @@ func (app *App) BatchResumeOwned(ctx context.Context, owner, root string) (appba
 	if app == nil || app.DB == nil {
 		return none, &appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonUnavailable}
 	}
-	owned, err := appbatch.OwnsBatchRoot(ctx, app.DB(), owner, root)
+	conn, release, err := app.BatchOwnerDB(ctx, owner, false)
+	if err != nil {
+		return none, &appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonUnavailable, Cause: err}
+	}
+	owned, err := appbatch.OwnsBatchRoot(ctx, conn, owner, root)
+	release()
 	if err != nil {
 		return none, &appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonUnavailable, Cause: err}
 	}

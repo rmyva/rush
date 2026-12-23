@@ -457,6 +457,7 @@ func Handles(svc Service) (write, read *sql.DB, ok bool) {
 func OnHandles(svc Service, write, read *sql.DB) Service {
 	c := *svc.(*service)
 	c.DB, c.q, c.readDB, c.qRead = write, db.New(write), read, db.New(read)
+	c.treeLocal = true
 	return &c
 }
 
@@ -620,7 +621,7 @@ func (s *service) DeleteTreeGuarded(ctx context.Context, ids []string, guard fun
 }
 
 func deleteSessionRows(ctx context.Context, tx *sql.Tx, qtx *db.Queries, svc *service, id string, dbSession db.Session, deleted *[]Session) error {
-	for _, table := range []string{"session_permissions", "queue_tasks"} {
+	for _, table := range svc.sharedRowTables() {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE session_id = ?", id); err != nil {
 			return fmt.Errorf("deleting session %s rows: %w", table, err)
 		}

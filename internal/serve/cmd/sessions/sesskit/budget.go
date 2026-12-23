@@ -55,9 +55,18 @@ func OrderBySubtreeActivity(ctx context.Context, svc session.Service, sessions [
 // TolerateUnreadable keeps a listing that lacks only unreadable trees, warning
 // on w.
 func TolerateUnreadable(w io.Writer, err error) error {
-	if treestore.IsUnreadable(err) {
-		fmt.Fprintln(w, "warning: the list is incomplete:", err)
-		return nil
+	return warnUnreadable(w, err, "the list is incomplete")
+}
+
+// WarnIncomplete is TolerateUnreadable for totals.
+func WarnIncomplete(w io.Writer, err error) error {
+	return warnUnreadable(w, err, "the totals are incomplete")
+}
+
+func warnUnreadable(w io.Writer, err error, what string) error {
+	if !treestore.IsUnreadable(err) {
+		return err
 	}
-	return err
+	fmt.Fprintln(w, "warning: "+what+":", err)
+	return nil
 }

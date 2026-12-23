@@ -344,7 +344,7 @@ func BatchNoticeStore(p BatchCLIParams) *session.SessionNoticeStore {
 	if writer == nil {
 		return nil
 	}
-	s := session.NewSessionNoticeStore(writer)
+	s := session.NewSessionNoticeStore(writer).Routed(cutoverSessions(p))
 	s.SetReadConn(db.New(CutoverReader(p, writer)))
 	if hs := BatchHostStore(p); hs != nil {
 		s.SetHostIDFunc(hs.HostID)
@@ -505,6 +505,11 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 		return res, resumeRefuse(ResumeReasonNotRoot, nil)
 	}
 	root := identity.Root
+	writer, _, release, err := ownerDB(ctx, p, identity.Owner)
+	if err != nil {
+		return res, resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	defer release()
 	mode, err := resume.ReadRootMode(ctx, writer, root)
 	if err != nil {
 		return res, resumeRefuse(ResumeReasonUnavailable, err)
@@ -536,7 +541,7 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	if err := resumeWorkspaceGate(ctx, p, identity.Owner); err != nil {
 		return res, err
 	}
-	if err := resumeAdoptionGate(ctx, p, root, identity.Host); err != nil {
+	if err := resumeAdoptionGate(ctx, p, writer, root, identity.Host); err != nil {
 		return res, err
 	}
 	// As `batch run` does: an unattended leaf has nobody to approve its tools.
@@ -629,8 +634,12 @@ func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string, 
 // handoffPausedRoot hands a paused root to the handoff owner. A nil result
 // with a nil error means the root is not quiescent yet.
 func handoffPausedRoot(ctx context.Context, p BatchCLIParams, owner, root string) (*LocalResumeResult, error) {
-	writer := CutoverWriter(p)
-	paused, err := resume.RootPaused(ctx, CutoverReader(p, writer), root, owner)
+	writer, read, release, err := ownerDB(ctx, p, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	paused, err := resume.RootPaused(ctx, read, root, owner)
 	if err != nil || !paused {
 		return nil, err
 	}
@@ -777,8 +786,8 @@ func resumeWorkspaceGate(ctx context.Context, p BatchCLIParams, owner string) er
 // resumeAdoptionGate checks the handoff record and probes the old host
 // before any claim write: a missing or inactive handoff row, a live claimer
 // and this process's own host (the host rule) all refuse read-only.
-func resumeAdoptionGate(ctx context.Context, p BatchCLIParams, root, oldHost string) error {
-	adoption, err := resume.GetAdoption(ctx, CutoverWriter(p), root)
+func resumeAdoptionGate(ctx context.Context, p BatchCLIParams, writer *sql.DB, root, oldHost string) error {
+	adoption, err := resume.GetAdoption(ctx, writer, root)
 	if errors.Is(err, resume.ErrUnknownAdoption) {
 		return resumeRefuse(ResumeReasonNotHandedOff, nil)
 	}
@@ -859,19 +868,4 @@ func resumeHasConsumedQuestion(ctx context.Context, writer *sql.DB, root string)
 		`SELECT count(*) FROM batch_questions WHERE root_id = ? AND phase = ?`,
 		root, resume.PhaseConsumed).Scan(&n)
 	return err == nil && n > 0
-}
-
-// resumeDriveRefusal classifies one DriveLocalRoot error into the resume
-// vocabulary.
-func resumeDriveRefusal(err error) error {
-	switch {
-	case errors.Is(err, portable.ErrGateClockRollback):
-		return resumeRefuse(ResumeReasonClockRollback, err)
-	case errors.Is(err, portable.ErrGateNotClaimed):
-		return resumeRefuse(ResumeReasonClaimLost, err)
-	case errors.Is(err, ErrLocalDriveAborted):
-		return resumeRefuse(ResumeReasonStaleQuestion, err)
-	default:
-		return resumeRefuse(ResumeReasonUnavailable, err)
-	}
 }

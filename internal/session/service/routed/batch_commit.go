@@ -2,12 +2,14 @@ package routed
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
 // NewBatchCommitHook is sessionbatch.NewBatchCommitHook writing each root's
@@ -70,6 +72,12 @@ func (s *BatchStore) byTree(ctx context.Context, id coresession.BatchCommitIdent
 			return nil, err
 		}
 		if treeID != "" {
+			// A durable root shuts older builds out before its tree holds it.
+			if t.Event.Stamp != nil {
+				if _, err := s.shared.Write.ExecContext(ctx, migrater.FenceOlderWritersSQL); err != nil {
+					return nil, fmt.Errorf("fence older writers: %w", err)
+				}
+			}
 			if err := s.tree.AddRoot(ctx, string(t.Event.Root), treeID); err != nil {
 				return nil, err
 			}

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -33,8 +34,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/spf13/cobra"
 )
 
@@ -168,17 +171,23 @@ func batchAnswer(cmd *cobra.Command, args []string) error {
 		return batchAnswerFail(8, "unavailable", err)
 	}
 	defer func() { _ = db.ReleaseConn(conn) }()
-	store := session.NewBatchStore(conn)
+	store, _, closeTrees := batchStores(cmd.Context(), dir, conn, conn)
+	defer closeTrees()
+	rows, release, err := store.RootWriter(cmd.Context(), rootID, conn)
+	if err != nil {
+		return batchAnswerFail(8, "unavailable", err)
+	}
+	defer release()
 
-	owner, err := batchAnswerRootOwner(cmd.Context(), conn, rootID)
+	owner, err := batchAnswerRootOwner(cmd.Context(), rows, rootID)
 	if err != nil {
 		return err
 	}
-	child, err := batchAnswerChildSession(cmd.Context(), conn, ref)
+	child, err := batchAnswerChildSession(cmd.Context(), rows, ref)
 	if err != nil {
 		return err
 	}
-	depth, err := batchAnswerMarkerDepth(cmd.Context(), conn, owner, ref, child)
+	depth, err := batchAnswerMarkerDepth(cmd.Context(), rows, owner, ref, child)
 	if err != nil {
 		return err
 	}
@@ -370,6 +379,113 @@ func batchRemove(cmd *cobra.Command, store *session.BatchStore, identity session
 	}
 	for _, node := range result.UnusedAnswers {
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "removed unused answer: node=%s\n", node); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// batchStores are the store and live reader of an offline command; both reach
+// sessions that live in their tree database.
+func batchStores(ctx context.Context, dataDir string, write, read *sql.DB) (*session.BatchStore, *session.BatchLiveReader, func()) {
+	// No layout: this opens an existing registry and takes no new roots.
+	tree := treestore.OpenForLayout(ctx, dataDir, "")
+	trees := routed.Trees{Store: tree}
+	reader := session.RouteBatchLiveReader(session.NewBatchLiveReader(db.New(read), dataDir), trees)
+	return session.NewBatchStore(write).Routed(trees), reader, func() {
+		if err := tree.Close(); err != nil {
+			slog.Warn("Failed to close the tree store", "error", err)
+		}
+	}
+}
+
+func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, *sql.DB, *sql.DB, func(), error) {
+	cwd, err := cmdkit.ResolveCwd(cmd)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
+	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	conn, err := db.Connect(cmd.Context(), dataDir)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	read, err := db.ConnectRead(cmd.Context(), dataDir)
+	if err != nil {
+		_ = db.ReleaseConn(conn)
+		return nil, nil, nil, nil, nil, err
+	}
+	store, reader, closeTrees := batchStores(cmd.Context(), dataDir, conn, read)
+	closeStore := func() { closeTrees(); _ = db.ReleaseConn(read); _ = db.ReleaseConn(conn) }
+	return store, reader, read, conn, closeStore, nil
+}
+
+func batchShow(cmd *cobra.Command, args []string) error {
+	store, reader, readConn, _, closeStore, err := batchReadStore(cmd)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
+	identity, nodeID, err := findBatchCLIIdentity(cmd.Context(), store, args[0])
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("batch not found: %s", args[0])
+		}
+		return err
+	}
+	if nodeID != identity.Root {
+		return errors.New("batch show requires a root id or root prefix")
+	}
+	_, readConn, release, err := store.OwnerDB(cmd.Context(), identity.Owner, readConn, readConn)
+	if err != nil {
+		return err
+	}
+	defer release()
+	level := reader.BatchLevel(cmd.Context(), session.BatchLiveRef{OwnerSessionID: identity.Owner, RootID: identity.Root}, identity.Root)
+	tree, err := renderBatchShow(identity, level)
+	if err != nil {
+		return err
+	}
+	if tree.Handoff, err = batchShowHandoffOf(cmd.Context(), readConn, identity); err != nil {
+		return err
+	}
+	// Read-only question inbox: the read handle only (never the writer, no
+	// migration), zero scope renders nothing at all.
+	if scope := batchCLIQuestionScope(); !scope.IsZero() {
+		questions, _, err := appbatch.ReadLocalRootQuestions(cmd.Context(), readConn, scope, identity.Root, resume.LocalInboxMax)
+		if err != nil {
+			return err
+		}
+		if len(questions) > 0 {
+			tree.Questions = questions
+		}
+	}
+	if j, _ := cmd.Flags().GetBool("json"); j {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(tree)
+	}
+	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "owner_session_id=%s host_id=%s incarnation=%s\n", identity.Owner, identity.Host, identity.Runner); err != nil {
+		return err
+	}
+	if h := tree.Handoff; h != nil {
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "handed off, not taken: since=%d expires_after=%d; continue with: rush batch resume %s\n",
+			h.Since, h.ExpiresAfter, identity.Root); err != nil {
+			return err
+		}
+	}
+	for _, node := range tree.Nodes {
+		suffix := ""
+		if node.Tolerated {
+			suffix = toleratedSuffix
+		}
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s%s %s %s%s\n", strings.Repeat("  ", node.Depth), node.NodeID, node.Kind, node.State, suffix); err != nil {
+			return err
+		}
+	}
+	for _, line := range batchShowQuestionLines(tree.Questions) {
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
 			return err
 		}
 	}

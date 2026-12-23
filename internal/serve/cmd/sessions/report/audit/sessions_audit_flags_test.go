@@ -120,7 +120,7 @@ func TestSessionsAudit_WorktreesScansEveryRegisteredDatabase(t *testing.T) {
 // table, the findings and the summary describe the same window. DB health is
 // file-level and stays in every report.
 //
-// Revert-check: removing auditRecentSessionsFilter from auditSelectSessions
+// Revert-check: removing auditRecentSessionsFilter from auditMatchSessions
 // (the old behaviour: --all lists every session regardless of the window)
 // turns the stale-fixture assertions below red — the old-only session comes
 // back into reports[0].Sessions and "(no sessions)" disappears.

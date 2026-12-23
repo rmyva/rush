@@ -691,7 +691,7 @@ func (app *App) sessionEndReasons(ctx context.Context, ids []string) (map[string
 	if conn == nil {
 		return nil, fmt.Errorf("session activity: no database handle")
 	}
-	rows, err := conn.ListSessionEndReasonsForIDs(ctx, ids)
+	rows, err := routed.SessionEndReasonRows(ctx, app.Sessions, conn, ids)
 	if err != nil {
 		return nil, fmt.Errorf("session activity: end reasons: %w", err)
 	}

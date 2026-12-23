@@ -575,6 +575,7 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 
 	cutoff := time.Now().Add(-age)
 	var victims []session.Session
+	inTree := map[string]bool{}
 	for _, s := range sessions {
 		if !time.Unix(s.CreatedAt, 0).Before(cutoff) {
 			continue
@@ -585,6 +586,13 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 				continue
 			}
 		}
+		// A tree session is listed only if its own database allows it.
+		resident, reason := TreeSessionProtection(cmd.Context(), a, s.ID)
+		if reason != "" {
+			fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40), reason)
+			continue
+		}
+		inTree[s.ID] = resident
 		victims = append(victims, s)
 	}
 
@@ -616,6 +624,14 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 			}
 			if reason := LiveOwnerProtection(cmd.Context(), a, s.ID); reason != "" {
 				fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40), reason)
+				continue
+			}
+			if inTree[s.ID] {
+				if err := DeleteTreeSession(cmd.Context(), a, s.ID); err != nil {
+					fmt.Fprintf(os.Stderr, "kept session %s: %v\n", cliout.Short(session.HashID(s.ID)), err)
+					continue
+				}
+				deleted++
 				continue
 			}
 			deleter, ok := a.Sessions.(interface {

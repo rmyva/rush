@@ -31,6 +31,7 @@ func (c Conns) close() error {
 
 type entry struct {
 	conns Conns
+	file  os.FileInfo // of the database when it was opened
 	refs  int
 	used  uint64
 }
@@ -95,6 +96,15 @@ func (s *Store) lease(ctx context.Context, treeID string) (Conns, <-chan struct{
 		return Conns{}, nil, ErrClosed
 	}
 	s.clock++
+	path := filepath.Join(s.treeDir(treeID), treeDBName)
+	if e := s.entries[treeID]; e != nil {
+		// Another process may have deleted the tree and made it anew.
+		if now, err := os.Stat(path); e.refs == 0 && (err != nil || !os.SameFile(e.file, now)) {
+			if err := s.closeIdleLocked(treeID); err != nil {
+				return Conns{}, nil, err
+			}
+		}
+	}
 	if e := s.entries[treeID]; e != nil {
 		e.refs++
 		e.used = s.clock
@@ -108,13 +118,13 @@ func (s *Store) lease(ctx context.Context, treeID string) (Conns, <-chan struct{
 			}
 			return Conns{}, s.freed, nil
 		}
-		if err := s.entries[victim].conns.close(); err != nil {
+		if err := s.closeIdleLocked(victim); err != nil {
 			return Conns{}, nil, err
 		}
-		delete(s.entries, victim)
 	}
 	dir := s.treeDir(treeID)
-	if _, err := os.Stat(filepath.Join(dir, treeDBName)); err != nil {
+	file, err := os.Stat(path)
+	if err != nil {
 		return Conns{}, nil, fmt.Errorf("registered tree %q has no database: %w", treeID, err)
 	}
 	open := openConns
@@ -125,8 +135,21 @@ func (s *Store) lease(ctx context.Context, treeID string) (Conns, <-chan struct{
 	if err != nil {
 		return Conns{}, nil, err
 	}
-	s.entries[treeID] = &entry{conns: conns, refs: 1, used: s.clock}
+	s.entries[treeID] = &entry{conns: conns, file: file, refs: 1, used: s.clock}
 	return conns, nil, nil
+}
+
+// closeIdleLocked drops a pooled tree that nobody leases.
+func (s *Store) closeIdleLocked(treeID string) error {
+	e := s.entries[treeID]
+	if e == nil || e.refs != 0 {
+		return nil
+	}
+	if err := e.conns.close(); err != nil {
+		return err
+	}
+	delete(s.entries, treeID)
+	return nil
 }
 
 // idleLocked returns the least recently used tree that nobody leases, or "".

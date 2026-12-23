@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // CacheSupport records whether a message's cache counters carry information.
@@ -284,11 +287,11 @@ func (s *service) SetUsage(ctx context.Context, sessionID, id string, usage Toke
 	return nil
 }
 
-// UsageByModelInRange aggregates recorded usage across ALL sessions whose
+// usageByModel aggregates recorded usage across ALL sessions of one database whose
 // messages fall in [since, until], grouped by the model that produced them.
 //
 // since/until are Unix seconds; pass 0 and math.MaxInt64 for "everything".
-func (s *service) UsageByModelInRange(ctx context.Context, since, until int64) (UsageReport, error) {
+func (s *service) usageByModel(ctx context.Context, since, until int64) (UsageReport, error) {
 	rows, err := s.qRead.SumMessageUsageByModelInRange(ctx, db.SumMessageUsageByModelInRangeParams{
 		CreatedAt:   since,
 		CreatedAt_2: until,
@@ -333,7 +336,7 @@ func (s *service) UsageByModelInRange(ctx context.Context, since, until int64) (
 	return report, nil
 }
 
-// UsageByDayInRange is UsageByModelInRange bucketed by local calendar day.
+// usageByDay is usageByModel bucketed by local calendar day.
 //
 // The per-day rows carry no Provider/Model: a day can span several models, and
 // labelling the bucket with one of them would be a lie. CacheSupport is left
@@ -341,7 +344,7 @@ func (s *service) UsageByModelInRange(ctx context.Context, since, until int64) (
 // deliberately, since a day's blended cache ratio across providers with
 // different cache visibility is not a meaningful number. Use the by-model
 // view when the ratio is what matters.
-func (s *service) UsageByDayInRange(ctx context.Context, since, until int64) ([]DayUsage, error) {
+func (s *service) usageByDay(ctx context.Context, since, until int64) ([]DayUsage, error) {
 	rows, err := s.qRead.SumMessageUsageByDayInRange(ctx, db.SumMessageUsageByDayInRangeParams{
 		CreatedAt:   since,
 		CreatedAt_2: until,
@@ -372,6 +375,87 @@ func (s *service) UsageByDayInRange(ctx context.Context, since, until int64) ([]
 		})
 	}
 	return out, nil
+}
+
+// UsageByModelInRange is usageByModel over shared and every tree. With a tree
+// that cannot be read it returns the rest and a *treestore.UnreadableError.
+func (s *service) UsageByModelInRange(ctx context.Context, since, until int64) (UsageReport, error) {
+	report, err := s.usageByModel(ctx, since, until)
+	if err != nil || s.tree == nil {
+		return report, err
+	}
+	type group struct {
+		provider, model string
+		cache           CacheSupport
+	}
+	keyOf := func(m ModelUsage) group { return group{m.Usage.Provider, m.Usage.Model, m.Usage.CacheSupport} }
+	at := make(map[group]int, len(report.ByModel))
+	for i, m := range report.ByModel {
+		at[keyOf(m)] = i
+	}
+	err = s.tree.ReadTrees(ctx, func(conns treestore.Conns) error {
+		part, err := s.copyOn(conns.Write, conns.Read).usageByModel(ctx, since, until)
+		if err != nil {
+			return err
+		}
+		report.MissingUsage += part.MissingUsage
+		for _, m := range part.ByModel {
+			i, ok := at[keyOf(m)]
+			if !ok {
+				at[keyOf(m)] = len(report.ByModel)
+				report.ByModel = append(report.ByModel, m)
+				continue
+			}
+			sum := &report.ByModel[i]
+			sum.Usage = sum.Usage.Add(m.Usage)
+			sum.Messages += m.Messages
+			sum.Estimated += m.Estimated
+			sum.AmbiguousZeroReadRows += m.AmbiguousZeroReadRows
+		}
+		return nil
+	})
+	if err != nil && !treestore.IsUnreadable(err) {
+		return UsageReport{}, err
+	}
+	return report, err
+}
+
+// UsageByDayInRange is usageByDay over shared and every tree, like
+// UsageByModelInRange.
+func (s *service) UsageByDayInRange(ctx context.Context, since, until int64) ([]DayUsage, error) {
+	days, err := s.usageByDay(ctx, since, until)
+	if err != nil || s.tree == nil {
+		return days, err
+	}
+	at := make(map[string]int, len(days))
+	for i, d := range days {
+		at[d.Day] = i
+	}
+	err = s.tree.ReadTrees(ctx, func(conns treestore.Conns) error {
+		part, err := s.copyOn(conns.Write, conns.Read).usageByDay(ctx, since, until)
+		if err != nil {
+			return err
+		}
+		for _, d := range part {
+			i, ok := at[d.Day]
+			if !ok {
+				at[d.Day] = len(days)
+				days = append(days, d)
+				continue
+			}
+			sum := &days[i]
+			sum.Usage = sum.Usage.Add(d.Usage)
+			sum.Messages += d.Messages
+			sum.Estimated += d.Estimated
+			sum.AmbiguousZeroReadRows += d.AmbiguousZeroReadRows
+		}
+		return nil
+	})
+	if err != nil && !treestore.IsUnreadable(err) {
+		return nil, err
+	}
+	slices.SortFunc(days, func(a, b DayUsage) int { return strings.Compare(a.Day, b.Day) })
+	return days, err
 }
 
 func (s *service) UsageBySession(ctx context.Context, sessionID string) (UsageReport, error) {

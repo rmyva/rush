@@ -20,7 +20,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -176,7 +175,7 @@ func (s *APIBatchService) ensureServiceSession(ctx context.Context, tokenID stri
 	if !ok {
 		return "", errBatchUnavailable
 	}
-	if _, err = creator.CreateWithIDAndOrigin(routed.SharedRoot(ctx), id, "API batches", message.OriginAPIService); err != nil {
+	if _, err = creator.CreateWithIDAndOrigin(ctx, id, "API batches", message.OriginAPIService); err != nil {
 		// A concurrent first use may have created it already.
 		if again, getErr := s.app.Sessions.Get(ctx, id); getErr == nil && again.Origin == message.OriginAPIService {
 			return id, nil

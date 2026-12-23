@@ -269,6 +269,14 @@ func buildImageTx(ctx context.Context, tx *sql.Tx, owner, root string) (Image, [
 }
 
 func readGrants(ctx context.Context, tx *sql.Tx, owner string) ([]Grant, error) {
+	// A tree database has no grants table: grants stay in the shared store.
+	var tables int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_permissions'`).Scan(&tables); err != nil {
+		return nil, err
+	}
+	if tables == 0 {
+		return []Grant{}, nil
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, tool_name, action, path, created_at, enabled
 FROM session_permissions WHERE session_id = ? ORDER BY id`, owner)
 	if err != nil {

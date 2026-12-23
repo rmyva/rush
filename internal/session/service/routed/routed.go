@@ -49,7 +49,9 @@ func Wrap(svc coresession.Service, tree *treestore.Store) coresession.Service {
 	if !ok || !backed || !tree.Reserving() {
 		return svc
 	}
-	return &Service{store: base, tree: tree, shared: treestore.Conns{Write: write, Read: reader}}
+	s := &Service{store: base, tree: tree, shared: treestore.Conns{Write: write, Read: reader}}
+	s.finishDeletes(context.Background())
+	return s
 }
 
 // Unwrap returns the shared-store Service.

@@ -19,6 +19,7 @@ type DriverHints struct {
 	seq      map[string]uint64
 	waiters  map[string]map[chan struct{}]struct{}
 	external map[string]bool
+	awaiting bool // no wake launches until the first claim
 }
 
 func NewDriverHints() *DriverHints {
@@ -98,12 +99,31 @@ func (h *DriverHints) WaitForHint(ctx context.Context, owner string, since uint6
 // outlive the re-check pass that would retry the launch anyway.
 var reactionWaitHintTimeout = 60 * time.Second
 
+// AwaitDriver holds every wake until the first ClaimExternalDriver: before it,
+// this process does not know which session its driver is about to take.
+func (h *DriverHints) AwaitDriver() {
+	h.mu.Lock()
+	h.awaiting = true
+	h.mu.Unlock()
+}
+
+// AwaitingDriver reports whether that hold is on.
+func (h *DriverHints) AwaitingDriver() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.awaiting
+}
+
 func (h *DriverHints) ClaimExternalDriver(owner string) {
 	if h == nil || owner == "" {
 		return
 	}
 	h.mu.Lock()
 	h.external[owner] = true
+	h.awaiting = false
 	h.mu.Unlock()
 }
 
