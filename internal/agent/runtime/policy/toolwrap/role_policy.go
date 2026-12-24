@@ -268,6 +268,9 @@ func RoleContractsForTools(tools []fantasy.AgentTool) []*session.RoleContract {
 // wrappers are copied, retaining their runner/authorizer and underlying tool.
 func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 	switch t := tool.(type) {
+	// An armed tool enters the batch authority again: the leaf is what it arms.
+	case *BatchIngressTool:
+		return policyLeafExecution(t.AgentTool)
 	case roleGuardTool:
 		leaf, layers := policyLeafExecution(t.AgentTool)
 		t.AgentTool = leaf

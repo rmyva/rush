@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -183,4 +187,69 @@ func TestStopAndReadChildInTreeSession(t *testing.T) {
 	f.inTree(t, "t", func(count func(string) int) {
 		require.Zero(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state IN ('pending', 'starting', 'running', 'cancelling')`))
 	})
+}
+
+// A sub-agent on a CLI provider (a stand-in for claude) works through rush's MCP
+// bridge in the parent's tree. Fails without the BatchIngressTool case in
+// policyLeafExecution (the call enters the batch twice), or if the bridge's leaf
+// keeps its rows in the shared store.
+func TestCLIProviderDelegationInTreeSession(t *testing.T) {
+	f := cliStandInFixture(t)
+	t.Cleanup(func() {
+		if t.Failed() {
+			f.logTree(t, "t")
+		}
+	})
+
+	out := f.run(t, "t", "CALL-cli")
+
+	require.Contains(t, out, "output-of-clifile")
+	require.Contains(t, out, "output-of-clibash")
+	written, err := os.ReadFile(filepath.Join(f.cwd, "cli.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "output-of-clifile", string(written))
+	f.requireNothingShared(t)
+	f.inTree(t, "t", func(count func(string) int) {
+		const child = `LIKE '%$$call-cli-0'`
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 't' AND id `+child))
+		require.Positive(t, count(`SELECT COUNT(*) FROM files WHERE session_id `+child))
+		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'completed' AND owner_session_id `+child))
+	})
+}
+
+// The same run with the child in the shared store. Fails as the tree test does
+// without the BatchIngressTool case in policyLeafExecution.
+func TestCLIProviderDelegationInSharedSession(t *testing.T) {
+	f := cliStandInFixture(t)
+	f.configure(t, `"layout":"per_tree"`, `"layout":"single"`)
+
+	out := f.run(t, "t", "CALL-cli")
+
+	require.Contains(t, out, "output-of-clifile")
+	require.Contains(t, out, "output-of-clibash")
+}
+
+func cliStandInFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	dir := t.TempDir()
+	name := "claude"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	source, err := os.Open(f.model.exe)
+	require.NoError(t, err)
+	defer source.Close()
+	target, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY, 0o700)
+	require.NoError(t, err)
+	_, err = io.Copy(target, source)
+	require.NoError(t, err)
+	require.NoError(t, target.Close())
+	f.configure(t, `"worker":{"provider":"local","model":"probe"}`, `"worker":{"provider":"local-cli","model":"`+standInModel+`"}`)
+	f.env = append(f.env, standInEnv+"=1", "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.model.scripts["cli"] = []step{func([]string) toolCall {
+		return toolCall{"agent", map[string]any{"prompt": "CALL-standin"}}
+	}}
+
+	return f
 }
