@@ -114,10 +114,6 @@ WHERE owner = ? AND kind IN ('wake_failed', 'reaction_chain') AND delivery = 'do
 DELETE FROM session_notices WHERE delivery IN ('done', 'void') AND updated_at < ?
   AND NOT (delivery = 'done' AND wake = 1 AND reacted = 0);
 
--- name: CountSessionNoticesOlderThan :one
-SELECT COUNT(*) FROM session_notices WHERE delivery IN ('done', 'void') AND updated_at < ?
-  AND NOT (delivery = 'done' AND wake = 1 AND reacted = 0);
-
 -- name: ClearSessionNoticesReactedFailedForOwner :execrows
 -- session_notices half of ClearReactedFailedForOwner (A1) -- see that
 -- query's doc for the full rationale.
@@ -129,10 +125,3 @@ WHERE owner = ? AND reacted_failed = 1;
 -- R8A-3): every pending or delivered notice of the owner becomes void.
 UPDATE session_notices SET delivery = 'void', reacted_failed = 0, updated_at = ?
 WHERE owner = ? AND delivery IN ('pending', 'done');
-
--- name: SessionNoticeDebtOwners :many
--- The session_notices half of the reaction-debt check (the table has no
--- announced concept): owners with unconsumed wake notices.
-SELECT DISTINCT owner FROM session_notices
-WHERE wake = 1 AND reacted = 0 AND delivery != 'void'
-  AND owner IN (sqlc.slice('owner_ids'));

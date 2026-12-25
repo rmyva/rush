@@ -11,7 +11,6 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/gorilla/websocket"
@@ -110,7 +109,6 @@ func (f *blockingCoordinator) CancelTurn(sessionID string) {}
 func (f *blockingCoordinator) CancelQueuedSummarize(sessionID string)                {}
 func (f *blockingCoordinator) Model() agent.Model                                    { return agent.Model{} }
 func (f *blockingCoordinator) UpdateModels(ctx context.Context) error                { return nil }
-func (f *blockingCoordinator) GetSystemPrompt() string                               { return "" }
 func (f *blockingCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) { return "", nil }
 
 func (f *blockingCoordinator) BuildSystemPromptForSession(ctx context.Context, sessionID string) (string, error) {
@@ -121,13 +119,8 @@ func (f *blockingCoordinator) UpdateSessionSystemPrompt(ctx context.Context, ses
 	return nil
 }
 
-func (f *blockingCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-func (f *blockingCoordinator) SetRunLimits(maxCost float64, maxTokens int64)    {}
-func (f *blockingCoordinator) SetActiveModelRole(role config.SelectedModelType) {}
-func (f *blockingCoordinator) SetAllowPeakHours(allow bool)                     {}
-func (f *blockingCoordinator) SetPersistentMode(persistent bool)                {}
-func (f *blockingCoordinator) ResetAutoResumeCounter(sessionID string)          {}
+func (f *blockingCoordinator) SetPersistentMode(persistent bool)       {}
+func (f *blockingCoordinator) ResetAutoResumeCounter(sessionID string) {}
 
 // dialTestWS dials the real S4 WS gate mounted on an httptest server.
 // Sprint 0 L4 adaptation (S4): handleWS/readPump moved into hub.Gate, so the

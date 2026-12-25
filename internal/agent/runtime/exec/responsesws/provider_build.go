@@ -32,7 +32,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
-	"github.com/PHPCraftdream/rush/internal/kit/sync/event"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
@@ -191,7 +190,6 @@ func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config
 		switch providerCfg.ID {
 		case hyper.Name:
 			baseURL = hyper.BaseURL() + "/v1"
-			headers["x-rush-id"] = event.GetID()
 		case string(catwalk.InferenceProviderZAI):
 			extraBody := maps.Clone(providerCfg.ExtraBody)
 			if extraBody == nil {

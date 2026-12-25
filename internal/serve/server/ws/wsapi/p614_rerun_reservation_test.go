@@ -26,7 +26,6 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -104,7 +103,6 @@ func (m *mailboxLikeCoordinator) CancelQueuedSummarize(sessionID string) {}
 
 func (m *mailboxLikeCoordinator) Model() agent.Model                     { return agent.Model{} }
 func (m *mailboxLikeCoordinator) UpdateModels(ctx context.Context) error { return nil }
-func (m *mailboxLikeCoordinator) GetSystemPrompt() string                { return "" }
 func (m *mailboxLikeCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return "", nil
 }
@@ -117,13 +115,8 @@ func (m *mailboxLikeCoordinator) UpdateSessionSystemPrompt(ctx context.Context, 
 	return nil
 }
 
-func (m *mailboxLikeCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-func (m *mailboxLikeCoordinator) SetRunLimits(maxCost float64, maxTokens int64)    {}
-func (m *mailboxLikeCoordinator) SetActiveModelRole(role config.SelectedModelType) {}
-func (m *mailboxLikeCoordinator) SetAllowPeakHours(allow bool)                     {}
-func (m *mailboxLikeCoordinator) SetPersistentMode(persistent bool)                {}
-func (m *mailboxLikeCoordinator) ResetAutoResumeCounter(sessionID string)          {}
+func (m *mailboxLikeCoordinator) SetPersistentMode(persistent bool)       {}
+func (m *mailboxLikeCoordinator) ResetAutoResumeCounter(sessionID string) {}
 
 func (m *mailboxLikeCoordinator) RebuildSessionAgentCall(ctx context.Context, rowID string, data session.SessionAgentCallData) (agent.SessionAgentCall, error) {
 	return agent.SessionAgentCall{}, nil

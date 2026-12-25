@@ -66,12 +66,13 @@ func TestCheckPeakHours_AllowsOutsideWindow(t *testing.T) {
 	})
 }
 
-// TestSetAllowPeakHours_BypassesRunInternal verifies the bypass path that
-// `rush run --allow-peak-hours` arms. It builds a coordinator whose provider
-// is inside its peak_hours window (so a normal Run would refuse with
-// errProviderPeakHours), arms SetAllowPeakHours(true), and asserts the mock
-// agent's Run is reached instead of the refusal firing.
-func TestSetAllowPeakHours_BypassesRunInternal(t *testing.T) {
+// TestAllowPeakHours_BypassesRunInternal verifies the bypass path of
+// `rush run --allow-peak-hours`. It builds a coordinator whose provider is
+// inside its peak_hours window (so a normal Run would refuse with
+// errProviderPeakHours), passes CallOptions{AllowPeakHours: true}, and asserts
+// the mock agent's Run is reached instead of the refusal firing. The bypass
+// must not persist to the next run.
+func TestAllowPeakHours_BypassesRunInternal(t *testing.T) {
 	const providerID = "test-peak"
 	w := peakWindowAroundNow()
 	providerCfg := config.ProviderConfig{
@@ -133,51 +134,25 @@ func TestSetAllowPeakHours_BypassesRunInternal(t *testing.T) {
 	assert.ErrorIs(t, err, errProviderPeakHours)
 	assert.False(t, agentReached, "agent.Run must NOT be reached when peak_hours refuses")
 
-	// Arm the one-shot bypass and re-run. The agent must be reached now and
+	// Re-run with the per-call bypass. The agent must be reached now and
 	// the refusal must not fire.
-	coord.SetAllowPeakHours(true)
+	bypass := WithCallOptions(t.Context(), &CallOptions{AllowPeakHours: true})
 	// runInternal needs a real session row for resolveSessionSystemPrompt /
 	// retry bookkeeping; re-resolve models to get a fresh pinned.
 	pinned, err = coord.resolveSessionModels(t.Context(), sess.ID)
 	require.NoError(t, err)
 
-	res, err := coord.runInternal(t.Context(), sess.ID, "prompt", pinned)
-	require.NoError(t, err, "with bypass armed, peak_hours must NOT refuse")
+	res, err := coord.runInternal(bypass, sess.ID, "prompt", pinned)
+	require.NoError(t, err, "with the bypass, peak_hours must NOT refuse")
 	require.NotNil(t, res)
-	assert.True(t, agentReached, "agent.Run must be reached when --allow-peak-hours bypass is armed")
+	assert.True(t, agentReached, "agent.Run must be reached under --allow-peak-hours")
 
-	// The bypass is one-shot: a second run without re-arming must refuse again.
+	// The bypass is per call: a later run without it must refuse again.
 	agentReached = false
 	_, err = coord.runInternal(t.Context(), sess.ID, "prompt", pinned)
-	require.Error(t, err, "bypass must be consumed after one Run; second run refuses again")
+	require.Error(t, err, "the bypass must not carry over to the next run")
 	assert.ErrorIs(t, err, errProviderPeakHours)
 	assert.False(t, agentReached)
-}
-
-// TestSetAllowPeakHours_OneShotReset confirms the flag does not persist:
-// reading it twice without re-arming yields false on the second read. This
-// guards against a future refactor that turns the one-shot into a sticky
-// setting (which would defeat the "conscious one-off override" contract).
-func TestSetAllowPeakHours_OneShotReset(t *testing.T) {
-	coord := &coordinator{}
-	assert.False(t, coord.allowPeakHours, "default must be false")
-	coord.SetAllowPeakHours(true)
-	coord.runLimitsMu.Lock()
-	got := coord.allowPeakHours
-	coord.runLimitsMu.Unlock()
-	assert.True(t, got, "arming sets the flag")
-
-	// Simulate runInternal consuming it.
-	coord.runLimitsMu.Lock()
-	allow := coord.allowPeakHours
-	coord.allowPeakHours = false
-	coord.runLimitsMu.Unlock()
-	assert.True(t, allow, "first consume sees the armed value")
-
-	coord.runLimitsMu.Lock()
-	allow2 := coord.allowPeakHours
-	coord.runLimitsMu.Unlock()
-	assert.False(t, allow2, "after consume the flag is reset")
 }
 
 // removed with the mid-turn peak-hours gate in task #56 (pre-flight only now).

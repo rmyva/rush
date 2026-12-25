@@ -10,7 +10,7 @@
 // CANCELLED whenever its leaf is released; an UNANNOUNCED one-task root's
 // synchronous inline election WINS (BatchOutboxInlineElect requires
 // announced=0, one task child: delivery=done, wake=0, reacted=1) while an
-// announced root's completions deliver only through BatchOutboxPull, each
+// announced root's completions deliver only through the outbox pull, each
 // selected notice exactly once; debt stays debt while unreacted regardless
 // of delivery ("held" = unreacted).
 package agent

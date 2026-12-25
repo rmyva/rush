@@ -157,32 +157,9 @@ type Coordinator interface {
 	CancelQueuedSummarize(sessionID string)
 	Model() Model
 	UpdateModels(ctx context.Context) error
-	GetSystemPrompt() string
 	BuildSystemPrompt(ctx context.Context) (string, error)
 	BuildSystemPromptForSession(ctx context.Context, sessionID string) (string, error)
 	UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error
-	// SetAgentTimeoutOptions configures the stream watchdog's deadline
-	// extension on the current agent. Called from RunNonInteractive when
-	// --timeout-extends-on-progress is set. Fork patch: batch 8.
-	SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration)
-	// SetRunLimits sets cost and token caps for the next Run call.
-	// Fork patch: batch 30.
-	SetRunLimits(maxCost float64, maxTokens int64)
-	// SetActiveModelRole records which named model slot (smart, fast,
-	// worker, reviewer) is driving the CURRENT top-level run, so sub-agent
-	// spawns can decide whether to prefer the cheaper Worker slot instead of
-	// blindly inheriting the parent's Smart model. An empty/unset value
-	// means "unknown — treat as smart": the interactive TUI/web path never
-	// calls this, and for those the default behavior — use Smart for
-	// everything, i.e. exactly today's behavior — is correct, since
-	// "Smart" = the default slot. Fork patch (reviewer/worker roles).
-	SetActiveModelRole(role config.SelectedModelType)
-	// SetAllowPeakHours arms a one-shot bypass of the peak-hours refusal
-	// for the next Run call. It exists so `rush run --allow-peak-hours`
-	// can override an operator-configured peak_hours window for a single
-	// conscious invocation without introducing a persistent "always
-	// allow" config setting. Fork patch (peak-hours bypass).
-	SetAllowPeakHours(allow bool)
 	// SetPersistentMode marks this coordinator as the long-lived web/interactive
 	// server (enables Phase 4 autonomous idle-resume eligibility). rush run
 	// leaves it false.

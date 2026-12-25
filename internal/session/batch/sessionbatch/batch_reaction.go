@@ -480,10 +480,9 @@ type batchFailedNodeRow struct {
 	NoticeSeq, NoticeOrd    sql.NullInt64
 }
 
-// batchOutboxFailedNodesServed replaces the generated BatchOutboxFailedNodes
-// (internal/db/sql/batch_outbox.sql), whose owner-wide predicate matches no
-// index and therefore scans batch_nodes as the table grows. The ROW SET is
-// identical: the composite FK guarantees every node of a root shares the
+// batchOutboxFailedNodesServed reads an owner's failed nodes through an index:
+// an owner-wide predicate matches none and scans batch_nodes as the table
+// grows. The ROW SET is that of the owner-wide predicate: the composite FK guarantees every node of a root shares the
 // root's owner_session_id, so selecting by owner + root_id IN (owner's roots)
 // returns exactly the same rows. Each read is served from
 // idx_batch_nodes_parent's root_id prefix, bounded by idx_batch_nodes_owner_roots.

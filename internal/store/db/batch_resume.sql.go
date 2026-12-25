@@ -29,15 +29,6 @@ func (q *Queries) BatchLocalQuestionProfileByRootID(ctx context.Context, rootID 
 	return i, err
 }
 
-const batchLocalQuestionProfileDelete = `-- name: BatchLocalQuestionProfileDelete :exec
-DELETE FROM batch_local_question_profiles WHERE root_id = ?1
-`
-
-func (q *Queries) BatchLocalQuestionProfileDelete(ctx context.Context, rootID string) error {
-	_, err := q.exec(ctx, q.batchLocalQuestionProfileDeleteStmt, batchLocalQuestionProfileDelete, rootID)
-	return err
-}
-
 const batchLocalQuestionProfileInsert = `-- name: BatchLocalQuestionProfileInsert :exec
 INSERT INTO batch_local_question_profiles (root_id, profile_version, endpoint_kind, principal_kind, principal_id, scope_key, created_at)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -593,36 +584,6 @@ func (q *Queries) GetOpenBatchQuestionForNode(ctx context.Context, nodeID string
 		&i.RecoveryDecisionID,
 	)
 	return i, err
-}
-
-const hasConsumeStopFence = `-- name: HasConsumeStopFence :one
-WITH RECURSIVE ancestors(node_id, parent_id) AS (
-    SELECT n.node_id, n.parent_id FROM batch_nodes n
-    WHERE n.root_id = ?1 AND n.node_id = ?3 AND n.owner_session_id = ?2
-    UNION
-    SELECT p.node_id, p.parent_id FROM batch_nodes p
-    JOIN ancestors a ON a.parent_id = p.node_id
-    WHERE p.root_id = ?1 AND p.owner_session_id = ?2
-)
-SELECT EXISTS (
-    SELECT 1 FROM batch_control_requests c
-    WHERE c.root_id = ?1 AND c.owner_session_id = ?2
-      AND c.node_id IN (SELECT node_id FROM ancestors)
-      AND (c.status = 'pending' OR (c.status = 'answered' AND c.answer_code = 'stopped'))
-)
-`
-
-type HasConsumeStopFenceParams struct {
-	RootID         string `json:"root_id"`
-	OwnerSessionID string `json:"owner_session_id"`
-	NodeID         string `json:"node_id"`
-}
-
-func (q *Queries) HasConsumeStopFence(ctx context.Context, arg HasConsumeStopFenceParams) (int64, error) {
-	row := q.queryRow(ctx, q.hasConsumeStopFenceStmt, hasConsumeStopFence, arg.RootID, arg.OwnerSessionID, arg.NodeID)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
 }
 
 const hasPendingBatchStop = `-- name: HasPendingBatchStop :one
@@ -1242,62 +1203,6 @@ func (q *Queries) UpdateBatchQuestionRevision(ctx context.Context, arg UpdateBat
 		arg.LogicalToken,
 		arg.QuestionSeq,
 		arg.ExpectedRevision,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-const updateBatchQuestionRoute = `-- name: UpdateBatchQuestionRoute :execrows
-UPDATE batch_question_routes SET principal_kind = ?1,
-    principal_id = ?2, route_reason = ?3,
-    assignee_kind = ?4, assignee_id = ?5,
-    endpoint_kind = ?6, endpoint_id = ?7,
-    reached_hops_json = ?8, assigned_at = ?9,
-    grace_deadline = ?10, time_floor = ?11
-WHERE root_id = ?12 AND node_id = ?13
-  AND logical_token = ?14 AND question_seq = ?15
-  AND route_revision = ?16
-`
-
-type UpdateBatchQuestionRouteParams struct {
-	PrincipalKind   string `json:"principal_kind"`
-	PrincipalID     string `json:"principal_id"`
-	RouteReason     string `json:"route_reason"`
-	AssigneeKind    string `json:"assignee_kind"`
-	AssigneeID      string `json:"assignee_id"`
-	EndpointKind    string `json:"endpoint_kind"`
-	EndpointID      string `json:"endpoint_id"`
-	ReachedHopsJson string `json:"reached_hops_json"`
-	AssignedAt      int64  `json:"assigned_at"`
-	GraceDeadline   int64  `json:"grace_deadline"`
-	TimeFloor       int64  `json:"time_floor"`
-	RootID          string `json:"root_id"`
-	NodeID          string `json:"node_id"`
-	LogicalToken    int64  `json:"logical_token"`
-	QuestionSeq     int64  `json:"question_seq"`
-	RouteRevision   int64  `json:"route_revision"`
-}
-
-func (q *Queries) UpdateBatchQuestionRoute(ctx context.Context, arg UpdateBatchQuestionRouteParams) (int64, error) {
-	result, err := q.exec(ctx, q.updateBatchQuestionRouteStmt, updateBatchQuestionRoute,
-		arg.PrincipalKind,
-		arg.PrincipalID,
-		arg.RouteReason,
-		arg.AssigneeKind,
-		arg.AssigneeID,
-		arg.EndpointKind,
-		arg.EndpointID,
-		arg.ReachedHopsJson,
-		arg.AssignedAt,
-		arg.GraceDeadline,
-		arg.TimeFloor,
-		arg.RootID,
-		arg.NodeID,
-		arg.LogicalToken,
-		arg.QuestionSeq,
-		arg.RouteRevision,
 	)
 	if err != nil {
 		return 0, err

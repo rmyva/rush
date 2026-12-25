@@ -96,8 +96,7 @@ var orchestratorStrippedToolNames = toolset.OrchestratorStrippedToolNames()
 //
 // R3-1: the gate is now the PER-CALL predicate workerSubAgentActiveForCall,
 // so an explicit --role fast/worker/reviewer call's tool set agrees with
-// the prompt/model chosen for the SAME call instead of with the shared
-// activeModelRole field.
+// the prompt/model chosen for the SAME call.
 func (c *coordinator) buildToolsAgentConfigForCall(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
 	return toolset.NewComponent(newToolsComponent(c)).BuildToolsAgentConfigForCall(ctx, cfg, agent, isSubAgent)
 }

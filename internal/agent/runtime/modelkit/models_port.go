@@ -45,15 +45,13 @@ type Host interface {
 }
 
 // ModelState carries typed references to the coordinator-owned mutable state
-// (locks, cache epoch, cache, active role) plus the root test seams and the
+// (locks, cache epoch, cache) plus the root test seams and the
 // agent-owned depth-mask predicate, read live at each call so root-side
 // package-var seam assignment keeps working unchanged.
 type ModelState struct {
-	ActiveRoleMu *sync.Mutex
-	ActiveRole   *config.SelectedModelType
-	CacheMu      *sync.Mutex
-	Epoch        *uint64
-	Cache        *ModelPairCache
+	CacheMu *sync.Mutex
+	Epoch   *uint64
+	Cache   *ModelPairCache
 	// Root sentinel identities (coordinator.go originals), so moved bodies
 	// return the very same error values as root coordinator paths.
 	ErrCoderAgentNotConfigured         error
@@ -217,17 +215,6 @@ func (h modelsHost) cfg() *config.ConfigStore      { return h.port.Cfg() }
 func (h modelsHost) sessions() coresession.Service { return h.port.Sessions() }
 func (h modelsHost) prompt() *prompt.Prompt        { return h.port.Prompt() }
 func (h modelsHost) currentAgent() SessionAgent    { return h.port.CurrentAgent() }
-
-func (h modelsHost) activeModelRoleMu() *sync.Mutex {
-	return h.port.ModelState().ActiveRoleMu
-}
-
-func (h modelsHost) activeModelRole() config.SelectedModelType {
-	if h.port.ModelState().ActiveRole == nil {
-		return ""
-	}
-	return *h.port.ModelState().ActiveRole
-}
 
 func (h modelsHost) modelCacheMu() *sync.Mutex { return h.port.ModelState().CacheMu }
 

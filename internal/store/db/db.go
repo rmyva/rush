@@ -60,9 +60,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchLocalQuestionProfileByRootIDStmt, err = db.PrepareContext(ctx, batchLocalQuestionProfileByRootID); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchLocalQuestionProfileByRootID: %w", err)
 	}
-	if q.batchLocalQuestionProfileDeleteStmt, err = db.PrepareContext(ctx, batchLocalQuestionProfileDelete); err != nil {
-		return nil, fmt.Errorf("error preparing query BatchLocalQuestionProfileDelete: %w", err)
-	}
 	if q.batchLocalQuestionProfileInsertStmt, err = db.PrepareContext(ctx, batchLocalQuestionProfileInsert); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchLocalQuestionProfileInsert: %w", err)
 	}
@@ -87,9 +84,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchOutboxDebtNoticesStmt, err = db.PrepareContext(ctx, batchOutboxDebtNotices); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchOutboxDebtNotices: %w", err)
 	}
-	if q.batchOutboxFailedNodesStmt, err = db.PrepareContext(ctx, batchOutboxFailedNodes); err != nil {
-		return nil, fmt.Errorf("error preparing query BatchOutboxFailedNodes: %w", err)
-	}
 	if q.batchOutboxInlineElectStmt, err = db.PrepareContext(ctx, batchOutboxInlineElect); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchOutboxInlineElect: %w", err)
 	}
@@ -98,9 +92,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.batchOutboxPendingStmt, err = db.PrepareContext(ctx, batchOutboxPending); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchOutboxPending: %w", err)
-	}
-	if q.batchOutboxPullStmt, err = db.PrepareContext(ctx, batchOutboxPull); err != nil {
-		return nil, fmt.Errorf("error preparing query BatchOutboxPull: %w", err)
 	}
 	if q.batchOutboxReactNodesStmt, err = db.PrepareContext(ctx, batchOutboxReactNodes); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchOutboxReactNodes: %w", err)
@@ -140,9 +131,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.batchRerunRependNodesByNoticeMessageIDsStmt, err = db.PrepareContext(ctx, batchRerunRependNodesByNoticeMessageIDs); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRerunRependNodesByNoticeMessageIDs: %w", err)
-	}
-	if q.batchRerunVoidNodesByNoticeMessageIDsStmt, err = db.PrepareContext(ctx, batchRerunVoidNodesByNoticeMessageIDs); err != nil {
-		return nil, fmt.Errorf("error preparing query BatchRerunVoidNodesByNoticeMessageIDs: %w", err)
 	}
 	if q.batchRerunVoidNodesOfVoidedRootsStmt, err = db.PrepareContext(ctx, batchRerunVoidNodesOfVoidedRoots); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRerunVoidNodesOfVoidedRoots: %w", err)
@@ -225,9 +213,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.countOpenBatchQuestionsForOwnerStmt, err = db.PrepareContext(ctx, countOpenBatchQuestionsForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query CountOpenBatchQuestionsForOwner: %w", err)
 	}
-	if q.countSessionNoticesOlderThanStmt, err = db.PrepareContext(ctx, countSessionNoticesOlderThan); err != nil {
-		return nil, fmt.Errorf("error preparing query CountSessionNoticesOlderThan: %w", err)
-	}
 	if q.createBatchAdoptParkCursorIfAbsentStmt, err = db.PrepareContext(ctx, createBatchAdoptParkCursorIfAbsent); err != nil {
 		return nil, fmt.Errorf("error preparing query CreateBatchAdoptParkCursorIfAbsent: %w", err)
 	}
@@ -282,9 +267,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.deleteOrphanOutboxEntryIfPendingStmt, err = db.PrepareContext(ctx, deleteOrphanOutboxEntryIfPending); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteOrphanOutboxEntryIfPending: %w", err)
 	}
-	if q.deletePendingInjectStmt, err = db.PrepareContext(ctx, deletePendingInject); err != nil {
-		return nil, fmt.Errorf("error preparing query DeletePendingInject: %w", err)
-	}
 	if q.deletePermissionStmt, err = db.PrepareContext(ctx, deletePermission); err != nil {
 		return nil, fmt.Errorf("error preparing query DeletePermission: %w", err)
 	}
@@ -324,9 +306,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getAsyncHostRowStmt, err = db.PrepareContext(ctx, getAsyncHostRow); err != nil {
 		return nil, fmt.Errorf("error preparing query GetAsyncHostRow: %w", err)
 	}
-	if q.getAverageResponseTimeStmt, err = db.PrepareContext(ctx, getAverageResponseTime); err != nil {
-		return nil, fmt.Errorf("error preparing query GetAverageResponseTime: %w", err)
-	}
 	if q.getBatchAdoptParkCursorStmt, err = db.PrepareContext(ctx, getBatchAdoptParkCursor); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchAdoptParkCursor: %w", err)
 	}
@@ -350,9 +329,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.getBatchEffectOperationStmt, err = db.PrepareContext(ctx, getBatchEffectOperation); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchEffectOperation: %w", err)
-	}
-	if q.getBatchEffectOperationResultStmt, err = db.PrepareContext(ctx, getBatchEffectOperationResult); err != nil {
-		return nil, fmt.Errorf("error preparing query GetBatchEffectOperationResult: %w", err)
 	}
 	if q.getBatchEffectStepStmt, err = db.PrepareContext(ctx, getBatchEffectStep); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchEffectStep: %w", err)
@@ -429,9 +405,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getSessionByIDStmt, err = db.PrepareContext(ctx, getSessionByID); err != nil {
 		return nil, fmt.Errorf("error preparing query GetSessionByID: %w", err)
 	}
-	if q.getSessionCostAccountingStmt, err = db.PrepareContext(ctx, getSessionCostAccounting); err != nil {
-		return nil, fmt.Errorf("error preparing query GetSessionCostAccounting: %w", err)
-	}
 	if q.getSessionCostBaseStmt, err = db.PrepareContext(ctx, getSessionCostBase); err != nil {
 		return nil, fmt.Errorf("error preparing query GetSessionCostBase: %w", err)
 	}
@@ -464,9 +437,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.getWakeScheduleStmt, err = db.PrepareContext(ctx, getWakeSchedule); err != nil {
 		return nil, fmt.Errorf("error preparing query GetWakeSchedule: %w", err)
-	}
-	if q.hasConsumeStopFenceStmt, err = db.PrepareContext(ctx, hasConsumeStopFence); err != nil {
-		return nil, fmt.Errorf("error preparing query HasConsumeStopFence: %w", err)
 	}
 	if q.hasOutstandingRunQueueEntryForSessionStmt, err = db.PrepareContext(ctx, hasOutstandingRunQueueEntryForSession); err != nil {
 		return nil, fmt.Errorf("error preparing query HasOutstandingRunQueueEntryForSession: %w", err)
@@ -515,9 +485,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.leaseRunQueueEntryByIDStmt, err = db.PrepareContext(ctx, leaseRunQueueEntryByID); err != nil {
 		return nil, fmt.Errorf("error preparing query LeaseRunQueueEntryByID: %w", err)
-	}
-	if q.listAllSessionPermissionsStmt, err = db.PrepareContext(ctx, listAllSessionPermissions); err != nil {
-		return nil, fmt.Errorf("error preparing query ListAllSessionPermissions: %w", err)
 	}
 	if q.listAllSessionsStmt, err = db.PrepareContext(ctx, listAllSessions); err != nil {
 		return nil, fmt.Errorf("error preparing query ListAllSessions: %w", err)
@@ -699,14 +666,8 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.selectBatchNodeNoticeStmt, err = db.PrepareContext(ctx, selectBatchNodeNotice); err != nil {
 		return nil, fmt.Errorf("error preparing query SelectBatchNodeNotice: %w", err)
 	}
-	if q.sessionNoticeDebtOwnersStmt, err = db.PrepareContext(ctx, sessionNoticeDebtOwners); err != nil {
-		return nil, fmt.Errorf("error preparing query SessionNoticeDebtOwners: %w", err)
-	}
 	if q.setBatchQuestionPhaseStmt, err = db.PrepareContext(ctx, setBatchQuestionPhase); err != nil {
 		return nil, fmt.Errorf("error preparing query SetBatchQuestionPhase: %w", err)
-	}
-	if q.setParentCostAccountedStmt, err = db.PrepareContext(ctx, setParentCostAccounted); err != nil {
-		return nil, fmt.Errorf("error preparing query SetParentCostAccounted: %w", err)
 	}
 	if q.setSessionNoticeMessageIDStmt, err = db.PrepareContext(ctx, setSessionNoticeMessageID); err != nil {
 		return nil, fmt.Errorf("error preparing query SetSessionNoticeMessageID: %w", err)
@@ -746,9 +707,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.updateBatchQuestionRevisionStmt, err = db.PrepareContext(ctx, updateBatchQuestionRevision); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateBatchQuestionRevision: %w", err)
-	}
-	if q.updateBatchQuestionRouteStmt, err = db.PrepareContext(ctx, updateBatchQuestionRoute); err != nil {
-		return nil, fmt.Errorf("error preparing query UpdateBatchQuestionRoute: %w", err)
 	}
 	if q.updateBatchRunnerCheckpointStmt, err = db.PrepareContext(ctx, updateBatchRunnerCheckpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateBatchRunnerCheckpoint: %w", err)
@@ -878,11 +836,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing batchLocalQuestionProfileByRootIDStmt: %w", cerr)
 		}
 	}
-	if q.batchLocalQuestionProfileDeleteStmt != nil {
-		if cerr := q.batchLocalQuestionProfileDeleteStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing batchLocalQuestionProfileDeleteStmt: %w", cerr)
-		}
-	}
 	if q.batchLocalQuestionProfileInsertStmt != nil {
 		if cerr := q.batchLocalQuestionProfileInsertStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchLocalQuestionProfileInsertStmt: %w", cerr)
@@ -923,11 +876,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing batchOutboxDebtNoticesStmt: %w", cerr)
 		}
 	}
-	if q.batchOutboxFailedNodesStmt != nil {
-		if cerr := q.batchOutboxFailedNodesStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing batchOutboxFailedNodesStmt: %w", cerr)
-		}
-	}
 	if q.batchOutboxInlineElectStmt != nil {
 		if cerr := q.batchOutboxInlineElectStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchOutboxInlineElectStmt: %w", cerr)
@@ -941,11 +889,6 @@ func (q *Queries) Close() error {
 	if q.batchOutboxPendingStmt != nil {
 		if cerr := q.batchOutboxPendingStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchOutboxPendingStmt: %w", cerr)
-		}
-	}
-	if q.batchOutboxPullStmt != nil {
-		if cerr := q.batchOutboxPullStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing batchOutboxPullStmt: %w", cerr)
 		}
 	}
 	if q.batchOutboxReactNodesStmt != nil {
@@ -1011,11 +954,6 @@ func (q *Queries) Close() error {
 	if q.batchRerunRependNodesByNoticeMessageIDsStmt != nil {
 		if cerr := q.batchRerunRependNodesByNoticeMessageIDsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchRerunRependNodesByNoticeMessageIDsStmt: %w", cerr)
-		}
-	}
-	if q.batchRerunVoidNodesByNoticeMessageIDsStmt != nil {
-		if cerr := q.batchRerunVoidNodesByNoticeMessageIDsStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing batchRerunVoidNodesByNoticeMessageIDsStmt: %w", cerr)
 		}
 	}
 	if q.batchRerunVoidNodesOfVoidedRootsStmt != nil {
@@ -1153,11 +1091,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing countOpenBatchQuestionsForOwnerStmt: %w", cerr)
 		}
 	}
-	if q.countSessionNoticesOlderThanStmt != nil {
-		if cerr := q.countSessionNoticesOlderThanStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing countSessionNoticesOlderThanStmt: %w", cerr)
-		}
-	}
 	if q.createBatchAdoptParkCursorIfAbsentStmt != nil {
 		if cerr := q.createBatchAdoptParkCursorIfAbsentStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing createBatchAdoptParkCursorIfAbsentStmt: %w", cerr)
@@ -1248,11 +1181,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing deleteOrphanOutboxEntryIfPendingStmt: %w", cerr)
 		}
 	}
-	if q.deletePendingInjectStmt != nil {
-		if cerr := q.deletePendingInjectStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing deletePendingInjectStmt: %w", cerr)
-		}
-	}
 	if q.deletePermissionStmt != nil {
 		if cerr := q.deletePermissionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing deletePermissionStmt: %w", cerr)
@@ -1318,11 +1246,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getAsyncHostRowStmt: %w", cerr)
 		}
 	}
-	if q.getAverageResponseTimeStmt != nil {
-		if cerr := q.getAverageResponseTimeStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getAverageResponseTimeStmt: %w", cerr)
-		}
-	}
 	if q.getBatchAdoptParkCursorStmt != nil {
 		if cerr := q.getBatchAdoptParkCursorStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getBatchAdoptParkCursorStmt: %w", cerr)
@@ -1361,11 +1284,6 @@ func (q *Queries) Close() error {
 	if q.getBatchEffectOperationStmt != nil {
 		if cerr := q.getBatchEffectOperationStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getBatchEffectOperationStmt: %w", cerr)
-		}
-	}
-	if q.getBatchEffectOperationResultStmt != nil {
-		if cerr := q.getBatchEffectOperationResultStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getBatchEffectOperationResultStmt: %w", cerr)
 		}
 	}
 	if q.getBatchEffectStepStmt != nil {
@@ -1493,11 +1411,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getSessionByIDStmt: %w", cerr)
 		}
 	}
-	if q.getSessionCostAccountingStmt != nil {
-		if cerr := q.getSessionCostAccountingStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getSessionCostAccountingStmt: %w", cerr)
-		}
-	}
 	if q.getSessionCostBaseStmt != nil {
 		if cerr := q.getSessionCostBaseStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getSessionCostBaseStmt: %w", cerr)
@@ -1551,11 +1464,6 @@ func (q *Queries) Close() error {
 	if q.getWakeScheduleStmt != nil {
 		if cerr := q.getWakeScheduleStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getWakeScheduleStmt: %w", cerr)
-		}
-	}
-	if q.hasConsumeStopFenceStmt != nil {
-		if cerr := q.hasConsumeStopFenceStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing hasConsumeStopFenceStmt: %w", cerr)
 		}
 	}
 	if q.hasOutstandingRunQueueEntryForSessionStmt != nil {
@@ -1636,11 +1544,6 @@ func (q *Queries) Close() error {
 	if q.leaseRunQueueEntryByIDStmt != nil {
 		if cerr := q.leaseRunQueueEntryByIDStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing leaseRunQueueEntryByIDStmt: %w", cerr)
-		}
-	}
-	if q.listAllSessionPermissionsStmt != nil {
-		if cerr := q.listAllSessionPermissionsStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listAllSessionPermissionsStmt: %w", cerr)
 		}
 	}
 	if q.listAllSessionsStmt != nil {
@@ -1943,19 +1846,9 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing selectBatchNodeNoticeStmt: %w", cerr)
 		}
 	}
-	if q.sessionNoticeDebtOwnersStmt != nil {
-		if cerr := q.sessionNoticeDebtOwnersStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing sessionNoticeDebtOwnersStmt: %w", cerr)
-		}
-	}
 	if q.setBatchQuestionPhaseStmt != nil {
 		if cerr := q.setBatchQuestionPhaseStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing setBatchQuestionPhaseStmt: %w", cerr)
-		}
-	}
-	if q.setParentCostAccountedStmt != nil {
-		if cerr := q.setParentCostAccountedStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing setParentCostAccountedStmt: %w", cerr)
 		}
 	}
 	if q.setSessionNoticeMessageIDStmt != nil {
@@ -2021,11 +1914,6 @@ func (q *Queries) Close() error {
 	if q.updateBatchQuestionRevisionStmt != nil {
 		if cerr := q.updateBatchQuestionRevisionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing updateBatchQuestionRevisionStmt: %w", cerr)
-		}
-	}
-	if q.updateBatchQuestionRouteStmt != nil {
-		if cerr := q.updateBatchQuestionRouteStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing updateBatchQuestionRouteStmt: %w", cerr)
 		}
 	}
 	if q.updateBatchRunnerCheckpointStmt != nil {
@@ -2184,7 +2072,6 @@ type Queries struct {
 	batchListBoundNoticesByToolCallIDStmt                *sql.Stmt
 	batchLiveNodesForOwnersStmt                          *sql.Stmt
 	batchLocalQuestionProfileByRootIDStmt                *sql.Stmt
-	batchLocalQuestionProfileDeleteStmt                  *sql.Stmt
 	batchLocalQuestionProfileInsertStmt                  *sql.Stmt
 	batchOutboxAccountNodeStmt                           *sql.Stmt
 	batchOutboxAccountNoticeStmt                         *sql.Stmt
@@ -2193,11 +2080,9 @@ type Queries struct {
 	batchOutboxConsumeWithToolResultStmt                 *sql.Stmt
 	batchOutboxDebtNodesStmt                             *sql.Stmt
 	batchOutboxDebtNoticesStmt                           *sql.Stmt
-	batchOutboxFailedNodesStmt                           *sql.Stmt
 	batchOutboxInlineElectStmt                           *sql.Stmt
 	batchOutboxNameMessageStmt                           *sql.Stmt
 	batchOutboxPendingStmt                               *sql.Stmt
-	batchOutboxPullStmt                                  *sql.Stmt
 	batchOutboxReactNodesStmt                            *sql.Stmt
 	batchOutboxSetAnnouncementMessageStmt                *sql.Stmt
 	batchOutboxWakeZeroStmt                              *sql.Stmt
@@ -2211,7 +2096,6 @@ type Queries struct {
 	batchRerunLiveRootsByAnnounceMessageIDsStmt          *sql.Stmt
 	batchRerunLiveRootsByToolCallIDsStmt                 *sql.Stmt
 	batchRerunRependNodesByNoticeMessageIDsStmt          *sql.Stmt
-	batchRerunVoidNodesByNoticeMessageIDsStmt            *sql.Stmt
 	batchRerunVoidNodesOfVoidedRootsStmt                 *sql.Stmt
 	batchRerunVoidRootsByAnnounceMessageIDsStmt          *sql.Stmt
 	batchRerunVoidRootsByToolCallIDsStmt                 *sql.Stmt
@@ -2239,7 +2123,6 @@ type Queries struct {
 	countMessagesMissingUsageStmt                        *sql.Stmt
 	countMessagesMissingUsageInRangeStmt                 *sql.Stmt
 	countOpenBatchQuestionsForOwnerStmt                  *sql.Stmt
-	countSessionNoticesOlderThanStmt                     *sql.Stmt
 	createBatchAdoptParkCursorIfAbsentStmt               *sql.Stmt
 	createBatchAdoptionIfAbsentStmt                      *sql.Stmt
 	createBatchControlRequestStmt                        *sql.Stmt
@@ -2258,7 +2141,6 @@ type Queries struct {
 	deleteMessageStmt                                    *sql.Stmt
 	deleteMessageIfTerminalStmt                          *sql.Stmt
 	deleteOrphanOutboxEntryIfPendingStmt                 *sql.Stmt
-	deletePendingInjectStmt                              *sql.Stmt
 	deletePermissionStmt                                 *sql.Stmt
 	deleteSessionStmt                                    *sql.Stmt
 	deleteSessionDriverStmt                              *sql.Stmt
@@ -2272,7 +2154,6 @@ type Queries struct {
 	finishLoopWakeScheduleStmt                           *sql.Stmt
 	forwardBatchEffectDecisionStmt                       *sql.Stmt
 	getAsyncHostRowStmt                                  *sql.Stmt
-	getAverageResponseTimeStmt                           *sql.Stmt
 	getBatchAdoptParkCursorStmt                          *sql.Stmt
 	getBatchAdoptionStmt                                 *sql.Stmt
 	getBatchAnswerStmt                                   *sql.Stmt
@@ -2281,7 +2162,6 @@ type Queries struct {
 	getBatchEffectDecisionStmt                           *sql.Stmt
 	getBatchEffectDecisionByIDStmt                       *sql.Stmt
 	getBatchEffectOperationStmt                          *sql.Stmt
-	getBatchEffectOperationResultStmt                    *sql.Stmt
 	getBatchEffectStepStmt                               *sql.Stmt
 	getBatchNodeStmt                                     *sql.Stmt
 	getBatchQuestionStmt                                 *sql.Stmt
@@ -2307,7 +2187,6 @@ type Queries struct {
 	getOrphanOutboxEntryStmt                             *sql.Stmt
 	getRunQueueEntryStmt                                 *sql.Stmt
 	getSessionByIDStmt                                   *sql.Stmt
-	getSessionCostAccountingStmt                         *sql.Stmt
 	getSessionCostBaseStmt                               *sql.Stmt
 	getSessionDriverStmt                                 *sql.Stmt
 	getSessionNoticeStmt                                 *sql.Stmt
@@ -2319,7 +2198,6 @@ type Queries struct {
 	getUsageByHourStmt                                   *sql.Stmt
 	getUsageByModelStmt                                  *sql.Stmt
 	getWakeScheduleStmt                                  *sql.Stmt
-	hasConsumeStopFenceStmt                              *sql.Stmt
 	hasOutstandingRunQueueEntryForSessionStmt            *sql.Stmt
 	hasPendingBatchStopStmt                              *sql.Stmt
 	incrementSessionCostStmt                             *sql.Stmt
@@ -2336,7 +2214,6 @@ type Queries struct {
 	insertSessionNoticeStmt                              *sql.Stmt
 	insertWakeScheduleStmt                               *sql.Stmt
 	leaseRunQueueEntryByIDStmt                           *sql.Stmt
-	listAllSessionPermissionsStmt                        *sql.Stmt
 	listAllSessionsStmt                                  *sql.Stmt
 	listAllUserMessagesStmt                              *sql.Stmt
 	listAsyncHostRowsStmt                                *sql.Stmt
@@ -2397,9 +2274,7 @@ type Queries struct {
 	reserveBatchNodeStmt                                 *sql.Stmt
 	retryBatchEffectOperationStmt                        *sql.Stmt
 	selectBatchNodeNoticeStmt                            *sql.Stmt
-	sessionNoticeDebtOwnersStmt                          *sql.Stmt
 	setBatchQuestionPhaseStmt                            *sql.Stmt
-	setParentCostAccountedStmt                           *sql.Stmt
 	setSessionNoticeMessageIDStmt                        *sql.Stmt
 	setSessionNoticesWakeZeroPendingForOwnersStmt        *sql.Stmt
 	setSummaryMessageCreatedAtStmt                       *sql.Stmt
@@ -2413,7 +2288,6 @@ type Queries struct {
 	transitionBatchQuestionStmt                          *sql.Stmt
 	updateBatchEffectDecisionRouteStmt                   *sql.Stmt
 	updateBatchQuestionRevisionStmt                      *sql.Stmt
-	updateBatchQuestionRouteStmt                         *sql.Stmt
 	updateBatchRunnerCheckpointStmt                      *sql.Stmt
 	updateBatchStopIntentStmt                            *sql.Stmt
 	updateMessageStmt                                    *sql.Stmt
@@ -2453,7 +2327,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchListBoundNoticesByToolCallIDStmt:                q.batchListBoundNoticesByToolCallIDStmt,
 		batchLiveNodesForOwnersStmt:                          q.batchLiveNodesForOwnersStmt,
 		batchLocalQuestionProfileByRootIDStmt:                q.batchLocalQuestionProfileByRootIDStmt,
-		batchLocalQuestionProfileDeleteStmt:                  q.batchLocalQuestionProfileDeleteStmt,
 		batchLocalQuestionProfileInsertStmt:                  q.batchLocalQuestionProfileInsertStmt,
 		batchOutboxAccountNodeStmt:                           q.batchOutboxAccountNodeStmt,
 		batchOutboxAccountNoticeStmt:                         q.batchOutboxAccountNoticeStmt,
@@ -2462,11 +2335,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchOutboxConsumeWithToolResultStmt:                 q.batchOutboxConsumeWithToolResultStmt,
 		batchOutboxDebtNodesStmt:                             q.batchOutboxDebtNodesStmt,
 		batchOutboxDebtNoticesStmt:                           q.batchOutboxDebtNoticesStmt,
-		batchOutboxFailedNodesStmt:                           q.batchOutboxFailedNodesStmt,
 		batchOutboxInlineElectStmt:                           q.batchOutboxInlineElectStmt,
 		batchOutboxNameMessageStmt:                           q.batchOutboxNameMessageStmt,
 		batchOutboxPendingStmt:                               q.batchOutboxPendingStmt,
-		batchOutboxPullStmt:                                  q.batchOutboxPullStmt,
 		batchOutboxReactNodesStmt:                            q.batchOutboxReactNodesStmt,
 		batchOutboxSetAnnouncementMessageStmt:                q.batchOutboxSetAnnouncementMessageStmt,
 		batchOutboxWakeZeroStmt:                              q.batchOutboxWakeZeroStmt,
@@ -2480,7 +2351,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchRerunLiveRootsByAnnounceMessageIDsStmt:          q.batchRerunLiveRootsByAnnounceMessageIDsStmt,
 		batchRerunLiveRootsByToolCallIDsStmt:                 q.batchRerunLiveRootsByToolCallIDsStmt,
 		batchRerunRependNodesByNoticeMessageIDsStmt:          q.batchRerunRependNodesByNoticeMessageIDsStmt,
-		batchRerunVoidNodesByNoticeMessageIDsStmt:            q.batchRerunVoidNodesByNoticeMessageIDsStmt,
 		batchRerunVoidNodesOfVoidedRootsStmt:                 q.batchRerunVoidNodesOfVoidedRootsStmt,
 		batchRerunVoidRootsByAnnounceMessageIDsStmt:          q.batchRerunVoidRootsByAnnounceMessageIDsStmt,
 		batchRerunVoidRootsByToolCallIDsStmt:                 q.batchRerunVoidRootsByToolCallIDsStmt,
@@ -2508,7 +2378,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		countMessagesMissingUsageStmt:                        q.countMessagesMissingUsageStmt,
 		countMessagesMissingUsageInRangeStmt:                 q.countMessagesMissingUsageInRangeStmt,
 		countOpenBatchQuestionsForOwnerStmt:                  q.countOpenBatchQuestionsForOwnerStmt,
-		countSessionNoticesOlderThanStmt:                     q.countSessionNoticesOlderThanStmt,
 		createBatchAdoptParkCursorIfAbsentStmt:               q.createBatchAdoptParkCursorIfAbsentStmt,
 		createBatchAdoptionIfAbsentStmt:                      q.createBatchAdoptionIfAbsentStmt,
 		createBatchControlRequestStmt:                        q.createBatchControlRequestStmt,
@@ -2527,7 +2396,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		deleteMessageStmt:                                    q.deleteMessageStmt,
 		deleteMessageIfTerminalStmt:                          q.deleteMessageIfTerminalStmt,
 		deleteOrphanOutboxEntryIfPendingStmt:                 q.deleteOrphanOutboxEntryIfPendingStmt,
-		deletePendingInjectStmt:                              q.deletePendingInjectStmt,
 		deletePermissionStmt:                                 q.deletePermissionStmt,
 		deleteSessionStmt:                                    q.deleteSessionStmt,
 		deleteSessionDriverStmt:                              q.deleteSessionDriverStmt,
@@ -2541,7 +2409,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		finishLoopWakeScheduleStmt:                           q.finishLoopWakeScheduleStmt,
 		forwardBatchEffectDecisionStmt:                       q.forwardBatchEffectDecisionStmt,
 		getAsyncHostRowStmt:                                  q.getAsyncHostRowStmt,
-		getAverageResponseTimeStmt:                           q.getAverageResponseTimeStmt,
 		getBatchAdoptParkCursorStmt:                          q.getBatchAdoptParkCursorStmt,
 		getBatchAdoptionStmt:                                 q.getBatchAdoptionStmt,
 		getBatchAnswerStmt:                                   q.getBatchAnswerStmt,
@@ -2550,7 +2417,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getBatchEffectDecisionStmt:                           q.getBatchEffectDecisionStmt,
 		getBatchEffectDecisionByIDStmt:                       q.getBatchEffectDecisionByIDStmt,
 		getBatchEffectOperationStmt:                          q.getBatchEffectOperationStmt,
-		getBatchEffectOperationResultStmt:                    q.getBatchEffectOperationResultStmt,
 		getBatchEffectStepStmt:                               q.getBatchEffectStepStmt,
 		getBatchNodeStmt:                                     q.getBatchNodeStmt,
 		getBatchQuestionStmt:                                 q.getBatchQuestionStmt,
@@ -2576,7 +2442,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getOrphanOutboxEntryStmt:                             q.getOrphanOutboxEntryStmt,
 		getRunQueueEntryStmt:                                 q.getRunQueueEntryStmt,
 		getSessionByIDStmt:                                   q.getSessionByIDStmt,
-		getSessionCostAccountingStmt:                         q.getSessionCostAccountingStmt,
 		getSessionCostBaseStmt:                               q.getSessionCostBaseStmt,
 		getSessionDriverStmt:                                 q.getSessionDriverStmt,
 		getSessionNoticeStmt:                                 q.getSessionNoticeStmt,
@@ -2588,7 +2453,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getUsageByHourStmt:                                   q.getUsageByHourStmt,
 		getUsageByModelStmt:                                  q.getUsageByModelStmt,
 		getWakeScheduleStmt:                                  q.getWakeScheduleStmt,
-		hasConsumeStopFenceStmt:                              q.hasConsumeStopFenceStmt,
 		hasOutstandingRunQueueEntryForSessionStmt:            q.hasOutstandingRunQueueEntryForSessionStmt,
 		hasPendingBatchStopStmt:                              q.hasPendingBatchStopStmt,
 		incrementSessionCostStmt:                             q.incrementSessionCostStmt,
@@ -2605,7 +2469,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		insertSessionNoticeStmt:                              q.insertSessionNoticeStmt,
 		insertWakeScheduleStmt:                               q.insertWakeScheduleStmt,
 		leaseRunQueueEntryByIDStmt:                           q.leaseRunQueueEntryByIDStmt,
-		listAllSessionPermissionsStmt:                        q.listAllSessionPermissionsStmt,
 		listAllSessionsStmt:                                  q.listAllSessionsStmt,
 		listAllUserMessagesStmt:                              q.listAllUserMessagesStmt,
 		listAsyncHostRowsStmt:                                q.listAsyncHostRowsStmt,
@@ -2666,9 +2529,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		reserveBatchNodeStmt:                                 q.reserveBatchNodeStmt,
 		retryBatchEffectOperationStmt:                        q.retryBatchEffectOperationStmt,
 		selectBatchNodeNoticeStmt:                            q.selectBatchNodeNoticeStmt,
-		sessionNoticeDebtOwnersStmt:                          q.sessionNoticeDebtOwnersStmt,
 		setBatchQuestionPhaseStmt:                            q.setBatchQuestionPhaseStmt,
-		setParentCostAccountedStmt:                           q.setParentCostAccountedStmt,
 		setSessionNoticeMessageIDStmt:                        q.setSessionNoticeMessageIDStmt,
 		setSessionNoticesWakeZeroPendingForOwnersStmt:        q.setSessionNoticesWakeZeroPendingForOwnersStmt,
 		setSummaryMessageCreatedAtStmt:                       q.setSummaryMessageCreatedAtStmt,
@@ -2682,7 +2543,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		transitionBatchQuestionStmt:                          q.transitionBatchQuestionStmt,
 		updateBatchEffectDecisionRouteStmt:                   q.updateBatchEffectDecisionRouteStmt,
 		updateBatchQuestionRevisionStmt:                      q.updateBatchQuestionRevisionStmt,
-		updateBatchQuestionRouteStmt:                         q.updateBatchQuestionRouteStmt,
 		updateBatchRunnerCheckpointStmt:                      q.updateBatchRunnerCheckpointStmt,
 		updateBatchStopIntentStmt:                            q.updateBatchStopIntentStmt,
 		updateMessageStmt:                                    q.updateMessageStmt,

@@ -201,24 +201,6 @@ func (q *Queries) GetSessionByID(ctx context.Context, id string) (Session, error
 	return i, err
 }
 
-const getSessionCostAccounting = `-- name: GetSessionCostAccounting :one
-SELECT cost, parent_cost_accounted
-FROM sessions
-WHERE id = ? LIMIT 1
-`
-
-type GetSessionCostAccountingRow struct {
-	Cost                float64 `json:"cost"`
-	ParentCostAccounted float64 `json:"parent_cost_accounted"`
-}
-
-func (q *Queries) GetSessionCostAccounting(ctx context.Context, id string) (GetSessionCostAccountingRow, error) {
-	row := q.queryRow(ctx, q.getSessionCostAccountingStmt, getSessionCostAccounting, id)
-	var i GetSessionCostAccountingRow
-	err := row.Scan(&i.Cost, &i.ParentCostAccounted)
-	return i, err
-}
-
 const getSessionCostBase = `-- name: GetSessionCostBase :one
 SELECT cost_base FROM sessions WHERE id = ?
 `
@@ -609,24 +591,6 @@ type RenameSessionParams struct {
 
 func (q *Queries) RenameSession(ctx context.Context, arg RenameSessionParams) error {
 	_, err := q.exec(ctx, q.renameSessionStmt, renameSession, arg.Title, arg.ID)
-	return err
-}
-
-const setParentCostAccounted = `-- name: SetParentCostAccounted :exec
-UPDATE sessions
-SET
-    parent_cost_accounted = ?,
-    updated_at = strftime('%s', 'now')
-WHERE id = ?
-`
-
-type SetParentCostAccountedParams struct {
-	ParentCostAccounted float64 `json:"parent_cost_accounted"`
-	ID                  string  `json:"id"`
-}
-
-func (q *Queries) SetParentCostAccounted(ctx context.Context, arg SetParentCostAccountedParams) error {
-	_, err := q.exec(ctx, q.setParentCostAccountedStmt, setParentCostAccounted, arg.ParentCostAccounted, arg.ID)
 	return err
 }
 

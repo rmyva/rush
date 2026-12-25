@@ -552,16 +552,12 @@ func (p *modelsComponent) WorkerSubAgentActiveForCall(ctx context.Context, cfg *
 	return p.WorkerSubAgentActive(cfg)
 }
 
-// workerSubAgentActive reports whether a sub-agent being built right now is
-// acting as a "worker": the parent run is driven by the Smart slot
-// — or the active role is unknown, which for the interactive TUI/web path is
-// equivalent to smart — AND a Worker model is actually configured. This is
-// the single shared predicate for "the sub-agent should behave like a
-// worker", used both to pick the sub-agent's model (buildAgentModels, below)
-// and to pick its tool set (buildTools): a sub-agent that gets the Worker
-// model but stays read-only, or vice versa, would defeat the point of the
-// feature. isSubAgent must be checked by the caller first — this method
-// assumes it's already true and only re-checks the role/config gate.
+// workerSubAgentActive reports whether a Worker model is configured, for a
+// call that names no model role (equivalent to smart). Callers reach it
+// through WorkerSubAgentActiveForCall, which applies the role gate. That one
+// predicate picks both the sub-agent's model and its tool set: a sub-agent
+// that gets the Worker model but stays read-only, or vice versa, would defeat
+// the point of the feature. isSubAgent must be checked by the caller first.
 //
 // cfg MUST be the same *config.Config the caller already pinned via
 // Snapshot() for the rest of its build/resolve operation (task #341, P1-1).
@@ -575,21 +571,7 @@ func (p *modelsComponent) WorkerSubAgentActiveForCall(ctx context.Context, cfg *
 // provider lookup that no longer resolves. Threading the same *config.Config
 // through closes that gap: every reader of "is worker active" within one
 // resolve/build operation now agrees on exactly one generation.
-//
-// Mirrors the semantics documented on buildAgentModels below: falls through
-// to false (today's behavior) when Worker isn't configured, or when the
-// operator explicitly chose a non-smart role (fast/worker/reviewer) for the
-// whole run — we don't second-guess that choice by force-upgrading/
-// downgrading sub-agents. Fork patch (reviewer/worker roles).
 func (p *modelsComponent) WorkerSubAgentActive(cfg *config.Config) bool {
-	p.host.activeModelRoleMu().Lock()
-	activeRole := p.host.activeModelRole()
-	p.host.activeModelRoleMu().Unlock()
-
-	if activeRole != "" && activeRole != config.SelectedModelTypeSmart {
-		return false
-	}
-
 	workerModelCfg, ok := cfg.Models[config.SelectedModelTypeWorker]
 	return ok && workerModelCfg.Model != ""
 }

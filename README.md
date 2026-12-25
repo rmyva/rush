@@ -2843,10 +2843,9 @@ rush update-providers --help
 
 ## Metrics
 
-In this fork the telemetry client is never initialized, so **no usage metrics are collected or
-sent**. Requests to the Hyper provider carry an `x-rush-id` header, which is
-empty because no device ID is ever computed. The `disable_metrics` key still
-exists in the config schema but nothing reads it.
+There is no telemetry client, so **no usage metrics are collected or sent**.
+The `disable_metrics` key still exists in the config schema but nothing reads
+it.
 
 ## Q&A
 

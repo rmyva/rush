@@ -15,12 +15,6 @@ WHERE root_id = @root_id AND node_id = @node_id
   AND logical_token = @logical_token AND step_ordinal = @step_ordinal
   AND operation_ordinal = @operation_ordinal;
 
--- name: GetBatchEffectOperationResult :one
-SELECT state, COALESCE(result_json, '') AS result_json FROM batch_effect_operations
-WHERE root_id = @root_id AND node_id = @node_id
-  AND logical_token = @logical_token AND step_ordinal = @step_ordinal
-  AND operation_ordinal = @operation_ordinal;
-
 -- name: DispatchBatchEffectOperation :execrows
 UPDATE batch_effect_operations
 SET state = 'dispatched', updated_at = @updated_at

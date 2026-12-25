@@ -5,6 +5,7 @@ package agent
 // ask_question / allToolNames wiring coverage.
 
 import (
+	"context"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
@@ -62,9 +63,17 @@ func newRoleModelTestCoordinator(t *testing.T, env fakeEnv, includeWorker bool) 
 	}
 }
 
+// roleContext is the context of a call started with --role; "" means none.
+func roleContext(t *testing.T, role config.SelectedModelType) context.Context {
+	t.Helper()
+	if role == "" {
+		return t.Context()
+	}
+	return WithCallOptions(t.Context(), &CallOptions{ModelRole: role})
+}
+
 // TestBuildAgentModels_WorkerPreference pins the "prefer Worker for
-// sub-agents when parent is Smart" behavior added alongside
-// SetActiveModelRole: buildAgentModels must swap in the Worker model config
+// sub-agents when parent is Smart" behavior: buildAgentModels must swap in the Worker model config
 // as the sub-agent's smart slot only when (a) this is a sub-agent build, (b)
 // the active role is unset/"smart" (parent running smart, or unknown which
 // is treated as smart), and (c) a Worker model is actually configured. Every
@@ -74,8 +83,7 @@ func TestBuildAgentModels_WorkerPreference(t *testing.T) {
 	t.Run("worker configured + isSubAgent + role unset uses Worker for smart slot", func(t *testing.T) {
 		env := testEnv(t)
 		coord := newRoleModelTestCoordinator(t, env, true)
-		// activeModelRole left at zero value ("") deliberately: unset must be
-		// treated the same as "smart" (smart).
+		// No role deliberately: unset must be treated the same as "smart".
 
 		smart, fast, err := coord.buildAgentModels(t.Context(), true)
 		require.NoError(t, err)
@@ -87,9 +95,7 @@ func TestBuildAgentModels_WorkerPreference(t *testing.T) {
 	t.Run("worker configured + isSubAgent + role explicitly smart uses Worker for smart slot", func(t *testing.T) {
 		env := testEnv(t)
 		coord := newRoleModelTestCoordinator(t, env, true)
-		coord.SetActiveModelRole(config.SelectedModelTypeSmart)
-
-		smart, _, err := coord.buildAgentModels(t.Context(), true)
+		smart, _, err := coord.buildAgentModels(roleContext(t, config.SelectedModelTypeSmart), true)
 		require.NoError(t, err)
 		assert.Equal(t, "worker-provider", smart.ModelCfg.Provider)
 	})
@@ -112,9 +118,7 @@ func TestBuildAgentModels_WorkerPreference(t *testing.T) {
 		t.Run("worker configured + isSubAgent + active role "+string(role)+" does not force Worker", func(t *testing.T) {
 			env := testEnv(t)
 			coord := newRoleModelTestCoordinator(t, env, true)
-			coord.SetActiveModelRole(role)
-
-			smart, _, err := coord.buildAgentModels(t.Context(), true)
+			smart, _, err := coord.buildAgentModels(roleContext(t, role), true)
 			require.NoError(t, err)
 			assert.Equal(t, "smart-provider", smart.ModelCfg.Provider, "an explicit non-smart role for the whole run must not be second-guessed for sub-agents")
 		})
@@ -123,9 +127,7 @@ func TestBuildAgentModels_WorkerPreference(t *testing.T) {
 	t.Run("top-level agent (isSubAgent=false) always uses Smart regardless of Worker config or active role", func(t *testing.T) {
 		env := testEnv(t)
 		coord := newRoleModelTestCoordinator(t, env, true)
-		coord.SetActiveModelRole(config.SelectedModelTypeSmart)
-
-		smart, _, err := coord.buildAgentModels(t.Context(), false)
+		smart, _, err := coord.buildAgentModels(roleContext(t, config.SelectedModelTypeSmart), false)
 		require.NoError(t, err)
 		assert.Equal(t, "smart-provider", smart.ModelCfg.Provider)
 		assert.Equal(t, "smart-model", smart.ModelCfg.Model)
@@ -190,12 +192,12 @@ func newWorkerToolTestCoordinator(t *testing.T, env fakeEnv, includeWorker bool)
 // buildSubAgentToolNames runs buildTools for the AgentTask sub-agent config
 // and returns the resulting tool names, for assertions in
 // TestBuildTools_WorkerToolset below.
-func buildSubAgentToolNames(t *testing.T, coord *coordinator) []string {
+func buildSubAgentToolNames(ctx context.Context, t *testing.T, coord *coordinator) []string {
 	t.Helper()
 	taskCfg, ok := coord.cfg.Config().Agents[config.AgentTask]
 	require.True(t, ok, "task agent must be configured")
 
-	built, err := coord.buildTools(t.Context(), coord.cfg.Config(), taskCfg, true)
+	built, err := coord.buildTools(ctx, coord.cfg.Config(), taskCfg, true)
 	require.NoError(t, err)
 
 	names := make([]string, 0, len(built))
@@ -223,7 +225,7 @@ func TestBuildTools_WorkerToolset(t *testing.T) {
 		env := testEnv(t)
 		coord := newWorkerToolTestCoordinator(t, env, false)
 
-		names := buildSubAgentToolNames(t, coord)
+		names := buildSubAgentToolNames(t.Context(), t, coord)
 
 		for _, name := range workerOnlyTools {
 			assert.NotContains(t, names, name, "worker tool %q must be absent when no Worker model is configured", name)
@@ -239,13 +241,9 @@ func TestBuildTools_WorkerToolset(t *testing.T) {
 		t.Run("worker configured + active role "+string(role)+" (unset-or-large), sub-agent gets worker toolset", func(t *testing.T) {
 			env := testEnv(t)
 			coord := newWorkerToolTestCoordinator(t, env, true)
-			if role != "" {
-				coord.SetActiveModelRole(role)
-			}
 			// role == "" left unset deliberately: unset must be treated the
-			// same as "smart" (smart), mirroring buildAgentModels semantics.
-
-			names := buildSubAgentToolNames(t, coord)
+			// same as "smart", mirroring buildAgentModels semantics.
+			names := buildSubAgentToolNames(roleContext(t, role), t, coord)
 
 			for _, name := range workerOnlyTools {
 				assert.Contains(t, names, name, "worker tool %q must be present when Worker is configured and role is smart", name)
@@ -267,9 +265,7 @@ func TestBuildTools_WorkerToolset(t *testing.T) {
 		t.Run("worker configured but active role "+string(role)+" falls back to read-only", func(t *testing.T) {
 			env := testEnv(t)
 			coord := newWorkerToolTestCoordinator(t, env, true)
-			coord.SetActiveModelRole(role)
-
-			names := buildSubAgentToolNames(t, coord)
+			names := buildSubAgentToolNames(roleContext(t, role), t, coord)
 
 			for _, name := range workerOnlyTools {
 				assert.NotContains(t, names, name, "worker tool %q must be absent when the operator explicitly chose a non-smart role for the whole run", name)
@@ -298,12 +294,12 @@ func TestBuildTools_OrchestratorEditToolsStripped(t *testing.T) {
 	editTools := []string{"edit", "multiedit", "write"}
 	keptTools := []string{"bash", "glob", "grep", "ls", "sourcegraph", "view", modelkit.AgentToolName}
 
-	buildCoderToolNames := func(t *testing.T, coord *coordinator) []string {
+	buildCoderToolNames := func(ctx context.Context, t *testing.T, coord *coordinator) []string {
 		t.Helper()
 		coderCfg, ok := coord.cfg.Config().Agents[config.AgentCoder]
 		require.True(t, ok, "coder agent must be configured")
 
-		built, err := coord.buildTools(t.Context(), coord.cfg.Config(), coderCfg, false)
+		built, err := coord.buildTools(ctx, coord.cfg.Config(), coderCfg, false)
 		require.NoError(t, err)
 
 		names := make([]string, 0, len(built))
@@ -329,11 +325,7 @@ func TestBuildTools_OrchestratorEditToolsStripped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := testEnv(t)
 			coord := newWorkerToolTestCoordinator(t, env, tc.includeWorker)
-			if tc.role != "" {
-				coord.SetActiveModelRole(tc.role)
-			}
-
-			names := buildCoderToolNames(t, coord)
+			names := buildCoderToolNames(roleContext(t, tc.role), t, coord)
 
 			for _, name := range editTools {
 				assert.Contains(t, names, name,
@@ -354,11 +346,7 @@ func TestBuildTools_OrchestratorEditToolsStripped(t *testing.T) {
 		t.Run("worker configured + role "+roleName+" - coder loses edit tools, keeps bash and read tools and agent", func(t *testing.T) {
 			env := testEnv(t)
 			coord := newWorkerToolTestCoordinator(t, env, true)
-			if role != "" {
-				coord.SetActiveModelRole(role)
-			}
-
-			names := buildCoderToolNames(t, coord)
+			names := buildCoderToolNames(roleContext(t, role), t, coord)
 
 			for _, name := range editTools {
 				assert.NotContains(t, names, name,
@@ -382,7 +370,7 @@ func TestBuildTools_WorkerResolvedToolsetByName(t *testing.T) {
 	env := testEnv(t)
 	coord := newWorkerToolTestCoordinator(t, env, true)
 
-	names := buildSubAgentToolNames(t, coord)
+	names := buildSubAgentToolNames(t.Context(), t, coord)
 
 	// The worker's complete expected toolset, by name: read-only base
 	// (resolveReadOnlyTools) plus the worker layering
@@ -527,8 +515,8 @@ func TestBuildTools_CoderHasAskQuestion(t *testing.T) {
 // for the top-level coder (isSubAgent=false, as buildTools is always called
 // for the coder agent) the AllowedTools passed through is always
 // allToolNames() verbatim (modulo DisabledTools, unset here) regardless of
-// SetActiveModelRole. This test exercises buildTools for the coder under
-// every SetActiveModelRole value (smart, fast, worker, reviewer, and the
+// the call's role. This test exercises buildTools for the coder under
+// every role value (smart, fast, worker, reviewer, and the
 // unset/"" case that TestBuildTools_CoderHasAskQuestion already covered
 // without a role) and asserts ask_question survives the AllowedTools filter
 // in every single one -- a regression guard one level more specific than
@@ -551,16 +539,12 @@ func TestBuildTools_CoderHasAskQuestion_AllRoles(t *testing.T) {
 		t.Run("role="+name, func(t *testing.T) {
 			env := testEnv(t)
 			coord := newWorkerToolTestCoordinator(t, env, true) // Worker configured too, to stress the sub-agent-only gate
-			if role != "" {
-				coord.SetActiveModelRole(role)
-			}
-
 			coderCfg, ok := coord.cfg.Config().Agents[config.AgentCoder]
 			require.True(t, ok, "coder agent must be configured")
 			require.Contains(t, coderCfg.AllowedTools, tools.AskQuestionToolName,
 				"allToolNames() must include ask_question or the coder agent will never be allowed to use it")
 
-			built, err := coord.buildTools(t.Context(), coord.cfg.Config(), coderCfg, false)
+			built, err := coord.buildTools(roleContext(t, role), coord.cfg.Config(), coderCfg, false)
 			require.NoError(t, err)
 
 			names := make([]string, 0, len(built))
@@ -768,7 +752,7 @@ func TestBuildTools_WorkerSubAgentRespectsDisabledTools(t *testing.T) {
 	coord.cfg.Config().Options.DisabledTools = []string{tools.BashToolName}
 	coord.cfg.SetupAgents()
 
-	names := buildSubAgentToolNames(t, coord)
+	names := buildSubAgentToolNames(t.Context(), t, coord)
 
 	assert.NotContains(t, names, tools.BashToolName)
 	assert.Contains(t, names, tools.EditToolName, "the worker layering itself must stay active")

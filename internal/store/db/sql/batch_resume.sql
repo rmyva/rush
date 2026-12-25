@@ -58,37 +58,10 @@ WHERE root_id = @root_id AND node_id = @node_id
   AND logical_token = @logical_token AND question_seq = @question_seq
   AND route_revision = @route_revision;
 
--- name: UpdateBatchQuestionRoute :execrows
-UPDATE batch_question_routes SET principal_kind = @principal_kind,
-    principal_id = @principal_id, route_reason = @route_reason,
-    assignee_kind = @assignee_kind, assignee_id = @assignee_id,
-    endpoint_kind = @endpoint_kind, endpoint_id = @endpoint_id,
-    reached_hops_json = @reached_hops_json, assigned_at = @assigned_at,
-    grace_deadline = @grace_deadline, time_floor = @time_floor
-WHERE root_id = @root_id AND node_id = @node_id
-  AND logical_token = @logical_token AND question_seq = @question_seq
-  AND route_revision = @route_revision;
-
 -- name: ListBatchQuestionRoutes :many
 SELECT * FROM batch_question_routes WHERE root_id = @root_id AND node_id = @node_id
   AND logical_token = @logical_token AND question_seq = @question_seq
 ORDER BY route_revision;
-
--- name: HasConsumeStopFence :one
-WITH RECURSIVE ancestors(node_id, parent_id) AS (
-    SELECT n.node_id, n.parent_id FROM batch_nodes n
-    WHERE n.root_id = @root_id AND n.node_id = @node_id AND n.owner_session_id = @owner_session_id
-    UNION
-    SELECT p.node_id, p.parent_id FROM batch_nodes p
-    JOIN ancestors a ON a.parent_id = p.node_id
-    WHERE p.root_id = @root_id AND p.owner_session_id = @owner_session_id
-)
-SELECT EXISTS (
-    SELECT 1 FROM batch_control_requests c
-    WHERE c.root_id = @root_id AND c.owner_session_id = @owner_session_id
-      AND c.node_id IN (SELECT node_id FROM ancestors)
-      AND (c.status = 'pending' OR (c.status = 'answered' AND c.answer_code = 'stopped'))
-);
 
 -- name: HasPendingBatchStop :one
 WITH RECURSIVE ancestors(node_id, parent_id) AS (
@@ -323,6 +296,3 @@ ON CONFLICT (root_id) DO NOTHING;
 
 -- name: BatchLocalQuestionProfileByRootID :one
 SELECT * FROM batch_local_question_profiles WHERE root_id = @root_id;
-
--- name: BatchLocalQuestionProfileDelete :exec
-DELETE FROM batch_local_question_profiles WHERE root_id = @root_id;

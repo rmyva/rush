@@ -536,7 +536,7 @@ func (s *BatchStore) BatchDisposeLegacyBoundNotices(ctx context.Context, owner, 
 //     Same shape as TruncateForRerun: one tx deletes [target]+tail, then
 //     repends done nodes whose notice message was deleted
 //     (BatchRerunRependNodesByNoticeMessageIDs), voids the rest
-//     (BatchRerunVoidNodesByNoticeMessageIDs, then roots by announce message
+//     (nodes by notice message id, then roots by announce message
 //     and by legacy tool_call_id), returns the voided roots for post-commit
 //     stop. Order matters: repend BEFORE void (a node matching both ends
 //     void). ErrRerunTargetGone rolls everything back.

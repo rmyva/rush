@@ -8,10 +8,6 @@ INSERT INTO session_permissions (id, session_id, tool_name, action, path, enable
 VALUES (?, ?, ?, ?, ?, 1)
 ON CONFLICT(session_id, tool_name, action, path) DO NOTHING;
 
--- name: ListAllSessionPermissions :many
-SELECT id, session_id, tool_name, action, path, created_at, enabled
-FROM session_permissions;
-
 -- name: ListSessionPermissions :many
 SELECT id, session_id, tool_name, action, path, created_at, enabled
 FROM session_permissions

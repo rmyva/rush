@@ -273,10 +273,6 @@ func (c *coordinator) StopRecheckTicker() {
 // queue introspection. Extracted from coordinator.go — pure code move,
 // bodies unchanged.
 
-func (c *coordinator) GetSystemPrompt() string {
-	return c.currentAgent.SystemPrompt()
-}
-
 func (c *coordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	if c.prompt == nil {
 		return "", nil

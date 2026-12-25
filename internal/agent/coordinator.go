@@ -182,28 +182,6 @@ type coordinator struct {
 	// a real data race. See readyGate's doc comment in ready_gate.go.
 	readyWg readyGate
 
-	// Per-run limits. Set via SetRunLimits before Run(). Reset after use.
-	// Fork patch: batch 30. Mutex added in review-fix (data race: SetRunLimits
-	// called from HTTP handler, read in runInternal on agent goroutine).
-	runLimitsMu sync.Mutex
-	maxCost     float64
-	maxTokens   int64
-
-	// allowPeakHours is a one-shot bypass for the peak-hours refusal,
-	// armed by SetAllowPeakHours from `rush run --allow-peak-hours`.
-	// Reset to false after the next Run. Fork patch (peak-hours bypass).
-	allowPeakHours bool
-
-	// activeModelRole records which named model slot is driving the current
-	// top-level run, set via SetActiveModelRole. Static per-process (unlike
-	// maxCost/maxTokens above, there is no reset-after-use — `rush run` is
-	// single-shot). Mutex guards the same race shape as runLimitsMu:
-	// SetActiveModelRole is called from RunNonInteractive before the agent
-	// goroutine starts, and buildAgentModels reads it from the agent
-	// goroutine. Fork patch (reviewer/worker roles).
-	activeModelRoleMu sync.Mutex
-	activeModelRole   config.SelectedModelType
-
 	// rateLimitNotify is the optional app-installed callback that surfaces
 	// each provider rate-limit wait; see coordinator_rate_limit.go.
 	rateLimitNotify atomic.Pointer[func(sessionID string, until time.Time, attempt int)]
@@ -214,8 +192,7 @@ type coordinator struct {
 	// Phase 4 autonomous idle-resume guardrails.
 	// persistentMode: true only for the long-lived web server; false for
 	// rush run. Currently written exactly once at process start (no real
-	// race today), but every sibling field here (allowPeakHours,
-	// activeModelRole, maxCost) is already lock/atomic-guarded, so a plain
+	// race today), but its sibling fields are lock/atomic-guarded, so a plain
 	// bool would be a silent trap for the next caller who adds a second
 	// SetPersistentMode call path — atomic.Bool costs nothing and keeps
 	// this field consistent with its neighbors under `go test -race`.
@@ -474,31 +451,6 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 	return c.runInternal(ctx, sessionID, prompt, pinned, attachments...)
 }
 
-// SetRunLimits stores cost and token caps for the next Run call.
-// Fork patch: batch 30.
-func (c *coordinator) SetRunLimits(maxCost float64, maxTokens int64) {
-	c.runLimitsMu.Lock()
-	c.maxCost = maxCost
-	c.maxTokens = maxTokens
-	c.runLimitsMu.Unlock()
-}
-
-// SetActiveModelRole records which named model slot is driving the current
-// top-level run. Fork patch (reviewer/worker roles).
-func (c *coordinator) SetActiveModelRole(role config.SelectedModelType) {
-	c.activeModelRoleMu.Lock()
-	c.activeModelRole = role
-	c.activeModelRoleMu.Unlock()
-}
-
-// SetAllowPeakHours arms a one-shot bypass of the peak-hours refusal
-// for the next Run call. Fork patch (peak-hours bypass).
-func (c *coordinator) SetAllowPeakHours(allow bool) {
-	c.runLimitsMu.Lock()
-	c.allowPeakHours = allow
-	c.runLimitsMu.Unlock()
-}
-
 // SetPersistentMode marks this coordinator as the long-lived web/interactive
 // server (Phase 4 autonomous idle-resume eligibility). rush run leaves it
 // false.
@@ -581,12 +533,6 @@ func (c *coordinator) autoResumeEligible(sessionID string) bool {
 // (persistent web coordinator with AutoResumeOnJobDone on).
 func (c *coordinator) claimAutoResumeSlot(sessionID string, rowID int64, eligible bool) bool {
 	return c.arb.ClaimAutoResumeSlot(sessionID, rowID, eligible)
-}
-
-// SetAgentTimeoutOptions delegates to the current agent's SetTimeoutOptions.
-// Fork patch: batch 8.
-func (c *coordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-	c.currentAgent.SetTimeoutOptions(extendsOnProgress, hardCap)
 }
 
 func (c *coordinator) ClearSleepAll(sessionID string) { c.clearSleepAll(sessionID) }

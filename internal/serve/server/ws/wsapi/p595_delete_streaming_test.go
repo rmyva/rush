@@ -17,11 +17,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
-	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -387,10 +385,6 @@ func (m *mockAgentCoordinator) UpdateModels(ctx context.Context) error {
 	return nil
 }
 
-func (m *mockAgentCoordinator) GetSystemPrompt() string {
-	return ""
-}
-
 func (m *mockAgentCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return "", nil
 }
@@ -402,15 +396,6 @@ func (m *mockAgentCoordinator) BuildSystemPromptForSession(ctx context.Context, 
 func (m *mockAgentCoordinator) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	return nil
 }
-
-func (m *mockAgentCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-
-func (m *mockAgentCoordinator) SetRunLimits(maxCost float64, maxTokens int64) {}
-
-func (m *mockAgentCoordinator) SetActiveModelRole(role config.SelectedModelType) {}
-
-func (m *mockAgentCoordinator) SetAllowPeakHours(allow bool) {}
 
 func (m *mockAgentCoordinator) SetPersistentMode(persistent bool) {}
 

@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
-	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -108,10 +106,6 @@ func (f *fakeAlwaysBusyCoordinator) UpdateModels(ctx context.Context) error {
 	return nil
 }
 
-func (f *fakeAlwaysBusyCoordinator) GetSystemPrompt() string {
-	return ""
-}
-
 func (f *fakeAlwaysBusyCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return "", nil
 }
@@ -123,15 +117,6 @@ func (f *fakeAlwaysBusyCoordinator) BuildSystemPromptForSession(ctx context.Cont
 func (f *fakeAlwaysBusyCoordinator) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	return nil
 }
-
-func (f *fakeAlwaysBusyCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-
-func (f *fakeAlwaysBusyCoordinator) SetRunLimits(maxCost float64, maxTokens int64) {}
-
-func (f *fakeAlwaysBusyCoordinator) SetActiveModelRole(role config.SelectedModelType) {}
-
-func (f *fakeAlwaysBusyCoordinator) SetAllowPeakHours(allow bool) {}
 
 func (f *fakeAlwaysBusyCoordinator) SetPersistentMode(persistent bool) {}
 

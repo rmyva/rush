@@ -26,7 +26,6 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -362,11 +361,6 @@ func (a *sessionAgentCoordinatorAdapter) UpdateModels(ctx context.Context) error
 	return nil
 }
 
-// GetSystemPrompt - delegate to SessionAgent
-func (a *sessionAgentCoordinatorAdapter) GetSystemPrompt() string {
-	return a.sessionAgent.SystemPrompt()
-}
-
 // BuildSystemPrompt - minimal implementation for test compatibility (not used by App.Shutdown())
 func (a *sessionAgentCoordinatorAdapter) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return a.sessionAgent.SystemPrompt(), nil
@@ -381,26 +375,6 @@ func (a *sessionAgentCoordinatorAdapter) BuildSystemPromptForSession(ctx context
 func (a *sessionAgentCoordinatorAdapter) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	// For this test, just return nil - not used by App.Shutdown()
 	return nil
-}
-
-// SetAgentTimeoutOptions - delegate to SessionAgent
-func (a *sessionAgentCoordinatorAdapter) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-	a.sessionAgent.SetTimeoutOptions(extendsOnProgress, hardCap)
-}
-
-// SetRunLimits - minimal implementation for test compatibility (not used by App.Shutdown())
-func (a *sessionAgentCoordinatorAdapter) SetRunLimits(maxCost float64, maxTokens int64) {
-	// No-op for this test
-}
-
-// SetActiveModelRole - minimal implementation for test compatibility (not used by App.Shutdown())
-func (a *sessionAgentCoordinatorAdapter) SetActiveModelRole(role config.SelectedModelType) {
-	// No-op for this test
-}
-
-// SetAllowPeakHours - minimal implementation for test compatibility (not used by App.Shutdown())
-func (a *sessionAgentCoordinatorAdapter) SetAllowPeakHours(allow bool) {
-	// No-op for this test
 }
 
 // SetPersistentMode - minimal implementation for test compatibility (not used by App.Shutdown())

@@ -31,18 +31,6 @@ func (q *Queries) ClearSessionNoticesReactedFailedForOwner(ctx context.Context, 
 	return result.RowsAffected()
 }
 
-const countSessionNoticesOlderThan = `-- name: CountSessionNoticesOlderThan :one
-SELECT COUNT(*) FROM session_notices WHERE delivery IN ('done', 'void') AND updated_at < ?
-  AND NOT (delivery = 'done' AND wake = 1 AND reacted = 0)
-`
-
-func (q *Queries) CountSessionNoticesOlderThan(ctx context.Context, updatedAt int64) (int64, error) {
-	row := q.queryRow(ctx, q.countSessionNoticesOlderThanStmt, countSessionNoticesOlderThan, updatedAt)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
 const getSessionNotice = `-- name: GetSessionNotice :one
 SELECT id, owner, kind, text, wake, delivery, notice_message_id, reacted, wake_attempts, reacted_failed, job_tool_call_id, created_at, updated_at FROM session_notices WHERE id = ?
 `
@@ -384,47 +372,6 @@ func (q *Queries) RependSessionNoticesByMessageIDs(ctx context.Context, arg Repe
 		return 0, err
 	}
 	return result.RowsAffected()
-}
-
-const sessionNoticeDebtOwners = `-- name: SessionNoticeDebtOwners :many
-SELECT DISTINCT owner FROM session_notices
-WHERE wake = 1 AND reacted = 0 AND delivery != 'void'
-  AND owner IN (/*SLICE:owner_ids*/?)
-`
-
-// The session_notices half of the reaction-debt check (the table has no
-// announced concept): owners with unconsumed wake notices.
-func (q *Queries) SessionNoticeDebtOwners(ctx context.Context, ownerIds []string) ([]string, error) {
-	query := sessionNoticeDebtOwners
-	var queryParams []interface{}
-	if len(ownerIds) > 0 {
-		for _, v := range ownerIds {
-			queryParams = append(queryParams, v)
-		}
-		query = strings.Replace(query, "/*SLICE:owner_ids*/?", strings.Repeat(",?", len(ownerIds))[1:], 1)
-	} else {
-		query = strings.Replace(query, "/*SLICE:owner_ids*/?", "NULL", 1)
-	}
-	rows, err := q.query(ctx, nil, query, queryParams...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var owner string
-		if err := rows.Scan(&owner); err != nil {
-			return nil, err
-		}
-		items = append(items, owner)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const setSessionNoticeMessageID = `-- name: SetSessionNoticeMessageID :execrows

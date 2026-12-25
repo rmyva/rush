@@ -620,7 +620,7 @@ func (c *coordinator) refreshSubAgentSlotModel(ctx context.Context, cfg *config.
 // layering/orchestrator-tool stripping via workerSubAgentActiveForCall. A
 // build failure for any of them means the CALLER-REQUESTED composition
 // could not be built, and the shared toolset is never guaranteed to match
-// it (it is built from the coordinator-wide activeModelRole/UpdateModels
+// it (it is built from the coordinator-wide UpdateModels
 // state, not this call's policy). Since an SDK run auto-approves every tool
 // call, nothing downstream would catch the mismatched toolset before the
 // model could use it — so the call must fail here instead of silently
@@ -817,11 +817,9 @@ func (h coordinatorModelsHost) CacheOps() modelkit.CacheOps {
 // in tests keeps driving the moved component.
 func (h coordinatorModelsHost) ModelState() modelkit.ModelState {
 	return modelkit.ModelState{
-		ActiveRoleMu: &h.coordinator.activeModelRoleMu,
-		ActiveRole:   &h.coordinator.activeModelRole,
-		CacheMu:      &h.coordinator.modelCacheMu,
-		Epoch:        &h.coordinator.modelCacheEpoch,
-		Cache:        &h.coordinator.modelCache,
+		CacheMu: &h.coordinator.modelCacheMu,
+		Epoch:   &h.coordinator.modelCacheEpoch,
+		Cache:   &h.coordinator.modelCache,
 		// Root sentinel identities: the moved bodies return these exact
 		// values so cross-path errors.Is comparisons keep matching.
 		ErrCoderAgentNotConfigured:         errCoderAgentNotConfigured,

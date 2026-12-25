@@ -339,10 +339,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// Fork patch: batch 8/30 + peak-hours bypass (R1-1). This run's
 	// timeout-extension policy, cost/token caps and peak-hours bypass now
 	// travel in callOpts (WithCallOptions above) and are consumed per call
-	// by runInternal/agent_turn — the former SetAgentTimeoutOptions /
-	// SetRunLimits / SetAllowPeakHours calls wrote coordinator-wide state
-	// that a concurrent run could overwrite before this run's turn read
-	// it.
+	// by runInternal/agent_turn.
 
 	// Fork patch: batch 30 — clear stale cancel flag.
 	if err := checkHoldCanceled(); err != nil {

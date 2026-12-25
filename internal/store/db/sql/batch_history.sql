@@ -42,14 +42,6 @@ WHERE owner_session_id = @owner AND notice_selected = 1
   AND delivery IN ('done', 'pending')
   AND notice_message_id IN (sqlc.slice('message_ids'));
 
--- name: BatchRerunVoidNodesByNoticeMessageIDs :execrows
--- Void every selected node whose notice message was deleted; runs AFTER the
--- repend so a node matching both ends void. Void is written once: the
--- delivery != 'void' predicate keeps a second pass a 0-row no-op.
-UPDATE batch_nodes SET delivery = 'void', wake = 0, updated_at = @updated_at
-WHERE owner_session_id = @owner AND notice_selected = 1 AND delivery != 'void'
-  AND notice_message_id IN (sqlc.slice('message_ids'));
-
 -- name: BatchRerunVoidRootsByAnnounceMessageIDs :many
 -- Roots whose "started" tool-result message was deleted are voided before
 -- their pending/done notice can surface; still-nonterminal rows are returned

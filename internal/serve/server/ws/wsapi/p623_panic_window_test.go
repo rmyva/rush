@@ -34,7 +34,6 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -323,10 +322,6 @@ func (p *panicWindowCoordinator) UpdateModels(ctx context.Context) error {
 	return p.coordinator.UpdateModels(ctx)
 }
 
-func (p *panicWindowCoordinator) GetSystemPrompt() string {
-	return p.coordinator.GetSystemPrompt()
-}
-
 func (p *panicWindowCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return p.coordinator.BuildSystemPrompt(ctx)
 }
@@ -337,22 +332,6 @@ func (p *panicWindowCoordinator) BuildSystemPromptForSession(ctx context.Context
 
 func (p *panicWindowCoordinator) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	return p.coordinator.UpdateSessionSystemPrompt(ctx, sessionID, prompt)
-}
-
-func (p *panicWindowCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-	p.coordinator.SetAgentTimeoutOptions(extendsOnProgress, hardCap)
-}
-
-func (p *panicWindowCoordinator) SetRunLimits(maxCost float64, maxTokens int64) {
-	p.coordinator.SetRunLimits(maxCost, maxTokens)
-}
-
-func (p *panicWindowCoordinator) SetActiveModelRole(role config.SelectedModelType) {
-	p.coordinator.SetActiveModelRole(role)
-}
-
-func (p *panicWindowCoordinator) SetAllowPeakHours(allow bool) {
-	p.coordinator.SetAllowPeakHours(allow)
 }
 
 func (p *panicWindowCoordinator) SetPersistentMode(persistent bool) {

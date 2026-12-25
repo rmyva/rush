@@ -180,18 +180,6 @@ SET
     updated_at = strftime('%s', 'now')
 WHERE id = ?;
 
--- name: GetSessionCostAccounting :one
-SELECT cost, parent_cost_accounted
-FROM sessions
-WHERE id = ? LIMIT 1;
-
--- name: SetParentCostAccounted :exec
-UPDATE sessions
-SET
-    parent_cost_accounted = ?,
-    updated_at = strftime('%s', 'now')
-WHERE id = ?;
-
 -- name: GetSubtreeSpent :one
 -- The run-cost reading of one node (#1130): spent = SUM(cost_self) over the
 -- node's delegation subtree. Budget = max(spent - cost_base(node), 0),

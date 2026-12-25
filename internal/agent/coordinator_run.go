@@ -15,8 +15,6 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
-
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
@@ -163,25 +161,8 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 	if providerCfg.ID == "" {
 		return nil, c.drainRefused(ctx, sessionID, errModelProviderNotConfigured)
 	}
-	// Fork patch (peak-hours bypass): consume the one-shot allow flag
-	// armed by SetAllowPeakHours (`rush run --allow-peak-hours`). Reset
-	// immediately so a subsequent Run on the same coordinator does not
-	// inherit the bypass. R1-1: a per-call CallOptions value wins — the
-	// shared flag is neither read nor consumed, so a concurrent run
-	// arming/clearing it can no longer flip THIS run's bypass decision.
-	var allowPeak bool
-	if callOpts != nil {
-		allowPeak = callOpts.AllowPeakHours
-	} else {
-		c.runLimitsMu.Lock()
-		allowPeak = c.allowPeakHours
-		c.allowPeakHours = false
-		c.runLimitsMu.Unlock()
-	}
-	if callOpts == nil && allowPeak {
-		ctx = context.WithValue(ctx, usage.LegacyPeakHoursBypassKey{}, true)
-	}
-	if !allowPeak {
+	// Peak-hours bypass (`rush run --allow-peak-hours`) is per call (R1-1).
+	if callOpts == nil || !callOpts.AllowPeakHours {
 		if err := checkPeakHours(providerCfg); err != nil {
 			return nil, c.drainRefused(ctx, sessionID, err)
 		}
@@ -208,22 +189,12 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 
 	sessionSystemPrompt := c.sessionPromptForCall(ctx, sessionID, pinned)
 
-	// Fork patch: batch 30 — per-run limits, pass through to the agent.
-	// R1-1: with a per-call CallOptions the caps are this call's own and
-	// the shared SetRunLimits state is left untouched (no read, no reset);
-	// otherwise the legacy atomic read-and-reset applies unchanged.
+	// Per-run caps (batch 30) are this call's own (R1-1).
 	var maxCost float64
 	var maxTokensRunLimit int64
 	if callOpts != nil {
 		maxCost = callOpts.MaxCost
 		maxTokensRunLimit = callOpts.MaxTokens
-	} else {
-		c.runLimitsMu.Lock()
-		maxCost = c.maxCost
-		c.maxCost = 0
-		maxTokensRunLimit = c.maxTokens
-		c.maxTokens = 0
-		c.runLimitsMu.Unlock()
 	}
 
 	// Pin the model this call already resolved (task #265). Everything above

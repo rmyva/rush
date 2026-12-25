@@ -10,7 +10,6 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -102,10 +101,6 @@ func (f *fakeIsSessionBusyCoordinator) UpdateModels(ctx context.Context) error {
 	return nil
 }
 
-func (f *fakeIsSessionBusyCoordinator) GetSystemPrompt() string {
-	return ""
-}
-
 func (f *fakeIsSessionBusyCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return "", nil
 }
@@ -117,15 +112,6 @@ func (f *fakeIsSessionBusyCoordinator) BuildSystemPromptForSession(ctx context.C
 func (f *fakeIsSessionBusyCoordinator) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	return nil
 }
-
-func (f *fakeIsSessionBusyCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-
-func (f *fakeIsSessionBusyCoordinator) SetRunLimits(maxCost float64, maxTokens int64) {}
-
-func (f *fakeIsSessionBusyCoordinator) SetActiveModelRole(role config.SelectedModelType) {}
-
-func (f *fakeIsSessionBusyCoordinator) SetAllowPeakHours(allow bool) {}
 
 func (f *fakeIsSessionBusyCoordinator) SetPersistentMode(persistent bool) {}
 

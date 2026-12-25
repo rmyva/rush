@@ -28,14 +28,6 @@ WHERE parent_session_id IS NULL
 GROUP BY day_of_week
 ORDER BY day_of_week;
 
--- name: GetAverageResponseTime :one
-SELECT
-    CAST(COALESCE(AVG(finished_at - created_at), 0) AS INTEGER) as avg_response_seconds
-FROM messages
-WHERE role = 'assistant'
-  AND finished_at IS NOT NULL
-  AND finished_at > created_at;
-
 -- name: GetToolUsage :many
 SELECT
     json_extract(value, '$.data.name') as tool_name,

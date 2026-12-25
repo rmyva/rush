@@ -77,11 +77,7 @@ type CallOptions struct {
 
 	// ModelRole is the named model slot driving this run (smart, fast,
 	// worker, reviewer). Read by workerSubAgentActiveForCall to decide
-	// worker-slot preference for sub-agent builds, replacing the
-	// coordinator-wide activeModelRole field whose read used to race
-	// concurrent SetActiveModelRole calls — including inside buildAgent's
-	// async readyWg goroutines, where the shared field could be rewritten
-	// between registration and the actual read.
+	// worker-slot preference for sub-agent builds.
 	ModelRole config.SelectedModelType
 
 	// RoleContract is the immutable custom-role snapshot selected for this
@@ -136,14 +132,13 @@ type CallOptions struct {
 	TurnStallTimeout time.Duration
 
 	// MaxCost/MaxTokens abort this run when the session exceeds them
-	// (batch 30). Threaded onto SessionAgentCall exactly like the legacy
-	// SetRunLimits path does, but sourced per call.
+	// (batch 30). Threaded onto SessionAgentCall.
 	MaxCost   float64
 	MaxTokens int64
 
 	// AllowPeakHours bypasses this provider's peak_hours refusal for this
 	// one run (the --allow-peak-hours flag). Consumed by runInternal
-	// before checkPeakHours; the shared one-shot flag is untouched.
+	// before checkPeakHours.
 	AllowPeakHours bool
 
 	// DisableSubAgents strips the delegation tools (agent, agentic_fetch)

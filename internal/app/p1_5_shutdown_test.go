@@ -8,7 +8,6 @@ import (
 
 	"charm.land/fantasy"
 	agent "github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -103,10 +102,6 @@ func (m *mockCoordinatorForShutdown) UpdateModels(ctx context.Context) error {
 	panic("unexpected: Shutdown does not call UpdateModels")
 }
 
-func (m *mockCoordinatorForShutdown) GetSystemPrompt() string {
-	panic("unexpected: Shutdown does not call GetSystemPrompt")
-}
-
 func (m *mockCoordinatorForShutdown) BuildSystemPrompt(ctx context.Context) (string, error) {
 	panic("unexpected: Shutdown does not call BuildSystemPrompt")
 }
@@ -117,22 +112,6 @@ func (m *mockCoordinatorForShutdown) BuildSystemPromptForSession(ctx context.Con
 
 func (m *mockCoordinatorForShutdown) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	panic("unexpected: Shutdown does not call UpdateSessionSystemPrompt")
-}
-
-func (m *mockCoordinatorForShutdown) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-	panic("unexpected: Shutdown does not call SetAgentTimeoutOptions")
-}
-
-func (m *mockCoordinatorForShutdown) SetRunLimits(maxCost float64, maxTokens int64) {
-	panic("unexpected: Shutdown does not call SetRunLimits")
-}
-
-func (m *mockCoordinatorForShutdown) SetActiveModelRole(role config.SelectedModelType) {
-	panic("unexpected: Shutdown does not call SetActiveModelRole")
-}
-
-func (m *mockCoordinatorForShutdown) SetAllowPeakHours(allow bool) {
-	panic("unexpected: Shutdown does not call SetAllowPeakHours")
 }
 
 func (m *mockCoordinatorForShutdown) SetPersistentMode(persistent bool) {

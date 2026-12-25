@@ -284,10 +284,6 @@ func (m *modelCallSpyAgent) UpdateModels(ctx context.Context) error {
 	return nil
 }
 
-func (m *modelCallSpyAgent) GetSystemPrompt() string {
-	return ""
-}
-
 func (m *modelCallSpyAgent) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return "", nil
 }
@@ -299,14 +295,6 @@ func (m *modelCallSpyAgent) BuildSystemPromptForSession(ctx context.Context, ses
 func (m *modelCallSpyAgent) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	return nil
 }
-
-func (m *modelCallSpyAgent) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {}
-
-func (m *modelCallSpyAgent) SetRunLimits(maxCost float64, maxTokens int64) {}
-
-func (m *modelCallSpyAgent) SetActiveModelRole(role config.SelectedModelType) {}
-
-func (m *modelCallSpyAgent) SetAllowPeakHours(allow bool) {}
 
 func (m *modelCallSpyAgent) SetPersistentMode(persistent bool) {}
 

@@ -253,14 +253,13 @@ func TestPinnedBuildToolsEnforceRestrictedLegacyDispatch(t *testing.T) {
 }
 
 // TestResolveSessionModels_RolePolicyAgreesAcrossPromptModelAndTools catches
-// the buildToolsAgentConfig bug: pre-fix the tool-layering gate read the
-// SHARED activeModelRole while prompt/model selection read the per-call role,
-// so an explicit --role call's tools could disagree with its own prompt.
+// the buildToolsAgentConfig bug: the tool-layering gate ignored the per-call
+// role that prompt/model selection read, so an explicit --role call's tools
+// could disagree with its own prompt.
 func TestResolveSessionModels_RolePolicyAgreesAcrossPromptModelAndTools(t *testing.T) {
-	t.Run("shared role unset + per-call fast", func(t *testing.T) {
+	t.Run("per-call fast", func(t *testing.T) {
 		env := testEnv(t)
 		coord := newToolPinningCoordinator(t, env, true /* worker configured */)
-		// Shared activeModelRole deliberately left at zero "".
 
 		sess, err := coord.sessions.Create(t.Context(), "role-fast")
 		require.NoError(t, err)
@@ -276,12 +275,9 @@ func TestResolveSessionModels_RolePolicyAgreesAcrossPromptModelAndTools(t *testi
 			"per-call fast prompt is not an orchestrator prompt; tools must agree")
 	})
 
-	t.Run("shared role fast + per-call smart", func(t *testing.T) {
+	t.Run("per-call smart", func(t *testing.T) {
 		env := testEnv(t)
 		coord := newToolPinningCoordinator(t, env, true /* worker configured */)
-		// Poison the shared field: pre-fix the tool gate read this instead of
-		// the per-call role and KEPT the edit tools for this smart call.
-		coord.SetActiveModelRole(config.SelectedModelTypeFast)
 
 		sess, err := coord.sessions.Create(t.Context(), "role-smart")
 		require.NoError(t, err)

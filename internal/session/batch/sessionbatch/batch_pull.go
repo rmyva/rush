@@ -49,12 +49,10 @@ ORDER BY r.created_at, n.root_id, n.notice_sequence, n.notice_ordinal, n.node_id
 	return out, rows.Err()
 }
 
-// batchOutboxPullVoidAware is the canonical BatchOutboxPull CAS (root gate,
+// batchOutboxPullVoidAware is the outbox pull CAS (root gate,
 // oldest-outstanding-order guard) plus the R12-F root-void exclusion: the
 // extra NOT EXISTS refuses to deliver a notice whose root was durably
-// retired by a rerun (delivery='void'). Expressed Go-side because this fork
-// has no pinned sqlc regeneration path; fold back into
-// internal/db/sql/batch_outbox.sql when regeneration is available.
+// retired by a rerun (delivery='void').
 const batchOutboxPullVoidAware = `UPDATE batch_nodes SET delivery = 'done', updated_at = ?
 WHERE batch_nodes.owner_session_id = ? AND batch_nodes.root_id = ? AND batch_nodes.node_id = ?
   AND batch_nodes.notice_selected = 1 AND batch_nodes.delivery = 'pending'
@@ -67,9 +65,8 @@ WHERE batch_nodes.owner_session_id = ? AND batch_nodes.root_id = ? AND batch_nod
         OR (earlier.notice_sequence = batch_nodes.notice_sequence AND earlier.notice_ordinal = batch_nodes.notice_ordinal AND earlier.node_id < batch_nodes.node_id)))
 RETURNING *`
 
-// scanBatchNodeRow scans RETURNING * in table column order (the generated
-// BatchOutboxPull scan order), so it must be kept in sync with the
-// batch_nodes schema until the query folds back into the .sql file.
+// scanBatchNodeRow scans RETURNING * in table column order, so it must be
+// kept in sync with the batch_nodes schema.
 func scanBatchNodeRow(row *sql.Row) (db.BatchNode, error) {
 	var i db.BatchNode
 	err := row.Scan(
@@ -237,9 +234,7 @@ func (s *BatchStore) batchPullOneNotice(ctx context.Context, messages message.Se
 		return BatchPulledNotice{}, false, err
 	}
 	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
-	// Go-side CAS: BatchOutboxPull + the root-void NOT EXISTS (see
-	// batchOutboxPullVoidAware; fold back into batch_outbox.sql when sqlc
-	// regeneration is available). Same statement, same RETURNING * scan.
+	// Outbox pull CAS with the root-void NOT EXISTS (batchOutboxPullVoidAware).
 	n, err := scanBatchNodeRow(q.PdbBatchRawQueryRow(ctx, batchOutboxPullVoidAware, time.Now().Unix(), owner, root, node))
 	if errors.Is(err, sql.ErrNoRows) {
 		return BatchPulledNotice{}, false, nil

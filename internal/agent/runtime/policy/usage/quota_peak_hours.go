@@ -190,8 +190,6 @@ func isQuotaLimit(providerErr *fantasy.ProviderError) bool {
 	return classifyHardProviderLimit(providerErr, "", time.Now()) == providerLimitHard
 }
 
-type LegacyPeakHoursBypassKey struct{}
-
 type peakHoursRequestProvider struct {
 	fantasy.Provider
 	check func(context.Context) error
@@ -220,11 +218,7 @@ func NewPeakHoursRequestGateComponent(host PeakHoursRequestGateHost) *PeakHoursR
 
 func (g *PeakHoursRequestGateComponent) WithPeakHoursRequestGate(provider fantasy.Provider, pc config.ProviderConfig) fantasy.Provider {
 	return &peakHoursRequestProvider{Provider: provider, check: func(ctx context.Context) error {
-		if opts := g.host.CallOptionsFrom(ctx); opts != nil {
-			if opts.AllowPeakHours {
-				return nil
-			}
-		} else if allowed, _ := ctx.Value(LegacyPeakHoursBypassKey{}).(bool); allowed {
+		if opts := g.host.CallOptionsFrom(ctx); opts != nil && opts.AllowPeakHours {
 			return nil
 		}
 		if pc.ID == "" {

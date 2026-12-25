@@ -60,16 +60,6 @@ func (q *Queries) CreatePendingInject(ctx context.Context, arg CreatePendingInje
 	return err
 }
 
-const deletePendingInject = `-- name: DeletePendingInject :exec
-DELETE FROM pending_injects
-WHERE id = ?
-`
-
-func (q *Queries) DeletePendingInject(ctx context.Context, id string) error {
-	_, err := q.exec(ctx, q.deletePendingInjectStmt, deletePendingInject, id)
-	return err
-}
-
 const listPendingInjectsBySession = `-- name: ListPendingInjectsBySession :many
 SELECT id, session_id, message_id, content, interrupt, created_at FROM pending_injects
 WHERE session_id = ?

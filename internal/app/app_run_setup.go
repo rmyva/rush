@@ -438,16 +438,10 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	// R1-1 (P0): build this run's IMMUTABLE per-call execution context
 	// and attach it to the run's context. Everything below that used to
 	// pin per-invocation settings onto SHARED coordinator/permission
-	// state — SetActiveModelRole, SetAgentTimeoutOptions, SetRunLimits,
-	// SetAllowPeakHours, the published-config DisableSubAgents
-	// mutation, and the process-wide SetRunAllowlist — now travels in
-	// this one value instead. On one *App (web server, sdk.Client) two
-	// overlapping runs each carry their own policy: previously they
-	// raced for every one of those shared fields, and a run could
-	// execute under another run's role, caps, bypass, allowlist or
-	// stripped toolset. The coordinator's Set* methods remain the
-	// fallback path for legacy (non-ExecuteRun) callers and are
-	// deliberately untouched.
+	// state (role, timeouts, caps, peak-hours bypass, the published-config
+	// DisableSubAgents mutation, the process-wide SetRunAllowlist) travels
+	// in this one value instead. On one *App (web server, sdk.Client) two
+	// overlapping runs each carry their own policy.
 	//
 	// Attached before session resolution on purpose: the coordinator's
 	// per-call toolset build (resolveSessionModels -> buildTools) reads

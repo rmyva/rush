@@ -112,9 +112,8 @@ func TestSetPersistentMode(t *testing.T) {
 // persistentMode used to be a plain bool written by SetPersistentMode and
 // read by autoResumeEligible with no synchronization. That race was
 // unreachable in practice (SetPersistentMode is only ever called once at
-// process start today), but every sibling guard in this struct
-// (allowPeakHours, activeModelRole, maxCost) is already lock/atomic-
-// protected, so a plain bool here was a silent trap for the next caller who
+// process start today), but the sibling fields in this struct are
+// lock/atomic-protected, so a plain bool here was a silent trap for the next caller who
 // adds a second call path. This test writes and reads persistentMode from
 // many goroutines concurrently — under `go test -race` this fails loudly on
 // the old plain-bool field and passes cleanly on the atomic.Bool.

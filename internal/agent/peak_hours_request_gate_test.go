@@ -92,7 +92,7 @@ func TestPeakRequestGateDoesNotCancelAnAlreadyStartedStream(t *testing.T) {
 	})
 }
 
-func TestPeakRequestGatePreservesExplicitAndLegacyBypassPrecedence(t *testing.T) {
+func TestPeakRequestGateHonorsPerCallBypass(t *testing.T) {
 	coord := &coordinator{}
 	inner := &hbFakeModel{provider: "peak-probe", model: "fixture"}
 	provider := coord.withPeakHoursRequestGate(&hbFakeProvider{m: inner}, config.ProviderConfig{
@@ -107,13 +107,10 @@ func TestPeakRequestGatePreservesExplicitAndLegacyBypassPrecedence(t *testing.T)
 	allowed := WithCallOptions(t.Context(), &CallOptions{AllowPeakHours: true})
 	_, err = model.Generate(allowed, fantasy.Call{})
 	require.NoError(t, err)
-	legacy := context.WithValue(t.Context(), usagepolicy.LegacyPeakHoursBypassKey{}, true)
-	_, err = model.Generate(legacy, fantasy.Call{})
-	require.NoError(t, err)
-	denied := WithCallOptions(legacy, &CallOptions{AllowPeakHours: false})
+	denied := WithCallOptions(t.Context(), &CallOptions{AllowPeakHours: false})
 	_, err = model.Generate(denied, fantasy.Call{})
 	require.ErrorIs(t, err, errProviderPeakHours)
-	require.EqualValues(t, 2, inner.genCalls.Load())
+	require.EqualValues(t, 1, inner.genCalls.Load())
 }
 
 func TestBuiltProviderGateUsesLiveStoredPolicy(t *testing.T) {

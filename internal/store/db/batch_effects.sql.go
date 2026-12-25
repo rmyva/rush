@@ -346,39 +346,6 @@ func (q *Queries) GetBatchEffectOperation(ctx context.Context, arg GetBatchEffec
 	return i, err
 }
 
-const getBatchEffectOperationResult = `-- name: GetBatchEffectOperationResult :one
-SELECT state, COALESCE(result_json, '') AS result_json FROM batch_effect_operations
-WHERE root_id = ?1 AND node_id = ?2
-  AND logical_token = ?3 AND step_ordinal = ?4
-  AND operation_ordinal = ?5
-`
-
-type GetBatchEffectOperationResultParams struct {
-	RootID           string `json:"root_id"`
-	NodeID           string `json:"node_id"`
-	LogicalToken     int64  `json:"logical_token"`
-	StepOrdinal      int64  `json:"step_ordinal"`
-	OperationOrdinal int64  `json:"operation_ordinal"`
-}
-
-type GetBatchEffectOperationResultRow struct {
-	State      string `json:"state"`
-	ResultJson string `json:"result_json"`
-}
-
-func (q *Queries) GetBatchEffectOperationResult(ctx context.Context, arg GetBatchEffectOperationResultParams) (GetBatchEffectOperationResultRow, error) {
-	row := q.queryRow(ctx, q.getBatchEffectOperationResultStmt, getBatchEffectOperationResult,
-		arg.RootID,
-		arg.NodeID,
-		arg.LogicalToken,
-		arg.StepOrdinal,
-		arg.OperationOrdinal,
-	)
-	var i GetBatchEffectOperationResultRow
-	err := row.Scan(&i.State, &i.ResultJson)
-	return i, err
-}
-
 const getBatchEffectStep = `-- name: GetBatchEffectStep :one
 SELECT root_id, node_id, owner_session_id, logical_token, step_ordinal, plan_digest, budget, created_at, updated_at FROM batch_effect_steps
 WHERE root_id = ?1 AND node_id = ?2

@@ -4,19 +4,6 @@ WHERE n.owner_session_id = @owner AND n.notice_selected = 1
   AND n.delivery = 'pending' AND r.announced = 1
 ORDER BY r.created_at, n.root_id, n.notice_sequence, n.notice_ordinal, n.node_id;
 
--- name: BatchOutboxPull :one
--- Recheck the root gate and oldest outstanding notice under the writer lock.
-UPDATE batch_nodes SET delivery = 'done', updated_at = @updated_at
-WHERE batch_nodes.owner_session_id = @owner AND batch_nodes.root_id = @root_id AND batch_nodes.node_id = @node_id
-  AND batch_nodes.notice_selected = 1 AND batch_nodes.delivery = 'pending'
-  AND EXISTS (SELECT 1 FROM batch_nodes r WHERE r.node_id = batch_nodes.root_id AND r.announced = 1)
-  AND NOT EXISTS (SELECT 1 FROM batch_nodes earlier
-    WHERE earlier.root_id = batch_nodes.root_id AND earlier.notice_selected = 1 AND earlier.delivery = 'pending'
-      AND (earlier.notice_sequence < batch_nodes.notice_sequence
-        OR (earlier.notice_sequence = batch_nodes.notice_sequence AND earlier.notice_ordinal < batch_nodes.notice_ordinal)
-        OR (earlier.notice_sequence = batch_nodes.notice_sequence AND earlier.notice_ordinal = batch_nodes.notice_ordinal AND earlier.node_id < batch_nodes.node_id)))
-RETURNING *;
-
 -- name: BatchOutboxNameMessage :execrows
 UPDATE batch_nodes SET notice_message_id = @message_id, updated_at = @updated_at
 WHERE batch_nodes.owner_session_id = @owner AND batch_nodes.root_id = @root_id AND batch_nodes.node_id = @node_id
@@ -88,10 +75,6 @@ UPDATE session_notices SET wake_attempts = wake_attempts + @increment,
   reacted = @reacted, reacted_failed = @failed, updated_at = @updated_at
 WHERE owner = @owner AND id = @id AND notice_message_id = @message_id
   AND delivery = 'done' AND wake = 1 AND reacted = 0;
-
--- name: BatchOutboxFailedNodes :many
-SELECT * FROM batch_nodes WHERE batch_nodes.owner_session_id = @owner AND notice_selected = 1 AND reacted_failed = 1
-ORDER BY root_id, notice_sequence, notice_ordinal, node_id;
 
 -- name: BatchOutboxWakeZero :execrows
 UPDATE batch_nodes SET wake = 0, updated_at = @updated_at

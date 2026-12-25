@@ -50,7 +50,6 @@ type Querier interface {
 	// Return all nodes of nonterminal roots, including settled delegation links.
 	BatchLiveNodesForOwners(ctx context.Context, owners []string) ([]BatchNode, error)
 	BatchLocalQuestionProfileByRootID(ctx context.Context, rootID string) (BatchLocalQuestionProfile, error)
-	BatchLocalQuestionProfileDelete(ctx context.Context, rootID string) error
 	BatchLocalQuestionProfileInsert(ctx context.Context, arg BatchLocalQuestionProfileInsertParams) error
 	// Shared snapshot guard for attempt increments and failure closure.
 	BatchOutboxAccountNode(ctx context.Context, arg BatchOutboxAccountNodeParams) (int64, error)
@@ -62,13 +61,10 @@ type Querier interface {
 	BatchOutboxConsumeWithToolResult(ctx context.Context, arg BatchOutboxConsumeWithToolResultParams) (int64, error)
 	BatchOutboxDebtNodes(ctx context.Context, owner string) ([]BatchNode, error)
 	BatchOutboxDebtNotices(ctx context.Context, owner string) ([]SessionNotice, error)
-	BatchOutboxFailedNodes(ctx context.Context, owner string) ([]BatchNode, error)
 	// Only an unannounced one-task root can elect its result as completion.
 	BatchOutboxInlineElect(ctx context.Context, arg BatchOutboxInlineElectParams) (BatchNode, error)
 	BatchOutboxNameMessage(ctx context.Context, arg BatchOutboxNameMessageParams) (int64, error)
 	BatchOutboxPending(ctx context.Context, owner string) ([]BatchNode, error)
-	// Recheck the root gate and oldest outstanding notice under the writer lock.
-	BatchOutboxPull(ctx context.Context, arg BatchOutboxPullParams) (BatchNode, error)
 	BatchOutboxReactNodes(ctx context.Context, arg BatchOutboxReactNodesParams) (int64, error)
 	BatchOutboxSetAnnouncementMessage(ctx context.Context, arg BatchOutboxSetAnnouncementMessageParams) (int64, error)
 	BatchOutboxWakeZero(ctx context.Context, arg BatchOutboxWakeZeroParams) (int64, error)
@@ -124,10 +120,6 @@ type Querier interface {
 	// pull names a FRESH message and can never fail its CAS forever.
 	// The delivery='done' guard keeps a retried rerun from resurrecting a void.
 	BatchRerunRependNodesByNoticeMessageIDs(ctx context.Context, arg BatchRerunRependNodesByNoticeMessageIDsParams) (int64, error)
-	// Void every selected node whose notice message was deleted; runs AFTER the
-	// repend so a node matching both ends void. Void is written once: the
-	// delivery != 'void' predicate keeps a second pass a 0-row no-op.
-	BatchRerunVoidNodesByNoticeMessageIDs(ctx context.Context, arg BatchRerunVoidNodesByNoticeMessageIDsParams) (int64, error)
 	// Nodes of roots the rerun voided (announce or legacy arm) end void -- ALL of
 	// them, not only those whose message id matches the deleted set: the repend
 	// above clears notice_message_id, so a message-id match would miss a
@@ -212,7 +204,6 @@ type Querier interface {
 	// computed over a fraction of it.
 	CountMessagesMissingUsageInRange(ctx context.Context, arg CountMessagesMissingUsageInRangeParams) (int64, error)
 	CountOpenBatchQuestionsForOwner(ctx context.Context, ownerSessionID string) (int64, error)
-	CountSessionNoticesOlderThan(ctx context.Context, updatedAt int64) (int64, error)
 	CreateBatchAdoptParkCursorIfAbsent(ctx context.Context, arg CreateBatchAdoptParkCursorIfAbsentParams) (int64, error)
 	// ADOPT-A (#293, first increment): dormant adoption metadata queries.
 	// Additive only; no legacy writer installs these rows yet (increment B
@@ -325,7 +316,6 @@ type Querier interface {
 	// Returns the number of rows deleted (0 or 1).
 	// Used by DrainOrphanOutboxEntry to atomically move entries to the main queue.
 	DeleteOrphanOutboxEntryIfPending(ctx context.Context, id string) (int64, error)
-	DeletePendingInject(ctx context.Context, id string) error
 	DeletePermission(ctx context.Context, id string) error
 	DeleteSession(ctx context.Context, id string) error
 	// A driver releases only its OWN claim (scoped to its host id).
@@ -354,7 +344,6 @@ type Querier interface {
 	FinishLoopWakeSchedule(ctx context.Context, arg FinishLoopWakeScheduleParams) (int64, error)
 	ForwardBatchEffectDecision(ctx context.Context, arg ForwardBatchEffectDecisionParams) (int64, error)
 	GetAsyncHostRow(ctx context.Context, id string) (AsyncHost, error)
-	GetAverageResponseTime(ctx context.Context) (int64, error)
 	GetBatchAdoptParkCursor(ctx context.Context, arg GetBatchAdoptParkCursorParams) (BatchAdoptParkCursor, error)
 	GetBatchAdoption(ctx context.Context, rootID string) (BatchAdoption, error)
 	GetBatchAnswer(ctx context.Context, arg GetBatchAnswerParams) (BatchAnswer, error)
@@ -363,7 +352,6 @@ type Querier interface {
 	GetBatchEffectDecision(ctx context.Context, arg GetBatchEffectDecisionParams) (BatchEffectDecision, error)
 	GetBatchEffectDecisionByID(ctx context.Context, decisionID string) (BatchEffectDecision, error)
 	GetBatchEffectOperation(ctx context.Context, arg GetBatchEffectOperationParams) (BatchEffectOperation, error)
-	GetBatchEffectOperationResult(ctx context.Context, arg GetBatchEffectOperationResultParams) (GetBatchEffectOperationResultRow, error)
 	GetBatchEffectStep(ctx context.Context, arg GetBatchEffectStepParams) (BatchEffectStep, error)
 	GetBatchNode(ctx context.Context, arg GetBatchNodeParams) (BatchNode, error)
 	GetBatchQuestion(ctx context.Context, arg GetBatchQuestionParams) (BatchQuestion, error)
@@ -424,7 +412,6 @@ type Querier interface {
 	// Get a single entry by ID.
 	GetRunQueueEntry(ctx context.Context, id string) (SessionRunQueue, error)
 	GetSessionByID(ctx context.Context, id string) (Session, error)
-	GetSessionCostAccounting(ctx context.Context, id string) (GetSessionCostAccountingRow, error)
 	GetSessionCostBase(ctx context.Context, id string) (float64, error)
 	// The durable external-driver marker for a session (migration
 	// 20260929000004): which host's `rush run` loop drives it.
@@ -481,7 +468,6 @@ type Querier interface {
 	GetUsageByHour(ctx context.Context) ([]GetUsageByHourRow, error)
 	GetUsageByModel(ctx context.Context) ([]GetUsageByModelRow, error)
 	GetWakeSchedule(ctx context.Context, id string) (WakeSchedule, error)
-	HasConsumeStopFence(ctx context.Context, arg HasConsumeStopFenceParams) (int64, error)
 	// Report whether ANY row for this session is still outstanding, in EITHER
 	// status ('pending' or 'leased') -- not just 'pending'. Used by
 	// DrainSessionNow's terminal check (task #610): a row leased by a
@@ -539,7 +525,6 @@ type Querier interface {
 	// NackRunQueueEntry, double-counted every failure cycle, silently halving
 	// the effective value of RunQueueMaxAttempts.
 	LeaseRunQueueEntryByID(ctx context.Context, arg LeaseRunQueueEntryByIDParams) (SessionRunQueue, error)
-	ListAllSessionPermissions(ctx context.Context) ([]SessionPermission, error)
 	// Returns every session including children (no parent_session_id filter).
 	// Used by sessions gc to enumerate all sessions for garbage collection.
 	ListAllSessions(ctx context.Context) ([]Session, error)
@@ -835,11 +820,7 @@ type Querier interface {
 	RetryBatchEffectOperation(ctx context.Context, arg RetryBatchEffectOperationParams) (int64, error)
 	// Same transaction as settlement; announcement/history is deferred to R8.
 	SelectBatchNodeNotice(ctx context.Context, arg SelectBatchNodeNoticeParams) (int64, error)
-	// The session_notices half of the reaction-debt check (the table has no
-	// announced concept): owners with unconsumed wake notices.
-	SessionNoticeDebtOwners(ctx context.Context, ownerIds []string) ([]string, error)
 	SetBatchQuestionPhase(ctx context.Context, arg SetBatchQuestionPhaseParams) error
-	SetParentCostAccounted(ctx context.Context, arg SetParentCostAccountedParams) error
 	SetSessionNoticeMessageID(ctx context.Context, arg SetSessionNoticeMessageIDParams) (int64, error)
 	// Stop transitivity (DUR-9, doc sec.3.8), notices half of
 	// SetAsyncJobsWakeZeroPendingForOwners.
@@ -930,7 +911,6 @@ type Querier interface {
 	TransitionBatchQuestion(ctx context.Context, arg TransitionBatchQuestionParams) (int64, error)
 	UpdateBatchEffectDecisionRoute(ctx context.Context, arg UpdateBatchEffectDecisionRouteParams) (int64, error)
 	UpdateBatchQuestionRevision(ctx context.Context, arg UpdateBatchQuestionRevisionParams) (int64, error)
-	UpdateBatchQuestionRoute(ctx context.Context, arg UpdateBatchQuestionRouteParams) (int64, error)
 	// Rootless lifecycle checkpoint for one (host, incarnation). Lower or equal
 	// sequences are ignored; 0 is never written (Runner sequences start at 1).
 	UpdateBatchRunnerCheckpoint(ctx context.Context, arg UpdateBatchRunnerCheckpointParams) (int64, error)

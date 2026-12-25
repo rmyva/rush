@@ -509,41 +509,6 @@ func (q *Queries) BatchRerunRependNodesByNoticeMessageIDs(ctx context.Context, a
 	return result.RowsAffected()
 }
 
-const batchRerunVoidNodesByNoticeMessageIDs = `-- name: BatchRerunVoidNodesByNoticeMessageIDs :execrows
-UPDATE batch_nodes SET delivery = 'void', wake = 0, updated_at = ?1
-WHERE owner_session_id = ?2 AND notice_selected = 1 AND delivery != 'void'
-  AND notice_message_id IN (/*SLICE:message_ids*/?)
-`
-
-type BatchRerunVoidNodesByNoticeMessageIDsParams struct {
-	UpdatedAt  int64            `json:"updated_at"`
-	Owner      string           `json:"owner"`
-	MessageIds []sql.NullString `json:"message_ids"`
-}
-
-// Void every selected node whose notice message was deleted; runs AFTER the
-// repend so a node matching both ends void. Void is written once: the
-// delivery != 'void' predicate keeps a second pass a 0-row no-op.
-func (q *Queries) BatchRerunVoidNodesByNoticeMessageIDs(ctx context.Context, arg BatchRerunVoidNodesByNoticeMessageIDsParams) (int64, error) {
-	query := batchRerunVoidNodesByNoticeMessageIDs
-	var queryParams []interface{}
-	queryParams = append(queryParams, arg.UpdatedAt)
-	queryParams = append(queryParams, arg.Owner)
-	if len(arg.MessageIds) > 0 {
-		for _, v := range arg.MessageIds {
-			queryParams = append(queryParams, v)
-		}
-		query = strings.Replace(query, "/*SLICE:message_ids*/?", strings.Repeat(",?", len(arg.MessageIds))[1:], 1)
-	} else {
-		query = strings.Replace(query, "/*SLICE:message_ids*/?", "NULL", 1)
-	}
-	result, err := q.exec(ctx, nil, query, queryParams...)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const batchRerunVoidNodesOfVoidedRoots = `-- name: BatchRerunVoidNodesOfVoidedRoots :execrows
 UPDATE batch_nodes SET delivery = 'void', wake = 0, updated_at = ?1
 WHERE batch_nodes.owner_session_id = ?2 AND batch_nodes.notice_selected = 1
