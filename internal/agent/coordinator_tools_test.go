@@ -289,7 +289,8 @@ func TestBuildTools_WorkerToolset(t *testing.T) {
 // tool, and the agent tool itself (zero-trust verification and delegation
 // both require them). In every other configuration the coder's toolset must
 // be byte-identical to before: no Worker configured, or an explicit
-// non-smart role (fast/worker/reviewer), keeps the edit tools.
+// non-smart role (fast/worker), keeps the edit tools. A reviewer call is
+// read-only by its own rule and has none.
 func TestBuildTools_OrchestratorEditToolsStripped(t *testing.T) {
 	editTools := []string{"edit", "multiedit", "write"}
 	keptTools := []string{"bash", "glob", "grep", "ls", "sourcegraph", "view", modelkit.AgentToolName}
@@ -309,6 +310,15 @@ func TestBuildTools_OrchestratorEditToolsStripped(t *testing.T) {
 		return names
 	}
 
+	t.Run("role reviewer is read-only", func(t *testing.T) {
+		env := testEnv(t)
+		coord := newWorkerToolTestCoordinator(t, env, true)
+		names := buildCoderToolNames(roleContext(t, config.SelectedModelTypeReviewer), t, coord)
+		for _, name := range editTools {
+			assert.NotContains(t, names, name, "a reviewer call holds no %q", name)
+		}
+	})
+
 	// Byte-identical backward-compat cases: edit tools STAY.
 	unchangedCases := []struct {
 		name          string
@@ -319,7 +329,6 @@ func TestBuildTools_OrchestratorEditToolsStripped(t *testing.T) {
 		{"worker NOT configured, role smart (backward compat)", false, config.SelectedModelTypeSmart},
 		{"worker configured, role fast", true, config.SelectedModelTypeFast},
 		{"worker configured, role worker", true, config.SelectedModelTypeWorker},
-		{"worker configured, role reviewer", true, config.SelectedModelTypeReviewer},
 	}
 	for _, tc := range unchangedCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -551,8 +560,13 @@ func TestBuildTools_CoderHasAskQuestion_AllRoles(t *testing.T) {
 			for _, tool := range built {
 				names = append(names, tool.Info().Name)
 			}
+			if role == config.SelectedModelTypeReviewer {
+				// A reviewer call is read-only (ApplyCallReviewerReadOnly).
+				assert.NotContains(t, names, tools.AskQuestionToolName)
+				return
+			}
 			assert.Contains(t, names, tools.AskQuestionToolName,
-				"buildTools must return ask_question for the top-level coder agent under active role %q -- role must never gate ask_question at the top level, only isSubAgent+workerSubAgentActive does (see buildToolsAgentConfig)", role)
+				"buildTools must return ask_question for the top-level coder agent under active role %q", role)
 		})
 	}
 }
